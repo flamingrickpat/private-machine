@@ -75,7 +75,7 @@ def resolve_expectation(batch: WriteBatch, record: ExpectationRecord, *, status:
     # follow. The shallow copy keeps the scalars, and every nested value the
     # resolution changes is replaced with a new object, so the read record
     # stays untouched.
-    updated = record.model_copy(deep=False)
+    updated = record.copy_for_edit()
     updated.status = status
     updated.observation_ids = list(observation_ids)
     updated.resolved_tick_id = batch.tick_id

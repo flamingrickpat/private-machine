@@ -1924,7 +1924,7 @@ def stage_expectations(changes: WriteBatch, view: Snapshot, work: CycleWork, dis
         for old_id in draft.supersedes_ids:
             if old_id in checked and checked[old_id].status != "pending":
                 continue
-            old = view.get(old_id).model_copy(deep=False)
+            old = view.get(old_id).copy_for_edit()
             if not isinstance(old, ExpectationRecord):
                 raise TypeError(f"Superseded record {old_id} is not an expectation.")
             if old_id in checked:
@@ -1973,7 +1973,7 @@ def apply_expectation_outcomes(changes: WriteBatch, view: Snapshot, work: CycleW
     refuses the whole commit, and the retried cycle reads fresh state.
     """
     for outcome in work.expectations:
-        record = view.get(outcome.record_id).model_copy(deep=False)
+        record = view.get(outcome.record_id).copy_for_edit()
         if not isinstance(record, ExpectationRecord):
             raise TypeError(f"Checked record {outcome.record_id} is not an expectation.")
         counted = list(record.counted_observation_ids)
