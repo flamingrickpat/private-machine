@@ -663,7 +663,6 @@ class RunEngine:
                 outcome = self.requested_status if self.request.is_set() else "completed"
                 if outcome == "completed" and set(self.state["facts"]) != {item.id for item in self.plan.facts}:
                     raise RuntimeError("The scenario ended without every mandatory fact.")
-                self.settle()
                 self._checkpoint(attempt)
             except BaseException as error:
                 outcome = "failed"
