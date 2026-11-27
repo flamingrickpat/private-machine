@@ -1,6 +1,5 @@
 {
   "version": 1,
-  "budget_usd": 100,
   "scenarios": [
     "jesse-spamuel",
     "jesse-two-spamuels",

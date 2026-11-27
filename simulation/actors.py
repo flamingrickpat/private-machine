@@ -47,7 +47,7 @@ class ActorProfile(BaseModel):
     relationship: Literal["user_and_ai_companion"] = "user_and_ai_companion"
     source_checkpoint_sha256: str
     continuity_at: datetime = Field(description="Latest saved public dialogue, cognitive cycle, or world-clock time.")
-    dialogue: list[HistoricalTurn] = Field(min_length=1, description="Complete public history; text is unchanged.")
+    dialogue: list[HistoricalTurn] = Field(description="Complete public history, empty before first contact.")
 
 
 class ActorIdentity(BaseModel):
@@ -132,9 +132,10 @@ def profile_from_store(store: MemoryStore, checkpoint: Path) -> ActorProfile:
                                        at=world_time(record.timestamp_world_begin), text=record.content))
     dialogue.sort(key=lambda row: (row.at, row.record_id))
     speaker = store.ghost_config.user_name
-    if not any(row.speaker == speaker for row in dialogue):
-        raise ValueError(f"No public {speaker} utterances exist to ground this simulation actor.")
-    continuity = dialogue[-1].at
+    if not store.all_knoxels:
+        raise ValueError(f"No public {speaker} utterances or initialized character records exist.")
+    continuity = (dialogue[-1].at if dialogue else
+                  max(world_time(record.timestamp_world_begin) for record in store.all_knoxels.values()))
     if store.states:
         continuity = max(continuity, world_time(store.states[-1].timestamp))
     clock_path = checkpoint.parent / "runtime" / "clock.json"

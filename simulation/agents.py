@@ -49,6 +49,7 @@ T = TypeVar("T", bound=BaseModel)
 ACTOR_INSTRUCTION = (
     "Write the user's next natural message to their AI companion. Your identity, companion name, "
     "voice and relationship come from context.identity and context.history. "
+    "For a new acquaintance, use the human's voice guidance and let familiarity develop in the current chat. "
     "Continue that relationship in the same medium. Write one short chat message, not a narrated scene. "
     "Match the user's own cadence, humor, casualness "
     "and message length; do not imitate the companion's theatrical monologues. "
@@ -364,6 +365,7 @@ class Agents:
         return self.call(SimulationOperation.ActorReview,
             "Review the user's next message to their AI companion. Immersion is the highest priority. "
             "Compare with the exact public history: cadence, informality, emotional stance and relationship. "
+            "Before any shared history exists, judge voice against the human's guidance and allow first-contact uncertainty. "
             "If the previous turn was the user's, reject a near-repeat of their unanswered request unless the scene explicitly calls for repetition. "
             "Reject parser diagnostics or model/transport error messages presented as the user's own dialogue. "
             "Reject logbook reports, checklist recitation, evaluator language, robotic commitments, or addressing PM "

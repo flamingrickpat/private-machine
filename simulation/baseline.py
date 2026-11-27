@@ -15,11 +15,9 @@ if TYPE_CHECKING:
     from simulation.baseline_minecraft import MinecraftSetup
     from simulation.local_world import LocalWorld
 
-import httpx
 from pydantic import BaseModel
 
 from pm.host.durable_files import ProcessLock, runtime_status
-from pm.llm.config import load_config
 from pm.paths import REPO_ROOT
 from simulation.engine import RunEngine
 from simulation.personas import DEFAULT_RUNS
@@ -35,18 +33,7 @@ class Scenario(StrEnum):
 
 class SuiteManifest(BaseModel):
     version: Literal[1]
-    budget_usd: Literal[100]
     scenarios: list[Scenario]
-
-
-class KeyBudget(BaseModel):
-    limit: float | None
-    limit_remaining: float | None
-    limit_reset: str | None
-
-
-class KeyStatus(BaseModel):
-    data: KeyBudget
 
 
 class RunProgress(BaseModel):
@@ -147,27 +134,6 @@ class BaselineCampaign:
         for probe in probes:
             probe.check_motion()
 
-    def check_budget(self) -> None:
-        """Verify a single non-resetting OpenRouter limit across all configured inference routes."""
-        config = load_config(self.config)
-        if not config.profile_cognition:
-            raise ValueError("Enable profile_cognition in the campaign config.")
-        connections = [preset.resolve() for preset in config.chat.values()]
-        connections.append(config.embedding.resolve())
-        shared_key = connections[0].api_key
-        for connection in connections:
-            if connection.base_url.rstrip("/") != "https://openrouter.ai/api/v1" or connection.api_key != shared_key:
-                raise ValueError("Use the same capped OpenRouter key for all campaign model routes.")
-        authorization = "Bearer " + shared_key.get_secret_value()
-        response = httpx.get("https://openrouter.ai/api/v1/key", headers={"Authorization": authorization})  # pm-lint: allow PM005 -- HTTP authorization header at provider boundary
-        response.raise_for_status()
-        budget = KeyStatus.model_validate_json(response.content).data
-        if budget.limit is None or budget.limit > self.manifest.budget_usd or budget.limit_reset is not None:
-            raise ValueError("The campaign requires a non-resetting OpenRouter key capped at $100 or less.")
-        if budget.limit_remaining is None or budget.limit_remaining <= 0:
-            raise ValueError("The campaign key has no remaining credit.")
-        print(f"Provider key has ${budget.limit_remaining:.2f} remaining.")
-
     def measure_first_exchange(self, engine: RunEngine) -> None:
         """Run this scenario alone until its first answered delivery or completed stage, then drain."""
         progress = CampaignProgress.model_validate(engine.view())
@@ -195,7 +161,7 @@ class BaselineCampaign:
         if result.status not in {"paused", "completed"}:
             raise RuntimeError(f"Isolated exchange ended {result.status}: {engine.root}")
 
-    def launch(self, resume: bool, layout: MinecraftSetup | None = None, require_capped_key: bool = True,
+    def launch(self, resume: bool, layout: MinecraftSetup | None = None,
                services: LocalWorld | None = None) -> None:
         self.check_inputs()
         engines: list[RunEngine] = []
@@ -216,8 +182,6 @@ class BaselineCampaign:
                 pending.append(run)
             if not pending:
                 return
-            if require_capped_key:
-                self.check_budget()
             self.check_bodies(pending, layout)
             for run in pending:
                 if run.root.exists():
@@ -300,7 +264,6 @@ def main() -> None:
         case "preflight":
             campaign.check_inputs()
             campaign.check_bodies(campaign.runs)
-            campaign.check_budget()
         case "status":
             campaign.status()
         case "metrics":

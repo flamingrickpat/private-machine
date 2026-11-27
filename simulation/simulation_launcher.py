@@ -27,7 +27,7 @@ class Installation(Settings):
     base_checkpoint: Path | None
     mcp_checkout: Path
     server_installation: Path
-    require_capped_openrouter_key: bool = True
+    require_capped_openrouter_key: bool | None = Field(default=None, exclude=True)  # Retired local setting.
     time_multiplier: float | None = Field(default=None, gt=0, allow_inf_nan=False,
         description="Story seconds per wall second. Omit to use the scenario's pacing.")
     # Older generated installation files can still supply these retired settings.
@@ -111,11 +111,6 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
         if preflight:
             print("Local preflight passed. Start without -Preflight to launch. Paid endpoints were not contacted.")
             return
-        if not check_services and installation.require_capped_openrouter_key:
-            try:
-                campaign.check_budget()
-            except ValueError as error:
-                raise SetupError(f"{error} Check the key in {source} and require_capped_openrouter_key in {config}.") from error
         if (world is not None or not check_services) and not OperatingSystem.install_child_cleanup():
             raise SetupError("Windows could not attach the child processes to a cleanup job. Run the launcher in PowerShell.")
         try:
@@ -138,7 +133,7 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
                 member.home = str(seed)
             from simulation.current import append_current
             append_current(f"{run.root.name} · starting scenario · evidence in {run.root}")
-            campaign.launch(resume=False, layout=layout, require_capped_key=False, services=world)
+            campaign.launch(resume=False, layout=layout, services=world)
             append_current(f"{run.root.name} · completed")
         finally:
             if world is not None:

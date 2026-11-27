@@ -91,6 +91,8 @@ class HistoryIndex:
         self._costs = [_turn_cost(turn, self.estimator.estimate_factor) for turn in self.turns]
 
     def rank(self, query: HistoryQuery, *, cancel: Event | None = None) -> RankedHistory:
+        if not self.turns:
+            return RankedHistory(turns=(), priority={})
         text = "\n".join([query.scene, query.intent, *(turn.text for turn in query.recent)])
         vector = run_embedding_work(self.service.embed(text, cancel=cancel))
         semantic = self.index.search(vector, range(len(self.turns)))
