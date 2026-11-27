@@ -18,7 +18,7 @@ from pm.memory.dependencies import capture_source
 from pm.memory.store import MemoryStore
 from pm.records.base import Provenance, RecordBase, RecordScope
 from pm.records.cognitive_records import ExpectationRecord, Intention
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 from pm.records.cycle_records import StimulusGroup
 from pm.records.cycle_state import CycleState, CycleStateModel
 from pm.records.enums import ActionType, FeatureType, InterlocusType, IntentionType, SourceKind
@@ -129,7 +129,7 @@ def private_dwelling(now_utc: datetime, checkpoint: Path) -> PrivateDwellingSitu
     if now_utc.tzinfo is not None:
         raise ValueError("Record timestamps use naive UTC; pass vclock.utcnow() form.")
     canonical = MemoryStore.from_yaml(CANON)
-    identities: list[RecordBase] = [pickle_copy(record) for record in canonical.all_entities
+    identities: list[RecordBase] = [deepcopy(record) for record in canonical.all_entities
                                     if record.content in {canonical.get_user_name(), canonical.get_companion_name()}]
     for identity in identities:
         identity.embedding = []
@@ -195,7 +195,7 @@ def private_concern(now_utc: datetime, checkpoint: Path) -> PrivateConcernSituat
     if now_utc.tzinfo is not None:
         raise ValueError("Record timestamps use naive UTC; pass vclock.utcnow() form.")
     canonical = MemoryStore.from_yaml(CANON)
-    identities: list[RecordBase] = [pickle_copy(record) for record in canonical.all_entities
+    identities: list[RecordBase] = [deepcopy(record) for record in canonical.all_entities
                                     if record.content in {canonical.get_user_name(), canonical.get_companion_name()}]
     for identity in identities:
         identity.embedding = []
@@ -295,7 +295,7 @@ def perspective_morning(now_utc: datetime, checkpoint: Path) -> PerspectiveMorni
     if now_utc.tzinfo is not None:
         raise ValueError("Record timestamps use naive UTC; pass vclock.utcnow() form.")
     canonical = MemoryStore.from_yaml(CANON)
-    identities: list[RecordBase] = [pickle_copy(record) for record in canonical.all_entities
+    identities: list[RecordBase] = [deepcopy(record) for record in canonical.all_entities
                                     if record.content in {canonical.get_user_name(), canonical.get_companion_name()}]
     for identity in identities:
         identity.embedding = []
@@ -414,7 +414,7 @@ def story_evening(now_utc: datetime, checkpoint: Path) -> StoryEveningSituation:
     if now_utc.tzinfo is not None:
         raise ValueError("Record timestamps use naive UTC; pass vclock.utcnow() form.")
     canonical = MemoryStore.from_yaml(CANON)
-    identities: list[RecordBase] = [pickle_copy(record) for record in canonical.all_entities
+    identities: list[RecordBase] = [deepcopy(record) for record in canonical.all_entities
                                     if record.content in {canonical.get_user_name(), canonical.get_companion_name()}]
     for identity in identities:
         identity.embedding = []

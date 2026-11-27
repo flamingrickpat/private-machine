@@ -28,7 +28,6 @@ seed phrases (``_generate_state_seed_phrases``).
 from __future__ import annotations
 
 from workflows.main_cognition.experience_rendering import ExperienceRenderInput, render_experience
-from pm.context_render.prompt import RendererCapture, RendererInput
 
 from pm.llm.role_model import role_model
 
@@ -248,9 +247,7 @@ def build_messages(work: CycleWork, prompts: ExperiencePrompts, prefix: StoryPre
                                   entered, records, priorities)
     if prefix.capture_settings is None:
         return list(render_experience(input, prefix.settings).turns)
-    with RendererCapture(prefix.capture_settings, RendererInput("subjective experience", input, prefix.settings)) as capture:
-        rendered = render_experience(input, prefix.settings)
-        capture.save_output(rendered)
+    rendered = render_experience(input, prefix.settings)
     return list(rendered.turns)
 
 

@@ -24,7 +24,6 @@ def admit(store: MemoryStore, text: str) -> int:
     record = batch.create(Feature(content=text, feature_type=FeatureType.Thought))
     batch.set_gwt(GwtTurnRecord(tick_id=batch.tick_id, knoxel_ids=[record.id]))
     store.commit(batch)
-    # Commits stay in memory; this fixture needs the record on disk.
     store.save()
     return record.id
 
@@ -61,8 +60,8 @@ class CoordinatedCheckpointTests(unittest.TestCase):
             snapshots = {}
             for item in engine.state["participants"]:
                 participant = Path(item["home"])
-                store = MemoryStore.from_checkpoint(participant / "ghost.pickle")
-                snapshot = participant / "runtime/snapshots/barrier.pickle"
+                store = MemoryStore.from_checkpoint(participant / "ghost.db")
+                snapshot = participant / "runtime/snapshots/barrier.db"
                 write_checkpoint(snapshot, store.checkpoint_data())
                 atomic_json(snapshot.with_suffix(".json"), {"clock": VirtualClock(plan.start_time).state(), "timers": {"inner_thought": 30}})
                 snapshots[item["id"]] = {"path": str(snapshot)}
@@ -77,10 +76,10 @@ class CoordinatedCheckpointTests(unittest.TestCase):
             self.assertEqual(engine.state["transit"][0]["delivery_id"], "waiting-at-barrier")
             for item in engine.state["participants"]:
                 participant = Path(item["home"])
-                restored = MemoryStore.from_checkpoint(participant / "ghost.pickle")
+                restored = MemoryStore.from_checkpoint(participant / "ghost.db")
                 self.assertEqual(restored.get_knoxel_by_id(first).content, "Before the barrier")
                 self.assertFalse(any(r.content == "After the barrier" for r in restored.all_knoxels.values()))
-                archive = next(participant.glob("ghost.before-restore-*.pickle"))
+                archive = next(participant.glob("ghost.before-restore-*.db"))
                 later = MemoryStore.from_checkpoint(archive)
                 self.assertTrue(any(r.content == "After the barrier" for r in later.all_knoxels.values()))
                 clock = json.loads((participant / "runtime/clock.json").read_text())
@@ -90,10 +89,10 @@ class CoordinatedCheckpointTests(unittest.TestCase):
             atomic_json(engine.root / "restore.json", intent)
             import shutil
             participant = Path(engine.state["participants"][0]["home"])
-            shutil.copyfile(next(participant.glob("ghost.before-restore-*.pickle")), participant / "ghost.pickle")
+            shutil.copyfile(next(participant.glob("ghost.before-restore-*.db")), participant / "ghost.db")
             interrupted = RunEngine(engine.root)
             interrupted._finish_restore()
-            restored = MemoryStore.from_checkpoint(participant / "ghost.pickle")
+            restored = MemoryStore.from_checkpoint(participant / "ghost.db")
             self.assertFalse(any(r.content == "After the barrier" for r in restored.all_knoxels.values()))
             interrupted.restore(0)
             self.assertEqual(interrupted.state["transit"], [])

@@ -200,16 +200,13 @@ class MinecraftPlanner:
 
     def choose_action(self, observation: str, allowed_tools: tuple[MinecraftActionTool, ...], goal: str) -> str:
         from workflows.minecraft_body.planning_prompt import MinecraftActionRenderInput, render_minecraft_action
-        from pm.context_render.prompt import RendererCapture, RendererInput
         from pm.llm.generation import GenerationSettings
         if self.model is None:
             raise RuntimeError("Minecraft planning needs a configured model.")
         input = MinecraftActionRenderInput(goal, observation, allowed_tools)
         session = ModelSession(self.model)
         settings = session.render_settings()
-        with RendererCapture(session.capture_settings("minecraft.action"), RendererInput("minecraft.action", input, settings)) as capture:
-            prompt = render_minecraft_action(input, settings)
-            capture.save_output(prompt)
+        prompt = render_minecraft_action(input, settings)
         return session.complete(prompt.turns, settings=GenerationSettings(enable_thinking=False))
 
 

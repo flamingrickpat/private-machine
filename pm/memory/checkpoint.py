@@ -1,18 +1,23 @@
-"""Versioned MemoryStore checkpoints. Replacement failure preserves the old file.
+"""SQLite character data and atomic causal receipts.
 
 Invalid external snapshots fail validation. Filesystem errors propagate to
 the debugger. This module does not retry a failed commit or publish memory.
 """
 from __future__ import annotations
 
-from pm.utils.operating_system import OperatingSystem
 import json
-import pickle
-import tempfile
-from abc import ABC, abstractmethod
+import base64
+import sqlite3
+from contextlib import closing
+from tempfile import TemporaryDirectory
+
+import numpy as np
+from pm.records.base import RecordBase
+from pm.records.cycle_state import CycleState
+from pm.memory.causal import Transaction
 from pathlib import Path
 from threading import Event
-from typing import BinaryIO, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -66,28 +71,7 @@ class Checkpoint(BaseModel):
         return ghost_state_from_dict(value) if isinstance(value, dict) else value
 
 
-class CheckpointSerializer(ABC):
-    """Encode checkpoint bytes. File ownership and atomic replacement stay outside."""
-
-    @abstractmethod
-    def dumps(self, checkpoint: Checkpoint) -> bytes:
-        """Encode a checkpoint or raise before any accepted state changes."""
-
-    @abstractmethod
-    def loads(self, data: bytes) -> Checkpoint:
-        """Decode and validate external bytes. Invalid data raises an error."""
-
-    def dump(self, checkpoint: Checkpoint, stream: BinaryIO) -> None:
-        """Write an encoded checkpoint to ``stream``.
-
-        The default buffers one whole encoding. A serializer that can stream
-        overrides this, because a large store must not hold both the accepted
-        state and a complete encoded copy in memory at once.
-        """
-        stream.write(self.dumps(checkpoint))
-
-
-class JsonCheckpointSerializer(CheckpointSerializer):
+class JsonCheckpointSerializer:
     """Keep the existing JSON format and encode it in one allocation."""
 
     def dumps(self, checkpoint: Checkpoint) -> bytes:
@@ -104,51 +88,151 @@ class JsonCheckpointSerializer(CheckpointSerializer):
 JSON_SERIALIZER = JsonCheckpointSerializer()
 
 
-class PickleCheckpointSerializer(CheckpointSerializer):
-    """Save typed records directly. Load pickle files from trusted character homes."""
-
-    def dumps(self, checkpoint: Checkpoint) -> bytes:
-        """Encode the complete state with the highest pickle protocol."""
-        return pickle.dumps(checkpoint, protocol=pickle.HIGHEST_PROTOCOL)
-
-    def loads(self, data: bytes) -> Checkpoint:
-        """Restore the typed state without record conversion or validation loops."""
-        return pickle.loads(data)
-
-    def dump(self, checkpoint: Checkpoint, stream: BinaryIO) -> None:
-        """Stream the encoding straight into the file.
-
-        ``pickle.dump`` writes incrementally, so the commit holds only the live
-        records instead of a second complete byte copy of the whole store.
-        """
-        pickle.dump(checkpoint, stream, protocol=pickle.HIGHEST_PROTOCOL)
+_SCHEMA = """
+create table if not exists character(id integer primary key check(id=1), state text not null);
+create table if not exists threads(id integer primary key, name text unique not null);
+insert or ignore into threads values (1,'main_cognition'),(2,'inner_thought');
+create table if not exists knoxels(id integer primary key, payload text not null, embedding blob, revision integer not null, subtype text, feature_subtype text, thread_id integer not null default 1);
+create table if not exists media(id text primary key, content blob not null);
+create table if not exists commits(id text primary key, receipt text not null, causal text);
+create table if not exists cycles(tick integer primary key, payload text not null);
+create table if not exists workspace(tick integer primary key, payload text not null);
+create table if not exists prompts(hash text primary key, request text not null, completion blob);
+"""
 
 
-PICKLE_SERIALIZER = PickleCheckpointSerializer()
+def store_record(db: sqlite3.Connection, record: RecordBase, revision: int) -> None:
+    payload = record.as_payload(include_embedding=False)
+    for image in payload["data"]["metadata"].get("media", {}).get("images", []):
+        content = base64.b64decode(image.pop("data_b64"), validate=True)
+        db.execute("insert or ignore into media values (?,?)", (image["id"], content))
+    embedding = np.asarray(record.embedding, dtype="<f2").tobytes() if record.embedding else None
+    db.execute("insert into knoxels(id,payload,embedding,revision,subtype,feature_subtype) values (?,?,?,?,?,?)",
+               (record.id, json.dumps(payload, separators=(",", ":")), embedding, revision, record.subtype.value, payload["data"].get("feature_subtype")))
 
 
-def write_checkpoint(path: Path, checkpoint: Checkpoint, cancel: Event | None = None, *,
-                     serializer: CheckpointSerializer = PICKLE_SERIALIZER) -> None:
-    """Write and sync the file before atomic replacement. Cancellation preserves the old file."""
-    path = Path(path)
+def copy_database(source: Path, destination: Path) -> None:
+    """Publish a complete, independent SQLite backup, including prompts and image bytes."""
+    if destination.exists():
+        raise FileExistsError(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as directory:
+        candidate = Path(directory) / "character.db"
+        with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            with closing(sqlite3.connect(candidate)) as target:
+                db.backup(target)
+        candidate.rename(destination)
+
+
+def check_legacy_character(path: Path) -> None:
+    if path.name == "ghost.db" and not path.exists():
+        legacy = path.with_suffix(".pickle")
+        if legacy.is_file():
+            raise FileNotFoundError(
+                f'Convert the existing character first: uv run python -m dev.tools.convert_pickle_character "{legacy}" "{path}"')
+
+
+def write_checkpoint(path: Path, checkpoint: Checkpoint, cancel: Event | None = None) -> None:
+    """Initialize a character or explicitly save derived caches in one database transaction."""
+    if cancel is not None and cancel.is_set():
+        raise GhostCancelled(f"Checkpoint write to {path} was cancelled before replacement.")
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, suffix=".tmp", delete=False) as stream:
-            temporary = Path(stream.name)
-            serializer.dump(checkpoint, stream)
-            stream.flush()
-            OperatingSystem.sync_file(stream.fileno())
+    if not path.exists():
+        # Only publish the filename after the initial character is complete.
+        with TemporaryDirectory(dir=path.parent) as directory:
+            candidate = Path(directory) / "character.db"
+            _write_character_contents(candidate, checkpoint, cancel)
+            candidate.rename(path)
+        return
+    _write_character_contents(path, checkpoint, cancel)
+
+
+def _write_character_contents(path: Path, checkpoint: Checkpoint, cancel: Event | None) -> None:
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("begin immediate;\n" + _SCHEMA)
+        header = checkpoint.model_dump(mode="json", exclude={"state","gwt_turns","revisions","applied_commits","causal_history"})
+        header["state"] = checkpoint.state.model_dump(mode="json", exclude={"knoxels","cycles"})
+        history = checkpoint.causal_history
+        header["causal_history"] = history.model_dump(mode="json", exclude={"transactions"}) if history else None
+        db.execute("insert or replace into character values (1,?)", (json.dumps(header),))
+        for table in ("knoxels","workspace","cycles","commits"):
+            db.execute(f"delete from {table}")
+        for record in checkpoint.state.knoxels:
+            store_record(db, record, checkpoint.revisions[record.id])
+        for key, receipt in checkpoint.applied_commits.items():
+            transaction = history.transactions.get(key) if history else None
+            if transaction is not None:
+                assign_thread(db, transaction)
+            db.execute("insert into commits values (?,?,?)", (key, receipt.model_dump_json(), transaction.model_dump_json() if transaction else None))
+        db.executemany("insert into cycles values (?,?)", ((cycle.tick_id, cycle.model_dump_json()) for cycle in checkpoint.state.cycles))
+        db.executemany("insert into workspace values (?,?)", ((tick, turn.model_dump_json()) for tick, turn in checkpoint.gwt_turns.items()))
         if cancel is not None and cancel.is_set():
-            raise GhostCancelled(f"Checkpoint write to {path} was cancelled before replacement.")
-        OperatingSystem.replace_file(temporary, path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+            raise GhostCancelled(f"Cancelled character save to {path}")
 
 
-def read_checkpoint(path: Path, *, serializer: CheckpointSerializer | None = None) -> Checkpoint:
-    """Read pickle or legacy JSON bytes. An explicit serializer overrides detection."""
-    data = Path(path).read_bytes()
-    selected = serializer or (PICKLE_SERIALIZER if data.startswith(b"\x80") else JSON_SERIALIZER)
-    return selected.loads(data)
+def assign_thread(db: sqlite3.Connection, transaction: Transaction) -> None:
+    db.execute("insert or ignore into threads(name) values (?)", (transaction.thread_name,))
+    db.executemany("update knoxels set thread_id=(select id from threads where name=?) where id=?",
+                   ((transaction.thread_name, key) for key in transaction.created_ids))
+
+
+def promote_input_roots(db: sqlite3.Connection, commit_ids: set[str]) -> None:
+    db.executemany("update commits set causal=json_set(causal,'$.recovery_root',json('true')) where id=?",
+                   ((key,) for key in commit_ids))
+
+
+def append_commit(path: Path, transaction: Transaction, receipt: CommitReceipt, records: list[RecordBase],
+                  revisions: dict[int, int], cycle: CycleState | None, workspace: GwtTurnRecord | None,
+                  knoxel_id: int, tick_id: int, reserved_tick_id: int,
+                  published_inputs: set[str]) -> None:
+    """Persist all outputs before publishing this commit to readers."""
+    with closing(sqlite3.connect(path)) as db, db:
+        for record in records:
+            store_record(db, record, revisions[record.id])
+        assign_thread(db, transaction)
+        for key in transaction.lifecycle:
+            db.execute("update knoxels set revision=? where id=?", (revisions[key], key))
+        durable = transaction
+        if transaction.recovery_root and transaction.manifest.get("kind") in {"stimulus_delivery", "input_triage"}:
+            # These roots are available to live triage immediately. An unanswered input
+            # becomes durable when a main cycle consumes it or an explicit save occurs.
+            durable = transaction.model_copy(update={"recovery_root": False})
+        db.execute("insert into commits values (?,?,?)", (transaction.commit_id, receipt.model_dump_json(), durable.model_dump_json()))
+        promote_input_roots(db, published_inputs)
+        if cycle is not None:
+            db.execute("insert into cycles values (?,?)", (cycle.tick_id,cycle.model_dump_json()))
+        if workspace is not None:
+            db.execute("insert into workspace values (?,?)", (transaction.tick_id,workspace.model_dump_json()))
+        db.execute("""update character set state=json_set(state,'$.current_knoxel_id',?,
+                   '$.current_tick_id',?,'$.reserved_tick_id',?) where id=1""", (knoxel_id,tick_id,reserved_tick_id))
+
+
+def read_checkpoint(path: Path, *, include_records: bool = True) -> Checkpoint:
+    """Read a consistent database snapshot and restore the original typed causal history."""
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
+        db.execute("begin")
+        header = json.loads(db.execute("select state from character").fetchone()[0])
+        state = header["state"]
+        state["knoxels"] = []
+        revisions = {}
+        for key, payload, embedding, revision in (db.execute("select id,payload,embedding,revision from knoxels order by id") if include_records else ()):
+            record = json.loads(payload)
+            for image in record["data"]["metadata"].get("media", {}).get("images", []):
+                content, = db.execute("select content from media where id=?", (image["id"],)).fetchone()
+                image["data_b64"] = base64.b64encode(content).decode("ascii")
+            record["data"]["embedding"] = np.frombuffer(embedding,dtype="<f2").tolist() if embedding else []
+            state["knoxels"].append(record)
+            revisions[key] = revision
+        header["revisions"] = revisions if include_records else dict(db.execute("select id,revision from knoxels"))
+        state["cycles"] = [json.loads(row[0]) for row in db.execute("select payload from cycles order by tick")]
+        header["gwt_turns"] = {tick:json.loads(payload) for tick,payload in db.execute("select tick,payload from workspace")}
+        receipts = {}
+        transactions = {}
+        for key, receipt, causal in db.execute("select id,receipt,causal from commits order by rowid"):
+            receipts[key] = json.loads(receipt)
+            if causal:
+                transactions[key] = json.loads(causal)
+        header["applied_commits"] = receipts
+        if header["causal_history"] is not None:
+            header["causal_history"]["transactions"] = transactions
+        return Checkpoint.model_validate(header)

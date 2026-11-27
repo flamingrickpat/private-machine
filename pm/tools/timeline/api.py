@@ -129,9 +129,9 @@ class TimelineApi:
             choices: set[str] | None = None
             for participant_id in participants:
                 home = self.store.run_root(view.run.summary.id) / "participants" / participant_id
-                names = {path.name for path in (home / "runtime" / "snapshots").glob("*.pickle")}
-                if (home / "ghost.pickle").is_file():
-                    names.add("ghost.pickle")
+                names = {path.name for path in (home / "runtime" / "snapshots").glob("*.db")}
+                if (home / "ghost.db").is_file():
+                    names.add("ghost.db")
                 choices = names if choices is None else choices.intersection(names)
             return 200, sorted(choices or [])
         if name == "profile" and not rest:
@@ -230,12 +230,12 @@ class TimelineApi:
         require_identity(source, PARTICIPANT_ID, "Checkpoint")
         root = self.store.run_root(view.run.summary.id)
         home = (root / "participants" / participant).resolve()
-        checkpoint = home / "ghost.pickle" if source == "ghost.pickle" else home / "runtime" / "snapshots" / source
+        checkpoint = home / "ghost.db" if source == "ghost.db" else home / "runtime" / "snapshots" / source
         checkpoint = checkpoint.resolve()
-        if not home.is_relative_to(root) or not checkpoint.is_relative_to(home) or checkpoint.suffix != ".pickle":
+        if not home.is_relative_to(root) or not checkpoint.is_relative_to(home) or checkpoint.suffix != ".db":
             raise EvidenceError("Invalid participant checkpoint.")
         member = view.participants.get(participant)
-        if source == "ghost.pickle" and member is not None and member.paths.evidence_root == home:
+        if source == "ghost.db" and member is not None and member.paths.evidence_root == home:
             return member.records
         with self._lock:
             if checkpoint not in self._memory:

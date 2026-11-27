@@ -347,7 +347,7 @@ def _cognition_modules(
             from pm.llm.config import load_config, resolve_connection
 
             config = load_config(config_path)
-            stage_model = LazyStageModel(resolve_connection(config), ModelActivation(), capture_options=config.renderer_capture)
+            stage_model = LazyStageModel(resolve_connection(config), ModelActivation(ghost.checkpoint), capture_options=config.renderer_capture)
         main_cog = MainCogLoop(
             "main_cog", application, None,
             working_target=target,
@@ -488,7 +488,7 @@ def build_app(
         from pm.llm.config import load_config, resolve_connection
 
         model_config = load_config(resolved_config)
-        model_owner = ModelActivation()
+        model_owner = ModelActivation(ghost.checkpoint if ghost is not None else checkpoint_path)
         stage_model = LazyStageModel(resolve_connection(model_config), model_owner, capture_options=model_config.renderer_capture)
         if workflow_models is None:
             workflow_models = WorkflowModels(model_config, model_owner)
@@ -496,14 +496,14 @@ def build_app(
     if ghost is None:
         checkpoint = Path(checkpoint_path) if checkpoint_path is not None else None
         if checkpoint is not None:
-            if checkpoint.with_suffix(".pickle").exists():
-                checkpoint = checkpoint.with_suffix(".pickle")
-            elif not checkpoint.exists() and checkpoint.with_suffix(".json").exists():
-                checkpoint = checkpoint.with_suffix(".json")
+            from pm.memory.checkpoint import check_legacy_character
+            check_legacy_character(checkpoint)
         if checkpoint is not None and checkpoint.exists():
             ghost = MemoryStore.from_checkpoint(checkpoint)
         else:
             ghost = MemoryStore.load(Path(seed_path), checkpoint=checkpoint)
+            if checkpoint is not None:
+                ghost.save()
     # Image tags in prompts and embeddings resolve through this store. Alt
     # text comes from the same stage model as cognition. Without a model
     # (dummy cognition), no lookup is installed and tags stay unresolved.

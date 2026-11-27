@@ -33,7 +33,7 @@ from pm.host.folder_target import FolderEnvironment
 from pm.runs.role_runtime import PMWorkflowRuntime
 from pm.runs.role_io import read_request
 from pm.runs.managed_boundary import BoundaryReadSettings
-from pm.context_render.prompt import RenderSettings, RenderedPrompt, RendererCapture, RendererInput
+from pm.context_render.prompt import RenderSettings, RenderedPrompt
 from pm.context_render.turns import Text, Media, MediaKind
 from pm.llm.mcp_config import McpServerConfig
 from workflows.tool_call.rendering import ToolSessionRenderInput, render_tool_session
@@ -426,10 +426,7 @@ def _execute(context: RoleContext, report: ToolCallReport, *, private: bool) -> 
                 session_instructions += "\nUnavailable MCP services in this session: " + ", ".join(dead) + "."
             render_input = ToolSessionRenderInput(request, report.instruction, tuple(servers),
                 "" if private else str(environment.root.resolve()), session_instructions)
-            capture_settings = runtime.model_session.capture_settings("tool.session")
-            with RendererCapture(capture_settings, RendererInput("tool.session", render_input, settings)) as capture:
-                rendered = render_tool_session(render_input, settings)
-                capture.save_output(rendered)
+            rendered = render_tool_session(render_input, settings)
             native_prompt = encode_native_tool_prompt(rendered)
             prompt = native_prompt.prompt
             if private:

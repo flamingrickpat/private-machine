@@ -113,7 +113,8 @@ class ModelActivation:
     cannot start while another completion is in flight.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, database: Path | None = None) -> None:
+        self.database = database
         self._lock = Lock()
         self._active_calls = 0
         self._switching = False
@@ -296,6 +297,7 @@ class ChatClient:
         self.connection = connection
         self.activation = activation
         self.client = JsonClient(connection, live_test=live_test)
+        self.client.database = activation.database
 
     async def complete(self, messages: Sequence[TurnInput], *, cancel: Event | None = None,
                        settings: GenerationSettings = GenerationSettings()) -> ChatResult:

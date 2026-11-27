@@ -43,7 +43,7 @@ Without it, the home gets the default lists of `pm.constants`.
 | --- | --- |
 | `character.yaml` | The `PersonaConfig` fields without `personality_profile`: names, timestamp format, cards, and capabilities. Unknown keys fail. |
 | `personality.json` | User-written traits: `{"<PersonalityProfile field>": 0..1}`. An unknown key fails and names the allowed keys. A missing key keeps 0.5. |
-| `ghost.pickle` | The accepted memory store checkpoint. `init` creates it. The app loads it and saves to it. |
+| `ghost.db` | The accepted memory store checkpoint. `init` creates it. The app loads it and saves to it. |
 | `ghost_<tick>_<UTC datetime>_<suffix>.json` | A stable backup after each successful main cognition commit. Backups have no retention limit. |
 | `logs/` | Process logs with UTC time, process ID, thread ID, thread name, and crash traces. |
 | `runtime/` | Kernel folders, managed tasks, and other runtime artifacts. |
@@ -52,9 +52,9 @@ Without it, the home gets the default lists of `pm.constants`.
 `pm.app.character_home.CharacterHome` holds the paths and the loaders.
 The shared cache and inference transcripts live outside the home. Read [runtime files and recovery](runtime-files.md).
 `load_persona()` merges `personality.json` into the persona.
-`open_store()` loads `ghost.pickle` and applies the persona files, so an edited card takes effect at the next start.
+`open_store()` loads `ghost.db` and applies the persona files, so an edited card takes effect at the next start.
 A changed companion or user name fails, because the stored entities and dialogue name the old speakers.
-`open_store()` fails with "Run `character init` first" when `ghost.pickle` is missing.
+`open_store()` fails with "Run `character init` first" when `ghost.db` is missing.
 
 ## CSV format
 

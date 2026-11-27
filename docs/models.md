@@ -17,9 +17,6 @@ for a local endpoint without authentication.
 | `override_context` | Caps the serving limit. |
 | `context_input_fraction` | Leaves room for framing and output. |
 | `inference_io.completion_cache` | Allows completion replay. Simulations request fresh completions. |
-| `inference_io.cache_directory` | Stores completion replay files. |
-| `inference_io.prompt_log` | Records chat and embedding evidence. |
-| `inference_io.prompt_log_directory` | Overrides the persona prompt directory. |
 | `minecraft` | Selects the body endpoint, timeouts, and lease directory. |
 | `tool_call.mcp_servers` | Lists the MCP servers the companion can discover. |
 

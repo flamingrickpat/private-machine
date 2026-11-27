@@ -51,7 +51,7 @@ def model_settings(source: Path, destination: Path) -> None:
 
 def prepare_seed(checkpoint: Path | None, destination: Path) -> Path:
     """Use a staged home so an interruption cannot leave a partially written seed."""
-    if checkpoint is not None and checkpoint.name == "ghost.pickle":
+    if checkpoint is not None and checkpoint.name == "ghost.db":
         home = checkpoint.parent
         if (home / "character.yaml").is_file() and (home / "personality.json").is_file():
             return home
@@ -63,7 +63,7 @@ def prepare_seed(checkpoint: Path | None, destination: Path) -> Path:
             write_home(MemoryStore.from_checkpoint(checkpoint), home)
         # This seed belongs to the exact launch, including retries after a setup error.
         destination.mkdir(exist_ok=True)
-        for name in ("ghost.pickle", "character.yaml", "personality.json"):
+        for name in ("ghost.db", "character.yaml", "personality.json"):
             (home / name).replace(destination / name)
     return destination
 

@@ -1,6 +1,8 @@
 """Real memory batches and real checkpoint failures. No model or worker thread."""
 import tempfile
 import json
+import sqlite3
+from contextlib import closing
 import unittest
 from pathlib import Path
 from threading import Event
@@ -25,7 +27,7 @@ class GhostCommitTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
-        self.path = Path(self.directory.name) / "ghost.pickle"
+        self.path = Path(self.directory.name) / "ghost.db"
         self.ghost = small_ghost(self.path)
 
     def test_proposals_stay_private_until_complete_commit(self):
@@ -125,7 +127,7 @@ class GhostCommitTests(unittest.TestCase):
         self.ghost.checkpoint = blocked
         batch = self.ghost.begin_batch("failed-save")
         feature = batch.create(Feature(feature_type=FeatureType.Dialogue, content="not accepted"))
-        with self.assertRaises(OSError):
+        with self.assertRaises(sqlite3.OperationalError):
             self.ghost.commit(batch)
         self.assertEqual(self.path.read_bytes(), before)
         self.assertIsNone(self.ghost.get_knoxel_by_id(feature.id))
@@ -133,13 +135,13 @@ class GhostCommitTests(unittest.TestCase):
         self.assertNotIn("failed-save", self.ghost.applied_commits)
         self.assertEqual(list(blocked.parent.glob("*.tmp")), [])
 
-    def test_restart_marks_live_runs_interrupted_without_replaying(self):
+    def test_raw_inspection_preserves_unfinished_run_status(self):
         batch = self.ghost.begin_batch("receipts")
         batch.set_run_receipt("running-job", {"state": "running", "workflow": "local"})
         batch.set_run_receipt("done-job", {"state": "completed", "workflow": "local"})
         self.ghost.commit(batch)
         reopened = MemoryStore.from_checkpoint(self.path, raw=True)
-        self.assertEqual(reopened.managed_runs["running-job"]["state"], "interrupted")
+        self.assertEqual(reopened.managed_runs["running-job"]["state"], "running")
         self.assertEqual(reopened.managed_runs["done-job"]["state"], "completed")
 
     def test_receipt_commit_preserves_records_and_checkpoint_failure_is_atomic(self):
@@ -158,7 +160,7 @@ class GhostCommitTests(unittest.TestCase):
         self.ghost.checkpoint = blocked
         batch = self.ghost.begin_batch("failed-run-only")
         batch.set_run_receipt("job", {"state": "failed", "workflow": "local"})
-        with self.assertRaises(OSError):
+        with self.assertRaises(sqlite3.OperationalError):
             self.ghost.commit(batch)
         self.assertEqual(self.ghost.managed_runs["job"]["state"], "completed")
         self.assertNotIn("failed-run-only", self.ghost.applied_commits)
@@ -215,28 +217,30 @@ class GhostCommitTests(unittest.TestCase):
         batch.create(Feature(feature_type=FeatureType.Dialogue, content="accepted"))
         batch.set_gwt(GwtTurnRecord(tick_id=batch.tick_id))
         self.ghost.commit(batch)
-        original = JSON_SERIALIZER.dumps(read_checkpoint(self.path)).decode("utf-8")
-        corruptions = [
-            ("current_knoxel_id", 0), ("current_tick_id", 0), ("reserved_tick_id", 0),
-            ("revisions", {}), ("schema_id", "unknown"),
-            ("gwt_turns", {"22": {"tick_id": 1}}),
-            ("applied_commits", {"wrong-key": json.loads(original)["applied_commits"]["turn"]}),
-        ]
-        for field, value in corruptions:
-            with self.subTest(field=field):
-                data = json.loads(original)
-                data[field] = value
-                self.path.write_text(json.dumps(data), encoding="utf-8")
+        corruptions = (
+            "update character set state=json_set(state,'$.current_knoxel_id',0)",
+            "update character set state=json_set(state,'$.current_tick_id',0)",
+            "update character set state=json_set(state,'$.reserved_tick_id',0)",
+            "update knoxels set revision=0",
+            "update character set state=json_set(state,'$.schema_id','unknown')",
+            "update workspace set tick=22",
+            "update commits set id='wrong-key'",
+        )
+        original = self.path.read_bytes()
+        for statement in corruptions:
+            with self.subTest(statement=statement):
+                self.path.write_bytes(original)
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute(statement)
                 with self.assertRaises(ValueError):
                     MemoryStore.from_checkpoint(self.path)
-
 
 
 class FullSeedCheckpointTests(unittest.TestCase):
     def test_full_spamuel_round_trip_preserves_models_and_state(self):
         seed = load_seed_state()
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "ghost.pickle"
+            path = Path(directory) / "ghost.db"
             ghost = MemoryStore.from_state(ghost_state_from_dict(seed), checkpoint=path)
             ghost.commit(ghost.begin_batch("checkpoint-seed", visible_ids=[]))
             reopened = MemoryStore.from_checkpoint(path)

@@ -28,7 +28,7 @@ from pm.llm.mcp_config import ToolCallConfig
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.workflow_sessions import WorkflowModels
 from pm.memory.store import MemoryStore
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 from pm.records.cycle_state import CycleStateModel
 from pm.records.memory_records import Entity
 from workflows.companion import build_app
@@ -70,7 +70,7 @@ class LiveCriticalPreemptionTests(unittest.TestCase):
                 or urlsplit(config.embedding.base_url).hostname != "openrouter.ai"):
             raise ValueError("This gate requires OpenRouter chat/embeddings and no local startup script.")
         canonical = MemoryStore.from_yaml(ROOT / "test_data/personas/spamuel/canon.yaml")
-        identities = [pickle_copy(record) for record in canonical.all_entities
+        identities = [deepcopy(record) for record in canonical.all_entities
                       if record.content in {canonical.get_user_name(), canonical.get_companion_name()}]
         self.assertTrue(all(isinstance(record, Entity) for record in identities))
         for identity in identities:

@@ -87,26 +87,17 @@ def command_show(args: argparse.Namespace) -> int:
 def command_accept(args: argparse.Namespace) -> int:
     """Generate, evaluate, and commit one accepted Story reply."""
     config = load_config(default_config_path())
-    owner = ModelActivation()
+    run_root = _run_root(args.runtime_root)
+    owner = ModelActivation(run_root / "ghost.db")
     default = resolve_connection(config)
     asyncio.run(owner.activate(default, live_test=args.live_test))
     client = ChatClient(default, owner, live_test=args.live_test)
     embedding = EmbeddingService(config.embedding, live_test=args.live_test)
 
-    run_root = _run_root(args.runtime_root)
-    ghost = MemoryStore.from_yaml(args.seed, checkpoint=run_root / "ghost.pickle")
+    ghost = MemoryStore.from_yaml(args.seed, checkpoint=run_root / "ghost.db")
     situation = engine.load_situation(args.situation)
     request = _plan_request(ghost, embedding, situation, engine.build_story_session(client, Event()).render_settings())
     prompts = load_prompts()
-
-    engine.save_json(run_root / "request.json", request.model_dump(mode="json"))
-    # The neutral turns cannot enter JSON directly. Encode them into the
-    # OpenAI-compatible wire form so the saved evidence shows the exact
-    # request payload that a provider would receive.
-    engine.save_json(
-        run_root / "messages.json",
-        TypeAdapter[JsonValue](JsonValue).validate_python(OpenAIChatEncoder().encode(build_story_messages(request, prompts))["messages"]),
-    )
 
     run_id = f"w4-accept-{uuid4().hex[:8]}"
     result, report = engine.generate_story(
@@ -127,7 +118,7 @@ def command_accept(args: argparse.Namespace) -> int:
     print(f"accepted: {report.accepted}")
     print(f"candidate: {report.candidate!r}")
     if commit is not None:
-        print(f"committed knoxel {commit.knoxel_id} under checkpoint {run_root / 'ghost.pickle'}")
+        print(f"committed knoxel {commit.knoxel_id} under checkpoint {run_root / 'ghost.db'}")
     if not report.accepted:
         return 2
     return 0
@@ -136,19 +127,18 @@ def command_accept(args: argparse.Namespace) -> int:
 def command_trials(args: argparse.Namespace) -> int:
     """Generate several independent candidates and retain each evaluated report."""
     config = load_config(default_config_path())
-    owner = ModelActivation()
+    run_root = _run_root(args.runtime_root)
+    owner = ModelActivation(run_root / "ghost.db")
     default = resolve_connection(config)
     asyncio.run(owner.activate(default, live_test=args.live_test))
     client = ChatClient(default, owner, live_test=args.live_test)
     embedding = EmbeddingService(config.embedding, live_test=args.live_test)
 
-    run_root = _run_root(args.runtime_root)
     ghost = MemoryStore.from_yaml(args.seed)
     situation = engine.load_situation(args.situation)
     request = _plan_request(ghost, embedding, situation, engine.build_story_session(client, Event()).render_settings())
     environment = engine.make_environment(ghost)
 
-    engine.save_json(run_root / "request.json", request.model_dump(mode="json"))
     reports: list[StoryReport] = []
     for trial in range(args.trials):
         run_id = f"w4-trial-{trial:02d}-{uuid4().hex[:6]}"

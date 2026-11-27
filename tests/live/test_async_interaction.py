@@ -25,7 +25,7 @@ from pm.llm.mcp_config import ToolCallConfig
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.workflow_sessions import WorkflowModels
 from pm.memory.store import MemoryStore
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 from pm.records.cycle_state import CycleStateModel
 from pm.records.base import RecordBase
 from tests.live.test_critical_preemption import ObservedEvent, PromptAttempt
@@ -54,7 +54,7 @@ class LiveAsyncInteractionTests(unittest.TestCase):
                 or urlsplit(config.embedding.base_url).hostname != "openrouter.ai"):
             raise ValueError("This gate requires OpenRouter chat/embeddings and no local startup script.")
         canonical = MemoryStore.from_yaml(ROOT / "test_data/personas/spamuel/canon.yaml")
-        identities: list[RecordBase] = [pickle_copy(record) for record in canonical.all_entities
+        identities: list[RecordBase] = [deepcopy(record) for record in canonical.all_entities
                                        if record.content in {canonical.get_user_name(), canonical.get_companion_name()}]
         for identity in identities:
             identity.embedding = []

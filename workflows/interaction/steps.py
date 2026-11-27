@@ -8,7 +8,7 @@ from __future__ import annotations
 from pm_workflows.python_role import RoleContext
 
 from pm.llm.role_model import role_model
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 from pm.records.cycle_records import ActionDecision
 from pm.utils import yaml_util
 from workflows.interaction.schemas import (
@@ -30,7 +30,7 @@ def prepare_work(request: InteractionRequest) -> CycleWork:
     previous = request.cycle.previous_state
     if previous is None:
         raise ValueError("Ordinary interaction requires accepted main guidance.")
-    state = pickle_copy(previous)
+    state = deepcopy(previous)
     state.stimulus_groups = intake.group_stimuli(request.cycle)
     state.decisions = []
     state.dispatches = []

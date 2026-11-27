@@ -24,7 +24,6 @@ from pm.host.application import Application
 
 from pm import vclock
 from pm.app.transport import event_cursor
-from pm.memory.checkpoint import write_checkpoint
 from pm.memory.store import MemoryStore
 from pm.records.media import RecordImage
 from pm.runs.workflow_module import WorkflowModule
@@ -246,11 +245,10 @@ class RuntimeControl:
                 if not app.idle():
                     raise ValueError("The runtime must be idle before a snapshot.")
                 root = self.runtime_root / "snapshots"
-                target = root / f"{name}.pickle"
+                target = root / f"{name}.db"
                 if target.exists():
                     raise ValueError("This snapshot name already exists. Choose a new name.")
-                with self.ghost.lock:
-                    write_checkpoint(target, self.ghost.checkpoint_data())
+                self.ghost.backup(target)
                 return SnapshotReceipt(name=name, path=str(target), clock=vclock.now_aware().isoformat())
             if path.startswith("/control/trace/"):
                 record_id = int(path.rsplit("/", 1)[1])

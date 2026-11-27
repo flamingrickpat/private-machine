@@ -160,7 +160,7 @@ Cancellation propagates to the worker, and unexpected logic errors keep their tr
 Context selection can only use IDs from the current memory candidate list.
 The retrieve phase passes that list to the answer schema as `RecallValidationContext`, so a copied ID becomes a schema violation inside `pm.llm.structured.complete_json`.
 The repair loop sends the model the broken ID and the marker to copy, then asks again.
-It has no attempt limit; each rejection is logged with its attempt number, and the prompt log under `inference_io.prompt_log_directory` keeps every rejected answer.
+The repair loop logs each rejection with its attempt number. The character database keeps the latest completion for each distinct request.
 Because the rule is part of the schema, no later check can end the cycle over one ID.
 The prompt itself keeps the selectable ID distinct, in the `candidate_id=` marker of a memory, so the repair loop stays rare rather than permanent. See [`memory_candidate_text`][workflows.main_cognition.rendering.memory_candidate_text].
 This procedure does not rewrite public prose or optimize a quality score.

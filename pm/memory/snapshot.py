@@ -53,15 +53,15 @@ class RecordPayloads(Mapping[int, dict[str, Any]]):
 class Snapshot:
     """Keep record references and captured revisions. Record values stay shared."""
 
-    _records: dict[int, RecordBase]
+    _records: Mapping[int, RecordBase]
     _gwt: dict[int, GwtTurnRecord]
     revisions: dict[int, int]
     embedding_index: VectorIndex | None = None
     commit_ids: frozenset[str] = frozenset()
-    historical_records: dict[int, RecordBase] = field(default_factory=dict)
+    historical_records: Mapping[int, RecordBase] = field(default_factory=dict)
 
     @property
-    def all_knoxels(self) -> dict[int, RecordBase]:
+    def all_knoxels(self) -> Mapping[int, RecordBase]:
         """Return this view's members without copying their records."""
         return self._records
 

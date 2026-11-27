@@ -577,7 +577,6 @@ class SourceReadBatch(ContextContract):
 
 class DecisionInputReceipt(ContextContract):
     identity: DecisionIdentity
-    messages: tuple[JsonValue, ...]
     context: DecisionContext
     input_tokens: int
     input_ceiling: int

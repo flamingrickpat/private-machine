@@ -42,6 +42,8 @@ The runtime is a client of two OpenAI-compatible endpoints and provides various 
 | Optional: Minecraft body | Java 1.19.4 server, Node.js 20+, RCON access, and a running [`pm-minecraft`](https://github.com/flamingrickpat/pm-minecraft) MCP service |
 | Optional: Other MCPs | Other MCPs can be registered for ad-hoc tool calls |
 
+Pickle to SQlite: ```uv run python -m dev.tools.convert_pickle_character "path/to/ghost.pickle" "path/to/ghost.db"```
+
 Everything is written for Windows, if you're on Linux have an agent adapt it. Should work in theory. Official support will come later with Docker and FS access.
 
 ## Features

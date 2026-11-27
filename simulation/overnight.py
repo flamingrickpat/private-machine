@@ -352,8 +352,8 @@ class OvernightRun:
         stopped = self.stop_pm(process)
         atomic_json(folder / "shutdown.json", stopped.model_dump(mode="json"))  # pm-lint: allow PM007 -- shutdown receipt export
         process.close()
-        checkpoint = folder / "shutdown.pickle"
-        shutil.copyfile(self.home / "ghost.pickle", checkpoint)
+        checkpoint = folder / "shutdown.db"
+        shutil.copyfile(self.home / "ghost.db", checkpoint)
         after = MemoryStore.from_checkpoint(checkpoint)
         saved = dialogue(after)
         verify_dialogue(dialogue(before), saved)
@@ -377,7 +377,7 @@ class OvernightRun:
         self.clock = next_morning(stop_time)
         self.status("restarting from shutdown checkpoint", night)
         process = self.boot(folder / "morning")
-        reloaded = MemoryStore.from_checkpoint(self.home / "ghost.pickle")
+        reloaded = MemoryStore.from_checkpoint(self.home / "ghost.db")
         if saved != dialogue(reloaded):
             raise RuntimeError("Reload changed the accepted public dialogue before Jesse's morning message.")
         verify_memory(after, reloaded, set(changed))
@@ -393,7 +393,7 @@ class OvernightRun:
     def play(self, evenings: tuple[Evening, ...]) -> int:
         folder = self.root / "night-1"
         self.status("starting evening", 1)
-        before = MemoryStore.from_checkpoint(self.home / "ghost.pickle")
+        before = MemoryStore.from_checkpoint(self.home / "ghost.db")
         night = 1
         shutdowns = 0
         previous_units: set[str] = set()
@@ -428,7 +428,7 @@ class OvernightRun:
                         "scheduled_online": evening.leave_online, "memory_work": memory.model_dump(mode="json"),  # pm-lint: allow PM007 -- bedside memory evidence
                         "morning_clock": morning_at.isoformat(),
                     })
-                    after = MemoryStore.from_checkpoint(self.home / "ghost.pickle")
+                    after = MemoryStore.from_checkpoint(self.home / "ghost.db")
                     self.leave_running(process, morning_at)
                 saved = dialogue(after)
                 self.status("checking morning recall", night)

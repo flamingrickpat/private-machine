@@ -41,7 +41,7 @@ from time import monotonic
 from pm import vclock
 from pm.llm.stage_model import LazyStageModel
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 from pm.records.base import RecordBase
 
 from collections.abc import Sequence
@@ -432,7 +432,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
         # unchanged. A typed copy keeps the personality and the expression
         # readouts, which a vector round trip would lose. Before the first
         # cycle the state is the EMA readout of an empty history: the defaults.
-        mental_state = (pickle_copy(previous_cycle.mental_state)
+        mental_state = (deepcopy(previous_cycle.mental_state)
                         if previous_cycle is not None else FullMentalState())
         age_seconds = max(0.0, (vclock.utcnow() - previous_cycle.timestamp).total_seconds()) \
             if previous_cycle is not None else 0.0
@@ -595,7 +595,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
         """Commit one accepted private cycle into the inner shard."""
         ghost = self.ghost
         view = getattr(self.last_environment, "ghost_view", None) or ghost.snapshot()
-        changes = ghost.begin_batch(self.invocation_id or new_id(), new_tick=True, cancel=self.run_stop)
+        changes = ghost.begin_batch(self.invocation_id or new_id(), thread_name="inner_thought", new_tick=True, cancel=self.run_stop)
         tick = changes.tick_id
         for record_id, revision in self._read_revisions.items():
             if record_id in view.all_knoxels:
@@ -867,7 +867,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
                 reason = "time limit"
             if reason is None:
                 return
-            changes = self.ghost.begin_batch(f"episode-end:{thought.id}:{reason}", cancel=self.stop_event)
+            changes = self.ghost.begin_batch(f"episode-end:{thought.id}:{reason}", thread_name="inner_thought", cancel=self.stop_event)
             closed = LegacyEpisodeState(
                 episode_id=episode.episode_id,
                 sequence=episode.sequence,

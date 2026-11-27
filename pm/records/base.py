@@ -19,10 +19,11 @@ from __future__ import annotations
 from pm import vclock
 
 from datetime import datetime, timezone
-import pickle
 import logging
 from enum import StrEnum
 from typing import Any, Self
+
+from copy import deepcopy
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
@@ -150,6 +151,7 @@ class RecordKind(StrEnum):
 class RecordBase(BaseModel):
     _trace_tags: set[str] = PrivateAttr(default_factory=set)
     _owner: RecordOwner | None = PrivateAttr(default=None)
+    _committed: bool = PrivateAttr(default=False)
 
     id: int = -1
     tick_id: int = -1
@@ -206,25 +208,16 @@ class RecordBase(BaseModel):
         """Return the record id. Snapshots carry payloads, not this scalar."""
         return self.id
 
-    def __getstate__(self) -> dict[str, Any]:
-        """Save this record without its runtime owner or the owner's lock.
-
-        The embedding is written as ``float32``. It is the largest part of a
-        record and every consumer already treats it at that precision: the
-        vector index casts to ``float32`` before it searches. Storing Python
-        floats instead costs eight times the file for no gain.
-        """
-        state = super().__getstate__()
-        state["__pydantic_private__"] = {**state["__pydantic_private__"], "_owner": None}
-        saved = state["__dict__"]
-        embedding = saved.get("embedding")
-        if embedding:
-            state["__dict__"] = {**saved, "embedding": np.asarray(embedding, dtype=np.float32)}
-        return state
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        """Keep the owner and its lock outside the standard library copy boundary."""
+        detached = self.model_copy()
+        detached._owner = None
+        detached._committed = False
+        return super(RecordBase, detached).__deepcopy__(memo)
 
     def copy_for_edit(self) -> Self:
-        """Copy this record with pickle for an isolated edit. Keep its central owner."""
-        record = pickle.loads(pickle.dumps(self, protocol=pickle.HIGHEST_PROTOCOL))
+        """Deep-copy the logical fields and retain the owner for reference lookup."""
+        record = deepcopy(self)
         record._owner = self._owner
         return record
 
@@ -236,6 +229,7 @@ class RecordBase(BaseModel):
         caller already reads, so no other module sees the storage shape.
         """
         super().__setstate__(state)
+        self._committed = False
         self.__dict__.setdefault("supersedes_id", None)
         self.__dict__.setdefault("tombstone", False)
         self.__dict__.setdefault("embedding_model", "")
@@ -245,15 +239,13 @@ class RecordBase(BaseModel):
 
     def __setattr__(self, name: str, value: Any) -> None:
         if not name.startswith("_") and name not in {"embedding", "embedding_model", "last_accessed"}:
-            owner = self._owner
-            committed = getattr(owner, "_is_committed_instance", None)
-            if committed is not None and committed(self):
+            if self._committed:
                 raise TypeError("Committed knoxels are immutable. Copy the record and append a successor.")
         previous = self.__dict__.get("content") if name == "content" else None
         super().__setattr__(name, value)
         if name == "content" and previous is not None and previous != value:
             self.embedding = []
-        elif name == "embedding" and self._owner is not None:
+        elif name in {"embedding", "embedding_model"} and self._owner is not None:
             self._owner.index_embedding(self)
 
     def as_payload(self, *, include_embedding: bool = True) -> dict[str, Any]:
@@ -267,6 +259,8 @@ class RecordBase(BaseModel):
     def touch_last_accessed(self) -> None:
         """Explicitly mark this knoxel as accessed (call from retrieval/tools, never from dumps)."""
         object.__setattr__(self, "last_accessed", get_real_datetime())
+        if self._committed and self._owner is not None:
+            self._owner.record_access_time(self)
 
     def was_in_workspace(self) -> bool:
         """Read original participation or a later recorded workspace entry.
@@ -311,6 +305,9 @@ class RecordBase(BaseModel):
 
 class RecordOwner:
     """Own shared records. MemoryStore also indexes their embedding updates."""
+
+    def record_access_time(self, record: RecordBase) -> None:
+        """An in-memory owner already holds the updated record."""
 
     def index_embedding(self, record: RecordBase) -> None:
         """Accept a vector update. Plain record containers have no search index."""

@@ -30,7 +30,7 @@ from pm.llm.prompt_encoding import TurnInput
 from pm.llm.session import ModelSession
 from pm.llm.workflow_sessions import ConfiguredAgentModel
 from pm.llm.generation import GenerationSettings
-from pm.context_render.prompt import require_rendered_prompt, RendererCapture, RendererInput
+from pm.context_render.prompt import require_rendered_prompt
 from pm.context_render.correction import (
     AgentReportCorrectionInput, CorrectionHistory, JsonCorrectionInput, render_agent_report_correction,
     render_json_correction,
@@ -285,10 +285,7 @@ def complete_json(session: ModelSession, messages: Sequence[TurnInput], schema: 
         except (JsonOutputError, ValidationError) as error:
             diagnostic = corrections.record_rejection(schema.__name__, str(error))
             correction = JsonCorrectionInput(schema.__name__, original, raw, diagnostic)
-            with RendererCapture(session.capture_settings("json correction"),
-                                 RendererInput("json correction", correction, render_settings)) as capture:
-                prompt = render_json_correction(correction, render_settings)
-                capture.save_output(prompt)
+            prompt = render_json_correction(correction, render_settings)
 
 
 async def complete_json_async(session: ModelSession, messages: Sequence[TurnInput], schema: type[T], *,
@@ -309,10 +306,7 @@ async def complete_json_async(session: ModelSession, messages: Sequence[TurnInpu
         except (JsonOutputError, ValidationError) as error:
             diagnostic = corrections.record_rejection(schema.__name__, str(error))
             correction = JsonCorrectionInput(schema.__name__, original, raw, diagnostic)
-            with RendererCapture(session.capture_settings("json correction"),
-                                 RendererInput("json correction", correction, render_settings)) as capture:
-                prompt = render_json_correction(correction, render_settings)
-                capture.save_output(prompt)
+            prompt = render_json_correction(correction, render_settings)
 
 
 def repair_agent_result(result: AgentResult, schema: type[T], model: AgentModel, *, instruction: str,
@@ -353,9 +347,6 @@ def repair_agent_result(result: AgentResult, schema: type[T], model: AgentModel,
     render_settings = session.renderer_settings_for(generation)
     input = AgentReportCorrectionInput(schema.__name__, instruction,
         json.dumps(schema.model_json_schema(), ensure_ascii=False), raw, initial_problem)
-    with RendererCapture(session.capture_settings("agent report correction"),
-                         RendererInput("agent report correction", input, render_settings)) as capture:
-        prompt = render_agent_report_correction(input, render_settings)
-        capture.save_output(prompt)
+    prompt = render_agent_report_correction(input, render_settings)
     return complete_json(session, prompt.turns, schema, initial=InitialResponse(raw), cancel=cancel,
                          settings=generation)

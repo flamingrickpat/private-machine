@@ -26,7 +26,7 @@ from typing import TypedDict
 
 from pydantic import JsonValue
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 
 
 class RecordLink(TypedDict):
@@ -365,7 +365,7 @@ def present_packages(item: dict) -> dict:
     for package in item["packages"]:
         for key, value in (package.get("decoded_vectors") or {}).items():
             cards[int(key)]["decoded"] = value
-    result = {key: pickle_copy(value) for key, value in item.items() if key != "packages"}
+    result = {key: deepcopy(value) for key, value in item.items() if key != "packages"}
     result.update(conversation=conversation, cycles=cycles,
                   cognition={"episodes": episodes, "primary_ids": primary,
                              "records": {str(key): value for key, value in cards.items()}},

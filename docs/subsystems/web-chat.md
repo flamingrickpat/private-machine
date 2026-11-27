@@ -13,7 +13,7 @@ Code: [`pm.app.web_chat`][], [`pm.app.cli`][], and [`workflows.public_speech.use
 
 ## Start
 
-You need a character home folder with a `ghost.pickle` checkpoint.
+You need a character home folder with a `ghost.db` checkpoint.
 `character init` creates this folder.
 
 1. Start the app with the home folder and your model settings:
@@ -38,7 +38,7 @@ The home folder supplies the persona and the runtime root:
 | Path | Use |
 | --- | --- |
 | `<home>/character.yaml` and `<home>/personality.json` | Persona. The app reads them at each start. |
-| `<home>/ghost.pickle` | Memory checkpoint. The app loads it at startup and updates it at save boundaries. |
+| `<home>/ghost.db` | Memory checkpoint. The app loads it at startup and updates it at save boundaries. |
 | `<home>/runtime/` | Runtime root: kernel folders, logs, and model call logs. |
 
 `--home` excludes `--seed`, `--checkpoint`, `--ephemeral`, and `--runtime-root`.
@@ -107,7 +107,7 @@ The page polls every `WEB_CHAT_POLL_MS` milliseconds and once directly after a s
 
 ## Persistence and restart
 
-PM saves `ghost.pickle` at checkpoint boundaries, including after a main cognition cycle and at shutdown.
+PM saves `ghost.db` at checkpoint boundaries, including after a main cognition cycle and at shutdown.
 The writer replaces the checkpoint atomically. If the process stops abruptly, the last complete checkpoint remains available.
 
 **Shut down**, Ctrl+C, SIGTERM, and Ctrl+Break request the same shutdown.

@@ -8,9 +8,9 @@ from pm.records.memory_records import Entity, Feature, ActionSchemaRecord
 from pm.records.enums import ActionType, EntityClass, FeatureType
 
 class RestartTests(unittest.TestCase):
-    def test_checkpoint_loses_unsaved_messages_and_does_not_replay_saved_work(self) -> None:
+    def test_recovery_root_survives_and_unfinished_work_is_discarded(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'ghost.pickle'
+            path = Path(directory) / 'ghost.db'
             store = MemoryStore(PersonaConfig(companion_name='Spamuel', user_name='Jesse'), checkpoint=path)
             owner = store.store_knoxel(Entity(content='Spamuel', aliases=[], entity_class=EntityClass.Self))
             store.accept_import()
@@ -20,8 +20,8 @@ class RestartTests(unittest.TestCase):
                 metadata={'exchange_status':'pending','exchange_correlation':'old-input'}))
             batch.preserve_on_recovery()
             store.commit(batch)
-            self.assertEqual(path.read_bytes(), original)
-            self.assertNotIn(message.id, MemoryStore.from_checkpoint(path).all_knoxels)
+            self.assertNotEqual(path.read_bytes(), original)
+            self.assertIn(message.id, MemoryStore.from_checkpoint(path).all_knoxels)
             batch = store.begin_batch('unfinished-reply', embed=False)
             batch.depend_on([message.id], authority=owner.id)
             reply = batch.create(Feature(content='unfinished answer', feature_type=FeatureType.Dialogue,
@@ -38,7 +38,7 @@ class RestartTests(unittest.TestCase):
             self.assertEqual(reopened.all_knoxels[reply.id].metadata['publication_status'], 'discarded')
             self.assertEqual(reopened.all_knoxels[action.id].metadata['execution_status'], 'cancelled')
             self.assertEqual(reopened.all_knoxels[completed.id].metadata['execution_status'], 'completed')
-            clean = reopened.export_clean(Path(directory) / 'clean.pickle')
+            clean = reopened.export_clean(Path(directory) / 'clean.db')
             again = MemoryStore.from_checkpoint(clean)
             self.assertEqual(again.all_knoxels[message.id].metadata['exchange_status'], 'resolved')
             self.assertEqual(again.all_knoxels[reply.id].metadata['publication_status'], 'discarded')

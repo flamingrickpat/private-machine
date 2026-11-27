@@ -5,7 +5,7 @@ from threading import Event
 from pm.constants import Sampler
 from pm.context_render.budget import TokenEstimator, evidence_excerpt
 from pm.context_render.turns import Role, Turn
-from pm.context_render.prompt import RenderSettings, RenderedPrompt, require_rendered_prompt, RendererCapture, RendererInput
+from pm.context_render.prompt import RenderSettings, RenderedPrompt, require_rendered_prompt
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.session import ModelSession
 from pm.llm.generation import GenerationSettings
@@ -38,10 +38,7 @@ class QueryRewriter:
         session = ModelSession(self.model, cancel)
         input = QueryRenderInput(text)
         settings = session.render_settings()
-        with RendererCapture(session.capture_settings("retrieval query"),
-                             RendererInput("retrieval query", input, settings)) as capture:
-            prompt = render_retrieval_query(input, settings)
-            capture.save_output(prompt)
+        prompt = render_retrieval_query(input, settings)
         return complete_json(session, prompt.turns, QueryRewrite, settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
 
 

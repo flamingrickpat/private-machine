@@ -1,5 +1,8 @@
-"""Embed text directly. Records own durable vectors and FAISS owns search."""
+"""Embed text directly. SQLite stores and searches durable FP16 vectors."""
 from __future__ import annotations
+
+from contextlib import closing
+import sqlite3
 
 import asyncio
 import logging
@@ -393,9 +396,18 @@ class EmbeddingService:
 
     async def search(self, query: str | list[float], records: dict[int, RecordBase], *, cancel: Event | None = None,
                      index: VectorIndex | None = None) -> list[tuple[int, float]]:
-        """Search stored record vectors with FAISS after embedding missing records."""
+        """Search stored record vectors with SQLite after embedding missing records."""
         if not records:
             return []
+        if index is not None and index.path is not None:
+            with closing(sqlite3.connect(index.path)) as db:
+                missing = [key for key, in db.execute("""select id from knoxels where embedding is null or
+                    length(embedding) != ? or json_extract(payload,'$.data.embedding_model') != ?""",
+                    (self.dimensions * 2, self.config.model)) if key in records]
+            if missing:
+                await self.prepare_index({key: records[key] for key in missing}, cancel=cancel)
+            query_vector = await self.embed(query, cancel=cancel) if isinstance(query, str) else query
+            return index.search(query_vector, records)
         await self.prepare_index(records, cancel=cancel)
         # Historical grants can include versions outside the live head index.
         # Keep their vectors in a private index so model changes stay isolated.

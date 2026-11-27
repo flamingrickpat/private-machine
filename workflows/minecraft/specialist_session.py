@@ -21,7 +21,6 @@ from workflows.minecraft.schemas import MinecraftRequest
 from workflows.minecraft.execution_contracts import ActorAcceptance, LeafSpecification
 from workflows.minecraft.rendering import (LeafRenderInput, SpecialistRenderInput, ReconciliationEvidence, render_leaf_specification, render_specialist, render_reconciliation)
 from workflows.minecraft_project.planning.context_contracts import RecoveryFacts
-from pm.context_render.prompt import RendererCapture, RendererInput
 from pm.llm.role_model import role_model
 from workflows.minecraft.steps import build_world
 
@@ -100,9 +99,7 @@ def run_specialist_session(context: RoleContext) -> dict[str, Any]:
     session_model = role_model(runtime)
     settings = session_model.render_settings()
     leaf_input = LeafRenderInput(current_leaf)
-    with RendererCapture(session_model.capture_settings("minecraft.leaf"), RendererInput("minecraft.leaf", leaf_input, settings)) as capture:
-        leaf_prompt = render_leaf_specification(leaf_input, settings)
-        capture.save_output(leaf_prompt)
+    leaf_prompt = render_leaf_specification(leaf_input, settings)
     environment.write_text("inbox/leaf-specification.md", leaf_prompt.turns[1].content.text)
     with runtime.body_lease.acquire():
         try:
@@ -122,9 +119,7 @@ def run_specialist_session(context: RoleContext) -> dict[str, Any]:
             baseline = original["result"] if original else initial["result"]
             reconciliation["original_observation"] = baseline
             reconciliation_input = ReconciliationEvidence.model_validate(reconciliation)
-            with RendererCapture(session_model.capture_settings("minecraft.reconciliation"), RendererInput("minecraft.reconciliation", reconciliation_input, settings)) as capture:
-                reconciliation_prompt = render_reconciliation(reconciliation_input, settings)
-                capture.save_output(reconciliation_prompt)
+            reconciliation_prompt = render_reconciliation(reconciliation_input, settings)
             environment.write_text("inbox/reconciliation.md", reconciliation_prompt.turns[1].content.text)
             schemas = gateway.tool_schemas
             allowed = set(request.allowed_tools) if request.allowed_tools else {row["name"] for row in schemas}
@@ -281,9 +276,7 @@ def run_specialist_session(context: RoleContext) -> dict[str, Any]:
                 actor_input = SpecialistRenderInput(skill, current_leaf, request.acceptance, initial["result"],
                     server_info["result"].get("server_rules", ""),
                     RecoveryFacts.model_validate(recovery) if recovery is not None else None, reconciliation_input)
-                with RendererCapture(session_model.capture_settings("minecraft.specialist"), RendererInput("minecraft.specialist", actor_input, settings)) as capture:
-                    actor_prompt = render_specialist(actor_input, settings)
-                    capture.save_output(actor_prompt)
+                actor_prompt = render_specialist(actor_input, settings)
                 result = driver.run_session(run_id=context.task_id + "-actor", attempt=1,
                     skill=str(skill_path), prompt=actor_prompt.turns[1].content.text,
                     work_dir=context.workspace, runtime=agent_runtime, mcp_config=config,

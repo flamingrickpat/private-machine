@@ -151,7 +151,7 @@ def profile_from_store(store: MemoryStore, checkpoint: Path) -> ActorProfile:
 
 def load_profile(home: Path) -> ActorProfile:
     """Load an accepted source checkpoint and derive its public actor profile."""
-    checkpoint = home / "ghost.pickle"
+    checkpoint = home / "ghost.db"
     return profile_from_store(MemoryStore.from_checkpoint(checkpoint), checkpoint)
 
 

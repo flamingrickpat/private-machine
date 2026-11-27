@@ -129,7 +129,7 @@ class Simulation:
         """Resolve a home backup or named runtime snapshot without leaving its owner."""
         selected = (home / name).resolve()
         allowed = {home.resolve(), (home / "runtime/snapshots").resolve()}
-        if selected.parent not in allowed or selected.suffix != ".pickle":
+        if selected.parent not in allowed or selected.suffix != ".db":
             raise ValueError("Choose a checkpoint in the selected home.")
         return selected
 
@@ -264,12 +264,12 @@ def handler(application: Simulation) -> type[BaseHTTPRequestHandler]:
                 return self.output(visible_data(load_capture(capture_id, root=application.runs_root)))
             if path.path == "/api/history":
                 home = application.home(query["home"])
-                snapshot = query.get("snapshot", "ghost.pickle")
+                snapshot = query.get("snapshot", "ghost.db")
                 selected = application.checkpoint(home, snapshot)
                 store = MemoryStore.from_checkpoint(selected)
                 return self.output({"messages": store.dialogue_history(),
                     "snapshots": [item.relative_to(home).as_posix() for item in sorted([
-                        *home.glob("ghost*.pickle"), *(home / "runtime/snapshots").glob("*.pickle")])]})
+                        *home.glob("ghost*.db"), *(home / "runtime/snapshots").glob("*.db")])]})
             if path.path.startswith("/api/jobs/"):
                 job_id = path.path.rsplit("/", 1)[1]
                 if not re.fullmatch(r"[a-f0-9]+", job_id):
@@ -320,7 +320,7 @@ def handler(application: Simulation) -> type[BaseHTTPRequestHandler]:
                     return self.respond(200, artifact.read_bytes(), mime)
                 if parts[3] == "record":
                     checkpoint = (engine.root / query["checkpoint"]).resolve()
-                    if not checkpoint.is_relative_to(engine.root.resolve()) or checkpoint.name != "ghost.pickle":
+                    if not checkpoint.is_relative_to(engine.root.resolve()) or checkpoint.name != "ghost.db":
                         raise ValueError("Choose a captured checkpoint in this run.")
                     store = MemoryStore.from_checkpoint(checkpoint, raw=True)
                     record = store.get_knoxel_by_id(int(query["id"]))

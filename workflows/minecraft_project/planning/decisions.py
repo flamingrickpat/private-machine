@@ -5,10 +5,8 @@ import hashlib
 from pm_workflows.python_role import RoleContext
 from pydantic import ValidationError, TypeAdapter, JsonValue
 from pm.constants import Sampler
-from pm.context_render.prompt import RendererCapture, RendererInput
 from pm.llm.role_model import role_model
 from pm.llm.generation import GenerationSettings, ResponseFormat, ResponseSchema
-from pm.llm.prompt_encoding import OpenAIChatEncoder
 from pm.llm.structured import parse_response, JsonOutputError
 from workflows.minecraft_project.schemas import EvidenceDecision, ReviewValidationContext
 from workflows.minecraft_project.tree_store import TreeStore, digest
@@ -93,11 +91,8 @@ def reason_once[T: EvidenceDecision](context: RoleContext, store: TreeStore, rol
     session = role_model(runtime)
     settings = session.renderer_settings_for(generation)
     input = ProjectDecisionRenderInput("Minecraft " + role.value, system, (), context=selected)
-    with RendererCapture(session.capture_settings("minecraft.decision"), RendererInput("minecraft.decision", input, settings)) as capture:
-        prompt = render_project_decision(input, settings)
-        capture.save_output(prompt)
-    wire_messages = TypeAdapter[tuple[JsonValue, ...]](tuple[JsonValue, ...]).validate_python(OpenAIChatEncoder().encode(prompt.turns)["messages"])
-    store.write(name + "/input.json", DecisionInputReceipt(identity=selected.identity, messages=wire_messages,
+    prompt = render_project_decision(input, settings)
+    store.write(name + "/input.json", DecisionInputReceipt(identity=selected.identity,
         context=selected, input_tokens=prompt.estimated_tokens, input_ceiling=prompt.input_ceiling))
     store.state["decisions"].append({"role": role.value, "path": name, "identity": selected.identity.model_dump(mode="json")})
     store.save()
@@ -116,8 +111,6 @@ def reason_once[T: EvidenceDecision](context: RoleContext, store: TreeStore, rol
             attempt += 1
             store.write(name + f"/rejection-{attempt:02d}.json", RejectedDecision(text=text, error=str(error)))
             input = replace(input, rejected_answer=text, problem=str(error))
-            with RendererCapture(session.capture_settings("minecraft.decision"), RendererInput("minecraft.decision", input, settings)) as capture:
-                prompt = render_project_decision(input, settings)
-                capture.save_output(prompt)
+            prompt = render_project_decision(input, settings)
     store.write(name + "/output.json", result)
     return result

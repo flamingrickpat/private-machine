@@ -53,7 +53,6 @@ from pydantic import TypeAdapter
 from pm_workflows.python_role import RoleContext
 from pm.context_render.turns import Turn
 from pm import vclock
-from pm.context_render.prompt import RendererCapture, RendererInput
 from pm.llm.session import ModelSession
 from pm.llm.generation import GenerationSettings
 from pm.llm.role_model import role_model
@@ -577,9 +576,7 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
             from workflows.dialogue_story.context import StoryRenderInput, render_story
             from pm.context_render.budget import SelectionReceipt
             render_input = StoryRenderInput(request, prompts, problem, rejected_answer)
-            with RendererCapture(generate.capture_settings("story"), RendererInput("story", render_input, generate.settings)) as capture:
-                rendered = render_story(render_input, generate.settings)
-                capture.save_output(rendered)
+            rendered = render_story(render_input, generate.settings)
             messages = list(rendered.turns)
             selection = SelectionReceipt(
                 included=tuple(dict.fromkeys((*rendered.selected_groups,

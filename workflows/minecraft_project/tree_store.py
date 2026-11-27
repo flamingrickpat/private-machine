@@ -1,7 +1,7 @@
 """Validate task graphs and retain revisions, attempts, and acceptance receipts."""
 from __future__ import annotations
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 
 from graphlib import TopologicalSorter, CycleError
 import hashlib
@@ -291,7 +291,7 @@ class TreeStore:
         Runtime code assigns revision counters. Complete validation precedes
         archive writes, so a rejected candidate cannot change retained state.
         """
-        proposed = pickle_copy(proposed)
+        proposed = deepcopy(proposed)
         self.check_revision(proposed, target=target)
         old = {node.id: node for node in self.load().nodes} if self.state["revision"] else {}
         new = {node.id: node for node in proposed.nodes}
@@ -396,7 +396,7 @@ class TreeStore:
         if missing:
             raise ValueError("No retained restoration candidate exists for: " + ", ".join(sorted(missing)))
         restored = {key: Node.model_validate(candidates[key]["specification"]) for key in keys}
-        proposed = pickle_copy(proposed)
+        proposed = deepcopy(proposed)
         proposed.nodes = [restored.get(node.id, node) for node in proposed.nodes]
         validate_tree(proposed)
         records = {**self.state["acceptances"], **{key: candidates[key]["certificate"] for key in keys}}

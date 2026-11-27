@@ -27,8 +27,8 @@ class RuntimeControlTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     operator("/control/send", stimulus)
                 operator("/control/snapshot", {"name": "first"})  # pm-lint: allow PM005 -- HTTP snapshot request
-                self.assertTrue((root / "snapshots" / "first.pickle").is_file())
-                self.assertFalse((root / "ghost.pickle").exists())
+                self.assertTrue((root / "snapshots" / "first.db").is_file())
+                self.assertFalse((root / "ghost.db").exists())
                 operator("/control/thaw", {})  # pm-lint: allow PM005 -- empty HTTP control request
                 sent = operator("/control/send", stimulus)
                 self.assertEqual(sent, operator("/control/send", stimulus))
@@ -48,7 +48,7 @@ class RuntimeControlTests(unittest.TestCase):
             intake.submit("Before the journal.", delivery_id="legacy-input")
             legacy = store.checkpoint_data()
             legacy.causal_history = None
-            path = root / "legacy.pickle"
+            path = root / "legacy.db"
             write_checkpoint(path, legacy)
             reopened = MemoryStore.from_checkpoint(path, raw=True)
             self.assertIsNone(reopened.causal_history)

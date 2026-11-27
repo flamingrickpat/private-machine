@@ -31,7 +31,7 @@ if (-not (Test-Path ../pm-minecraft)) {
 }
 & ../pm-minecraft/setup.ps1
 New-Item -ItemType Directory -Force .runtime/characters | Out-Null
-if (-not (Test-Path .runtime/characters/jesse-spamuel/ghost.pickle)) {
+if (-not (Test-Path .runtime/characters/jesse-spamuel/ghost.db)) {
     & ./.venv/Scripts/python.exe -c "from pathlib import Path; from simulation.simulation_launcher import prepare_seed; prepare_seed(None, Path('.runtime/characters/jesse-spamuel'))"
     if ($LASTEXITCODE -ne 0) { throw 'Could not prepare Spamuel.' }
 }

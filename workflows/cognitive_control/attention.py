@@ -7,7 +7,7 @@ from pm.memory.write_batch import WriteBatch
 from pm.records.lineage import RecordLineage
 from pm.records.memory_records import Feature
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -20,7 +20,6 @@ from pm.llm.structured import complete_json
 from pm.llm.generation import GenerationSettings
 from pm.llm.role_model import role_model
 from pm_workflows.python_role import RoleContext
-from pm.context_render.prompt import RendererCapture, RendererInput
 from workflows.cognitive_control.rendering import FocusEvidence, FocusRenderInput, render_focus
 from workflows.main_cognition.schemas import FocusProposalRef
 from workflows.inner_thought.operations import validate_operation
@@ -164,7 +163,7 @@ def resolve_focus(context: RoleContext, active: FocusState | None, proposals: li
     rejection under ``rejections``, so both receipts remain visible.
     Each proposal costs one model call through ``complete_json``.
     """
-    effective = pickle_copy(active) if active is not None else None
+    effective = deepcopy(active) if active is not None else None
     # Keep recent rejection receipts bounded across accepted advice revisions.
     rejections: list[FocusRejection] = list(effective.rejections)[-4:] if effective is not None else []
     for item in proposals:
@@ -172,9 +171,7 @@ def resolve_focus(context: RoleContext, active: FocusState | None, proposals: li
         session = role_model(context.runtime)
         settings = session.render_settings()
         input = FocusRenderInput(tuple(prefix), FOCUS_INSTRUCTION, proposal, evidence)
-        with RendererCapture(session.capture_settings("cognitive-focus"), RendererInput("cognitive focus", input, settings)) as capture:
-            rendered = render_focus(input, settings)
-            capture.save_output(rendered)
+        rendered = render_focus(input, settings)
         result = complete_json(session, rendered.turns, FocusDecision,
                                settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
         if result.accept:

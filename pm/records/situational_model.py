@@ -11,7 +11,7 @@ and do no I/O. The caller supplies embeddings and token counts as functions.
 """
 from __future__ import annotations
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 
 from dataclasses import dataclass
 import math
@@ -190,7 +190,7 @@ class SituationalModel(BaseModel):
             if target is not None:
                 target.merged_ids.append(item.record_id)
         if target is None:
-            added = pickle_copy(item)
+            added = deepcopy(item)
             if endorser not in added.endorsers:
                 added.endorsers.append(endorser)
             self.items[added.record_id] = added

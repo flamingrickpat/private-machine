@@ -185,7 +185,7 @@ class RunEngine:
         for item in participants:
             home = fork_home(Path(item.home), root / "participants" / item.id)
             atomic_json(root / "actors" / f"{item.id}.json", profiles[item.id].model_dump(mode="json"))
-            data = read_checkpoint(home.ghost_pickle)
+            data = read_checkpoint(home.ghost_db)
             history = data.causal_history
             last = max(history.transactions.values(), key=lambda row: row.sequence, default=None) if history else None
             cursor = f"{last.sequence}:{len(last.created_ids)}" if last else f"0:{len(data.state.knoxels)}"
@@ -212,11 +212,11 @@ class RunEngine:
         snapshots: dict[str, dict[str, JsonValue]] = {}
         for item in self.state["participants"]:
             home = Path(item["home"])
-            snapshot = home / "runtime/snapshots/initial.pickle"
+            snapshot = home / "runtime/snapshots/initial.db"
             snapshot.parent.mkdir(parents=True, exist_ok=True)
             # Copy the ghost and its clock receipt together, so the baseline
             # snapshot and the timers that resume from it describe one instant.
-            shutil.copyfile(home / "ghost.pickle", snapshot)
+            shutil.copyfile(home / "ghost.db", snapshot)
             clock_path = home / "runtime/clock.json"
             saved = json.loads(clock_path.read_text(encoding="utf-8")) if clock_path.exists() else None
             clock: dict[str, JsonValue] = (
@@ -354,12 +354,12 @@ class RunEngine:
                 # Keep the superseded ghost, then stage the restored one and
                 # replace it in one rename. An interrupted restore leaves either
                 # the old ghost or the restored ghost, never a partial file.
-                archive = home / f"ghost.before-restore-{intent['token']}.pickle"
+                archive = home / f"ghost.before-restore-{intent['token']}.db"
                 if not archive.exists():
-                    shutil.copyfile(home / "ghost.pickle", archive)
+                    shutil.copyfile(home / "ghost.db", archive)
                 staged = home / f"ghost.restoring-{intent['token']}.tmp"
                 shutil.copyfile(snapshot, staged)
-                staged.replace(home / "ghost.pickle")
+                staged.replace(home / "ghost.db")
                 atomic_json(home / "runtime" / "clock.json", clock)
         self.state = {**receipt["controller"], "status": "paused", "requested_status": None,
                       "attempt": intent["attempt"], "reports": intent["reports"], "failures": intent["failures"]}
@@ -737,7 +737,7 @@ class RunEngine:
             if not step.review_body_stop:
                 continue
             participant = attempt / "evidence" / step.target
-            checkpoint = participant / "ghost.pickle"
+            checkpoint = participant / "ghost.db"
             if not checkpoint.is_file():
                 reviewed.append(StopReview(stage_id=step.id))
                 continue

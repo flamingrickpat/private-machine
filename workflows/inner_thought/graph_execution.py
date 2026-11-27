@@ -27,7 +27,7 @@ from typing import Literal
 from dataclasses import dataclass
 from time import monotonic
 import hashlib
-import pickle
+import json
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -726,7 +726,9 @@ def run_graph_opportunity(request: InnerRequest, *, owner: PrivateInquiryOwner,
             return PrivateGraphResult(summary="No private opportunity requires nomination.")
         # Time and fresh invocation IDs do not make unchanged evidence a new
         # nomination opportunity. Accepted main guidance or changed sources do.
-        material = pickle.dumps((grant, request.main_frame.tick, tuple(request.trigger_candidates)), protocol=5)
+        material = json.dumps([grant.model_dump(mode="json"), request.main_frame.tick,
+                               [candidate.model_dump(mode="json") for candidate in request.trigger_candidates]],
+                              sort_keys=True, separators=(",", ":")).encode("utf-8")
         batch_id = hashlib.sha256(material).hexdigest()
         # The same qualifying opportunity also gates reconsideration of parked
         # work, so a parked question never causes an extra model call by itself.

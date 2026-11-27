@@ -8,7 +8,7 @@ rebuild offline, with no cycle and no chat model.
 The order matters. The endpoint quality probe runs first, so a broken encoder
 never writes a vector. The checkpoint backup follows, so the old vectors stay
 on disk. The rebuild then drops every vector and fills them again. Only a
-completed run replaces ``ghost.pickle``.
+completed run replaces ``ghost.db``.
 
 The module is runtime code. It never imports ``workflows``.
 """

@@ -19,7 +19,7 @@ from __future__ import annotations
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.session import ModelSession
 from pm.llm.generation import GenerationSettings
-from pm.context_render.prompt import require_rendered_prompt, RenderSettings, RenderedPrompt, RendererCapture, RendererInput
+from pm.context_render.prompt import require_rendered_prompt, RenderSettings, RenderedPrompt
 from pm.context_render.turns import Turn, Role, Content, Media, MediaKind
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -113,10 +113,7 @@ def describe_image(image: RecordImage, complete: LazyStageModel, *, cancel: Even
     while True:
         input = AltTextRenderInput(prompts.system_prompt, prompts.instruction, image_bytes,
             prompts.repair, problem, rejected_output)
-        with RendererCapture(session.capture_settings("memory.image_description"),
-                RendererInput("memory.image_description", input, settings)) as capture:
-            rendered = render_alt_text(input, settings)
-            capture.save_output(rendered)
+        rendered = render_alt_text(input, settings)
         raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=ALT_TEXT_TEMPERATURE, enable_thinking=False))
         try:
             return clean_alt_text(raw)

@@ -7,7 +7,11 @@ this operation. See pm.memory.store for checkpoint ownership.
 """
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
+import sqlite3
+
+from pm.memory.membership import RecordMembership
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -46,7 +50,16 @@ def discard_unfinished_work(ghost: MemoryStore) -> RestartSummary:
     batch = ghost.begin_batch(f"restart-discard:{uuid4().hex}", embed=False)
     record_count = 0
     run_count = 0
-    for record in view.all_knoxels.values():
+    candidates = view.all_knoxels
+    if isinstance(candidates, RecordMembership):
+        fields = set(RestartLifecycle.model_fields)
+        with closing(sqlite3.connect(candidates.path)) as db:
+            ids = {row[0] for row in db.execute("""select distinct k.id from knoxels k,
+                json_each(k.payload,'$.data.metadata') m where m.key in
+                ('exchange_status','publication_status','dispatch_status','execution_status','run_id','memory_action_id')""")}
+        ids.update(key for key, item in candidates.members.items() if fields.intersection(item.lifecycle))
+        candidates = candidates.select(sorted(ids.intersection(candidates)))
+    for record in candidates.values():
         lifecycle = RestartLifecycle.model_validate(record.metadata)
         changed = False
         if (lifecycle.memory_action_id is not None and record.metadata.get("control_kind") == "inference_wait"

@@ -198,7 +198,7 @@ async function openHome(home) {
   const response = await api(`/api/history?home=${encodeURIComponent(home.id)}`);
   if (selectedHome !== home || selectedRun !== null) return;
   $("snapshot").replaceChildren(...response.snapshots.map(name => new Option(name, name)));
-  $("snapshot").value = "ghost.pickle";
+  $("snapshot").value = "ghost.db";
   historyRows = response.messages;
   shownHistory = 100;
   showHistory();
@@ -316,7 +316,7 @@ async function readPackage(path, title) {
   path = path.replaceAll("\\", "/");
   const value = await artifact(path);
   const checkpoint = path.match(/^(attempts\/\d+\/evidence\/[^/]+)\//);
-  recordCheckpoint = checkpoint ? checkpoint[1] + "/ghost.pickle" : "";
+  recordCheckpoint = checkpoint ? checkpoint[1] + "/ghost.db" : "";
   $("record-reader").hidden = false;
   $("reader-title").textContent = title;
   packages = typeof value === "string" ? [{content: value}] : value.records || value.transactions || [value];

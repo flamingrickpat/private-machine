@@ -28,7 +28,7 @@ from pm.llm.session import ModelSession
 from pm.llm.generation import GenerationSettings
 from pm.llm.stage_model import LazyStageModel
 from pm.runs.role_runtime import PMWorkflowRuntime
-from pm.context_render.prompt import (RenderSettings, RenderedPrompt, RendererInput, RendererCapture,
+from pm.context_render.prompt import (RenderSettings, RenderedPrompt,
     RendererCaptureOptions, RendererCaptureSettings, require_rendered_prompt)
 from pm.context_render.correction import render_regeneration_feedback
 from pm.context_render.turns import Role, Turn
@@ -176,11 +176,7 @@ async def evaluate_candidate(
     while True:
         input = StoryEvaluationInput(companion_name, current_user_message, candidate, evaluator_prompt,
                                      prior_dialogue, memories, problem, rejected_answer)
-        capture_settings = RendererCaptureSettings(capture_options.directory / "story_evaluation" / uuid4().hex,
-            capture_options.capture_input, capture_options.capture_output)
-        with RendererCapture(capture_settings, RendererInput("story_evaluation", input, settings)) as capture:
-            prompt = render_story_evaluation(input, settings)
-            capture.save_output(prompt)
+        prompt = render_story_evaluation(input, settings)
         raw = (await evaluator.complete(prompt.turns, settings=GenerationSettings(temperature=Sampler.TempReasoning))).text
         try:
             return StoryQualityScore.model_validate(extract_json(raw))

@@ -110,34 +110,28 @@ def run(settings: InstanceSettings, root: Path) -> None:
         started = time.perf_counter()
         call_id = uuid4().hex
         workflow = getattr(context, "workflow", None)
-        generation_fields: dict[str, object] = dict(generation)
-        if cancel is not None:
-            generation_fields["cancel"] = cancel
         fields = {"call_id": call_id, "node": workflow["node"] if workflow else threading.current_thread().name,
                   "owner_module": threading.current_thread().name,
                   "run_id": workflow["run_id"] if workflow else None,
                   "correlation_id": workflow["correlation_id"] if workflow else getattr(context, "correlation", ""),
-                  "messages": messages, "generation": generation_fields}
+                  "message_count": len(messages)}
         emit("model.start", **fields)
         try:
             result = await original_complete(client, messages, cancel=cancel, **generation)
-            emit("model.end", **{k: v for k, v in fields.items() if k not in {"messages", "generation"}},
+            emit("model.end", **fields,
                  seconds=time.perf_counter() - started, result=result.model_dump(mode="json"))
             return result
         except BaseException as exc:
-            emit("model.error", **{k: v for k, v in fields.items() if k not in {"messages", "generation"}},
+            emit("model.error", **fields,
                  seconds=time.perf_counter() - started, error=str(exc))
             raise
 
     ChatClient.complete = complete
     from pm.app.operator_config import default_config_path
     from pm.llm.config import load_config
-    from pm.llm.prompt_log import backfill_cache_logs
     config_path = settings.get("config") or default_config_path()
-    model_config = load_config(config_path)
-    backfill_cache_logs(model_config.inference_io)
     build_app = load(settings.get("assembly") or DEFAULT_ASSEMBLY).build_app
-    app = build_app(settings["seed"], root, checkpoint_path=root / "ghost.pickle",
+    app = build_app(settings["seed"], root, checkpoint_path=root / "ghost.db",
                     cognition=settings["cognition"], config_path=config_path,
                     emit_reply=lambda text: None)
     pending: dict[str, str] = {

@@ -769,8 +769,8 @@ def compute_state_delta(current_ms: FullMentalState, relationship_entity_id: int
         resentment=prev_emotions.resentment, jealousy=prev_emotions.jealousy, boredom=prev_emotions.boredom,
     )
 
-    from pm.records.copying import pickle_copy
-    state_result = pickle_copy(current_ms)
+    from copy import deepcopy
+    state_result = deepcopy(current_ms)
     state_result.state_core = core
     state_result.state_emotions = emotions
 

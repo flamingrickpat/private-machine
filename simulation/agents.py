@@ -29,7 +29,7 @@ from pm.llm.http_client import ModelError
 from pm.llm.config import LlmPreset, load_config, resolve_connection
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.session import ModelSession
-from pm.context_render.prompt import RendererCaptureOptions, RendererCapture, RendererCaptureSettings, RendererInput
+from pm.context_render.prompt import RendererCaptureOptions, RendererCaptureSettings
 from simulation import rendering
 from pm.host.durable_files import atomic_json
 from simulation.plans import ScenarioPlan, ExtractedFacts, ActorTurn, ActorDraftReview, Fact, Step, StageJudgment
@@ -177,7 +177,7 @@ class Agents:
         connection = resolve_connection(configuration, preset=settings.preset)
         io = connection.io.model_copy(update={"completion_cache": False})
         connection = connection.model_copy(update={"io": io})
-        self.model: LazyStageModel = LazyStageModel(connection, ModelActivation(), capture_options=self.capture_options)
+        self.model: LazyStageModel = LazyStageModel(connection, ModelActivation(evidence / "simulation.db"), capture_options=self.capture_options)
         self.evidence: Path = evidence
         self.cancel: threading.Event | None = cancel
         self.config_path: str = config
@@ -306,14 +306,9 @@ class Agents:
         while True:
             call_id = uuid4().hex
             captured_input = replace(prompt_input, correction=correction, rejected_answer=rejected_answer)
-            capture_settings = RendererCaptureSettings(self.evidence / "renderer-captures" / call_id,
-                                                       self.capture_options.capture_input, self.capture_options.capture_output)
-            with RendererCapture(capture_settings, RendererInput(str(role), captured_input, settings)) as capture:
-                rendered = rendering.render_simulation_prompt(captured_input, settings)
-                capture.save_output(rendered)
+            rendered = rendering.render_simulation_prompt(captured_input, settings)
             turns = rendered.turns
-            request: dict[str, JsonValue] = {"role": role, "messages": [
-                {"role": turn.role.value, "content": turn.content.text} for turn in turns]}
+            request: dict[str, JsonValue] = {"role": role, "message_count": len(turns)}
             path = self.evidence / "agents" / f"{call_id}.json"
             atomic_json(path, {"id": call_id, "status": "running", "request": request})
             output: str = ""

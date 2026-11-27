@@ -77,7 +77,7 @@ from workflows.minecraft_body.capabilities import CapabilitySnapshotOwner
 
 from pm import vclock
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 
 import asyncio
 import json
@@ -772,7 +772,7 @@ class MainCogLoop(CognitiveWorkflow):
         records, recent_dialogue = self._record_views(memory_view, sources, matches, previous, extra)
         add_entity_context_records(memory_view, records, situational_guidance)
         if previous is not None:
-            previous = pickle_copy(previous)
+            previous = deepcopy(previous)
             reserve_entity_context(previous.workspace, records, situational_guidance, tick=previous.tick_id)
         interaction_sources: list[int] = []
         task_sources: set[int] = set()
@@ -1355,7 +1355,7 @@ class MainCogLoop(CognitiveWorkflow):
                                              *(item.knoxel_id for item in work.selected_memories),
                                              *state.workspace.item_ids(), *state.workspace.tail_ids()])),
                 summary=summary,
-                shard_changes=[pickle_copy(change) for change in work.attention.changes],
+                shard_changes=[deepcopy(change) for change in work.attention.changes],
                 experience_id=experience_feature.id,
                 decision_id=selection.id,
                 trace=trace,
@@ -1443,7 +1443,6 @@ class MainCogLoop(CognitiveWorkflow):
                 if commit_span is not None:
                     commit_span.evidence.outputs = list(receipt.added_ids)
                     commit_span.evidence.tick = receipt.tick_id
-                self.ghost.save()
                 # Failed attempts must leave the last completed cycle's backup intact.
                 if self.ghost_backups:
                     self.ghost.backup()

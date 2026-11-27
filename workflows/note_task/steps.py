@@ -132,16 +132,13 @@ class NoteToolAdapter:
         from pm.llm.session import ModelSession
         from pm.llm.structured import complete_json
         from pm.llm.generation import GenerationSettings
-        from pm.context_render.prompt import RendererCapture, RendererInput
         from workflows.note_task.rendering import NoteRenderInput, render_note_selection
         if self.model is None:
             raise RuntimeError("Note selection requires the configured model.")
         session = ModelSession(self.model, cancel)
         settings = session.render_settings()
         input = NoteRenderInput(instruction)
-        with RendererCapture(session.capture_settings("note.selection"), RendererInput("note.selection", input, settings)) as capture:
-            rendered = render_note_selection(input, settings)
-            capture.save_output(rendered)
+        rendered = render_note_selection(input, settings)
         return complete_json(session, rendered.turns, NoteSelection,
             settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
 

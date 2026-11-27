@@ -21,6 +21,7 @@ from pydantic import JsonValue
 from pm.host.durable_files import atomic_json
 from pm.introspection.record_packages import capture_records, capture_cycle, dump_package
 from pm.memory.store import MemoryStore
+from pm.memory.checkpoint import copy_database
 
 
 def capture_participant(home: Path, destination: Path, first_record_id: int) -> dict[str, JsonValue]:
@@ -35,14 +36,14 @@ def capture_participant(home: Path, destination: Path, first_record_id: int) -> 
     Relative artifact paths use forward slashes for the browser.
     """
     destination.mkdir(parents=True, exist_ok=False)
-    checkpoint = home / "ghost.pickle"
-    shutil.copyfile(checkpoint, destination / "ghost.pickle")
+    checkpoint = home / "ghost.db"
+    copy_database(checkpoint, destination / "ghost.db")
     for name in ("logs", "runtime"):
         source = home / name
         if source.exists():
             shutil.copytree(source, destination / name, ignore=shutil.ignore_patterns("snapshots", "*.lock"))
-    raw = MemoryStore.from_checkpoint(destination / "ghost.pickle", raw=True)
-    accepted = MemoryStore.from_checkpoint(destination / "ghost.pickle")
+    raw = MemoryStore.from_checkpoint(destination / "ghost.db", raw=True)
+    accepted = MemoryStore.from_checkpoint(destination / "ghost.db")
     clean = raw.causal_history.accepted()
     visible = accepted.snapshot(accepted._visible_history)
     new_ids = [key for key in visible.revisions if key >= first_record_id]
@@ -68,7 +69,7 @@ def capture_participant(home: Path, destination: Path, first_record_id: int) -> 
                                                 for key, item in raw.causal_history.transactions.items()]
     atomic_json(destination / "transactions.json", {"transactions": transactions})
     return {"home": str(home), "chat": "chat.json", "activity": "activity.json", "cycles": cycles,
-            "transactions": "transactions.json", "checkpoint": "ghost.pickle",
+            "transactions": "transactions.json", "checkpoint": "ghost.db",
             "raw_activity": "raw-activity.json",
             "prompt_files": [path.relative_to(destination).as_posix() for path in (destination / "logs").rglob("*.md")],
             "telemetry": "runtime/telemetry.jsonl"}

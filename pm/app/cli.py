@@ -8,7 +8,7 @@ Three ways to start:
 - ``--seed`` / ``--checkpoint`` / ``--ephemeral``: the terminal session as
   before. The runtime root defaults to ``./.runtime``.
 - ``--home DIR``: the character home folder. Memory loads from and saves to
-  ``DIR/ghost.pickle``, which must exist. The runtime root is ``DIR/runtime``.
+  ``DIR/ghost.db``, which must exist. The runtime root is ``DIR/runtime``.
   The persona comes from the home files. The web chat starts by default.
 - ``--inspector`` with ``--home`` or ``--checkpoint``: no session at all. The
   memory store is read and served in a browser by
@@ -76,7 +76,7 @@ class LaunchPlan(BaseModel):
     ``seed`` is the seed file of the terminal mode; it is None with a home.
     ``checkpoint`` is the accepted Ghost checkpoint; None means an explicit
     in-memory session without persistence (``--ephemeral``). With a home,
-    the checkpoint is ``home/ghost.pickle``. ``inspector`` serves that
+    the checkpoint is ``home/ghost.db``. ``inspector`` serves that
     checkpoint read-only instead of running a session, so ``cognition``,
     ``config``, and ``web`` carry no meaning in that mode. ``embed`` instead
     recomputes every stored vector of that checkpoint and saves it.
@@ -109,8 +109,8 @@ def build_parser(default_seed: Path) -> argparse.ArgumentParser:
                         help="Real model-backed cognition, or the labeled dummy fixture.")
     parser.add_argument("--config", default=None, help="Model YAML. Default: config.local.yaml, config.yaml, or config.example.yaml")
     persistence = parser.add_mutually_exclusive_group()
-    persistence.add_argument("--home", type=Path, help="Character home folder. Loads and saves <home>/ghost.pickle.")
-    persistence.add_argument("--checkpoint", type=Path, help="Accepted Ghost checkpoint. Default: <runtime-root>/ghost.pickle")
+    persistence.add_argument("--home", type=Path, help="Character home folder. Loads and saves <home>/ghost.db.")
+    persistence.add_argument("--checkpoint", type=Path, help="Accepted Ghost checkpoint. Default: <runtime-root>/ghost.db")
     persistence.add_argument("--ephemeral", action="store_true", help="Run without Ghost persistence")
     parser.add_argument("--web", action="store_true", help="Start the web chat. Always on with --home.")
     parser.add_argument("--web-port", type=int, default=WEB_CHAT_PORT, help=f"Web chat port. Default: {WEB_CHAT_PORT}")
@@ -148,11 +148,11 @@ def launch_plan(argv: Sequence[str] | None, default_seed: Path) -> LaunchPlan:
         if args.runtime_root is not None:
             parser.error("--home excludes --runtime-root: the runtime root is <home>/runtime.")
         home = args.home.resolve()
-        return LaunchPlan(home=home, seed=None, runtime_root=home / "runtime", checkpoint=home / "ghost.pickle",
+        return LaunchPlan(home=home, seed=None, runtime_root=home / "runtime", checkpoint=home / "ghost.db",
                           cognition=args.cognition, config=args.config, web=True, web_port=args.web_port,
                           inspector=args.inspector, inspector_port=args.inspector_port, embed=args.embed, clean=args.clean)
     runtime_root = Path(args.runtime_root) if args.runtime_root is not None else Path.cwd() / ".runtime"
-    checkpoint = None if args.ephemeral else (args.checkpoint or runtime_root / "ghost.pickle")
+    checkpoint = None if args.ephemeral else (args.checkpoint or runtime_root / "ghost.db")
     if args.embed and checkpoint is None:
         parser.error("--embed needs --home or --checkpoint: it rewrites the vectors stored in one checkpoint file.")
     return LaunchPlan(
@@ -168,8 +168,8 @@ def build_from_plan(plan: LaunchPlan, *, assembly: TerminalAssembly) -> Operator
     """Build the application of ``plan`` without starting it.
 
     With a home, the character home opens the store; it raises
-    ``FileNotFoundError`` when ``ghost.pickle`` is missing. Every accepted
-    commit of that store saves ``ghost.pickle``.
+    ``FileNotFoundError`` when ``ghost.db`` is missing. Every accepted
+    commit of that store saves ``ghost.db``.
     """
     if plan.home is not None:
         from pm.app.character_home import CharacterHome
@@ -212,11 +212,6 @@ def main(argv: Sequence[str] | None = None, *, assembly: TerminalAssembly) -> in
     configure_root((plan.home or plan.runtime_root) / "logs" / "prompts")
     OperatingSystem.install_child_cleanup()
     try:
-        from pm.llm.prompt_log import backfill_cache_logs
-        if plan.home is None and plan.cognition == "real":
-            from pm.app.operator_config import default_config_path
-            from pm.llm.config import load_config
-            backfill_cache_logs(load_config(plan.config or default_config_path()).inference_io)
         return _run_session(plan, assembly=assembly)
     except BaseException:
         logging.getLogger(__name__).exception("Terminal session stopped with an error")

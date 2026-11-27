@@ -1,6 +1,6 @@
 """Discover persona homes and fork trusted checkpoints without changing sources.
 
-A persona home is a folder with ``character.yaml`` and a ``ghost.pickle``. The
+A persona home is a folder with ``character.yaml`` and a ``ghost.db``. The
 simulation never edits a source home: ``fork_home`` loads the clean causal view
 of a checkpoint and writes a separate home, and ``canon_home`` builds the
 synthetic Spamuel canon once and caches the conversion by content hash.
@@ -18,6 +18,7 @@ import yaml
 from pm.app.character_home import CharacterFile, CharacterHome
 from pm.host.durable_files import atomic_json
 from pm.memory.store import MemoryStore
+from pm.memory.checkpoint import copy_database
 from pm.paths import REPO_ROOT
 from pm.records.mental_state import PersonalityProfile
 
@@ -37,7 +38,7 @@ def homes(root: Path) -> list[dict[str, str]]:
     result: list[dict[str, str]] = []
     for card in sorted(root.rglob("character.yaml")) if root.exists() else []:
         home = CharacterHome(card.parent)
-        if home.ghost_pickle.exists():
+        if home.ghost_db.exists():
             persona = home.load_character()
             result.append({"id": str(home.root.resolve()), "name": persona.companion_name,
                            "folder": home.root.name, "user": persona.user_name})
@@ -53,15 +54,17 @@ def write_home(store: MemoryStore, destination: Path) -> CharacterHome:
     home.character_yaml.write_text(yaml.safe_dump(card.model_dump(mode="json"), allow_unicode=True, sort_keys=False), encoding="utf-8")
     traits = PersonalityProfile.init_from_vector(store.ghost_config.personality_profile)
     atomic_json(home.personality_json, traits.model_dump())
-    store.checkpoint = home.ghost_pickle
-    store.save()
+    if store.checkpoint is not None and store.checkpoint.exists():
+        copy_database(store.checkpoint, home.ghost_db)
+    else:
+        store.backup(home.ghost_db)
     return home
 
 
 def canon_home(destination: Path, *, cache_root: Path = DEFAULT_RUNS / "seeds") -> CharacterHome:
     """Load the complete synthetic Spamuel canon and cache its trusted conversion."""
     digest = hashlib.sha256(CANON.read_bytes()).hexdigest()
-    cached = cache_root / f"spamuel-{digest}.pickle"
+    cached = cache_root / f"spamuel-{digest}.db"
     if cached.exists():
         store = MemoryStore.from_checkpoint(cached)
     else:
@@ -73,13 +76,14 @@ def canon_home(destination: Path, *, cache_root: Path = DEFAULT_RUNS / "seeds") 
 def fork_home(source: Path, destination: Path, *, snapshot: Path | None = None) -> CharacterHome:
     """Fork the clean causal view. Preserve the original home and raw history."""
     home = CharacterHome(source)
-    checkpoint = snapshot or home.ghost_pickle
+    checkpoint = snapshot or home.ghost_db
     store = MemoryStore.from_checkpoint(checkpoint)
     created = write_home(store, destination)
-    shutil.copyfile(home.character_yaml, created.character_yaml)
+    if home.character_yaml.exists():
+        shutil.copyfile(home.character_yaml, created.character_yaml)
     if home.personality_json.exists():
         shutil.copyfile(home.personality_json, created.personality_json)
-    clock = (home.root / "runtime/clock.json" if checkpoint.resolve() == home.ghost_pickle.resolve() else
+    clock = (home.root / "runtime/clock.json" if checkpoint.resolve() == home.ghost_db.resolve() else
              checkpoint.with_suffix(".json") if checkpoint.parent.name == "snapshots" else None)
     if clock is not None and clock.exists():
         target = created.root / "runtime/clock.json"

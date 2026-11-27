@@ -56,7 +56,7 @@ from pm.memory.store import MemoryStore
 from pm.llm.concurrency import InferenceRole, inference_role
 from pm.memory.snapshot import GhostConflict, Snapshot
 from pm.records.enums import FeatureType
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 from pm.records.memory_records import Entity, Feature
 from pm.records.workspace import SELF_SHARD, ShardKey
 from pm.runs.workflow_module import CognitiveWorkflow
@@ -208,7 +208,7 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
         self_id = names.get(companion)
         previous = next((state for state in reversed(ghost.states)
                          if state.tick_id in view.gwt_turns and view.gwt_turns[state.tick_id].slot_id == "main"), None)
-        previous = pickle_copy(previous) if previous is not None else None
+        previous = deepcopy(previous) if previous is not None else None
         sources = [view.all_knoxels[InputSourcePayload.model_validate(item.payload).knoxel_id] for item in batch]
         stimuli = [Stimulus(knoxel_id=source.id, source="user_input", text=source.content,
             correlation_id=envelope.correlation_id,

@@ -348,25 +348,6 @@ wheels = [
 ]
 
 [[package]]
-name = "faiss-cpu"
-version = "1.15.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "numpy" },
-    { name = "packaging" },
-]
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/9b/ed/d1b8e6720e9947469cab45dbfbf1b82e1d5acf9fe063dc97a6e82db83094/faiss_cpu-1.15.1-cp310-abi3-macosx_14_0_arm64.whl", hash = "sha256:ea9e12d540ca8ac0347b831d034c0f6d7ff5eed20523a247db44b3543ad2aad4", size = 4987669, upload-time = "2026-09-16T18:33:29.409Z" },
-    { url = "https://files.pythonhosted.org/packages/ef/75/eb2f36334a58b343a87a2c1feaa747655fde7efdaad9c5d9eb367da89f15/faiss_cpu-1.15.1-cp310-abi3-macosx_15_0_x86_64.whl", hash = "sha256:f52e727992ce86a783f61657f0c4f3498a235883083b982ba1be49d05f924450", size = 7237206, upload-time = "2026-09-16T18:33:31.404Z" },
-    { url = "https://files.pythonhosted.org/packages/a3/90/695eeab44921bb475611fc71ec0a74af82080f496cb7586c6490e4f322d2/faiss_cpu-1.15.1-cp310-abi3-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:ffa71b14b3090bc076f8b026554178868fdbfe2f26fe644da629405836369039", size = 9890446, upload-time = "2026-09-16T18:33:33.451Z" },
-    { url = "https://files.pythonhosted.org/packages/6c/f4/098bd9d178ae36fa078c66068d3264e27fff4308d5131655e5e743153d4c/faiss_cpu-1.15.1-cp310-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:f2c31b7f2f6647eb76829a5cfe3c398fb9346df9f26b1d4db35269c91eb58c33", size = 18834180, upload-time = "2026-09-16T18:33:36.023Z" },
-    { url = "https://files.pythonhosted.org/packages/3c/a7/d9e88b337f9636e0e80b651bfd27dbff533820d26c250bb60d2122de18a9/faiss_cpu-1.15.1-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:2d0a59d8ee9ffcac34608f591d16b617d9056e12a26a8b8cf0015b6b334e33e1", size = 11447194, upload-time = "2026-09-16T18:33:38.883Z" },
-    { url = "https://files.pythonhosted.org/packages/01/28/0855b161a081556a1df0ff14d5e7e73db23bd24ed85505009387fb61762e/faiss_cpu-1.15.1-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:d4a250000112ac26ae79530e67a18fa986c8b7b0329154aefeb7692b270ed366", size = 19574480, upload-time = "2026-09-16T18:33:42.213Z" },
-    { url = "https://files.pythonhosted.org/packages/69/19/a4bd07c73f17556eff1599e27918b8a97eaab468aea7b143bd49ca0535eb/faiss_cpu-1.15.1-cp312-cp312-win_amd64.whl", hash = "sha256:38d192695210a51ff72449d8802ff62601568fcfc6372222a64a069da0ecdb10", size = 16293368, upload-time = "2026-09-16T18:33:55.001Z" },
-    { url = "https://files.pythonhosted.org/packages/56/35/c79cd7321c6d8af277691e7a7ca1dd362e0fff24a9697aa944781cdb8c75/faiss_cpu-1.15.1-cp312-cp312-win_arm64.whl", hash = "sha256:4fd6623ed931d16256b268ac2984f672cdf1929702e24b3e741798d0bb08804f", size = 9039754, upload-time = "2026-09-16T18:33:57.835Z" },
-]
-
-[[package]]
 name = "fastmcp"
 version = "3.4.7"
 source = { registry = "https://pypi.org/simple" }
@@ -980,7 +961,6 @@ name = "pm-next-v2"
 version = "1.1.0"
 source = { virtual = "." }
 dependencies = [
-    { name = "faiss-cpu" },
     { name = "fastmcp" },
     { name = "httpx" },
     { name = "json-repair" },
@@ -991,13 +971,13 @@ dependencies = [
     { name = "pm-workflows" },
     { name = "pydantic" },
     { name = "pyyaml" },
+    { name = "sqliteai-vector" },
     { name = "tiktoken" },
     { name = "websockets" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "faiss-cpu", specifier = ">=1.12,<2" },
     { name = "fastmcp" },
     { name = "httpx", specifier = ">=0.27,<1" },
     { name = "json-repair" },
@@ -1008,6 +988,7 @@ requires-dist = [
     { name = "pm-workflows", git = "https://github.com/flamingrickpat/pm-workflows.git?branch=main" },
     { name = "pydantic", specifier = ">=2.9,<3" },
     { name = "pyyaml", specifier = ">=6,<7" },
+    { name = "sqliteai-vector", specifier = ">=1.2,<2" },
     { name = "tiktoken", specifier = ">=0.14,<1" },
     { name = "websockets", specifier = ">=17.1,<18" },
 ]
@@ -1427,6 +1408,18 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/71/c3/1b817965ac12dc002d7c9cd7dfffdd7d4fbf9b45763ef2ffe7b86ee94670/soupsieve-2.10.tar.gz", hash = "sha256:49e9380d7d2905463583bafe285e818c7366a9ed7b3aee221c1ac79c905d8bc0", size = 124337, upload-time = "2026-09-24T02:36:35.048Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/66/87/5ed59e1d0290564e2027ed066c52b059892c4637741337fc0967183c8d4d/soupsieve-2.10-py3-none-any.whl", hash = "sha256:8596eb8967d744174820280fa62b4542a2e955bfaccca73ed8a13c6eb8e9b502", size = 38019, upload-time = "2026-09-24T02:36:33.709Z" },
+]
+
+[[package]]
+name = "sqliteai-vector"
+version = "1.2.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/79/eb/d7920dc1a87bd044dad535476c0da4b5e1a50f32aba25b17048982e91c30/sqliteai_vector-1.2.0-py3-none-macosx_10_9_x86_64.whl", hash = "sha256:21fce900719beffbc2db7ef96df9c8c74ce6d03b15625d6d24af2cfabe346205", size = 152310, upload-time = "2026-11-01T07:34:50.986Z" },
+    { url = "https://files.pythonhosted.org/packages/9a/fc/507bfec1fa4f169bd8bc6447fbe4b7f6d8422f971ab62bfcea421028b782/sqliteai_vector-1.2.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:8671a066eb479e5e34c3deac51537e27e6ad1c029e7f2f386751437da8b71454", size = 152307, upload-time = "2026-11-01T07:34:57.399Z" },
+    { url = "https://files.pythonhosted.org/packages/eb/74/e2e2aaca8affdf21ece089ab2d4f2be008c5b1bdafed8ff5342b6b6a237f/sqliteai_vector-1.2.0-py3-none-manylinux2014_aarch64.whl", hash = "sha256:b9506c0768fda08606cfa0c52c6f0c5ef773d1b65330eb1c1c240cc9aed605e8", size = 68978, upload-time = "2026-11-01T07:34:52.326Z" },
+    { url = "https://files.pythonhosted.org/packages/97/44/8d148185a16f698221e2f38ee8a0ba7806dbaa42ffefc3876928f4baafe7/sqliteai_vector-1.2.0-py3-none-manylinux2014_x86_64.whl", hash = "sha256:32f0f05123850d834919851b4d51d8b9615c1eaa2023380c596104fbca81c883", size = 107408, upload-time = "2026-11-01T07:34:48.52Z" },
+    { url = "https://files.pythonhosted.org/packages/f1/cf/dcd3fb8be70cdadae8bb023c6348365099c25cec98445cf971edf6592bcf/sqliteai_vector-1.2.0-py3-none-win_amd64.whl", hash = "sha256:1d0e5df9b673a0508d6b17047be64a5c02513209a4d85d9f33de1f5339164bfd", size = 105712, upload-time = "2026-11-01T07:34:50.227Z" },
 ]
 
 [[package]]

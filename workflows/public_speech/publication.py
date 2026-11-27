@@ -104,6 +104,8 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
         reject_classifier_report(text)
         validate_public_speech(text)
         batch = ghost.begin_batch(commit_id, cancel=cancel)
+        if addressee_entity_id is not None:
+            batch.thread_name = f"dialogue:{addressee_entity_id}"
         inputs = set(context.revisions) if context is not None else set()
         if context is not None:
             inputs.update(context.input_record_ids)

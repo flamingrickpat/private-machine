@@ -20,7 +20,7 @@ from pydantic import BaseModel, ValidationError
 from pm.constants import RECONSOLIDATION_TEMPERATURE
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.session import ModelSession
-from pm.context_render.prompt import RenderedPrompt, RendererCapture, RendererInput
+from pm.context_render.prompt import RenderedPrompt
 from pm.context_render.correction import CorrectionHistory, JsonCorrectionInput, render_json_correction
 from pm.llm.structured import parse_response, JsonOutputError, extract_json as extract_object, ModelFormatError as ReconsolidationOutputError
 from pm.memory.reconsolidation.schemas import SummaryAnswer, MentalStateAnswer, FactsAnswer, FilingAnswer, FactFiling, NarrativeAnswer, FactExtractionValidation, FactClassificationValidation
@@ -67,10 +67,7 @@ class ModelCalls:
             except (JsonOutputError, ValidationError) as error:
                 diagnostic = corrections.record_rejection(operation, str(error))
                 input = JsonCorrectionInput(operation, original, raw, diagnostic)
-                with RendererCapture(self.session.capture_settings("memory.correction"),
-                        RendererInput("memory.correction", input, settings)) as capture:
-                    rendered = render_json_correction(input, settings)
-                    capture.save_output(rendered)
+                rendered = render_json_correction(input, settings)
 
     def bounded_scene(self, scene: SceneSummaryInput, field_tokens: int) -> SceneSummaryInput:
         intro = self.session.summarize_long_source(scene.intro, "character introduction", field_tokens)
@@ -80,33 +77,25 @@ class ModelCalls:
     def summarize_scene(self, input: SceneSummaryInput) -> SummaryAnswer:
         settings = self.session.renderer_settings_for(self.generation)
         input = self.bounded_scene(input, settings.input_ceiling // 5)
-        with RendererCapture(self.session.capture_settings("memory.scene_summary"), RendererInput("memory.scene_summary", input, settings)) as capture:
-            rendered = render_scene_summary(input, settings)
-            capture.save_output(rendered)
+        rendered = render_scene_summary(input, settings)
         return self.json(rendered, SummaryAnswer)
 
     def summarize_temporal(self, input: TemporalSummaryInput) -> SummaryAnswer:
         settings = self.session.renderer_settings_for(self.generation)
         input = replace(input, scene=self.bounded_scene(input.scene, settings.input_ceiling // 5))
-        with RendererCapture(self.session.capture_settings("memory.temporal_summary"), RendererInput("memory.temporal_summary", input, settings)) as capture:
-            rendered = render_temporal_summary(input, settings)
-            capture.save_output(rendered)
+        rendered = render_temporal_summary(input, settings)
         return self.json(rendered, SummaryAnswer)
 
     def describe_recorded_state(self, input: RecordedStateInput) -> MentalStateAnswer:
         settings = self.session.renderer_settings_for(self.generation)
         input = replace(input, scene=self.bounded_scene(input.scene, settings.input_ceiling // 6),
             recorded=self.session.summarize_long_source(input.recorded, "recorded state", settings.input_ceiling // 6))
-        with RendererCapture(self.session.capture_settings("memory.recorded_state"), RendererInput("memory.recorded_state", input, settings)) as capture:
-            rendered = render_recorded_state(input, settings)
-            capture.save_output(rendered)
+        rendered = render_recorded_state(input, settings)
         return self.json(rendered, MentalStateAnswer)
 
     def extract_facts(self, input: FactExtractionInput, line_count: int) -> FactsAnswer:
         settings = self.session.renderer_settings_for(self.generation)
-        with RendererCapture(self.session.capture_settings("memory.fact_extraction"), RendererInput("memory.fact_extraction", input, settings)) as capture:
-            rendered = render_fact_extraction(input, settings)
-            capture.save_output(rendered)
+        rendered = render_fact_extraction(input, settings)
         return self.json(rendered, FactsAnswer, context=FactExtractionValidation(line_count=line_count))
 
     def classify_facts(self, input: FactClassificationInput) -> list[FactFiling]:
@@ -132,9 +121,7 @@ class ModelCalls:
             return [*first, *second]
         intro = self.session.summarize_long_source(input.intro, "character introduction", settings.input_ceiling // 6)
         input = replace(input, intro=intro)
-        with RendererCapture(self.session.capture_settings("memory.fact_classification"), RendererInput("memory.fact_classification", input, settings)) as capture:
-            rendered = render_fact_classification(input, settings)
-            capture.save_output(rendered)
+        rendered = render_fact_classification(input, settings)
         subjects = tuple(subject.identity for subject in input.subjects)
         allowed = subjects or (input.companion_name, input.user_name, "both", "other")
         return self.json(rendered, FilingAnswer, context=FactClassificationValidation(
@@ -143,9 +130,7 @@ class ModelCalls:
 
     def refine_narrative(self, input: NarrativeRenderInput) -> NarrativeRefinement:
         settings = self.session.renderer_settings_for(self.generation)
-        with RendererCapture(self.session.capture_settings("memory.narrative"), RendererInput("memory.narrative", input, settings)) as capture:
-            rendered = render_narrative(input, settings)
-            capture.save_output(rendered)
+        rendered = render_narrative(input, settings)
         selected_ids = tuple(item.record_id for item in rendered.evidence if item.included)
         return NarrativeRefinement(self.json(rendered, NarrativeAnswer), selected_ids)
 

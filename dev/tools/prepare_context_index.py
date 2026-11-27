@@ -1,4 +1,4 @@
-"""Embed every missing record and save a complete pickle checkpoint.
+"""Embed every missing record and save a complete SQLite checkpoint.
 
 The source seed stays unchanged. Existing record vectors are reused.
 """
@@ -21,7 +21,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Prepare stored record embeddings")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--seed", help="Persona seed YAML")
-    source.add_argument("--checkpoint", help="MemoryStore pickle or legacy JSON checkpoint")
+    source.add_argument("--checkpoint", help="MemoryStore SQLite or legacy JSON checkpoint")
     parser.add_argument("--config", default="config.local.yaml")
     parser.add_argument("--plans", nargs="+", default=["story"])
     args = parser.parse_args(argv)
@@ -36,7 +36,7 @@ def main(argv=None) -> int:
             print(f"{done}/{total}", flush=True)
 
     asyncio.run(service.prepare_index(texts, progress=progress))
-    ghost.checkpoint = Path(args.checkpoint).with_suffix(".pickle") if args.checkpoint else Path(".runtime/prepared-ghost.pickle")
+    ghost.checkpoint = Path(args.checkpoint).with_suffix(".db") if args.checkpoint else Path(".runtime/prepared-ghost.db")
     ghost.previous_emb_model = service.config.model
     ghost.save()
     return 0

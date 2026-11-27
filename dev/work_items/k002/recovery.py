@@ -58,7 +58,7 @@ def run(args: RecoveryOptions) -> RecoveryReceipt:
     progress("fork")
     source = freeze_source(args.out / "source", args.config)
     home = fork_home(args.home, args.out / "participant", snapshot=args.snapshot)
-    initial = MemoryStore.from_checkpoint(home.ghost_pickle)
+    initial = MemoryStore.from_checkpoint(home.ghost_db)
     selected = [record.id for record in initial.all_knoxels.values()
                 if record.metadata.get("dispatch_status") == "pending"
                 and record.metadata.get("workflow_name") == "dialogue_story"]
@@ -104,8 +104,8 @@ def run(args: RecoveryOptions) -> RecoveryReceipt:
     process.reader.join()
     process.http.close()
     process._log.close()
-    clean = MemoryStore.from_checkpoint(home.ghost_pickle)
-    raw = MemoryStore.from_checkpoint(home.ghost_pickle, raw=True)
+    clean = MemoryStore.from_checkpoint(home.ghost_db)
+    raw = MemoryStore.from_checkpoint(home.ghost_db, raw=True)
     latest = next(record for record in raw.all_features if record.metadata.get("delivery_id") == delivery)
     if clean.get_knoxel_by_id(latest.id) is not None:
         raise AssertionError("The new cognition run finished before the crash. The exclusion gate did not execute.")
@@ -117,7 +117,7 @@ def run(args: RecoveryOptions) -> RecoveryReceipt:
     restarted = PMProcess("reopened", home.root, str(source.config), args.out / "reopened-endpoint.json", source_root=source.source)
     restarted.launch(args.clock)
     restarted.state()
-    reopened = MemoryStore.from_checkpoint(home.ghost_pickle)
+    reopened = MemoryStore.from_checkpoint(home.ghost_db)
     if reopened.get_knoxel_by_id(latest.id) is not None:
         raise AssertionError("A normal process restart restored the provisional input.")
     restarted.close()

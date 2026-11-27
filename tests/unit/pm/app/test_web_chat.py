@@ -191,7 +191,11 @@ class WebChatServerTests(unittest.TestCase):
         self.store.commit(batch)
         before = read_messages(self.store)
         reopened = CharacterHome(self.tmp / "home").open_store()
-        self.assertEqual(read_messages(reopened), before)
+        after = read_messages(reopened)
+        self.assertEqual([(message.id, message.text) for message in after.messages],
+                         [(message.id, message.text) for message in before.messages])
+        self.assertEqual(after.messages[0].exchange_status, "resolved")
+        self.assertFalse(after.thinking)
 
 
 if __name__ == "__main__":

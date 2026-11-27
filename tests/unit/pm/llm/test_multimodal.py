@@ -16,10 +16,13 @@ from pm.context_render.turns import Role, Turn
 from pm.llm.activation import ChatClient, ModelActivation
 from pm.llm.config import resolve_connection
 from pm.llm.context_window import estimate_tokens
-from pm.llm.http_client import ModelError
+from pm.llm.http_client import JsonClient, ModelError
 from pm.llm.multimodal import agent_images, encode_messages, prompt_image_count, resolve_turns
 from pm.llm.prompt_encoding import OpenAIChatEncoder
-from pm.llm.prompt_log import start_prompt_log
+from contextlib import closing
+import json
+import sqlite3
+from pm.llm.prompt_images import restore_prompt_images
 from pm.records.media import image_from_bytes
 
 
@@ -150,18 +153,20 @@ class ChatClientHookTests(unittest.IsolatedAsyncioTestCase):
             reserved.bind(("0.0.0.0", 0))
             connection = resolve_connection(base_url=f"http://127.0.0.1:{reserved.getsockname()[1]}/v1",
                                             model="qwen", api_key="")
-            owner = ModelActivation()
-            owner._ready[connection.base_url] = connection.model
-            client = ChatClient(connection, owner, live_test=True)
-            with mock.patch.dict(OperatingSystem.environment, {"PM_PROMPT_LOG_DIR": directory, "PM_PROMPT_LOG": "1"}), \
-                 mock.patch("pm.llm.prompt_log.start_prompt_log", wraps=start_prompt_log) as log:
-                with self.assertRaises(ModelError):
-                    await client.complete(resolve_turns([Turn(Role.User, f"what is this?\n{image.tag}")], catalog))
-            payload = log.call_args.kwargs["payload"]
-            # The exact payload is retained beside the readable transcript.
-            prompts = sorted(Path(directory).glob("*.md"))
-            self.assertEqual(len(prompts), 1)
-            self.assertTrue(prompts[0].with_suffix(".json").exists())
+            database = Path(directory) / "character.db"
+            client = JsonClient(connection, live_test=True)
+            client.database = database
+            from pm.llm.prompt_encoding import OpenAIChatEncoder
+            turns = resolve_turns([Turn(Role.User, f"what is this?\n{image.tag}")], catalog)
+            wire = OpenAIChatEncoder().encode(turns)
+            with self.assertRaises(ModelError):
+                await client.request("POST", "chat/completions", payload={"model": connection.model, **wire})
+            with closing(sqlite3.connect(database)) as db:
+                request, completion = db.execute("select request,completion from prompts").fetchone()
+                self.assertIsNone(completion)
+                self.assertNotIn(image.data_b64, request)
+                payload = restore_prompt_images(db, json.loads(request))
+            self.assertEqual(list(Path(directory).iterdir()), [database])
         parts = payload["messages"][0]["content"]
         self.assertEqual(parts[0], {"type": "text", "text": "what is this?\n"})
         self.assertEqual(parts[1]["image_url"]["url"], image.data_url())

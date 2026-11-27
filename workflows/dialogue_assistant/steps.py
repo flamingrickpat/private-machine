@@ -27,7 +27,7 @@ from pm.llm.session import ModelSession
 from pm.llm.generation import GenerationSettings, ToolSchema, ToolFunctionSchema
 from pm.llm.role_model import role_model
 from pm.context_render.turns import Turn, ToolCall, Role
-from pm.context_render.prompt import RendererCapture, RendererInput, RenderedPrompt
+from pm.context_render.prompt import RenderedPrompt
 
 from workflows.dialogue_assistant.rendering import (AssistantPrompts, AssistantRenderInput, AssistantContinuationInput,
     render_assistant_prompt, render_assistant_continuation, assistant_transcript)
@@ -296,10 +296,7 @@ def review_conversation(request: AssistantRequest) -> list[DialogueTurn]:
 
 def capture_assistant_continuation(session: ModelSession, input: AssistantContinuationInput) -> RenderedPrompt:
     settings = session.settings
-    with RendererCapture(session.capture_settings("assistant-continuation"),
-                         RendererInput("assistant-continuation", input, settings)) as capture:
-        rendered = render_assistant_continuation(input, settings)
-        capture.save_output(rendered)
+    rendered = render_assistant_continuation(input, settings)
     return rendered
 
 
@@ -393,9 +390,7 @@ def run(context: RoleContext) -> AssistantRoleResult:
         "current partner message", settings.input_ceiling // 3)
     schemas = tool_schemas(request)
     render_input = AssistantRenderInput(request, prompts, schemas)
-    with RendererCapture(completion.capture_settings("assistant"), RendererInput("assistant", render_input, settings)) as capture:
-        initial = render_assistant_prompt(render_input, settings)
-        capture.save_output(initial)
+    initial = render_assistant_prompt(render_input, settings)
     messages = assistant_transcript(initial)
     servers = runtime.mcp_endpoints
 

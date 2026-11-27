@@ -23,7 +23,6 @@ from workflows.minecraft_project.planning.run_context import identity
 from workflows.minecraft_project.planning.context_selection import native_decision_context
 from workflows.minecraft_project.tree_store import TreeStore
 from pm.llm.role_model import role_model
-from pm.context_render.prompt import RendererCapture, RendererInput
 from workflows.minecraft_body.planning_prompt import MinecraftActionTool
 from workflows.minecraft_body.world_text import world_result_text, foreign_operands_text
 from workflows.minecraft_project.planning.context_sources import decision_identity
@@ -51,10 +50,7 @@ class NativePlanningTools:
     sources: dict[str, SourceBinding]
 
     def plan_context(self) -> str:
-        with RendererCapture(self.model.capture_settings("minecraft.native_context"),
-                RendererInput("minecraft.native_context", self.context_input, self.render_settings)) as capture:
-            rendered = render_project_decision(self.context_input, self.render_settings)
-            capture.save_output(rendered)
+        rendered = render_project_decision(self.context_input, self.render_settings)
         return rendered.turns[1].content.text
 
     def world_read(self, request: WorldReadRequest) -> str:
@@ -164,10 +160,7 @@ def plan_session(context: RoleContext, store: TreeStore, payload: PlanningContex
         "valid observed outcome. Keep the original block in the baseline. Remove tautological count tests and "
         "speech predicates if an earlier proposal invented them.")
     initial_input = NativePlannerRenderInput(prompt, payload.goal)
-    with RendererCapture(session_model.capture_settings("minecraft.native_planner"),
-            RendererInput("minecraft.native_planner", initial_input, render_settings)) as capture:
-        initial_prompt = render_native_planner(initial_input, render_settings)
-        capture.save_output(initial_prompt)
+    initial_prompt = render_native_planner(initial_input, render_settings)
     prompt = initial_prompt.turns[0].content.text
     session = (nullcontext(runtime.agent_model) if runtime.agent_model is not None else
                runtime.classification_session("Default", False, runtime.stop_event))

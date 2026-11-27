@@ -6,9 +6,6 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pm.memory.temporal_context import TemporalCoverageSelection
-import pickle
-import traceback as traceback_module
-from types import TracebackType
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -124,45 +121,3 @@ class RendererCaptureOptions(BaseModel):
     directory: Path = Path(".runtime/renderer-captures")
     capture_input: bool = False
     capture_output: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class RendererInput[T]:
-    operation: str
-    input: T
-    settings: RenderSettings
-
-
-@dataclass(frozen=True, slots=True)
-class RendererFailure:
-    exception_type: str
-    message: str
-    traceback_text: str
-
-
-class RendererCapture[T]:
-    def __init__(self, capture: RendererCaptureSettings, input: RendererInput[T]) -> None:
-        self.capture = capture
-        self.input = input
-
-    def __enter__(self) -> RendererCapture[T]:
-        if self.capture.capture_input:
-            self.capture.directory.mkdir(parents=True, exist_ok=True)
-            with (self.capture.directory / "input.pickle").open("xb") as stream:
-                pickle.dump(self.input, stream, protocol=pickle.HIGHEST_PROTOCOL)
-        return self
-
-    def save_output(self, output: RenderedPrompt) -> None:
-        if self.capture.capture_output:
-            self.capture.directory.mkdir(parents=True, exist_ok=True)
-            with (self.capture.directory / "output.pickle").open("xb") as stream:
-                pickle.dump(output, stream, protocol=pickle.HIGHEST_PROTOCOL)
-
-    def __exit__(self, exception_type: type[BaseException] | None, exception: BaseException | None,
-                 traceback: TracebackType | None) -> None:
-        if exception is not None and self.capture.capture_output:
-            self.capture.directory.mkdir(parents=True, exist_ok=True)
-            failure = RendererFailure(type(exception).__qualname__, str(exception),
-                                      "".join(traceback_module.format_exception(exception_type, exception, traceback)))
-            with (self.capture.directory / "failure.pickle").open("xb") as stream:
-                pickle.dump(failure, stream, protocol=pickle.HIGHEST_PROTOCOL)

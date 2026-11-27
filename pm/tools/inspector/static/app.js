@@ -643,7 +643,7 @@ function subtypeNames(counts, kind) {
 function pageRecord(id) {
   crumbs([["Records", "#/records"], ["record " + id]]);
   loading("loading record " + id + "\u2026");
-  show(Promise.all([api(`/record/${id}`), api(`/record/${id}/render`)]).then(([detail, render]) => {
+  show(Promise.all([api(`/record/${id}`), api(`/record/${id}/render`), api(`/record/${id}/images`)]).then(([detail, render, images]) => {
     const label = detail.label;
     clear(page).append(
       pageHead(h("h1", {}, "record " + id),
@@ -675,6 +675,7 @@ function pageRecord(id) {
       relationTable(detail.outgoing),
       h("h2", {}, "Records that point at this one"),
       relationTable(detail.incoming),
+      ...images.map(image => h("img", {src: image.src, alt: image.alt, style: "max-width:100%"})),
       h("h2", {}, "Stored fields"),
       fieldsBlock(detail.fields));
   }));
@@ -839,6 +840,16 @@ function render() {
     if (parts[0] === "clusters") return pageClusters(query);
     if (parts[0] === "types") return pageTypes();
     if (parts[0] === "relations") return pageRelations();
+    if (parts[0] === "requests") {
+      crumbs([["Model requests", "#/requests"], ...(parts[1] ? [[parts[1]]] : [])]);
+      loading();
+      if (parts[1]) {
+        return show(api("/requests/" + encodeURIComponent(parts[1])), record =>
+          clear(page).append(h("pre", {}, JSON.stringify(record, null, 2))));
+      }
+      return show(api("/requests"), hashes => clear(page).append(h("h1", {}, "Model requests"),
+        ...hashes.map(hash => h("p", {}, h("a", {href: "#/requests/" + hash}, hash)))));
+    }
     if (parts[0] === "prompts") return pagePrompts();
     if (parts[0] === "errors") return pageErrors();
     if (parts[0] === "record") return pageRecord(integer(parts[1]));

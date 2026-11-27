@@ -98,7 +98,7 @@ def prepare(root: Path, config: Path) -> RunEngine:
 
 def review(root: Path) -> None:
     home = root / "run/participants/primary"
-    store = MemoryStore.from_checkpoint(home / "ghost.pickle")
+    store = MemoryStore.from_checkpoint(home / "ghost.db")
     observations: list[StoryHistoryObservation] = []
     for path in home.rglob("story-attempts/*.json"):
         attempt = StoryAttempt.model_validate_json(path.read_text(encoding="utf-8"))

@@ -15,7 +15,7 @@ from pm.records.memory_records import new_feature
 class BackupTests(unittest.TestCase):
     def test_backup_restores_accepted_state_and_retains_each_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "ghost.pickle"
+            path = Path(directory) / "ghost.db"
             store = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"), checkpoint=path)
             feature = new_feature(store, "accepted before cognition", FeatureType.Dialogue, source="Jesse")
             batch = store.begin_batch("cycle", new_tick=True)
@@ -33,7 +33,7 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(restored.revisions, before.revisions)
             self.assertEqual(restored.gwt_turns, before.gwt_turns)
             self.assertEqual(restored.applied_commits, before.applied_commits)
-            self.assertEqual(len(list(Path(directory).glob("ghost_*.pickle"))), 2)
+            self.assertEqual(len(list(Path(directory).glob("ghost_*.db"))), 2)
             self.assertEqual(list(Path(directory).glob("*.tmp")), [])
 
     def test_ephemeral_memory_writes_no_backup(self):

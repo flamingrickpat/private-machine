@@ -36,7 +36,7 @@ from __future__ import annotations
 from pm.llm.role_model import role_model
 from dataclasses import dataclass, field
 from workflows.main_cognition.attention_rendering import AttentionRenderInput, AttentionStructure, render_attention
-from pm.context_render.prompt import RendererCapture, RendererInput, RendererCaptureSettings
+from pm.context_render.prompt import RendererCaptureSettings
 from pm.context_render.prompt import RenderedPrompt
 
 from pm_workflows.python_role import RoleContext
@@ -238,9 +238,7 @@ def shard_job(work: CycleWork, prefix: StoryPrefix, prompts: PhasePrompts, shard
         shard_focus(shard.key, name, prefix.companion, prompts.shard_labels),
         prefix.fill(aperture_text(work, prompts)), winner_count(work), tuple(candidates),
         work.records, record_priority)
-    with RendererCapture(capture_settings, RendererInput("attention", render_input, prefix.settings)) as capture:
-        rendered = render_attention(render_input, prefix.settings)
-        capture.save_output(rendered.prompt)
+    rendered = render_attention(render_input, prefix.settings)
     return ShardJob(shard.key, tuple(item.label for item in rendered.selection.structures),
         tuple(item.structure_id for item in rendered.selection.structures), rendered.prompt, render_input)
 

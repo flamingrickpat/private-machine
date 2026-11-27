@@ -14,7 +14,6 @@ from workflows.minecraft_project.planning.context_sources import decision_identi
 from workflows.minecraft_project.planning.context_selection import select_recorded_reads
 from workflows.minecraft.rendering import render_gameplay_archive
 from pm.llm.role_model import role_model
-from pm.context_render.prompt import RendererCapture, RendererInput
 import json
 import time
 
@@ -98,10 +97,7 @@ def act(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
     history = read_gameplay_history(store)
     session_model = role_model(runtime)
     render_settings = session_model.render_settings()
-    with RendererCapture(session_model.capture_settings("minecraft.gameplay_archive"),
-            RendererInput("minecraft.gameplay_archive", history, render_settings)) as capture:
-        history_prompt = render_gameplay_archive(history, render_settings)
-        capture.save_output(history_prompt)
+    history_prompt = render_gameplay_archive(history, render_settings)
     store.write(relative + "/scratch/original-gameplay-history.json", history)
     child_environment.write_text("inbox/gameplay-history.md", history_prompt.turns[1].content.text)
     check = project_check_context(store)

@@ -393,7 +393,7 @@ class CognitiveControl(BusModule):
             if sleep.ending and record.metadata["status"] == "awake":
                 # A prior save failed after the live wake committed. The next
                 # input must complete that same save before it can enter.
-                self.ghost.save()
+                self.ghost.save(accept_pending_inputs=False)
                 self.reconsolidation.sleep = None
                 return
             if record.metadata["status"] != "waiting":
@@ -406,7 +406,7 @@ class CognitiveControl(BusModule):
             if self.reconsolidation.sleep is not None:
                 self.finish_memory_sleep("shutdown")
             elif self.reconsolidation.publish_ready():
-                self.ghost.save()
+                self.ghost.save(accept_pending_inputs=False)
 
     def paused_source_ids(self) -> set[int]:
         """Return sources handled by accepted waits, without completing exchanges.
@@ -639,7 +639,7 @@ class CognitiveControl(BusModule):
         self.ghost.commit(batch)
         if memory_action_id is not None:
             self.generation += 1
-            self.ghost.save()
+            self.ghost.save(accept_pending_inputs=False)
             self.reconsolidation.sleep = None
 
     def _flush_deferred(self) -> None:

@@ -1,6 +1,6 @@
 """Scoped retrieval and activity queries over one accepted read snapshot.
 
-FAISS ranks vectors stored on shared records outside the MemoryStore lock. Each
+sqlite-vector ranks stored record vectors outside the MemoryStore lock. Each
 result keeps its original ID, revision, scope, and evidence links. Background
 and simulated events remain available with explicit attribution.
 

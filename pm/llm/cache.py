@@ -1,22 +1,13 @@
-"""Cache keys and atomic publication for local model responses.
-
-Completion counters belong to this process. Different prompts never advance
-each other's counters. Timestamp normalization changes keys only.
-"""
+"""Stable identity of a model request across random sampling seeds and rendered clocks."""
 from __future__ import annotations
 
-from pydantic import JsonValue
-
-from pm.utils.operating_system import OperatingSystem
 import hashlib
 import json
 from pathlib import Path
 import re
-import tempfile
-from threading import Lock
 
-_COUNTERS: dict[str, int] = {}
-_LOCK = Lock()
+from pydantic import JsonValue
+
 _ISO_TIME = r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?"
 _STORY_TIME = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2} [A-Za-z]+ \d{4}, \d{2}:\d{2}"
 _RECORD_TIME = re.compile(rf"(?m)^(?P<prefix>(?:\[id \d+\] )?)\({_ISO_TIME}\) ")
@@ -30,12 +21,6 @@ _CONTEXT_FIELDS = {"evidence", "stimuli", "records", "candidates", "public_conte
 def cache_root() -> Path:
     """Return the default shared cache directory."""
     return Path.home() / ".pm/private-machine/cache"
-
-
-def model_directory(model: str, root: Path | None = None) -> Path:
-    """Return a portable directory name. The full identity remains in the key."""
-    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", model).strip(".") or "model"
-    return (root if root is not None else cache_root()) / name
 
 
 def normalize_timestamps(text: str) -> str:
@@ -76,11 +61,8 @@ def normalize_timestamps(text: str) -> str:
     return text
 
 
-def completion_path(endpoint: str, payload: dict[str, JsonValue], root: Path | None = None) -> Path:
-    """Reserve the next response for this key. Ignore the sampling seed.
-
-    Call once per logical request. Transport retries reuse the returned path.
-    """
+def completion_hash(endpoint: str, payload: dict[str, JsonValue]) -> str:
+    """Identify a request independently of random seed and rendered timestamps."""
     normalized = {key: value for key, value in payload.items() if key != "seed"}
     normalized["messages"] = []
     for message in payload.get("messages", []):
@@ -92,36 +74,5 @@ def completion_path(endpoint: str, payload: dict[str, JsonValue], root: Path | N
                 content = [{**part, "text": normalize_timestamps(part["text"])}
                            if part.get("type") == "text" else part for part in content]
         normalized["messages"].append({**message, "content": content})
-    digest = hashlib.sha256(json.dumps({"endpoint": endpoint, "payload": normalized},
+    return hashlib.sha256(json.dumps({"endpoint": endpoint, "payload": normalized},
         sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
-    model = payload.get("model", "model")
-    if not isinstance(model, str):
-        raise ValueError("A completion cache key requires a model name.")
-    directory = model_directory(model, root)
-    with _LOCK:
-        key = str(directory / digest)
-        count = _COUNTERS[key] = _COUNTERS.get(key, 0) + 1
-    return directory / f"cache_comp_{digest}_{count}.json"
-
-
-def publish(path: Path, content: bytes) -> None:
-    """Publish complete bytes once. Keep a concurrent writer's complete file.
-
-    A hard link avoids replacement of open files on Windows. Other filesystem
-    errors propagate. The temporary file always stays beside the final file.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(content)
-            stream.flush()
-            OperatingSystem.sync_file(stream.fileno())
-        try:
-            OperatingSystem.link_file(temporary, path)
-        except FileExistsError:
-            pass
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)

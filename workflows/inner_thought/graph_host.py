@@ -338,7 +338,7 @@ class PrivateInquiryOwner:
                            batch_id: str) -> NominationBatchRecord:
         """Retain a generated batch, including a genuine empty result."""
         with self.store.lock:
-            batch = self.store.begin_batch("nomination:" + batch_id, embed=False, cancel=self.cancel)
+            batch = self.store.begin_batch("nomination:" + batch_id, thread_name="inner_thought", embed=False, cancel=self.cancel)
             accepted = stage_nomination_batch(batch, result, grant=grant, batch_id=batch_id)
             batch.preserve_on_recovery()
             self.commit_owner.commit(batch)
@@ -355,7 +355,7 @@ class PrivateInquiryOwner:
         """
         with self.store.lock:
             validate_private_focus(self.store.snapshot(capture=False), focus, now_utc=vclock.utcnow())
-            batch = self.store.begin_batch(commit_id, embed=False, cancel=self.cancel)
+            batch = self.store.begin_batch(commit_id, thread_name="inner_thought", embed=False, cancel=self.cancel)
             selected = stage_attention(batch, nomination_ids, decision, episode_id=episode_id, now_utc=now_utc,
                                        displaced_selection=displaced_selection)
             batch.preserve_on_recovery()
@@ -379,7 +379,7 @@ class PrivateInquiryOwner:
         """
         with self.store.lock:
             validate_private_focus(self.store.snapshot(capture=False), focus, now_utc=vclock.utcnow())
-            batch = self.store.begin_batch("attention:" + batch_id, embed=False, cancel=self.cancel)
+            batch = self.store.begin_batch("attention:" + batch_id, thread_name="inner_thought", embed=False, cancel=self.cancel)
             stage_attention_outcome(batch, batch_id=batch_id, nomination_ids=tuple(nomination_ids),
                 decision=attention, grant=offered_grant, displaced_selection=displaced_selection)
             accepted = stage_inquiry_resume(batch, parent_receipt_id=parked.record.id, decision=decision,
@@ -407,7 +407,7 @@ class PrivateInquiryOwner:
                     continue
                 if state.grant.critical_epoch >= critical_epoch:
                     continue
-                batch = self.store.begin_batch(f"inquiry-displace:{head.record.id}", embed=False, cancel=self.cancel)
+                batch = self.store.begin_batch(f"inquiry-displace:{head.record.id}", thread_name="inner_thought", embed=False, cancel=self.cancel)
                 closed = stage_inquiry_displacement(batch, parent_receipt_id=head.record.id,
                     superseding_critical_epoch=critical_epoch)
                 batch.preserve_on_recovery()
@@ -437,7 +437,7 @@ class PrivateInquiryOwner:
                     continue
                 if not changed_dependencies(view, state.grant.sources):
                     continue
-                batch = self.store.begin_batch(f"inquiry-outdated:{head.record.id}", embed=False, cancel=self.cancel)
+                batch = self.store.begin_batch(f"inquiry-outdated:{head.record.id}", thread_name="inner_thought", embed=False, cancel=self.cancel)
                 outdated = stage_inquiry_outdated(batch, parent_receipt_id=head.record.id)
                 batch.preserve_on_recovery()
                 self.commit_owner.commit(batch)
@@ -477,7 +477,7 @@ class PrivateInquiryOwner:
         """
         with self.store.lock:
             validate_private_focus(self.store.snapshot(capture=False), focus, now_utc=vclock.utcnow())
-            batch = self.store.begin_batch("attention:" + batch_id, embed=False, cancel=self.cancel)
+            batch = self.store.begin_batch("attention:" + batch_id, thread_name="inner_thought", embed=False, cancel=self.cancel)
             stage_attention_outcome(batch, batch_id=batch_id, nomination_ids=tuple(nomination_ids),
                 decision=attention, grant=offered_grant, displaced_selection=displaced_selection)
             accepted = stage_displaced_inquiry(batch, displaced_receipt_id=displaced.record.id,
@@ -498,7 +498,7 @@ class PrivateInquiryOwner:
         """
         with self.store.lock:
             validate_private_focus(self.store.snapshot(capture=False), focus, now_utc=vclock.utcnow())
-            batch = self.store.begin_batch("attention:" + batch_id, embed=False, cancel=self.cancel)
+            batch = self.store.begin_batch("attention:" + batch_id, thread_name="inner_thought", embed=False, cancel=self.cancel)
             record = stage_attention_outcome(batch, batch_id=batch_id, nomination_ids=tuple(nomination_ids),
                 decision=decision, grant=grant, displaced_selection=displaced_selection)
             batch.preserve_on_recovery()
@@ -524,7 +524,7 @@ class PrivateInquiryOwner:
         commit callback.
         """
         with self.store.lock:
-            batch = self.store.begin_batch(commit_id, embed=False, cancel=self.cancel)
+            batch = self.store.begin_batch(commit_id, thread_name="inner_thought", embed=False, cancel=self.cancel)
             accepted = stage_inquiry_resume(batch, parent_receipt_id=parent.record.id, decision=decision,
                 attention=attention, grant=grant, now_utc=now_utc, limits=self.limits)
             batch.preserve_on_recovery()
@@ -540,7 +540,7 @@ class PrivateInquiryOwner:
         a replayed dispatch from allocating the work twice.
         """
         with self.store.lock:
-            batch = self.store.begin_batch(commit_id, embed=False, cancel=self.cancel)
+            batch = self.store.begin_batch(commit_id, thread_name="inner_thought", embed=False, cancel=self.cancel)
             accepted = stage_deliberate_inquiry(batch, admission=admission, grant=grant, now_utc=now_utc)
             batch.preserve_on_recovery()
             self.commit_owner.commit(batch)
@@ -578,7 +578,7 @@ class PrivateInquiryOwner:
             self.close_outdated(observer_entity_id=grant.observer_entity_id)
             holder = active_inquiry(self.store.snapshot(capture=False), observer_entity_id=grant.observer_entity_id)
             if holder is not None:
-                batch = self.store.begin_batch(f"inquiry-preempt:{holder.record.id}", embed=False, cancel=self.cancel)
+                batch = self.store.begin_batch(f"inquiry-preempt:{holder.record.id}", thread_name="inner_thought", embed=False, cancel=self.cancel)
                 stage_inquiry_preemption(batch, parent_receipt_id=holder.record.id,
                     action_record_id=admission.action_record_id, now_utc=now_utc)
                 batch.preserve_on_recovery()
@@ -606,7 +606,7 @@ class PrivateInquiryOwner:
         """
         with self.store.lock:
             deliberate = deliberate_admission(self.store.snapshot(capture=False), parent.receipt.state)
-            batch = self.store.begin_batch(commit_id, new_tick=True, embed=False, cancel=self.cancel)
+            batch = self.store.begin_batch(commit_id, thread_name="inner_thought", new_tick=True, embed=False, cancel=self.cancel)
             accepted = stage_inquiry_step(batch, parent_receipt_id=parent.record.id, step=step, grant=grant,
                 active_seconds=active_seconds, now_utc=now_utc, limits=self.limits)
             operation_id = accepted.receipt.operation_record_id

@@ -190,8 +190,8 @@ class RecordIndex:
         chat_path = self.evidence_root / "chat.json"
         activity_path = self.evidence_root / "activity.json"
         raw_activity_path = self.evidence_root / "raw-activity.json"
-        if not chat_path.is_file() and (self.evidence_root / "ghost.pickle").is_file():
-            self._load_checkpoint(self.evidence_root / "ghost.pickle")
+        if not chat_path.is_file() and (self.evidence_root / "ghost.db").is_file():
+            self._load_checkpoint(self.evidence_root / "ghost.db")
             return
         if chat_path.is_file():
             chat = read_json_object(chat_path)

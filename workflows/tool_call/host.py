@@ -12,7 +12,7 @@ A launch-time view of the store cannot name that cycle by itself.
 """
 from __future__ import annotations
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 from pm.context_render.records import RecordEvidence
 
 from collections.abc import Mapping
@@ -124,7 +124,7 @@ class ToolCallContextCapture:
         for record in store.all_knoxels.values():
             for image in metadata_media(record.metadata).images:
                 if image.id in required_images:
-                    images[image.id] = pickle_copy(image)
+                    images[image.id] = deepcopy(image)
         if required_images - images.keys():
             raise ValueError(f"Tool context references missing images: {sorted(required_images - images.keys())}")
         context = ToolCallContext(
@@ -155,7 +155,7 @@ def build_workflow_spec(config: ToolCallConfig, *, private: bool = False) -> Wor
     that a replay would repeat.
     """
     config.validate_headers()
-    selected = pickle_copy(config)
+    selected = deepcopy(config)
 
     return WorkflowSpec(
         manifest=(Path(__file__).parent.parent / "assistant/assistant.workflow.md" if private

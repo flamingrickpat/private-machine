@@ -23,10 +23,9 @@ The layers, in the order one call passes through them:
    typed turns and attachment bytes become provider JSON.
 5. :mod:`pm.llm.http_client` owns transport. Transient failures wait and repeat
    the same request; permanent HTTP errors, provider failures, and invalid JSON
-   fail immediately (:mod:`pm.llm.cache` replays a matching cached response).
+   fail immediately. The HTTP client stores requests and completions in SQLite.
 6. :mod:`pm.llm.structured` repairs model JSON against a Pydantic schema before
-   a workflow accepts it. :mod:`pm.llm.prompt_log` writes the readable prompt,
-   response, and usage receipt beside the completion cache.
+   a workflow accepts it. Repeating a request immediately regenerates the answer.
 
 Invariants shared by every module here:
 

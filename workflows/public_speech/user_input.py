@@ -132,6 +132,7 @@ class UserInputProxy(BusModule):
                     source=speaker, interlocus=InterlocusType.Public, source_kind=SourceKind.User,
                     metadata=metadata, entity_id=entity_id, changes=batch,
                 )
+            batch.thread_name = f"dialogue:{feature.entity_id}"
             self.ghost.commit(batch)
             knoxel_id = feature.id
             if self.cognitive_control is not None:

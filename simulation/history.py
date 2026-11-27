@@ -22,7 +22,6 @@ from pydantic import BaseModel, ConfigDict
 from pm.context_render.budget import TokenEstimator
 from pm.llm.config import load_config
 from pm.memory.embeddings import EmbeddingService, run_embedding_work
-from pm.memory.store import MemoryStore
 from pm.memory.vector_index import VectorIndex
 from simulation.actors import ActorProfile, ConversationTurn, HistoricalTurn
 
@@ -76,15 +75,12 @@ class HistoryIndex:
     """Load the ghost's stored vectors and rank public dialogue by similarity."""
 
     def __init__(self, profile: ActorProfile, home: Path, config: str) -> None:
-        store = MemoryStore.from_checkpoint(home / "ghost.pickle")
-        vectors = {record.id: record.embedding for record in store.all_features if record.embedding}
+        self.index = VectorIndex(home / "ghost.db")
         self.turns: tuple[HistoricalTurn, ...] = tuple(profile.dialogue)
-        missing = [turn.record_id for turn in self.turns if turn.record_id not in vectors]
+        self.positions: dict[int, int] = {turn.record_id: index for index, turn in enumerate(self.turns)}
+        missing = self.positions.keys() - self.index.ids
         if missing:
             raise ValueError(f"The forked ghost has no stored vector for {len(missing)} public turns.")
-        self.index = VectorIndex()
-        self.index.rebuild_vectors(list(range(len(self.turns))),
-                                   [vectors[turn.record_id] for turn in self.turns])
         self.service = EmbeddingService(load_config(config).embedding)
         self.estimator = TokenEstimator()
         self.speaker_name = profile.speaker_name
@@ -95,11 +91,11 @@ class HistoryIndex:
             return RankedHistory(turns=(), priority={})
         text = "\n".join([query.scene, query.intent, *(turn.text for turn in query.recent)])
         vector = run_embedding_work(self.service.embed(text, cancel=cancel))
-        semantic = self.index.search(vector, range(len(self.turns)))
+        semantic = self.index.search(vector, self.positions, limit=32)
         priority: dict[int, float] = {}
-        for index, score in semantic[:32]:
+        for record_id, score in semantic:
             if score >= 0.3:
-                priority[self.turns[index].record_id] = score
+                priority[record_id] = score
         for index in range(max(0, len(self.turns) - RECENT_HISTORY_TURNS), len(self.turns)):
             priority[self.turns[index].record_id] = 1.0 + index / max(1, len(self.turns))
         speaker_turns = [turn for turn in self.turns if turn.speaker == self.speaker_name]
@@ -113,7 +109,7 @@ class HistoryIndex:
         """Return the most relevant and recent turns that fit ``budget_tokens``."""
         text = "\n".join([query.scene, query.intent, *(turn.text for turn in query.recent)])
         vector = run_embedding_work(self.service.embed(text, cancel=cancel))
-        ranked = [key for key, _ in self.index.search(vector, range(len(self.turns)))]
+        ranked = [self.positions[key] for key, _ in self.index.search(vector, self.positions)]
         chosen: list[int] = []
         seen: set[int] = set()
 

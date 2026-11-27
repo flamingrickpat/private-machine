@@ -320,7 +320,7 @@ class Participant:
                 name = body["name"]
                 if Path(name).name != name or name in {".", ".."}:
                     raise ValueError("Use a simple snapshot name.")
-                snapshot = self.home / "runtime" / "snapshots" / f"{name}.pickle"
+                snapshot = self.home / "runtime" / "snapshots" / f"{name}.db"
                 metadata = snapshot.with_suffix(".json")
                 if not metadata.exists():
                     raise ValueError("The named snapshot has no clock receipt.")
@@ -331,7 +331,7 @@ class Participant:
                 self.app.join()
                 self.app.raise_if_error()
                 saved = json.loads(metadata.read_text(encoding="utf-8"))
-                shutil.copyfile(snapshot, self.home / "ghost.pickle")
+                shutil.copyfile(snapshot, self.home / "ghost.db")
                 atomic_json(self.home / "runtime" / "clock.json", saved)
                 self.app = None
                 self.server.store = None

@@ -5,14 +5,14 @@ A home folder has this layout::
     <home>/
       character.yaml    # PersonaConfig fields without personality_profile
       personality.json  # {"<PersonalityProfile field>": 0..1, ...}
-      ghost.pickle      # complete accepted state, including embeddings
-      ghost_*.pickle    # optional per-cycle copies when ghost_backups is true
+      ghost.db      # complete accepted state, including embeddings
+      ghost_*.db    # optional per-cycle copies when ghost_backups is true
       logs/             # process and thread diagnostics
       runtime/          # runtime root of the app
       import/           # copies of imported CSV files and import receipts
 
 ``character init`` creates the folder. The app opens it with
-``CharacterHome(root).open_store()`` and saves to ``ghost_pickle``.
+``CharacterHome(root).open_store()`` and saves to ``ghost_db``.
 The persona files are the source of truth for the card text and the traits.
 The checkpoint is the source of truth for memory.
 """
@@ -97,13 +97,13 @@ class CharacterHome(BaseModel):
 
     @property
     def ghost_json(self) -> Path:
-        """Return the legacy JSON checkpoint path. Read only when no pickle exists."""
+        """Return the old JSON export path."""
         return self.root / "ghost.json"
 
     @property
-    def ghost_pickle(self) -> Path:
+    def ghost_db(self) -> Path:
         """Return the complete binary checkpoint path."""
-        return self.root / "ghost.pickle"
+        return self.root / "ghost.db"
 
     @property
     def runtime_root(self) -> Path:
@@ -134,16 +134,20 @@ class CharacterHome(BaseModel):
     def open_store(self) -> MemoryStore:
         """Load the accepted checkpoint and apply the persona files.
 
-        The store saves later commits to ``ghost_pickle``. Legacy JSON remains readable. The card text,
+        The store saves later commits to ``ghost_db``. The card text,
         the capabilities, and the traits come from the persona files, so
         an edit there takes effect at the next start. A changed companion
         or user name raises ValueError, because the stored entities and
         dialogue name the old speakers.
         """
-        checkpoint = self.ghost_pickle if self.ghost_pickle.exists() else self.ghost_json
+        checkpoint = self.ghost_db
+        from pm.memory.checkpoint import check_legacy_character
+        check_legacy_character(checkpoint)
         if not checkpoint.exists():
-            raise FileNotFoundError(f"{self.ghost_pickle} does not exist. Run `character init` first.")
+            raise FileNotFoundError(f"{self.ghost_db} does not exist. Run `character init` first.")
         store = MemoryStore.from_checkpoint(checkpoint)
+        if not (self.root / "character.yaml").is_file():
+            return store
         persona = self.load_persona()
         stored = store.ghost_config
         if (persona.companion_name, persona.user_name) != (stored.companion_name, stored.user_name):
@@ -164,7 +168,7 @@ class CharacterHome(BaseModel):
         from pm.app.chat_import import ensure_persona_entities
         from pm.records.import_marks import ImportMark, ImportOrigin
 
-        store = MemoryStore(self.load_persona(), checkpoint=self.ghost_pickle)
+        store = MemoryStore(self.load_persona(), checkpoint=self.ghost_db)
         store.commit(store.begin_batch("character-home-init"))
         ensure_persona_entities(store, ImportMark(origin=ImportOrigin.CharacterInit, import_id="character-init",
                                                   synthetic=True))

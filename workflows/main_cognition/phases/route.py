@@ -34,7 +34,7 @@ from pm.llm.role_model import role_model
 
 from pm_workflows.python_role import RoleContext
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 
 import hashlib
 import json
@@ -193,7 +193,7 @@ def action_dispatches(routes: list[RoutedDecision], decision_tick: int) -> list[
         dispatch = ActionDispatch(
             workflow_name=answer.workflow_name, action_type=answer.action_type, content=item.decision,
             arguments=decision_goal_arguments(answer.workflow_name, answer.arguments),
-            presentation=pickle_copy(answer.presentation),
+            presentation=deepcopy(answer.presentation),
             group=item.group, stimulus_ids=list(item.stimulus_ids), correlation_id=item.correlation_id)
         dispatch.action_id = stable_action_id(dispatch, index)
         if dispatch.workflow_name == "memory_reconsolidation" and not dispatch.arguments.run_id:
@@ -213,7 +213,7 @@ def decision_goal_arguments(workflow_name: str, arguments: ActionArguments) -> A
     """
     target = arguments.workflow_name if workflow_name == "self_management" and arguments.operation == "start" else workflow_name
     if target not in DECISION_GOAL_WORKFLOWS or arguments.run_id:
-        return pickle_copy(arguments)
+        return deepcopy(arguments)
     return ActionArguments.model_validate({key: value for key, value in arguments.payload().items()
                                            if key not in {"instructions", "instruction"}})
 

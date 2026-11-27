@@ -3,9 +3,9 @@
 Commands (run with ``uv run --locked python -m pm.app.character_cli <command>``):
 
 - ``init``: create the home folder, ``character.yaml``, ``personality.json``,
-  and a ``ghost.pickle`` without history.
+  and a ``ghost.db`` without history.
 - ``import``: import a ``name,message,timestamp`` chat log, run memory
-  reconsolidation, add the transfer records, save ``ghost.pickle``, and write
+  reconsolidation, add the transfer records, save ``ghost.db``, and write
   a receipt into ``import/``.
 - ``reconsolidate``: run memory reconsolidation on the saved home.
 
@@ -187,11 +187,11 @@ def init_home(home: CharacterHome, *, companion_name: str, user_name: str, card:
     home.create_store()
 
 
-def build_models(config_path: str) -> CharacterModels:
+def build_models(config_path: str, database: Path | None = None) -> CharacterModels:
     """Return ``(stage_model, embeddings)`` for a model config file.
 
     The stage model activates on its first call. Embedding vectors stay on
-    the records and in the complete pickle checkpoint.
+    the records and in the character database.
     """
     from pm.llm.activation import ModelActivation
     from pm.llm.config import load_config, resolve_connection
@@ -199,7 +199,7 @@ def build_models(config_path: str) -> CharacterModels:
     from pm.memory.embeddings import EmbeddingService
 
     config = load_config(config_path)
-    stage = LazyStageModel(resolve_connection(config), ModelActivation(),
+    stage = LazyStageModel(resolve_connection(config), ModelActivation(database),
                            capture_options=config.renderer_capture)
     return CharacterModels(stage, EmbeddingService(config.embedding))
 
@@ -281,7 +281,7 @@ def import_chat(home: CharacterHome, csv_path: Path, config_path: str, *, limit:
             checkpoint.set_consolidation_receipt(f"import_sources:{import_id}", sources.model_dump(mode="json"))  # pm-lint: allow PM007 -- raw import checkpoint receipt
             store.commit(checkpoint)
             store.save()
-        stage, embeddings = build_models(config_path)
+        stage, embeddings = build_models(config_path, home.ghost_db)
         store.initialize_embeddings(embeddings)
         if do_reconsolidate:
             receipt.reconsolidation = reconsolidate(store, complete=stage, embeddings=embeddings, force=True,
@@ -325,7 +325,7 @@ def reconsolidate_home(home: CharacterHome, config_path: str) -> Reconsolidation
     The report goes to ``runtime/reconsolidation-<run_id>.json``.
     """
     store = home.open_store()
-    stage, embeddings = build_models(config_path)
+    stage, embeddings = build_models(config_path, home.ghost_db)
     store.initialize_embeddings(embeddings)
     report = reconsolidate(store, complete=stage, embeddings=embeddings, force=True, progress=ReconsolidationProgress(enabled=True))
     home.runtime_root.mkdir(parents=True, exist_ok=True)

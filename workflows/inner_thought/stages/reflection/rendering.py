@@ -20,7 +20,7 @@ from pm.runs.role_io import read_request, write_report
 from pm.llm.role_model import role_model
 from pm.llm.structured import parse_response, JsonOutputError
 from pydantic import ValidationError
-from pm.context_render.prompt import RenderSettings, RenderedPrompt, RendererCapture, RendererInput
+from pm.context_render.prompt import RenderSettings, RenderedPrompt
 from pm.context_render.records import render_record
 from workflows.inner_thought.prompt_selection import PrivatePromptInput, PrivateEvidenceBlock, select_private_evidence
 from workflows.reflection.schemas import Assessment, MonitorResult, ReflectionDecision
@@ -133,10 +133,7 @@ def _call(context: RoleContext, task: str, schema: type[T], call: ReflectionCall
     attempt = 0
     while True:
         render_input = ReflectionRenderInput(call, task, schema, correction)
-        with RendererCapture(session.capture_settings("private.reflection"),
-                RendererInput("private.reflection", render_input, settings)) as capture:
-            rendered = render_reflection(call, task, schema, settings, correction)
-            capture.save_output(rendered)
+        rendered = render_reflection(call, task, schema, settings, correction)
         selected = {entry.record_id for entry in rendered.evidence if entry.included}
         episodes: list[ReflectionEpisode] = []
         for episode in call.context.episodes:

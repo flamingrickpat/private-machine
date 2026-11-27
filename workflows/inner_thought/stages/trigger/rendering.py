@@ -27,7 +27,7 @@ from pm.runs.role_io import load_yaml, read_request, write_report
 from pm.llm.role_model import role_model
 from pm.llm.structured import parse_response, JsonOutputError
 from pydantic import ValidationError
-from pm.context_render.prompt import RenderSettings, RenderedPrompt, RendererCapture, RendererInput
+from pm.context_render.prompt import RenderSettings, RenderedPrompt
 from workflows.inner_thought.prompt_selection import PrivatePromptInput, private_frame, private_source_blocks, select_private_evidence
 
 WORKFLOW_DIR = Path(__file__).resolve().parent
@@ -147,10 +147,7 @@ def run(context: RoleContext) -> PrivateRoleResult:
         selection = request
         while True:
             render_input = AttentionRenderInput(selection, prompts, correction)
-            with RendererCapture(session.capture_settings("private.attention"),
-                    RendererInput("private.attention", render_input, settings)) as capture:
-                rendered = render_private_attention(selection, prompts, settings, correction)
-                capture.save_output(rendered)
+            rendered = render_private_attention(selection, prompts, settings, correction)
             raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
             try:
                 decision = validate_private_attention(selection.attention, parse_response(raw, ThoughtAttentionDecision))
@@ -165,10 +162,7 @@ def run(context: RoleContext) -> PrivateRoleResult:
     parsed = request.request
     while True:
         render_input = TriggerRenderInput(parsed, prompts, correction)
-        with RendererCapture(session.capture_settings("private.trigger"),
-                RendererInput("private.trigger", render_input, settings)) as capture:
-            rendered = render_trigger(parsed, prompts, settings, correction)
-            capture.save_output(rendered)
+        rendered = render_trigger(parsed, prompts, settings, correction)
         raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
         try:
             result = parse_response(raw, TriggerChoice)

@@ -50,7 +50,7 @@ class ActorProfileTests(unittest.TestCase):
             self.assertEqual(profile.dialogue[0].record_id, public.id)
             self.assertEqual(profile.dialogue[0].at.tzinfo, timezone.utc)
             self.assertEqual(suggested_start(profile).isoformat(), "2026-12-31T23:58:00+00:00")
-            with home.ghost_pickle.open("rb") as source:
+            with home.ghost_db.open("rb") as source:
                 self.assertEqual(profile.source_checkpoint_sha256, hashlib.file_digest(source, "sha256").hexdigest())
 
     def test_missing_user_history_fails_instead_of_inventing_a_generic_actor(self) -> None:

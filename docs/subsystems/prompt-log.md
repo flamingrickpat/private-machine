@@ -1,16 +1,10 @@
-# Prompt logs
+# Inspect model prompts
 
-Use prompt logs to see what a model received and why a call failed.
-Set `inference_io.prompt_log` in the [model YAML](../models.md).
+Open the character database with the memory inspector and select **Model requests**. Each row contains the request JSON and the latest completed provider response for one request hash. Image references resolve to bytes in the same database.
 
-Each request attempt has a Markdown view and a JSON receipt.
-The receipt records the request, response, route, and workflow invocation.
-A usage stream reports timing and tokens. Embedding receipts omit response vectors.
+PM's HTTP client writes the request before sending it. A row with no completion means PM has yet to store a successful response. An immediate repeat in the same conversation requests a new completion and replaces the previous one on success. A later matching request can replay the saved completion when replay is enabled.
 
-A persona normally writes logs under `logs/prompts`. Set
-`inference_io.prompt_log_directory` to choose another location. Simulation
-invocations can select a dedicated evidence directory.
+Native pm-coder sessions manage their own transcripts and tool receipts on disk.
 
-- [Request log][pm.llm.prompt_log.start_prompt_log]
-- [Response log][pm.llm.prompt_log.finish_prompt_log]
+- [HTTP client][pm.llm.http_client.JsonClient]
 - [Execution timeline](timeline.md)

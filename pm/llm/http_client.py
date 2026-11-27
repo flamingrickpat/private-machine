@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+import json
+import sqlite3
+from contextlib import closing
 import sys
 import time
 import logging
@@ -28,31 +31,13 @@ import httpx
 from pydantic import JsonValue, TypeAdapter, BaseModel, ValidationError
 
 from pm.llm.config import Connection
-from pm.llm.cache import completion_path, publish
+from pm.llm.prompt_log import ConversationCache, conversation_cache
+from pm.llm.cache import completion_hash
+from pm.llm.prompt_images import store_prompt_images
 from pm.llm.concurrency import inference_admission
 
 #: A value returned by one awaited endpoint operation.
 T = TypeVar("T")
-
-
-def replay_response(path: Path) -> httpx.Response | None:
-    """Return the reserved wire response, or None when the file is absent."""
-    try:
-        content = path.read_bytes()
-    except FileNotFoundError:
-        return None
-    return httpx.Response(200, content=content)
-
-
-def store_response(path: Path, content: bytes) -> None:
-    """Keep one exact wire response so a matching completion skips the endpoint.
-
-    A write failure warns on stderr. It cannot change the completion result.
-    """
-    try:
-        publish(path, content)
-    except OSError as error:
-        print(f"Completion cache write failed: {type(error).__name__}: {error}", file=sys.stderr)
 
 
 class ModelError(RuntimeError):
@@ -230,65 +215,11 @@ class JsonClient:
         self.retry_delay_seconds = retry_delay_seconds
         self.request_count = 0
         self.cache_hits = 0
-
-    async def _send(self, client: httpx.AsyncClient, method: str, route: str, headers: dict[str, str],
-                    payload: dict[str, JsonValue] | None, cancel: Event | None, cache_path: Path | None = None,
-                    transcript_path: Path | None = None) -> httpx.Response:
-        """Log each inference attempt before dispatch, including retries.
-
-        The caller reserves the cache position before transport retries.
-        A replay writes its receipt but reaches no inference endpoint.
-        Cancellation leaves the prompt and an error receipt. Logging failures
-        cannot change the HTTP result. Readiness requests have no prompt log.
-        """
-
-        from pm.llm.prompt_log import start_prompt_log, finish_prompt_log
-        started = time.monotonic()
-        replayed = replay_response(cache_path) if cache_path is not None else None
-        path = start_prompt_log(connection=self.connection, payload=payload, route=route,
-                                request_count=self.request_count, io=self.connection.io) if method == "POST" else None
-        logger = logging.getLogger(__name__)
-        logger.info("Model request start route=%s model=%s cache_hit=%s",
-                    route, self.connection.model, replayed is not None)
-        if replayed is not None:
-            self.cache_hits += 1
-            response = replayed
-        else:
-            try:
-                self.request_count += 1
-                response = await cancellable(client.request(
-                    method, f"{self.connection.base_url}/{route}", headers=headers, json=payload,
-                ), cancel)
-            except BaseException as error:
-                finish_prompt_log(path, error=error, elapsed=time.monotonic() - started)
-                logger.info("Model request stopped route=%s error=%s", route, type(error).__name__)
-                raise
-            self._store(cache_path, response)
-        try:
-            data = TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_json(response.content)
-        except ValueError:
-            data = None
-        error = completion_error(data) if response.is_success else ModelError(http_failure_reason(response))
-        finish_prompt_log(path, response=data, error=error, elapsed=time.monotonic() - started,
-                          replayed=replayed is not None)
-        logger.info("Model request end route=%s status=%s seconds=%.3f", route, response.status_code,
-                    time.monotonic() - started)
-        return response
-
-    @staticmethod
-    def _store(path: Path | None, response: httpx.Response) -> None:
-        """Store a successful chat response. Errors and partial results are not replayable."""
-        if path is None or not response.is_success:
-            return
-        try:
-            data = TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_json(response.content)
-        except ValueError:
-            return
-        if "error" not in data and completion_error(data) is None:
-            store_response(path, response.content)
+        self.database: Path | None = None
+        self.conversation = ConversationCache()
 
     async def request(self, method: str, route: str, *, payload: dict[str, JsonValue] | None = None,
-                      cancel: Event | None = None, transcript_path: Path | None = None) -> dict[str, JsonValue]:
+                      cancel: Event | None = None) -> dict[str, JsonValue]:
         """Wait through temporary failures until recovery or cancellation.
 
         Production waits have no retry quota. An explicit transient_retries
@@ -300,11 +231,13 @@ class JsonClient:
         because each route has its own shape; the caller validates it (for chat
         through :class:`~pm.llm.activation.ChatResult`) or reads named fields.
         """
+        if cancel is not None and cancel.is_set():
+            raise asyncio.CancelledError
         headers: dict[str, str] = {}
         key = self.connection.api_key.get_secret_value()
         if key:
             headers["Authorization"] = f"Bearer {key}"
-        cache_path: Path | None = None
+        request_hash: str | None = None
         chat = method == "POST" and route == "chat/completions"
         cached_chat = chat and self.connection.io.completion_cache and not self.live_test
         if chat:
@@ -323,12 +256,33 @@ class JsonClient:
                     if chat:
                         async with inference_admission(self.connection.base_url,
                                 max_concurrent_requests=self.connection.max_concurrent_requests).slot(cancel):
-                            if cached_chat and cache_path is None:
-                                # Queue cancellation must not advance the response counter.
-                                cache_path = completion_path(self.connection.base_url, payload or {}, self.connection.io.cache_directory.expanduser())
-                            response = await self._send(client, method, route, headers, payload, cancel, cache_path, transcript_path)
+                            if request_hash is None and self.database is not None:
+                                assert payload is not None
+                                request_hash = completion_hash(self.connection.base_url, payload)
+                                self.database.parent.mkdir(parents=True, exist_ok=True)
+                                with closing(sqlite3.connect(self.database)) as db, db:
+                                    db.execute("create table if not exists prompts(hash text primary key, request text not null, completion blob)")
+                                    row = db.execute("select completion from prompts where hash=?", (request_hash,)).fetchone()
+                                    if row is None:
+                                        db.execute("create table if not exists media(id text primary key, content blob not null)")
+                                        stored = store_prompt_images(db, payload)
+                                        db.execute("insert or ignore into prompts(hash,request) values (?,?)",
+                                                   (request_hash, json.dumps(stored, ensure_ascii=False, separators=(",", ":"))))
+                                    conversation = conversation_cache() or self.conversation
+                                    previous_hash = conversation.previous_hash
+                                    conversation.previous_hash = request_hash
+                                    if cached_chat and previous_hash != request_hash and row is not None:
+                                        content, = row
+                                        if content is not None:
+                                            self.cache_hits += 1
+                                            return TypeAdapter(dict[str, JsonValue]).validate_json(content)
+                            self.request_count += 1
+                            response = await cancellable(client.request(method, f"{self.connection.base_url}/{route}",
+                                                                         headers=headers, json=payload), cancel)
                     else:
-                        response = await self._send(client, method, route, headers, payload, cancel, cache_path, transcript_path)
+                        self.request_count += 1
+                        response = await cancellable(client.request(method, f"{self.connection.base_url}/{route}",
+                                                                     headers=headers, json=payload), cancel)
                 except httpx.TransportError:
                     # A transport failure is retryable: the request may never
                     # have reached the model, and the wait has no quota.
@@ -364,6 +318,9 @@ class JsonClient:
                         provider_error = completion_error(data)
                         if provider_error is not None:
                             raise provider_error
+                        if request_hash is not None and self.database is not None:
+                            with closing(sqlite3.connect(self.database)) as db, db:
+                                db.execute("update prompts set completion=? where hash=?", (response.content, request_hash))
                         return TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_python(data)
                 # Exhaustion is only reachable through an explicit diagnostic
                 # bound. Production keeps the same request until cancellation.

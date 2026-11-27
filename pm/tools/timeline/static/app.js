@@ -16,7 +16,7 @@ let state = {
   run: null,
   attemptPage: null,
   participant: "",
-  memorySource: "ghost.pickle",
+  memorySource: "ghost.db",
   timelineKinds: new Set(["speech", "actor", "delivery", "call", "workflow", "cycle", "fact", "failure"]),
   selectedEvent: null,
 };
@@ -752,11 +752,11 @@ async function selectMemorySource(tab, query) {
   const sources = await api(`/memory-sources?${query}`);
   const picker = h("select", {"aria-label":"Memory source"});
   for (const source of [...sources, "capture"]) {
-    const title = source === "ghost.pickle" ? "Current accepted memory" : source === "capture" ? "Captured attempt evidence" : source;
+    const title = source === "ghost.db" ? "Current accepted memory" : source === "capture" ? "Captured attempt evidence" : source;
     picker.append(h("option", {value:source}, title));
   }
   if (![...picker.options].some(option => option.value === state.memorySource)) {
-    state.memorySource = sources.includes("ghost.pickle") ? "ghost.pickle" : "capture";
+    state.memorySource = sources.includes("ghost.db") ? "ghost.db" : "capture";
   }
   picker.value = state.memorySource;
   picker.onchange = () => { state.memorySource = picker.value; render(); };
@@ -769,7 +769,7 @@ async function renderChat(tab, current) {
   if (state.participant) query.set("participant", state.participant);
   const sources = await selectMemorySource(tab, query);
   const rows = [...await api(`/chat?${query}`)];
-  if (state.memorySource === "ghost.pickle") {
+  if (state.memorySource === "ghost.db") {
     // The controller logs speech before the participant saves the corresponding memory.
     const deliveries = new Set(rows.map(row => row.delivery_id).filter(Boolean));
     const records = new Set(rows.map(row => row.participant + "/" + row.record_id));
@@ -784,7 +784,7 @@ async function renderChat(tab, current) {
     rows.sort((left,right) => time(left.at).localeCompare(time(right.at)));
   }
   const history = h("input", {type:"checkbox"});
-  const hasCheckpoint = sources.includes("initial.pickle");
+  const hasCheckpoint = sources.includes("initial.db");
   history.disabled = !hasCheckpoint;
   history.checked = !hasCheckpoint || localStorage.getItem("pm-show-checkpoint-chat") === "true";
   const checkpointIds = new Set();
@@ -793,7 +793,7 @@ async function renderChat(tab, current) {
   }
   if (hasCheckpoint) {
     const baseline = new URLSearchParams(query);
-    baseline.set("memory","initial.pickle");
+    baseline.set("memory","initial.db");
     for (const row of await api(`/chat?${baseline}`)) checkpointIds.add(speechKey(row));
   }
   let previousDay = "";

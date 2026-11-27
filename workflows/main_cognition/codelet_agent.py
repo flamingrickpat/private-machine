@@ -48,7 +48,7 @@ from pm.memory.store import MemoryStore
 from pm.records.media import IMAGE_TAG, RecordImage
 from pm.context_render.budget import TokenEstimator, evidence_excerpt
 from pm.context_render.images import ImageCatalog
-from pm.context_render.prompt import RenderSettings, RenderedPrompt, RendererCapture, RendererInput, require_rendered_prompt
+from pm.context_render.prompt import RenderSettings, RenderedPrompt, require_rendered_prompt
 from pm.context_render.turns import Role, Turn, Content, Media, MediaKind
 
 from workflows.main_cognition.csm_view import record_view
@@ -194,9 +194,7 @@ class CodeletAgent:
                     model_session = role_model(runtime)
                     settings = model_session.render_settings()
                     render_input = CodeletAgentRenderInput(job, SKILL.read_text(encoding="utf-8"), tuple(problems), tuple(images))
-                    with RendererCapture(model_session.capture_settings("native_codelet"), RendererInput("native_codelet", render_input, settings)) as capture:
-                        rendered = render_codelet_agent(render_input, settings)
-                        capture.save_output(rendered)
+                    rendered = render_codelet_agent(render_input, settings)
                     try:
                         result = driver.run_session(
                             run_id=f"{context.task_id}-{job.codelet}", attempt=attempt, skill=str(SKILL),

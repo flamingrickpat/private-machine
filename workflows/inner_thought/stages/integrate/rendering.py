@@ -34,7 +34,7 @@ from pm.runs.role_io import load_yaml, read_request, write_report
 from pm.llm.role_model import role_model
 from pm.llm.structured import parse_response, JsonOutputError
 from pydantic import ValidationError
-from pm.context_render.prompt import RenderSettings, RenderedPrompt, RendererCapture, RendererInput
+from pm.context_render.prompt import RenderSettings, RenderedPrompt
 from workflows.inner_thought.prompt_selection import PrivatePromptInput, private_frame, private_source_blocks, select_private_evidence
 from workflows.inner_thought.request_views import OperationSuggestion
 
@@ -110,10 +110,7 @@ def run(context: RoleContext) -> PrivateRoleResult:
     attempt = 0
     while True:
         render_input = IntegrationRenderInput(request, prompts, correction)
-        with RendererCapture(session.capture_settings("private.integrate"),
-                RendererInput("private.integrate", render_input, settings)) as capture:
-            rendered = render_integration(request, prompts, settings, correction)
-            capture.save_output(rendered)
+        rendered = render_integration(request, prompts, settings, correction)
         raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
         known = {item.record_id for item in rendered.evidence if item.included}
         if request.request.main_frame.frame_id is not None:

@@ -13,9 +13,9 @@ dependencies = [
     "tiktoken>=0.14,<1",
     "pillow>=10.0,<12",
     "json-repair",
-    "faiss-cpu>=1.12,<2",
     "numpy>=2,<3",
     "websockets>=17.1,<18",
+    "sqliteai-vector>=1.2,<2",
 ]
 
 [tool.uv.sources]

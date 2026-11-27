@@ -24,7 +24,7 @@ from pm.context_render.correction import render_regeneration_feedback
 
 from pathlib import Path
 from dataclasses import dataclass, field, replace
-from pm.context_render.prompt import RenderSettings, RenderedPrompt, EvidenceDecision, require_rendered_prompt, RendererCapture, RendererInput
+from pm.context_render.prompt import RenderSettings, RenderedPrompt, EvidenceDecision, require_rendered_prompt
 from pm.records.media import RecordImage
 from pm.context_render.budget import evidence_excerpt, StoryTokenEstimator
 from pm.context_render.images import ImageCatalog, resolve_media
@@ -360,9 +360,7 @@ async def review_speech(complete: ModelSession, candidate: str, context: PublicC
     while True:
         input = SpeechReviewRenderInput(candidate, context, selected_prompts, tuple(conversation),
                                        tuple(receipts), problem, rejected_answer, images)
-        with RendererCapture(complete.capture_settings("speech_review"), RendererInput("speech_review", input, complete.settings)) as capture:
-            rendered = render_speech_review(input, complete.settings)
-            capture.save_output(rendered)
+        rendered = render_speech_review(input, complete.settings)
         raw = await complete.complete_async(rendered.turns, settings=GenerationSettings(temperature=REVIEW_TEMPERATURE, enable_thinking=False))
         try:
             result = parse_review(raw)

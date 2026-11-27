@@ -1,9 +1,7 @@
 """Read private-machine prompt logs as one model-call ledger.
 
-Each call is written by ``pm.llm.prompt_log``. The JSON file is the exact
-request and provider response. The Markdown file is the readable log. The
-``usage-*.jsonl`` files carry the start and outcome events with elapsed time and
-token usage. This module joins those three receipts without changing them.
+Current requests come from the character database. Archived runs can supply
+legacy JSON receipts, Markdown transcripts, and usage streams.
 
 Owns: the model-call index for one participant attempt.
 Does not own: the model request, the provider response, or timeline ordering.
@@ -12,11 +10,14 @@ See the package overview in ``pm.tools.timeline``.
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from pydantic import BaseModel, Field, JsonValue
 
 from pm.tools.timeline.evidence import normalize_time
+from pm.llm.prompt_images import restore_prompt_images
 
 
 class ChatMessage(BaseModel):
@@ -206,9 +207,16 @@ class CallIndex:
         self._usage: dict[str, list[UsageEvent]] = _usage_events(prompt_root, process_id)
         self.process_id: int | None = process_id
         self._calls: dict[str, CallSummary] = {}
+        self.database = evidence_root / "ghost.db"
         self._load()
 
     def _load(self) -> None:
+        if self.database.is_file():
+            with closing(sqlite3.connect(self.database.resolve().as_uri()+"?mode=ro", uri=True)) as db:
+                for key, request, completion in db.execute("select hash,request,completion from prompts"):
+                    record = self._database_record(key, request, completion, db)
+                    self._calls[key] = record.summary()
+            return
         if not self.prompt_root.is_dir():
             return
         paths = (self.prompt_root / f"{call_id}.json" for call_id in self._usage) if self.process_id is not None else self.prompt_root.glob("*.json")
@@ -219,6 +227,16 @@ class CallIndex:
                 continue
             record = self._read_call(path)
             self._calls[record.call_id] = record.summary()
+
+    def _database_record(self, key: str, request: str, completion: bytes | None, db: sqlite3.Connection) -> CallRecord:
+        payload = restore_prompt_images(db, json.loads(request))
+        response = json.loads(completion) if completion else None
+        text, reasoning, finish = _response_text(response)
+        messages = _messages(payload)
+        return CallRecord(call_id=key, prompt_hash=key, participant=self.participant, route="chat/completions",
+                          model=payload["model"], messages=messages, message_count=len(messages), payload=payload,
+                          response=response, response_text=text, reasoning_text=reasoning, finish_reason=finish,
+                          preview=(text or reasoning or "")[:240], has_response=completion is not None)
 
     def _read_call(self, path: Path) -> CallRecord:
         """Read one exact wire receipt. Only its summary survives an index scan."""
@@ -319,6 +337,10 @@ class CallIndex:
         record = self._calls.get(call_id)
         if record is None:
             raise FileNotFoundError(f"No prompt log for call {call_id}.")
+        if self.database.is_file():
+            with closing(sqlite3.connect(self.database.resolve().as_uri()+"?mode=ro", uri=True)) as db:
+                request, completion = db.execute("select request,completion from prompts where hash=?", (call_id,)).fetchone()
+                return self._database_record(call_id, request, completion, db)
         return self._read_call(self.prompt_root / f"{call_id}.json")
 
     def for_invocation(self, invocation_id: str) -> list[CallSummary]:

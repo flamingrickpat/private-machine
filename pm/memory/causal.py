@@ -36,6 +36,7 @@ class Transaction(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     commit_id: str
     sequence: int
+    thread_name: str = "main_cognition"
     input_ids: tuple[int, ...] = ()
     dependencies: tuple[str, ...] = ()
     created_ids: tuple[int, ...] = ()
@@ -59,6 +60,7 @@ class Transaction(BaseModel):
         Old transactions remain ordinary branches without a recovery marker.
         """
         super().__setstate__(state)
+        self.__dict__.setdefault("thread_name", "main_cognition")
         self.__dict__.setdefault("authority_record_id", None)
         self.__dict__.setdefault("baseline_authority", False)
         self.__dict__.setdefault("recovery_root", False)

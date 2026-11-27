@@ -1,7 +1,7 @@
 """Apply planner proposals to the task tree, and shape rejection feedback for the next attempt."""
 from __future__ import annotations
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 
 import json
 
@@ -161,9 +161,9 @@ def apply_node_updates(previous: TaskTree, updates: list[Node]) -> TaskTree:
                              f"Retain children {original.children!r} with their exact IDs. "
                              "Updates cannot delete or rename existing tasks. Repair the selected task's "
                              "instruction and conditions instead of removing it from its parent.")
-    nodes = [pickle_copy(replacements.get(node.id, node)) for node in previous.nodes]
-    nodes.extend(pickle_copy(node) for node in updates if node.id not in old_ids)
-    return pickle_copy(previous).model_copy(update={"nodes": nodes})
+    nodes = [deepcopy(replacements.get(node.id, node)) for node in previous.nodes]
+    nodes.extend(deepcopy(node) for node in updates if node.id not in old_ids)
+    return deepcopy(previous).model_copy(update={"nodes": nodes})
 
 
 def revision_candidate(previous: TaskTree, proposal: PlanProposal) -> TaskTree:
@@ -178,7 +178,7 @@ def revision_candidate(previous: TaskTree, proposal: PlanProposal) -> TaskTree:
     if proposal.updates:
         return apply_node_updates(previous, proposal.updates)
     if proposal.restore_nodes:
-        return pickle_copy(previous)
+        return deepcopy(previous)
     raise ValueError("A revision needs node updates or explicit proof restoration.")
 
 

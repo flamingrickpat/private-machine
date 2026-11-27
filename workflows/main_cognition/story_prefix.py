@@ -27,7 +27,7 @@ from dataclasses import replace
 from uuid import uuid4
 from pm.context_render.shards import select_shards, shard_prompt_turns
 from pm.context_render.budget import TokenEstimator
-from pm.context_render.prompt import RenderSettings, RendererCaptureSettings, RendererCapture, RendererInput, require_rendered_prompt
+from pm.context_render.prompt import RenderSettings, RendererCaptureSettings, require_rendered_prompt
 from workflows.main_cognition.rendering import CognitionStoryInput, render_cognition_story, shard_prompt, render_cognition_guidance
 
 from pm.context_render.story import (
@@ -235,9 +235,7 @@ class StoryPrefix:
         settings = self.settings
         if self.capture_settings is None:
             return list(render_cognition_story(input, settings).turns)
-        with RendererCapture(replace(self.capture_settings, directory=self.capture_settings.directory / uuid4().hex), RendererInput("main cognition story", input, settings)) as capture:
-            rendered = render_cognition_story(input, settings)
-            capture.save_output(rendered)
+        rendered = render_cognition_story(input, settings)
         return list(rendered.turns)
 
     def label(self, key: ShardKey) -> str:

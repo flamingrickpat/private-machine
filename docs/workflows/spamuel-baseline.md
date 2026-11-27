@@ -50,9 +50,10 @@ if (-not (Test-Path "$run/state.json")) {
     Expand-Archive $manifest.archives.debugger_evidence.path $baseline -Force
 }
 $baselineHome = "$run/participants/primary"
-if (-not (Test-Path "$baselineHome/ghost.pickle")) {
+if (-not (Test-Path "$baselineHome/ghost.db")) {
     Expand-Archive $manifest.archives.checkpoint.path $baselineHome -Force
-    Move-Item "$baselineHome/checkpoint.json" "$baselineHome/ghost.pickle"
+    uv run python -m dev.tools.convert_pickle_character "$baselineHome/checkpoint.json" "$baselineHome/ghost.db"
+    if ($LASTEXITCODE -ne 0) { throw 'Character conversion failed.' }
 }
 tar -xf $manifest.archives.logs_and_world.path -C $baseline
 if ($LASTEXITCODE -ne 0) { throw 'Prompt and world extraction failed.' }
@@ -60,8 +61,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Prompt and world extraction failed.' }
 
 Restart the workspace with the [inspection command](#inspect-the-recording).
 Open [Records](http://127.0.0.1:8095/debugger/#/run/interrupt-overnight-20261124-jesse-spamuel-minecraft/1/records)
-and choose `ghost.pickle` to read the final memory. PM reads the JSON checkpoint
-using the character home's standard filename. Open [Calls](http://127.0.0.1:8095/debugger/#/run/interrupt-overnight-20261124-jesse-spamuel-minecraft/1/calls)
+and choose `ghost.db` to read the final memory. The conversion retains the archived JSON checkpoint. Open [Calls](http://127.0.0.1:8095/debugger/#/run/interrupt-overnight-20261124-jesse-spamuel-minecraft/1/calls)
 and select a call to read its prompt, response, and token counts.
 
 | What you restored | Path under `.runtime/spamuel-baseline` |
@@ -123,12 +123,12 @@ that home.
 $runId = 'interrupt-overnight-20261124-jesse-spamuel-minecraft'
 $baselineHome = ".runtime/spamuel-baseline/runs/$runId/participants/primary"
 $continuation = '.runtime/characters/spamuel-overnight-clean'
-if (-not (Test-Path "$baselineHome/ghost.pickle")) { throw 'Restore the full archive first.' }
-if (-not (Test-Path "$continuation/ghost.pickle")) {
+if (-not (Test-Path "$baselineHome/ghost.db")) { throw 'Restore the full archive first.' }
+if (-not (Test-Path "$continuation/ghost.db")) {
     New-Item -ItemType Directory -Force "$continuation/runtime" | Out-Null
     Copy-Item "$baselineHome/character.yaml", "$baselineHome/personality.json" $continuation
     Copy-Item "$baselineHome/runtime/clock.json" "$continuation/runtime/clock.json"
-    & ./.venv/Scripts/python.exe main.py --home $baselineHome --clean "$continuation/ghost.pickle"
+    & ./.venv/Scripts/python.exe main.py --home $baselineHome --clean "$continuation/ghost.db"
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the clean checkpoint.' }
 }
 & ./.venv/Scripts/python.exe main.py --home $continuation --config .runtime/spamuel-baseline/model-config.yaml

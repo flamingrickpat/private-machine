@@ -103,7 +103,7 @@ class BaselineCampaign:
                 raise ValueError(f"{run.scenario} needs a fixed three-day plan.")
             for participant in run.template.participants:
                 home = Path(participant.home).expanduser()
-                for filename in ("character.yaml", "personality.json", "ghost.pickle"):
+                for filename in ("character.yaml", "personality.json", "ghost.db"):
                     if not (home / filename).is_file():
                         raise FileNotFoundError(home / filename)
                 endpoint = participant.minecraft_mcp_url

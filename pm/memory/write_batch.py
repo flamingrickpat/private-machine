@@ -6,10 +6,12 @@ host API, not an unrestricted tool grant. Role-scoped write tools belong to W3.
 """
 from __future__ import annotations
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 
 from threading import Event
+from collections import ChainMap
 from collections.abc import Iterable
+from pm.memory.membership import RecordMembership
 from typing import TYPE_CHECKING, Any
 
 from pm.records.cycle_state import CycleState
@@ -29,12 +31,14 @@ class WriteBatch:
     """Stage typed records. Callers copy accepted records before an isolated edit."""
 
     def __init__(self, ghost: MemoryStore, commit_id: str, snapshot: Snapshot, tick_id: int,
-                 cancel: Event | None, *, embed: bool = True) -> None:
+                 cancel: Event | None, *, embed: bool = True, thread_name: str = "main_cognition") -> None:
         self._ghost = ghost
         self.commit_id = commit_id
         self._snapshot = snapshot
+        self._historical_links: dict[int, RecordBase] = {}
         self.tick_id = tick_id
         self.cancel = cancel
+        self.thread_name = thread_name
         self.embed = embed
         self._new: dict[int, RecordBase] = {}
         self._replacements: dict[int, RecordBase] = {}
@@ -75,17 +79,18 @@ class WriteBatch:
         Superseded sources move into the historical part of the view so their
         successors can still resolve references to them.
         """
-        records = {key: record for key, record in self._snapshot._records.items() if key not in self._superseded}
-        records.update(self._new)
-        records.update(self._replacements)
-        if visible_ids is not None:
-            records = {record_id: records[record_id] for record_id in visible_ids}
-        gwt = {tick: raw for tick, raw in self._snapshot._gwt.items()
-               if set(raw.knoxel_ids).issubset(set(records) | set(self._snapshot.historical_records))}
-        history = {**self._snapshot.historical_records,
-                   **{key: self._snapshot.get(key) for key in self._superseded}}
-        if visible_ids is not None:
-            history = {}
+        base = self._snapshot._records
+        keep = set(visible_ids) if visible_ids is not None else None
+        ids = [key for key in base if key not in self._superseded and (keep is None or key in keep)]
+        selected = base.select(ids) if isinstance(base, RecordMembership) else {key: base[key] for key in ids}
+        staged = {key: record for key, record in (self._new | self._replacements).items() if keep is None or key in keep}
+        records = ChainMap(staged, selected)
+        if keep is not None and keep.difference(records):
+            raise KeyError(f"Unknown record IDs {sorted(keep.difference(records))}")
+        history = (ChainMap({key: self._snapshot.get(key) for key in self._superseded},
+                            self._snapshot.historical_records) if keep is None else {})
+        allowed = set(records) | set(history)
+        gwt = {tick: raw for tick, raw in self._snapshot._gwt.items() if set(raw.knoxel_ids).issubset(allowed)}
         revisions = {key: revision for key, revision in self._snapshot.revisions.items() if key in records or key in history}
         return Snapshot(records, gwt, revisions, self._snapshot.embedding_index, self._snapshot.commit_ids, history)
 
@@ -159,7 +164,7 @@ class WriteBatch:
         self.check_cancelled()
         if record_id not in self._snapshot._records and record_id not in self._new:
             raise ValueError("Lifecycle source is outside the batch view.")
-        self._lifecycle.setdefault(record_id, {}).update(pickle_copy(fields))
+        self._lifecycle.setdefault(record_id, {}).update(deepcopy(fields))
         if record_id not in self._new:
             self._input_ids.add(record_id)
 
@@ -172,7 +177,7 @@ class WriteBatch:
             self._authority = authority
             self._input_ids.add(authority)
         if manifest is not None:
-            self._manifest.update(pickle_copy(manifest))
+            self._manifest.update(deepcopy(manifest))
 
     def depend_on_commits(self, commit_ids: Iterable[str]) -> None:
         """Retain receipt and collection-view dependencies without a knoxel."""
@@ -241,7 +246,9 @@ class WriteBatch:
         """
         if record_id in self._snapshot.revisions:
             return
-        self._snapshot.historical_records[record_id] = source.get(record_id)
+        if not self._historical_links:
+            self._snapshot.historical_records = ChainMap(self._historical_links, self._snapshot.historical_records)
+        self._historical_links[record_id] = source.get(record_id)
         self._snapshot.revisions[record_id] = source.revisions[record_id]
 
     def expect_source(self, dependency: SourceDependency) -> None:
@@ -273,7 +280,7 @@ class WriteBatch:
         This guard closes the gap that a revision check on the old head leaves.
         """
         self.check_cancelled()
-        self._metadata_guards.append((key, pickle_copy(value), dict(revisions)))
+        self._metadata_guards.append((key, deepcopy(value), dict(revisions)))
 
     def set_gwt(self, record: GwtTurnRecord, cycle: CycleState | None = None) -> None:
         """Publish one workspace turn, and its cycle state when the run has one."""
@@ -288,12 +295,12 @@ class WriteBatch:
         self.check_cancelled()
         if receipt["state"] not in {"accepted", "running", "waiting_for_input", "completed", "failed", "cancelled", "interrupted"}:
             raise ValueError("Unknown managed-run state.")
-        self._runs[run_id] = pickle_copy(receipt)
+        self._runs[run_id] = deepcopy(receipt)
 
     def set_consolidation_receipt(self, key: str, receipt: dict[str, Any]) -> None:
         """Stage one consolidation receipt. Repeated keys reuse accepted state."""
         self.check_cancelled()
-        self._consolidations[key] = pickle_copy(receipt)
+        self._consolidations[key] = deepcopy(receipt)
 
     def guard_consolidation_run(self, run_id: str) -> None:
         """Require the run's artifact ledger to stay unchanged until commit."""

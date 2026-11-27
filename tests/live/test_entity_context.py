@@ -29,7 +29,7 @@ from pm.llm.stage_model import LazyStageModel
 from pm.memory.bash_view import MemoryBashTarget
 from pm.memory.store import MemoryStore
 from pm.records.base import RecordBase, RecordScope
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 from pm.records.cycle_state import CycleStateModel
 from pm.utils.operating_system import OperatingSystem
 from workflows.cognitive_control.host import CognitiveControl
@@ -82,7 +82,7 @@ class LiveEntityContextTests(unittest.TestCase):
                 or urlsplit(config.embedding.base_url).hostname != "openrouter.ai"):
             raise ValueError("NOT RUN — this gate requires OpenRouter chat/embeddings without startup scripts.")
         canonical = MemoryStore.from_yaml(ROOT / "test_data/personas/spamuel/canon.yaml")
-        identities: list[RecordBase] = [pickle_copy(record) for record in canonical.all_entities
+        identities: list[RecordBase] = [deepcopy(record) for record in canonical.all_entities
                       if record.content in {canonical.get_user_name(), canonical.get_companion_name()}]
         for identity in identities:
             identity.embedding = []

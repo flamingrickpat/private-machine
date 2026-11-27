@@ -38,7 +38,7 @@ from pm.context_render.images import ImageCatalog, resolve_media
 from pm.context_render.story import fill_story_names
 from pm.context_render.turns import Content, Role, Turn, format_content
 from pm.llm.role_model import role_model
-from pm.context_render.prompt import RenderSettings, RendererInput, RendererCapture, require_rendered_prompt
+from pm.context_render.prompt import RenderSettings,  require_rendered_prompt
 from pm.records.workspace import WorkspaceShard
 
 from workflows.main_cognition.cycle_work import CycleWork
@@ -325,9 +325,7 @@ def fit_messages(context: RoleContext, work: CycleWork, *, appended: Sequence[Tu
     session = role_model(context.runtime)
     settings = session.render_settings()
     input = TriageRenderInput(work, phase_prompts("triage"), phase_prompts("story"), tuple(appended))
-    with RendererCapture(session.capture_settings("triage"), RendererInput("triage", input, settings)) as capture:
-        prompt = render_triage(input, settings)
-        capture.save_output(require_rendered_prompt("triage", tuple(prompt.turns), settings))
+    prompt = render_triage(input, settings)
     context.runtime.environment.write_text("scratch/triage-context-selection.json",
                                            prompt.selection.receipt().model_dump_json(indent=2))
     return prompt

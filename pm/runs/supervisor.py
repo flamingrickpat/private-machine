@@ -28,7 +28,7 @@ from contextlib import contextmanager, nullcontext
 from pm.host.cognition_profiler import CognitionProfiler, SpanEvidence
 from typing import Generator
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 
 import threading
 from dataclasses import dataclass
@@ -211,7 +211,7 @@ class ManagedRunSupervisor:
                 raise ManagedRunError(f"No managed run {run_id!r}.")
             # Control edits must enter a Ghost batch. Nested event acknowledgments
             # and request IDs cannot mutate the accepted in-memory row first.
-            receipt = pickle_copy(receipt)
+            receipt = deepcopy(receipt)
         parked = receipt.get("parked_state") or {}
         foreign_home = parked.get("runtime_root") and parked["runtime_root"] != str(self.runtime_root.resolve())
         # A fork must not read later controls from the source persona's files.

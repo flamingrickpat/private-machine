@@ -2,6 +2,7 @@
 import threading
 import time
 import unittest
+import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -33,7 +34,7 @@ class GracefulShutdownTests(unittest.TestCase):
         worker = Worker("worker", app, tick_seconds=3600)
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        checkpoint = Path(directory.name) / "ghost.pickle"
+        checkpoint = Path(directory.name) / "ghost.db"
         store = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"), checkpoint=checkpoint)
         proxy = UserInputProxy("user_input", app, store, lambda text: None)
         app.modules = [worker, proxy]
@@ -86,7 +87,7 @@ class GracefulShutdownTests(unittest.TestCase):
 
     def test_failed_final_checkpoint_surfaces_original_error(self) -> None:
         with TemporaryDirectory() as directory:
-            checkpoint = Path(directory) / "ghost.pickle"
+            checkpoint = Path(directory) / "ghost.db"
             checkpoint.mkdir()
             store = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"), checkpoint=checkpoint)
             bus = BusSystem()
@@ -97,5 +98,5 @@ class GracefulShutdownTests(unittest.TestCase):
             self.assertTrue(app.shutdown_event.wait(5))
             app.join()
             self.assertFalse(app.drained.is_set())
-            with self.assertRaises(OSError):
+            with self.assertRaises(sqlite3.OperationalError):
                 app.raise_if_error()

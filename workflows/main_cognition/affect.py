@@ -19,7 +19,7 @@ The functions are pure. They never call a model or touch the memory store.
 """
 from __future__ import annotations
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 
 from typing import TYPE_CHECKING
 
@@ -101,7 +101,7 @@ def appraise_state(base: FullMentalState, appraisal: AppraisalResult, *, entity_
        appraisal axes, cognition, and the relationship entity id never add
        up in the history.
     """
-    probe = pickle_copy(base)
+    probe = deepcopy(base)
     probe.appraisal_general = appraisal.general()
     probe.appraisal_social = appraisal.social()
     partner = entity_id if relationship_evidence else None
@@ -142,7 +142,7 @@ def percept_affect(base: FullMentalState, general: AppraisalGeneral, social: App
     after attention puts the percept into a workspace shard. Then the commit
     stages it as causal.
     """
-    probe = pickle_copy(base)
+    probe = deepcopy(base)
     probe.appraisal_general = general.model_copy()
     probe.appraisal_social = social.model_copy()
     derived, _ = compute_state_delta(probe)

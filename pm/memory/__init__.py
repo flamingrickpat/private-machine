@@ -9,7 +9,7 @@ What the package owns
 - Live membership and its indexes (``record_index``).
 - Atomic acceptance of one batch and its causal transaction (``store``,
   ``write_batch``, ``causal``).
-- Durable state: pickle checkpoints (``checkpoint``) and the legacy YAML/JSON
+- Durable state: SQLite character databases (``checkpoint``) and the legacy YAML/JSON
   seed codec (``yaml_codec``).
 - Frozen read views that outlive the store lock, and the reads they record
   (``snapshot``, ``read_scope``).

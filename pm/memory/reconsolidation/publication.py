@@ -7,6 +7,7 @@ enter the store. A ready unit carries its vectors and a recovery receipt.
 """
 from __future__ import annotations
 
+from collections import ChainMap
 from collections.abc import Iterable
 from dataclasses import dataclass
 from threading import Event
@@ -14,6 +15,7 @@ from threading import Event
 from pydantic import BaseModel, Field
 
 from pm.memory.read_scope import ReadScope
+from pm.memory.membership import RecordMembership
 from pm.memory.references import referenced_ids
 from pm.memory.snapshot import GhostConflict, Snapshot
 from pm.memory.store import MemoryStore
@@ -54,6 +56,14 @@ class MemoryPreparation:
     def __init__(self, store: MemoryStore, view: Snapshot, run_id: str, cancel: Event) -> None:
         self.store = store
         self.view = view
+        # A worker can prepare successors before publication. Keep those objects
+        # alive while the original SQLite sources still load by ID.
+        self.sources: RecordMembership | dict[int, RecordBase]
+        self.sources = view._records if isinstance(view._records, RecordMembership) else dict(view._records)
+        self.prepared: dict[int, RecordBase] = {}
+        self.retired: dict[int, RecordBase] = {}
+        view._records = ChainMap(self.prepared, self.sources)
+        view.historical_records = ChainMap(self.retired, view.historical_records)
         self.run_id = run_id
         self.cancel = cancel
 
@@ -91,8 +101,14 @@ class MemoryPreparation:
         for key, record in outputs.items():
             if record.supersedes_id is not None:
                 old_id = record.supersedes_id
-                self.view.historical_records[old_id] = self.view.all_knoxels.pop(old_id)
-            self.view.all_knoxels[key] = record
+                self.retired[old_id] = self.view.get(old_id)
+                if old_id in self.prepared:
+                    del self.prepared[old_id]
+                elif isinstance(self.sources, RecordMembership):
+                    del self.sources.members[old_id]
+                else:
+                    del self.sources[old_id]
+            self.prepared[key] = record
             self.view.revisions[key] = 1
         return PreparedMemoryUnit(batch, receipt, captions)
 

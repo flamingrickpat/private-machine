@@ -12,6 +12,7 @@ from unittest.mock import patch
 from pm.app.cli import launch_plan
 from pm.app.embed_cli import rebuild_store_embeddings, run_embedding_rebuild, vector_sample_stats
 from pm.memory.store import MemoryStore
+from pm.memory.checkpoint import read_checkpoint
 from pm.records.cycle_state import PersonaConfig
 from pm.records.enums import FeatureType
 from pm.records.memory_records import Feature
@@ -24,7 +25,7 @@ class EmbedFlagTests(unittest.TestCase):
         home = Path(tempfile.gettempdir()) / "pm-embed-home"
         plan = launch_plan(["--home", str(home), "--config", "models.yaml", "--embed"], SEED)
         self.assertTrue(plan.embed)
-        self.assertEqual(plan.checkpoint, home.resolve() / "ghost.pickle")
+        self.assertEqual(plan.checkpoint, home.resolve() / "ghost.db")
         self.assertFalse(launch_plan(["--home", str(home)], SEED).embed)
 
     def test_embed_needs_a_persisted_memory_and_excludes_the_inspector(self):
@@ -78,12 +79,13 @@ def seed_durable_memory(store: MemoryStore, vectors) -> None:
 class RebuildTests(unittest.TestCase):
     def test_rebuild_saves_new_vectors_and_keeps_a_backup_of_the_old_ones(self):
         with tempfile.TemporaryDirectory() as folder:
-            checkpoint = Path(folder) / "ghost.pickle"
+            checkpoint = Path(folder) / "ghost.db"
             store = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"), checkpoint=checkpoint)
             seed_durable_memory(store, DEGENERATE)
             store.previous_emb_model = "broken-encoder"
             store.save()
             old_bytes = checkpoint.read_bytes()
+            old_state = read_checkpoint(checkpoint)
 
             report = rebuild_store_embeddings(store, StubEmbeddingService(HEALTHY))
 
@@ -96,18 +98,18 @@ class RebuildTests(unittest.TestCase):
             self.assertNotEqual(checkpoint.read_bytes(), old_bytes)
             backup = Path(report["backup"])
             self.assertTrue(backup.exists())
-            self.assertEqual(backup.read_bytes(), old_bytes)
+            self.assertEqual(read_checkpoint(backup), old_state)
             # The rebuilt records are provisional input until a main cycle
             # admits them, so read the raw history to inspect their vectors.
             reloaded = MemoryStore.from_checkpoint(checkpoint, raw=True)
             self.assertEqual(reloaded.previous_emb_model, "stub-vectors")
             stored = [tuple(record.embedding) for record in reloaded.all_knoxels.values()]
             self.assertEqual(len(stored), 5)
-            # A checkpoint stores embeddings as float32, the same precision the
+            # A checkpoint stores embeddings as float16, the same precision the
             # vector index searches, so compare within that resolution.
             expected = [tuple(float(value) for value in row) for row in HEALTHY]
             for vector in stored:
-                self.assertTrue(any(all(abs(actual - want) <= 1e-6 for actual, want in zip(vector, row))
+                self.assertTrue(any(all(abs(actual - want) <= 5e-4 for actual, want in zip(vector, row))
                                     for row in expected), vector)
 
 
@@ -117,7 +119,7 @@ class RunRebuildTests(unittest.TestCase):
     def test_run_reads_the_embedding_section_and_saves_the_checkpoint(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            checkpoint = root / "ghost.pickle"
+            checkpoint = root / "ghost.db"
             config_path = root / "model.yaml"
             config_path.write_text("embedding: {}\n", encoding="utf-8")
             store = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"), checkpoint=checkpoint)
@@ -150,7 +152,7 @@ class RunRebuildTests(unittest.TestCase):
             root = Path(folder)
             config_path = root / "model.yaml"
             config_path.write_text("embedding: {}\n", encoding="utf-8")
-            plan = launch_plan(["--checkpoint", str(root / "absent.pickle"), "--config", str(config_path),
+            plan = launch_plan(["--checkpoint", str(root / "absent.db"), "--config", str(config_path),
                                 "--embed"], SEED)
             config = SimpleNamespace(embedding=SimpleNamespace(base_url="http://127.0.0.1:1/v1",
                                                               model="stub-vectors", dimensions=1024))
