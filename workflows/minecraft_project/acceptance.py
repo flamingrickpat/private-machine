@@ -54,7 +54,7 @@ def observe_conditions(context: RoleContext, conditions: list[Condition]) -> lis
                 point_arguments: dict[str, JsonValue] = {"position": point.model_dump(mode="json"), "include_image": False}
                 with transport.leases.command(endpoint, runtime.stop_event):
                     reply = transport.call("minecraft_inspect_block", point_arguments)
-                reads.append({"criterion_id": condition.id, "tool": "minecraft_inspect_block", "arguments": arguments,
+                reads.append({"criterion_id": condition.id, "tool": "minecraft_inspect_block", "arguments": point_arguments,
                               "result": reply["result"], "ok": reply["ok"], "time": time.time(),
                               "observed_dimension": observed_dimension})
             continue
