@@ -7,8 +7,10 @@ resolves each record lazily from the snapshot instead of copying it.
 """
 from __future__ import annotations
 
+import logging
 import posixpath
 import shlex
+import time
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -71,10 +73,12 @@ class MemoryBashEnvironment(WorkingEnvironment):
         mode: str,
         *, ghost_view: Snapshot | None = None,
     ) -> None:
+        _materialize_started = time.monotonic()
         self.records = {key: record if isinstance(record, RecordBase) else RecordPayload.model_validate(record).root
                         for key, record in visible_knoxels.items()}
         self.turns = {key: turn if isinstance(turn, GwtTurnRecord) else GwtTurnRecord.model_validate(turn)
                       for key, turn in visible_gwt.items()}
+        materialize_seconds = time.monotonic() - _materialize_started
         self.visible_knoxels = RecordPayloads(self.records)
         self.visible_gwt = {key: turn.model_dump(mode="json") for key, turn in self.turns.items()}
         self.ghost_view = ghost_view
@@ -91,6 +95,9 @@ class MemoryBashEnvironment(WorkingEnvironment):
 
         index_entries: list[MemoryIndexEntry] = []
         files = {}
+        logging.getLogger(__name__).info(
+            "Memory bash index build knoxels=%s turns=%s materialize_seconds=%.3f",
+            len(self.records), len(self.turns), materialize_seconds)
         for knoxel_id in sorted(self.records):
             record = self.records[knoxel_id]
             path = f"/work/ghost/knoxels/{knoxel_id}.yaml"
@@ -178,9 +185,16 @@ class MemoryBashTarget(WorkingTarget):
         self.recovery_only: bool = recovery_only
 
     def open(self, invocation_id: str) -> MemoryBashEnvironment:
+        logger = logging.getLogger(__name__)
+        started = time.monotonic()
         view = (self.ghost.recovery_snapshot(self.visible_ids) if self.recovery_only
                 else self.ghost.snapshot(self.visible_ids))
+        logger.info("Memory bash snapshot target=%s knoxels=%s gwt=%s seconds=%.3f",
+                    type(self).__name__, len(view.all_knoxels), len(view._gwt), time.monotonic() - started)
+        started = time.monotonic()
         environment = MemoryBashEnvironment(view.all_knoxels, view._gwt, self.mode, ghost_view=view)
+        logger.info("Memory bash environment ready knoxels=%s seconds=%.3f",
+                    len(environment.records), time.monotonic() - started)
         return environment
 
 

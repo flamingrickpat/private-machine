@@ -177,10 +177,15 @@ def read_messages(store: MemoryStore, after: int = 0) -> MessagePage:
     then ID. New messages always get a higher ID and a later time, so a page
     that appends the lines after its last ID keeps the time order.
     """
+    import logging
+    import time
+    started = time.monotonic()
     companion = store.get_companion_name()
     with store.lock:
         lines = []
+        scanned = 0
         for feature in store.all_features:
+            scanned += 1
             if feature.feature_type != FeatureType.Dialogue or feature.interlocus != InterlocusType.Public:
                 continue
             speaker = feature.source
@@ -191,6 +196,8 @@ def read_messages(store: MemoryStore, after: int = 0) -> MessagePage:
                 from_companion=speaker == companion,
                 exchange_status=_DialogueMetadata.model_validate(feature.metadata).exchange_status,
             ))
+    logging.getLogger(__name__).info("Chat read after=%s scanned=%s lines=%s seconds=%.3f",
+                                     after, scanned, len(lines), time.monotonic() - started)
     lines.sort(key=lambda line: (line.timestamp, line.id))
     last_companion = max((index for index, line in enumerate(lines) if line.from_companion), default=-1)
     thinking = any(line.exchange_status == "pending" for line in lines[last_companion + 1:])

@@ -6,8 +6,10 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence, ValuesView
 from contextlib import closing
 from dataclasses import dataclass
 import json
+import logging
 from pathlib import Path
 import sqlite3
+from time import monotonic
 from typing import TYPE_CHECKING, overload
 from weakref import ReferenceType, ref
 
@@ -20,6 +22,8 @@ from pm.records.immutable import freeze_record
 
 if TYPE_CHECKING:
     from pm.memory.store import MemoryStore
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -36,6 +40,8 @@ class RecordMembership(Mapping[int, RecordBase]):
         self.owner = owner
         self.path = path
         self.members = members
+        #: Diagnostics: how many records this collection had to read back from SQLite.
+        self.db_loads = 0
 
     def select(self, ids: Iterable[int]) -> RecordMembership:
         return RecordMembership(self.owner, self.path, {key: self.members[key] for key in ids})
@@ -45,8 +51,15 @@ class RecordMembership(Mapping[int, RecordBase]):
         record = member.cached() if member.cached else None
         if record is not None:
             return record
+        started = monotonic()
         with closing(sqlite3.connect(self.path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
-            return self.load_member(db, member)
+            record = self.load_member(db, member)
+        self.db_loads += 1
+        elapsed = monotonic() - started
+        if self.db_loads % 500 == 0 or elapsed > 0.2:
+            _LOGGER.info("Lazy knoxel load membership=%s loads=%s seconds=%.3f",
+                         id(self), self.db_loads, elapsed)
+        return record
 
     def load_member(self, db: sqlite3.Connection, member: StoredRecord) -> RecordBase:
         with self.owner.lock:
@@ -69,9 +82,14 @@ class RecordMembership(Mapping[int, RecordBase]):
 
     def iter_records(self) -> Iterator[RecordBase]:
         """Use one read connection on the scanning thread. Release the store lock before yielding."""
+        started = monotonic()
+        loads_before = self.db_loads
         with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             for member in self.members.values():
                 yield self.load_member(db, member)
+                self.db_loads += 1
+        _LOGGER.info("Lazy knoxel scan membership=%s members=%s loads=%s seconds=%.3f",
+                     id(self), len(self.members), self.db_loads - loads_before, monotonic() - started)
 
     def values(self) -> ValuesView[RecordBase]:
         return RecordValues(self)

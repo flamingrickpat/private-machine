@@ -107,10 +107,18 @@ class WriteBatch:
         if record.tick_id == -1:
             record.tick_id = self.tick_id
         if isinstance(record, Feature) and not record.entity_id and record.override_source:
+            import logging
+            import time
+            _started = time.monotonic()
+            _scanned = 0
             for entity in self._snapshot._records.values():
+                _scanned += 1
                 if isinstance(entity, Entity) and entity.content == record.override_source:
                     record.entity_id = entity.id
                     break
+            logging.getLogger(__name__).info(
+                "Write batch entity lookup source=%r matched=%s scanned=%s seconds=%.3f",
+                record.override_source, record.entity_id is not None, _scanned, time.monotonic() - _started)
         record._owner = self._ghost
         self._new[record.id] = record
         return record

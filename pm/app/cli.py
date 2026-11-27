@@ -208,6 +208,10 @@ def main(argv: Sequence[str] | None = None, *, assembly: TerminalAssembly) -> in
 
         return run_embedding_rebuild(plan)
     configure_logging(plan.home or plan.runtime_root)
+    stall_watch = OperatingSystem.environment.get("PM_STALL_WATCH_SECONDS")
+    if stall_watch is not None:
+        from pm.host.diagnostics import start_stall_watchdog
+        start_stall_watchdog(float(stall_watch))
     from pm.llm.prompt_log import configure_root
     configure_root((plan.home or plan.runtime_root) / "logs" / "prompts")
     OperatingSystem.install_child_cleanup()

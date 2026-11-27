@@ -590,6 +590,9 @@ class MemoryStore(RecordIndex):
         records the read as an input of the current invocation, so a later
         commit knows which records this decision depended on.
         """
+        import logging
+        import time as _time
+        _started = _time.monotonic()
         with self.lock:
             ids = self._all_knoxels.keys() if visible_ids is None else visible_ids
             if isinstance(self._all_knoxels, RecordMembership):
@@ -606,8 +609,12 @@ class MemoryStore(RecordIndex):
             allowed = set(records) | set(historical)
             gwt = {tick: record for tick, record in self.gwt_turns.items()
                    if set(record.knoxel_ids).issubset(allowed)}
-            return Snapshot(records, gwt, {key: self.revisions[key] for key in allowed}, self.embedding_index,
-                            frozenset(self._live_transactions), historical)
+            snapshot = Snapshot(records, gwt, {key: self.revisions[key] for key in allowed}, self.embedding_index,
+                                frozenset(self._live_transactions), historical)
+            logging.getLogger(__name__).info(
+                "Memory snapshot knoxels=%s historical=%s gwt=%s seconds=%.3f",
+                len(records), len(historical), len(gwt), _time.monotonic() - _started)
+            return snapshot
 
     def record_access_time(self, record: RecordBase) -> None:
         if isinstance(self._history, RecordMembership) and record.id in self._history:
