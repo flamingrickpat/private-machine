@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence, ValuesView
 from contextlib import closing
 from dataclasses import dataclass
 import json
@@ -45,11 +45,15 @@ class RecordMembership(Mapping[int, RecordBase]):
         record = member.cached() if member.cached else None
         if record is not None:
             return record
-        with self.owner.lock, closing(sqlite3.connect(self.path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
+        with closing(sqlite3.connect(self.path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
+            return self.load_member(db, member)
+
+    def load_member(self, db: sqlite3.Connection, member: StoredRecord) -> RecordBase:
+        with self.owner.lock:
             record = member.cached() if member.cached else None
             if record is not None:
                 return record
-            payload, embedding = db.execute("select payload,embedding from knoxels where id=?", (key,)).fetchone()
+            payload, embedding = db.execute("select payload,embedding from knoxels where id=?", (member.id,)).fetchone()
             data = json.loads(payload)
             metadata = data["data"]["metadata"]
             for image in metadata.get("media", {}).get("images", []):
@@ -63,6 +67,15 @@ class RecordMembership(Mapping[int, RecordBase]):
             member.cached = ref(record)
             return record
 
+    def iter_records(self) -> Iterator[RecordBase]:
+        """Use one read connection on the scanning thread. Release the store lock before yielding."""
+        with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            for member in self.members.values():
+                yield self.load_member(db, member)
+
+    def values(self) -> ValuesView[RecordBase]:
+        return RecordValues(self)
+
     def __iter__(self) -> Iterator[int]:
         return iter(self.members)
 
@@ -71,6 +84,15 @@ class RecordMembership(Mapping[int, RecordBase]):
 
     def __contains__(self, key: object) -> bool:
         return key in self.members
+
+class RecordValues(ValuesView[RecordBase]):
+    def __init__(self, membership: RecordMembership) -> None:
+        super().__init__(membership)
+        self.membership = membership
+
+    def __iter__(self) -> Iterator[RecordBase]:
+        return self.membership.iter_records()
+
 
 class RecordSequence(Sequence[RecordBase]):
     """Keep the ordered IDs of one typed index bucket."""
@@ -81,6 +103,9 @@ class RecordSequence(Sequence[RecordBase]):
 
     def __len__(self) -> int:
         return len(self.ids)
+
+    def __iter__(self) -> Iterator[RecordBase]:
+        return self.records.iter_records()
 
     @overload
     def __getitem__(self, index: int) -> RecordBase: ...
