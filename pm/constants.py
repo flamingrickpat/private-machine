@@ -232,6 +232,14 @@ IMPORT_SESSION_SPLIT_SECONDS = 2 * 3600  # A silence of at least this long betwe
 IMPORT_SOURCE_PREFIX = "chat_import"  # Prefix of the provenance source_ref of an imported record.
 TRANSFER_EVENT_SOURCE = "memory_transfer"  # override_source of the synthetic transfer event.
 
+# Resident knoxel bodies (pm.memory.membership). A loaded knoxel is held with a
+# strong reference so a scan of the collection costs one SQLite read per knoxel
+# ever. Bodies cost about 56 KB each because the embedding is a Python list of
+# 1024 floats, so this cap bounds the resident set: 8,168 knoxels measured
+# 459 MB pinned. Raising it trades RAM for repeated-scan latency; lowering it
+# makes a large character re-read its tail during full-memory work.
+MEMORY_PINNED_RECORDS = 8_000
+
 # Memory reconsolidation (pm.memory.reconsolidation). Port of DynamicMemoryConsolidator
 # in private-machine-head/pm/memory_consolidation.py; the old values are marked.
 RECONSOLIDATION_TRIGGER_EVENTS = 60  # Unclustered events that trigger an automatic run (old min_event_memory_consolidation_threshold).

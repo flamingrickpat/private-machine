@@ -27,7 +27,6 @@ from contextlib import closing
 from threading import Event, RLock
 from typing import TYPE_CHECKING, Any, TypedDict
 from uuid import uuid4
-from weakref import ref
 
 from pydantic import JsonValue
 
@@ -90,8 +89,8 @@ class MemoryStore(RecordIndex):
             if key in self._live_transactions:
                 for record_id, fields in transaction.lifecycle.items():
                     overlays.setdefault(record_id, {}).update(fields)
-        raw = {key: StoredRecord(key, {}, ref(record)) for key, record in self._history.items()}
-        visible = {key: StoredRecord(key, overlays[key], ref(record)) if key in overlays else raw[key]
+        raw = {key: StoredRecord(key, {}, record) for key, record in self._history.items()}
+        visible = {key: StoredRecord(key, overlays[key], record) if key in overlays else raw[key]
                    for key, record in self._visible_history.items()}
         self._history = RecordMembership(self, path, raw)
         self._visible_history = RecordMembership(self, path, visible)
@@ -1101,7 +1100,7 @@ class MemoryStore(RecordIndex):
                 record._owner = self
                 if isinstance(self._all_knoxels, RecordMembership):
                     overlay = self._visible_history.members[record_id].lifecycle if record_id in self._visible_history else {}
-                    member = StoredRecord(record_id, {**overlay, **batch._lifecycle.get(record_id, {})}, ref(record))
+                    member = StoredRecord(record_id, {**overlay, **batch._lifecycle.get(record_id, {})}, record)
                     self._all_knoxels.members[record_id] = member
                     self._visible_history.members[record_id] = member
                 else:
@@ -1119,7 +1118,7 @@ class MemoryStore(RecordIndex):
             self.causal_history = history
             if isinstance(self._history, RecordMembership):
                 for key, record in batch._new.items():
-                    self._history.members[key] = StoredRecord(key, {}, ref(record))
+                    self._history.members[key] = StoredRecord(key, {}, record)
                     self._visible_history.members.setdefault(key, self._history.members[key])
             else:
                 self._history.update(batch._new)
