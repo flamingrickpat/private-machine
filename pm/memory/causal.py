@@ -167,12 +167,23 @@ class CausalHistory(BaseModel):
             accepted.add(publication.publication_commit_id)
         # Main admission can release an older result. The ordered pass then
         # releases its descendants without recursion or a fixed depth limit.
+        provisional_inputs: set[str] = set()
         for transaction in sorted(self.transactions.values(), key=lambda item: item.sequence):
+            parents = set(transaction.dependencies)
+            if transaction.authority is not None:
+                parents.add(transaction.authority)
+            missing = parents - accepted
+            if transaction.commit_id not in accepted:
+                unanswered = (not transaction.recovery_root and
+                              transaction.manifest.get("kind") in {"stimulus_delivery", "input_triage"})
+                if unanswered or missing and missing.issubset(provisional_inputs):
+                    # A live worker can read a pending input before it is admitted
+                    # to durable history. Its descendants share that boundary.
+                    provisional_inputs.add(transaction.commit_id)
             if transaction.recovery_root:
-                missing = set(transaction.dependencies) - accepted
-                if transaction.authority is not None and transaction.authority not in accepted:
-                    missing.add(transaction.authority)
                 if missing:
+                    if missing.issubset(provisional_inputs):
+                        continue
                     raise ValueError(f"Recovery root {transaction.commit_id!r} depends on unaccepted transactions: {sorted(missing)}")
                 accepted.add(transaction.commit_id)
             if (transaction.commit_id not in accepted and (transaction.authority in accepted or transaction.baseline_authority)

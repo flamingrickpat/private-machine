@@ -577,7 +577,12 @@ def main() -> None:
                     if not prior_turns or tuple(turn.text for turn in prior_turns) != evenings[0].dialogue[:len(prior_turns)]:
                         raise ValueError("Continue from a first evening interrupted during ordinary conversation.")
                     home = fork_home(earlier / "spamuel", stage / "spamuel")
-                verify_exchanges(dialogue(home.open_store()), prior_turns)
+                recovered = dialogue(home.open_store())
+                # Intake records the submission immediately. A crash before
+                # admission drops an unanswered tail; replay it in the evening.
+                while prior_turns and prior_turns[-1].input_record_id not in recovered and prior_turns[-1].reply is None:
+                    prior_turns.pop()
+                verify_exchanges(recovered, prior_turns)
                 clock = TypeAdapter(VirtualClockState).validate_python(read_json(home.root / "runtime/clock.json")["clock"])
                 start = datetime.fromisoformat(clock["now"])
                 atomic_json(stage / "continuation.json", {"prior_run": str(prior_run),  # pm-lint: allow PM005 -- continuation evidence on disk
