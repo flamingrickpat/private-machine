@@ -60,6 +60,11 @@
       "path": "test_data/simulation/baseline-v1/spamuel-overnight-evidence.zip",
       "bytes": 2414764,
       "sha256": "2c323338f13a7bcaf9a9d9f21f094aaa02439c1f848a80157908ca562b263e5c"
+    },
+    "sqlite_character": {
+      "path": "test_data/baselines/spamuel-overnight-sqlite.zip",
+      "bytes": 386820479,
+      "sha256": "3765b58f70f6a412bfe6481d626354a4e207a1d6121d61f3da96088cf969f1f6"
     }
   }
 }
