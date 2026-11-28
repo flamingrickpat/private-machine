@@ -10,6 +10,7 @@ from pm.llm.stage_model import LazyStageModel
 from pm.llm.session import ModelSession
 from pm.llm.generation import GenerationSettings
 from pm.llm.structured import complete_json
+from pm.records.media import alt_text_view
 
 
 from pm.memory.retrieval import RetrievalQueryRewrite as QueryRewrite
@@ -36,7 +37,7 @@ class QueryRewriter:
 
     def rewrite(self, text: str, cancel: Event) -> QueryRewrite:
         session = ModelSession(self.model, cancel)
-        input = QueryRenderInput(text)
+        input = QueryRenderInput(alt_text_view(text))
         settings = session.render_settings()
         prompt = render_retrieval_query(input, settings)
         return complete_json(session, prompt.turns, QueryRewrite, settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
