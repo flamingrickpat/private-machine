@@ -146,6 +146,59 @@ yet PM's estimator lets 97,891 tokens reach the server. Either the estimate is
 loose for this tokenizer or a caller bypasses the context fitter. This needs its
 own measurement; it is not caused by the memory store.
 
+## Step 2 experiment: PM admission limit 4 versus 1 (debug home only)
+
+Same debug home, same questions, same code. `emmy-debug/config/model.yaml` was changed
+from `max_concurrent_requests: 4` to `1`; the previous file is kept as
+`config/model.yaml.bak-concurrency`. The live `emmy-fresh` config was not touched.
+
+| Measurement | limit 4 (rounds 1 and 2) | limit 1 (round 3) |
+| --- | --- | --- |
+| Message to visible reply | 899 s, 1,166 s | 665 s |
+| Model requests per round | 20, 34 | 22 |
+| Sum of request seconds against wall | 268%, 283% | 104% |
+| Typical single request duration | 145 s, 156 s, 183 s | 6.5 s to 35 s |
+| Worst single request duration | 367 s | 106 s |
+| Server `queue_depth` | 2 | 0 |
+| PM-side `queue_seconds` total | about 0 | 1,322 s |
+| Memory share of wall | 3.4%, 3.6% | 5.6% |
+
+The server has one slot, so four in-flight requests added no throughput. They made
+every request wait inside its own HTTP call, where the owner cannot see it. With one
+in-flight request the wait appears as `Inference admitted ... queue_seconds` and the
+round got 26% to 43% faster. The cost is head-of-line blocking: the gate is FIFO per
+endpoint (`pm/llm/concurrency.py:InferenceAdmission.slot`), so at limit 1 `dialogue`
+and `input_triage` can sit behind nine queued `main_cog` calls. Per-role reserved
+capacity, or priority for dialogue-shaped roles, is the better fix.
+
+Two more measured levers in the same window, neither about memory:
+
+1. The largest cognition prompt reached 105,569 served tokens with 42.3 s prefill and
+   it grew through the night. That one call took 61 s of a 665 s round.
+2. Two requests generated 6,494 and 6,413 output tokens and took 91.1 s and 91.2 s.
+   `completion_token_limit: 8192` let a small role spend 182 s of one round on
+   free-form output.
+
+## Bash laziness is not the next job
+
+`.runtime/mem-sqlite-01/bench_bash_open.py` splits one `MemoryBashTarget.open()` into
+the phases of `MemoryBashEnvironment.__init__` on the 8,047-knoxel copy, warm:
+
+| Phase | Cost |
+| --- | --- |
+| `snapshot(None)` | 0.003 s |
+| records mapping iteration, bodies resident | 0.002 to 0.003 s |
+| gwt turn dict plus `model_dump` | 0.006 s |
+| virtual file map plus index entries | 0.023 s (0.275 s the first time) |
+| `BashMachine()` plus skeleton `mkdir` plus `add_user` | 0.005 s |
+| `machine.write_texts` of 8,455 virtual files | 0.54 to 0.88 s |
+
+Record materialization is no longer the cost. Registering eight thousand virtual files
+inside `just_bash` is, and that needs a lazy filesystem backend in the external bash
+machine rather than a change in `pm/memory/bash_view.py`. Target design item 4 is
+downgraded: rounds used about five bash environments, so this is 3 to 4 seconds of a
+665 second round.
+
 ## Owner decisions still open
 
 1. Removing `embedding` from the loaded record body changes a public contract with
@@ -155,8 +208,10 @@ own measurement; it is not caused by the memory store.
    raise `MEMORY_PINNED_RECORDS` cost in RAM. Target design item 1 assumed (a).
 2. `MEMORY_PINNED_RECORDS = 8_000` costs a 1.1 GB PM process at 8,100 knoxels.
    Keep, lower, or make it a config field?
-3. Chat latency: set `max_concurrent_requests` to 1 to match the server slot, run
-   llama.cpp with more slots, or add a total in-flight cap plus a first reply before
-   deep cognition?
+3. Chat latency: limit 1 measured 26% to 43% faster rounds with visible queueing, but
+   with FIFO head-of-line risk for `dialogue`. Choose between
+   `max_concurrent_requests: 1`, more llama.cpp slots, or per-role reserved capacity
+   plus priority for dialogue roles. The debug home is left running at 1; the live
+   `emmy-fresh` config still says 4.
 4. Should `main_cognition` still call `backup()` per cycle? No backup event appeared
    tonight, so the caller may be dormant; confirm before deleting the branch.
