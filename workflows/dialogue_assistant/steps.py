@@ -7,7 +7,7 @@ A denied tool never runs. A tool receipt is the only support for a claim that
 a management operation happened.
 
 One final utterance then passes an evidence review. A blocked draft returns
-for correction until one draft passes. See ``review_and_revise``.
+for correction within the configured validation budget. See ``review_and_revise``.
 
 ``build_messages`` and the tool-call parsing are pure and tested without a
 kernel, model, or MemoryStore.
@@ -17,48 +17,55 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any
+from dataclasses import dataclass
+from collections.abc import Sequence
+from typing import Literal, TypedDict
 from pm_workflows.python_role import RoleContext
-from pm.llm.activation import ChatResult
-from pm.llm.completion import AsyncTextCompletion, Completion
-from pm.llm.prompt_encoding import OpenAIChatEncoder, normalize_turns
-from pm.context_render.turns import Turn
+from pydantic import TypeAdapter, JsonValue
+from pm.llm.completion import Completion
+from pm.llm.session import ModelSession
+from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.generation import GenerationSettings, ToolSchema, ToolFunctionSchema
+from pm.llm.role_model import role_model
+from pm.context_render.turns import Turn, ToolCall, Role
+from pm.context_render.prompt import RenderedPrompt
 
+from workflows.dialogue_assistant.rendering import (AssistantPrompts, AssistantRenderInput, AssistantContinuationInput,
+    render_assistant_prompt, render_assistant_continuation, assistant_transcript)
 from pm.utils import yaml_util
 import httpx
 from workflows.public_speech.public_context import DialogueTurn, memory_sections, task_lines
-from workflows.public_speech.speech_text import SpeechOutputError, strip_narrator_setup
+from workflows.public_speech.speech_text import (
+    SpeechOutputError, strip_classifier_report, strip_narrator_setup, validate_public_speech,
+)
 from workflows.public_speech.speech_review import (
     SpeechReview, block_reason, is_blocked, load_prompts as load_review_prompts, review_speech,
     select_spoken_text,
 )
 
 from workflows.dialogue_assistant.schemas import (
-    AssistantMessage,
+    AssistantMessage, AssistantToolCall, AssistantFunctionCall,
     AssistantReport,
     AssistantRequest,
     ToolReceipt,
+    McpEndpoint as McpEndpoint,
 )
 
 WORKFLOW_DIR = Path(__file__).resolve().parent
-
-#: Corrections asked for on one conversation before generation restarts cold.
-REPAIR_FOLLOWUPS = 10
-
 
 class ToolExecutionError(RuntimeError):
     """A remote tool reports failure after the request reaches its transport."""
 
 
-def load_prompts(path: Path | None = None) -> dict:
-    return yaml_util.safe_load((path or WORKFLOW_DIR / "prompts.yaml").read_text(encoding="utf-8"))
+def load_prompts(path: Path | None = None) -> AssistantPrompts:
+    return TypeAdapter(AssistantPrompts).validate_python(yaml_util.safe_load((path or WORKFLOW_DIR / "prompts.yaml").read_text(encoding="utf-8")))
 
 
 def _bullets(items: list[str]) -> str:
     return "\n".join(f"- {item.strip()}" for item in items if str(item).strip()) or "(none)"
 
 
-def render_memories(request: AssistantRequest, prompts: dict) -> str:
+def render_memories(request: AssistantRequest, prompts: AssistantPrompts) -> str:
     """Render the shard story and the memory lanes, or the plain memory list without a context.
 
     A reply that main cognition chose shows the workspace shards of its
@@ -78,7 +85,7 @@ def render_memories(request: AssistantRequest, prompts: dict) -> str:
     return "\n\n".join(blocks) or "## What comes back to you right now\n(nothing in particular)"
 
 
-def build_messages(request: AssistantRequest, prompts: dict) -> list[AssistantMessage]:
+def build_messages(request: AssistantRequest, prompts: AssistantPrompts) -> list[AssistantMessage]:
     """Return the system message, the preserved prior transcript, then input.
 
     A context turn holds the derived sections and task receipts. The final
@@ -92,6 +99,9 @@ def build_messages(request: AssistantRequest, prompts: dict) -> list[AssistantMe
         abilities=request.abilities.strip() or "- Text conversation only.",
     ).strip()
     tasks = task_lines(request.public_context) if request.public_context is not None else []
+    tool_guidance = "Answer in ordinary speech from the supplied observations and task results."
+    if request.tool_grant and request.max_tool_turns > 1 and not request.minecraft_read:
+        tool_guidance = "Use a granted tool if the reply needs a fresh observation."
     user = prompts["user_template"].format(
         companion_name=request.companion_name,
         partner_name=request.partner_name,
@@ -102,73 +112,36 @@ def build_messages(request: AssistantRequest, prompts: dict) -> list[AssistantMe
         workspace=request.workspace.strip() or "(nothing in particular)",
         intent=request.selected_action.strip() or "answer in your own voice",
         tasks="\n".join(tasks) or "- No task result yet.",
+        tool_guidance=tool_guidance,
         current_user_message=request.current_user_message,
     ).strip()
-    messages = [AssistantMessage(role="system", content=system)]
+    messages = [AssistantMessage(role=Role.System, content=system)]
     messages.extend(request.prior_dialogue)
-    messages.append(AssistantMessage(role="user", content=user))
+    messages.append(AssistantMessage(role=Role.User, content=user))
     if request.current_user_message:
-        messages.append(AssistantMessage(role="user", content=request.current_user_message))
+        messages.append(AssistantMessage(role=Role.User, content=request.current_user_message))
     return messages
 
 
-def tool_schemas(request: AssistantRequest) -> list[dict]:
-    """Return the OpenAI function schemas for the request's declared tools."""
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": tool.parameters or {"type": "object", "properties": {}},
-            },
-        }
-        for tool in request.tools
-    ]
+def tool_schemas(request: AssistantRequest) -> tuple[ToolSchema, ...]:
+    return tuple(ToolSchema(function=ToolFunctionSchema(name=tool.name, description=tool.description,
+        parameters=tool.parameters)) for tool in request.tools)
 
 
-def wire_message(message: AssistantMessage) -> dict:
-    """Return one OpenAI-compatible message for a request body.
-
-    Omit empty optional fields from the message contract. Always keep ``role``
-    and ``content`` because a tool-call turn can carry empty text.
-    """
-    data = message.model_dump(mode="json")
-    if not data.get("tool_calls"):
-        data.pop("tool_calls", None)
-    for field in ("tool_call_id", "name"):
-        if not data.get(field):
-            data.pop(field, None)
-    for field in ("reasoning", "reasoning_content", "reasoning_details"):
-        if data.get(field) is None:
-            data.pop(field, None)
-    return data
+def completion_turns(messages: Sequence[AssistantMessage]) -> list[Turn]:
+    turns: list[Turn] = []
+    for message in messages:
+        calls = tuple(ToolCall(call.id, call.function.name, call.function.arguments) for call in message.tool_calls)
+        turns.append(Turn(message.role, message.content, calls, message.tool_call_id, message.name, message.provider_state))
+    return turns
 
 
-def wire_messages(messages: list[AssistantMessage]) -> list[dict]:
-    """Return the whole transcript in the request wire form."""
-    return [wire_message(message) for message in messages]
-
-
-def completion_turns(messages: list[AssistantMessage]) -> list[Turn]:
-    """Read the preserved legacy transcript into neutral completion turns."""
-    return normalize_turns(wire_messages(messages))
-
-
-def parse_completion(raw: Any) -> dict:
-    if isinstance(raw, Completion):
-        return OpenAIChatEncoder().message(raw.turn)
-    if isinstance(raw, ChatResult):
-        return raw.choices[0].message.model_dump(mode="json")
-    if isinstance(raw, str):
-        raw = json.loads(raw)
-    try:
-        message = raw["choices"][0]["message"]
-    except (KeyError, IndexError, TypeError):
-        raise ValueError("The assistant completion has no choices[0].message.") from None
-    if not isinstance(message, dict):
-        raise ValueError("The assistant message is not a mapping.")
-    return message
+def parse_completion(raw: Completion) -> AssistantMessage:
+    turn = raw.turn
+    calls = [AssistantToolCall(id=call.id, function=AssistantFunctionCall(name=call.name, arguments=call.arguments))
+             for call in turn.tool_calls]
+    return AssistantMessage(role=turn.role, content=turn.content.text, tool_calls=calls,
+        tool_call_id=turn.tool_call_id, name=turn.name, provider_state=turn.provider_state)
 
 
 # Management claims and the tool receipt that must support each one.
@@ -196,105 +169,115 @@ def unsupported_management_claims(final_text: str, receipts: list[ToolReceipt]) 
     return unsupported
 
 
-def _tool_call(call: dict) -> tuple[str, str, dict]:
-    function = call.get("function") or {}
-    name = str(function.get("name", ""))
-    call_id = str(call.get("id", ""))
-    raw_arguments = function.get("arguments") or {}
-    if isinstance(raw_arguments, str):
-        try:
-            raw_arguments = json.loads(raw_arguments or "{}")
-        except json.JSONDecodeError:
-            raw_arguments = {"_raw": raw_arguments}
-    if not isinstance(raw_arguments, dict):
-        raw_arguments = {"value": raw_arguments}
-    return name, call_id, raw_arguments
+@dataclass(frozen=True, slots=True)
+class ToolInvocation:
+    name: str
+    call_id: str
+    arguments_json: str
 
 
-async def _call_mcp(servers: dict, name: str, arguments: dict) -> Any:
+@dataclass(frozen=True, slots=True)
+class ToolExecutionBatch:
+    receipts: tuple[ToolReceipt, ...]
+    messages: tuple[AssistantMessage, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class McpToolResult:
+    text: str
+    succeeded: bool
+
+
+def render_mcp_result(value: JsonValue, indentation: int = 0) -> str:
+    padding = "  " * indentation
+    if isinstance(value, dict):
+        fields: list[str] = []
+        for name, content in value.items():
+            label = name.replace("_", " ")
+            if isinstance(content, (dict, list)):
+                fields.append(f"{padding}{label}:\n{render_mcp_result(content, indentation + 1)}")
+            else:
+                fields.append(f"{padding}{label}: {render_mcp_result(content)}")
+        return "\n".join(fields)
+    if isinstance(value, list):
+        return "\n".join(f"{padding}- {render_mcp_result(item, indentation + 1).lstrip()}" for item in value)
+    if value is None:
+        return "(none)"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, float):
+        return f"{value:.3f}"
+    return str(value)
+
+
+async def _call_mcp(servers: Sequence[McpEndpoint], invocation: ToolInvocation) -> McpToolResult:
     from fastmcp import Client
-
-    for descriptor in servers.values():
-        url = descriptor.get("url") if isinstance(descriptor, dict) else None
-        if not url:
-            continue
-        async with Client(url) as client:
+    arguments = TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_json(invocation.arguments_json)
+    for descriptor in servers:
+        async with Client(descriptor.url) as client:
             tools = await client.list_tools()
-            if not any(tool.name == name for tool in tools):
+            if not any(tool.name == invocation.name for tool in tools):
                 continue
-            result = await client.call_tool(name, arguments)
+            result = await client.call_tool(invocation.name, arguments)
             if result.is_error:
-                raise ToolExecutionError(f"Tool {name!r} raised: {result}")
-            return result.data if result.data is not None else result.structured_content
-    raise KeyError(name)
+                raise ToolExecutionError(f"Tool {invocation.name!r} raised: {result}")
+            data = result.structured_content if result.structured_content is not None else result.data
+            payload = TypeAdapter[JsonValue](JsonValue).validate_python(data)
+            succeeded = not (isinstance(payload, dict) and payload.get("ok") is False)
+            return McpToolResult(render_mcp_result(payload), succeeded)
+    raise KeyError(invocation.name)
 
 
-async def execute_tool_calls(
-    context: RoleContext,
-    message: dict[str, Any],
-    request: AssistantRequest,
-    servers: dict[str, object],
-) -> tuple[list[ToolReceipt], list[AssistantMessage]]:
-    """Execute granted calls through MCP, or directly when no MCP is bound."""
-    calls = message.get("tool_calls") or []
+async def execute_tool_calls(context: RoleContext, message: AssistantMessage, request: AssistantRequest,
+                             servers: Sequence[McpEndpoint]) -> ToolExecutionBatch:
     receipts: list[ToolReceipt] = []
     tool_messages: list[AssistantMessage] = []
     grant = set(request.tool_grant)
-    direct = {
-        name: fn for name, fn in (context.runtime.tools or {}).items()
-        if name != "assistant_complete"
-    }
-    for call in calls:
-        name, call_id, arguments = _tool_call(call)
-        receipt = ToolReceipt(
-            tool_call_id=call_id, name=name, arguments=arguments, executed=False,
-        )
+    for call in message.tool_calls:
+        invocation = ToolInvocation(call.function.name, call.id, call.function.arguments)
+        receipt = ToolReceipt(tool_call_id=invocation.call_id, name=invocation.name,
+                              arguments_json=invocation.arguments_json, executed=False)
         try:
-            if name not in grant:
-                raise PermissionError(f"Tool {name!r} is not granted for this run.")
-            if name == "minecraft_observe" and name in direct:
-                result = await asyncio.to_thread(direct[name], **arguments)
-                receipt.transport = "python"
-            elif servers:
-                result = await _call_mcp(servers, name, arguments)
-                receipt.transport = "mcp"
-            elif name in direct:
-                result = direct[name](**arguments)
-                receipt.transport = "python"
-            else:
-                raise KeyError(name)
+            if invocation.name not in grant:
+                raise PermissionError(f"Tool {invocation.name!r} is not granted for this run.")
+            if not servers:
+                raise RuntimeError("Assistant tool execution requires its scoped MCP services.")
+            result = await _call_mcp(servers, invocation)
+            content = result.text
+            receipt.succeeded = result.succeeded
+            receipt.transport = "mcp"
             receipt.executed = True
-            receipt.result = result
-            content = json.dumps(result, ensure_ascii=False, default=str)
+            receipt.result_text = content
         except (PermissionError, OSError, httpx.HTTPError, ToolExecutionError) as error:
-            # Denials and transport failures become receipts. Programming errors
-            # and cancellation retain their traceback and reach the caller.
             receipt.error = f"{type(error).__name__}: {error}"
-            content = json.dumps({"error": receipt.error})
+            content = "Tool failed: " + receipt.error
         receipts.append(receipt)
-        tool_messages.append(AssistantMessage(
-            role="tool", content=content, tool_call_id=call_id, name=name,
-        ))
-    return receipts, tool_messages
-
-
-def validate_public_speech(text: str) -> None:
-    """Reject captured raw tool protocol before claim review or publication."""
-    if text.lstrip().startswith(("<tool_call>", "<function=")):
-        raise SpeechOutputError("The model returned tool protocol instead of public speech.")
+        tool_messages.append(AssistantMessage(role=Role.Tool, content=content,
+            tool_call_id=invocation.call_id, name=invocation.name))
+    return ToolExecutionBatch(tuple(receipts), tuple(tool_messages))
 
 
 def final_public_speech(text: str, request: AssistantRequest) -> str:
     """Return one candidate utterance after the public-speech guards.
 
-    Raw tool protocol never becomes speech. Narrator framing is removed. An
-    empty candidate raises ``SpeechOutputError``, so the host keeps the
+    Strip classifier headers and narrator framing before checking for tool
+    protocol. An empty candidate raises ``SpeechOutputError``, so the host keeps the
     exchange pending instead of publishing an invented line.
     """
-    validate_public_speech(text)
-    speech = strip_narrator_setup(text, request.partner_name)
+    speech = strip_classifier_report(strip_narrator_setup(text, request.partner_name))
+    validate_public_speech(speech)
     if not speech:
         raise SpeechOutputError("The Assistant completion returned no public speech after its final text attempt.")
+    if request.public_context and request.public_context.task_receipt:
+        from workflows.minecraft_body.spatial import coordinates_in_answer, mentions_coordinates
+        receipt = request.public_context.task_receipt
+        if receipt.awaiting_stop_observation and mentions_coordinates(speech):
+            raise SpeechOutputError("Acknowledge receipt of the stop request. Coordinates must wait for the final observation.")
+        stopped = receipt.stop_observation
+        if stopped is not None:
+            point = stopped.reading.observation.camera.feet_position
+            if not coordinates_in_answer(speech, point):
+                raise SpeechOutputError(f"Answer from the confirmed post-stop position ({point.x}, {point.y}, {point.z}).")
     return speech
 
 
@@ -312,10 +295,16 @@ def review_conversation(request: AssistantRequest) -> list[DialogueTurn]:
     return turns
 
 
+def capture_assistant_continuation(session: ModelSession, input: AssistantContinuationInput) -> RenderedPrompt:
+    settings = session.settings
+    rendered = render_assistant_continuation(input, settings)
+    return rendered
+
+
 def review_and_revise(request: AssistantRequest, candidate: str, messages: list[AssistantMessage],
-                      receipts: list[ToolReceipt], prompts: dict,
-                      complete: AsyncTextCompletion,
-                      review_complete: AsyncTextCompletion) -> tuple[str, SpeechReview, list[AssistantMessage]]:
+                      receipts: list[ToolReceipt], prompts: AssistantPrompts,
+                      complete: ModelSession,
+                      review_complete: ModelSession) -> tuple[str, SpeechReview | None, list[AssistantMessage]]:
     """Revise a blocked reply until one draft passes the evidence review.
 
     Two checks block a draft. The agentic review blocks a false task result.
@@ -327,11 +316,8 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
     Each block appends the rejected words and the block reason to the
     conversation and asks for one new completion. That follow-up call carries
     no tools: the tool budget ran once in the caller, so a repair can change
-    the words and can never change the world. After ``REPAIR_FOLLOWUPS``
-    corrections on one conversation, the next call reads the retained
-    transcript alone. A long repair chain repeats its own wrong claims, so the
-    chain is dropped rather than extended. There is no total limit; the loop
-    stops only on an accepted draft, on cancellation, or on empty output.
+    the words and can never change the world. Each attempt uses the retained
+    transcript and the latest review diagnostic. The capture retains the rejected answer.
 
     Return the accepted utterance, its review, and every rejected draft with
     its correction request, oldest first, for the report transcript.
@@ -339,55 +325,70 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
     context = request.public_context
     review_prompts = load_review_prompts()
     conversation = review_conversation(request)
-    receipt_payloads = [item.model_dump(mode="json") for item in receipts]
-    retained = list(messages)
+    receipt_payloads = tuple(item.evidence() for item in receipts)
+    retained = tuple(messages)
     trail: list[AssistantMessage] = []
-    repairs: list[AssistantMessage] = []
     text = candidate
-    followups = 0
     attempts = 0
     while True:
         attempts += 1
-        review = asyncio.run(review_speech(review_complete, text, context, prompts=review_prompts,
-                                           conversation=conversation, receipts=receipt_payloads))
-        text = select_spoken_text(text, review)
-        claims = [] if context.task_receipt else unsupported_management_claims(text, receipts)
-        reason = (block_reason(review) if is_blocked(review)
-                  else "unsupported management claim: " + ", ".join(claims) if claims else "")
-        if not reason:
-            if attempts > 1:
-                print(f"[dialogue_assistant] Reply accepted after {attempts} attempts.", flush=True)
-            return text, review, trail
-        print(f"[dialogue_assistant] Reply rejected (attempt {attempts}): {reason}", flush=True)
-        correction = [AssistantMessage(role="assistant", content=text),
-                      AssistantMessage(role="user",
-                                       content=prompts["rejected_reply_recovery"].format(reason=reason))]
-        trail = [*trail, *correction]
-        if followups >= REPAIR_FOLLOWUPS:
-            print("[dialogue_assistant] Ten follow-ups failed. Restarting from the retained transcript.",
-                  flush=True)
-            repairs = []
-            followups = 0
+        try:
+            text = final_public_speech(text, request)
+        except SpeechOutputError as error:
+            reason = str(error)
         else:
-            print(f"[dialogue_assistant] Requesting correction {followups + 1}/{REPAIR_FOLLOWUPS}.", flush=True)
-            repairs = [*repairs, *correction]
-            followups += 1
-        message = parse_completion(asyncio.run(
-            complete(completion_turns([*retained, *repairs]), tools=[], **prompts.get("generation", {}))))
-        text = final_public_speech(str(message.get("content") or "").strip(), request)
+            if context is None:
+                return text, None, trail
+            review = asyncio.run(review_speech(review_complete, text, context, prompts=review_prompts,
+                                               conversation=conversation, receipts=receipt_payloads, images=request.images))
+            text = select_spoken_text(text, review)
+            claims = [] if request.task_result_supplied else unsupported_management_claims(text, receipts)
+            if is_blocked(review):
+                reason = block_reason(review)
+            elif claims:
+                reason = "unsupported management claim: " + ", ".join(claims)
+            else:
+                return text, review, trail
+        print(f"[dialogue_assistant] Reply rejected (attempt {attempts}): {reason}", flush=True)
+        if attempts >= complete.validation_attempts:
+            raise AnswerAttemptsExhausted(text, reason)
+        problem = prompts["rejected_reply_recovery"].format(reason=reason)
+        trail.append(AssistantMessage(role=Role.Assistant, content=text))
+        trail.append(AssistantMessage(role=Role.User, content=problem))
+        generation = prompts.get("generation", GenerationSettings()).for_request(fresh_sample=True)
+        repair_input = AssistantContinuationInput(
+            messages=retained, tools=(), images=request.images, generation=generation,
+            problem=problem, rejected_answer=text,
+        )
+        rendered = capture_assistant_continuation(complete, repair_input)
+        raw = asyncio.run(complete.complete_tools_async(rendered.turns, tools=(), settings=generation))
+        text = parse_completion(raw).content.strip()
 
 
-def run(context: RoleContext) -> dict[str, Any]:
+class AssistantRoleResult(TypedDict):
+    status: Literal["done"]
+    summary: str
+
+
+def run(context: RoleContext) -> AssistantRoleResult:
     """Kernel entry point for one Assistant reply."""
-    environment = context.runtime.environment
+    from workflows.dialogue_assistant.runtime import assistant_runtime
+    runtime = assistant_runtime(context.runtime)
+    environment = runtime.environment
     request = AssistantRequest.model_validate(
         yaml_util.safe_load(environment.read_text("inbox/request.yaml"))
     )
     prompts = load_prompts()
-    messages = build_messages(request, prompts)
-    servers = dict(context.runtime.mcp_servers or {})
+    completion = role_model(context.runtime)
+    generation = prompts.get("generation", GenerationSettings())
+    settings = completion.render_settings(max_tokens=generation.output_allowance(completion.model.connection.completion_token_limit))
+    request.current_user_message = completion.summarize_long_source(request.current_user_message,
+        "current partner message", settings.input_ceiling // 3)
     schemas = tool_schemas(request)
-    completion = context.runtime.tools["assistant_complete"]
+    render_input = AssistantRenderInput(request, prompts, schemas)
+    initial = render_assistant_prompt(render_input, settings)
+    messages = assistant_transcript(initial)
+    servers = runtime.mcp_endpoints
 
     receipts: list[ToolReceipt] = []
     # Retain completed tool effects before another completion can fail.
@@ -395,57 +396,34 @@ def run(context: RoleContext) -> dict[str, Any]:
     final_text = ""
     if request.minecraft_read in {"inventory", "state"}:
         # A body-state question needs one fresh observation, then speech.
-        call = {"tool_calls": [{"id": "body-observation", "type": "function", "function": {
-            "name": "minecraft_observe", "arguments": json.dumps({"include_image": False})}}]}
-        messages.append(AssistantMessage(role="assistant", tool_calls=call["tool_calls"]))
-        observed, tool_messages = asyncio.run(execute_tool_calls(context, call, request, servers))
-        receipts.extend(observed)
+        call = AssistantMessage(role=Role.Assistant, tool_calls=[AssistantToolCall(id="body-observation",
+            function=AssistantFunctionCall(name="minecraft_observe", arguments='{"include_image":false}'))])
+        messages.append(call)
+        observed = asyncio.run(execute_tool_calls(context, call, request, servers))
+        receipts.extend(observed.receipts)
         environment.write_text("scratch/tool-receipts.json", json.dumps([item.model_dump(mode="json") for item in receipts]))
-        messages.extend(tool_messages)
-        schemas = []
+        messages.extend(observed.messages)
+        schemas = ()
     turns = request.max_tool_turns
     for turn in range(turns):
-        payload = completion_turns(messages)
         # On the last allowed turn, ban tools so the model must answer in text.
-        allow_tools = schemas if turn < turns - 1 else []
-        raw = asyncio.run(completion(payload, tools=allow_tools, **prompts.get("generation", {})))
+        allow_tools = schemas if turn < turns - 1 else ()
+        payload = capture_assistant_continuation(completion, AssistantContinuationInput(tuple(messages), allow_tools, request.images, prompts.get("generation", GenerationSettings()))).turns
+        raw = asyncio.run(completion.complete_tools_async(payload, tools=allow_tools, settings=prompts.get("generation", GenerationSettings())))
         message = parse_completion(raw)
-        if message.get("tool_calls") and allow_tools:
-            messages.append(AssistantMessage(
-                role="assistant",
-                content=str(message.get("content") or ""),
-                tool_calls=[dict(call) for call in message["tool_calls"]],
-                reasoning=message.get("reasoning"), reasoning_content=message.get("reasoning_content"),
-                reasoning_details=message.get("reasoning_details"),
-            ))
-            new_receipts, additions = asyncio.run(
-                execute_tool_calls(context, message, request, servers)
-            )
-            messages.extend(additions)
-            receipts.extend(new_receipts)
+        if message.tool_calls and allow_tools:
+            messages.append(message)
+            additions = asyncio.run(execute_tool_calls(context, message, request, servers))
+            messages.extend(additions.messages)
+            receipts.extend(additions.receipts)
             environment.write_text("scratch/tool-receipts.json", json.dumps([item.model_dump(mode="json") for item in receipts]))
             continue
-        final_text = str(message.get("content") or "").strip()
+        final_text = message.content.strip()
         if final_text:
             break
-    if not final_text:
-        # The tool budget is done and the model returned no text. Force one
-        # final, tool-free completion so the run always produces a result.
-        payload = completion_turns(messages)
-        raw = asyncio.run(completion(payload, tools=[], **prompts.get("generation", {})))
-        message = parse_completion(raw)
-        final_text = str(message.get("content") or "").strip()
-
-    final_text = final_public_speech(final_text, request)
-    review = None
-    if request.public_context is not None:
-        # A blocked draft returns for correction until one draft passes, so
-        # only an accepted reply ever reaches the report and the host guard.
-        final_text, review, trail = review_and_revise(
-            request, final_text, messages, receipts, prompts, completion,
-            context.runtime.tools["public_complete"])
-        messages.extend(trail)
-    messages.append(AssistantMessage(role="assistant", content=final_text))
+    final_text, review, trail = review_and_revise(request, final_text, messages, receipts, prompts, completion, completion)
+    messages.extend(trail)
+    messages.append(AssistantMessage(role=Role.Assistant, content=final_text))
     report = AssistantReport(
         companion_name=request.companion_name,
         message_roles=[message.role for message in messages],
@@ -479,6 +457,4 @@ __all__ = [
     "run",
     "tool_schemas",
     "unsupported_management_claims",
-    "wire_message",
-    "wire_messages",
 ]

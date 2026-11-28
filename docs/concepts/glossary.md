@@ -44,7 +44,7 @@ A rename changes Python identifiers only.
 
 ### checkpoint
 
-- Definition: the durable, versioned file of one memory store, for example `.runtime/ghost.pickle`.
+- Definition: the durable, versioned file of one memory store, for example `.runtime/ghost.db`.
 - Relations: written after each accepted **commit** and before public output.
 - Owner: `pm.memory.checkpoint`. Old names: `GhostCheckpoint`.
 
@@ -196,6 +196,71 @@ A rename changes Python identifiers only.
 
 - Definition: the committed record of what entered the global workspace in one cycle.
 - Owner: `pm.records.global_workspace`. Old names: GWT turn. The tool name `ghost_gwt` stays.
+
+### entity model
+
+- Definition: the companion's attributed, revisable understanding of another entity, from one observer and within one reality and frame.
+- Relations: accepted **entity claims** retain their sources, uncertainty, corrections, and applicability. An **entity view** presents selected claims to cognition. A **perspective inquiry** can propose new entries that main cognition stages with producer `tom`.
+- Owner: `workflows/entity_context/` owns claim acceptance and compact projections.
+- Boundary: an observer's interpretation does not establish another entity's private knowledge or an external fact.
+
+### entity claim
+
+- Definition: one sourced statement in an entity model, classified as observation, report, inference, or hypothetical material.
+- Relations: an accepted receipt records its evidence and correction links. Confidence in a quoted report does not establish the report's external truth.
+- Time: a review or expiry boundary can make the current estimate uncertain. It cannot establish an unobserved opposite state.
+
+### entity view
+
+- Definition: a compact projection of an entity model for a particular observer, subject, scope, and world time.
+- Relations: **situational guidance** uses the view alongside current input, accepted intentions, and previous actions.
+- Boundary: the full accepted model remains in memory outside the bounded workspace view.
+
+### perspective inquiry
+
+- Definition: one deliberate `theory_of_mind` mental action: private multi-step thinking about another person or agent, from the action's subject.
+- Relations: each step reads the subject's accepted **entity view** and the original messages behind it; the action never contacts the subject. Main cognition selects the action and appraises its finding.
+- Boundary: it proposes belief entries; it does not write them, observe the subject, or read another conversation. Naming a third entity is later work.
+
+### perspective revision
+
+- Definition: the entity-model entries a **perspective inquiry** proposes at its outcome, validated in the private loop and kept on the finding.
+- Relations: main cognition hydrates the stored draft and stages it through `EntityContextOwner` with producer `tom`; each outcome (staged, deferred, rejected) is recorded on the decision record.
+- Boundary: thinking cannot write an observation, change the receive/respond estimate or the situation layer, or repeat an accepted claim without a new source.
+
+### thought activity
+
+- Definition: recorded facts about the companion's own recent private steps, built without a model call: which sources several steps returned to, which of them accepted no progress, and the window they came from.
+- Relations: a noticing step (`rumination_notice`, `attention_drift_notice`) reads these facts, keeps them on its record, and is delivered to main cognition while the episode continues. The `repeated_concern` trigger stays quiet for a source the noticing named while the noticing is in the window.
+- Boundary: the facts carry no cause and no judgment; the step's reading of why it returns to a source can be wrong.
+
+### interval review
+
+- Definition: the read-only view, built for each main cycle, of what the companion did since its last accepted cycle: each action with its delivery status, the intention versions that held when it was chosen and how those goals stand now, the expectations it opened, and the fast-path exchanges that set accepted guidance aside.
+- Owner: `workflows/main_cognition/interval_review.py`.
+- Relations: the appraise and goals phases read it. Its frontier is `CycleState.interval_reviewed_through`.
+- Not: a summary or a memory record. It writes nothing.
+
+### review frontier
+
+- Definition: the highest record id that the last accepted main cycle's interval review read (`CycleState.interval_reviewed_through`). The next review reads only higher ids.
+- Relations: an accepted cycle moves it; a refused cycle does not.
+
+### observed evidence
+
+- Definition: a record whose evidence role reports something that happened: a person's message, the companion's delivered speech, a world observation, an executed runtime event, or a recorded internal state (`pm.memory.evidence.OBSERVED_EVIDENCE_ROLES`).
+- Relations: only observed evidence moves or resolves an expectation, in both loops.
+- Not: a thought, an interpretation, an intent, a derived summary, or imagined content.
+
+### counted observation
+
+- Definition: an observed record that main cognition already rated against one expectation (`ExpectationRecord.counted_observation_ids`). The same observation never moves that expectation again.
+
+### situational guidance
+
+- Definition: a read-only projection of relevant partner evidence, current purposes, capabilities, and previous moves for character decisions and speech.
+- Owner: `workflows/public_speech/situational_guidance.py`.
+- Relations: it consumes authoritative records and introduces no independent memory store or conversation-permission agent.
 
 ### action intent
 

@@ -28,26 +28,34 @@ expectations at commit and publishes the released dispatches after it.
 """
 from __future__ import annotations
 
+from workflows.main_cognition.prompt_values import RouteTemplateValues
+
+from pm.llm.role_model import role_model
+from pm.llm.completion import AnswerAttemptsExhausted
+
 from pm_workflows.python_role import RoleContext
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 
 import hashlib
 import json
 
 from pm.constants import EXPECTATION_COUNT
-from pm.context_render import render_context
-from pm.context_render.turns import Turn, format_content
-from pm.llm.concurrency import ordered_parallel_map
+from pm.context_render.shards import fit_shard_instruction
+from pm.context_render.turns import Turn
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from pm.llm.concurrency import wait_model_futures
 from pm.records.cycle_records import ActionDecision, ActionDispatchRef, StimulusGroup
 from pm.records.workspace import ShardKey
 
 from workflows.inference_settings import DECISION_WORKERS
 from workflows.main_cognition import expectations
 from workflows.main_cognition.csm_view import Embedder
-from workflows.main_cognition.cycle_work import CycleWork
+from workflows.main_cognition.rendering import render_managed_runs, render_goal_changes
+from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.dispatch import resolve_prerequisites, resolve_same_cycle
-from workflows.main_cognition.model_json import PhasePrompts
+from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.decide import available_workflows, group_part
 from workflows.main_cognition.phases.model import complete, phase_prompts
 from workflows.main_cognition.phases.triage import CATEGORIES
@@ -60,6 +68,7 @@ from workflows.main_cognition.schemas import (
     RouteCheck,
     RouteChoice,
     RoutedDecision,
+    WorkflowOption,
 )
 from workflows.main_cognition.story_prefix import StoryPrefix, shard_label
 
@@ -68,7 +77,7 @@ BODY_WORKFLOWS = {"minecraft": "minecraft", "minecraft_project": "minecraft"}
 #: Workflows whose goal is the decision text itself. Their dispatch drops a
 #: routed ``instructions`` or ``instruction`` argument, so the start uses the
 #: decision text unchanged. Other arguments (for example ``tool_goal``) stay.
-DECISION_GOAL_WORKFLOWS = frozenset({"tool_call"})
+DECISION_GOAL_WORKFLOWS = frozenset({"tool_call", "assistant"})
 
 
 def stable_action_id(dispatch: ActionDispatch, index: int) -> str:
@@ -98,7 +107,7 @@ def group_of(work: CycleWork, decision: ActionDecision) -> StimulusGroup:
 
 def render_group_stimuli(work: CycleWork, group: StimulusGroup) -> str:
     """Return the group's stimuli with their ids, source, and kind, so routing can cite them."""
-    lines = [f"- id={item.knoxel_id} source={item.source} kind={item.kind} text={item.text!r}"
+    lines = [f"- id={item.knoxel_id} source={item.source} kind={item.kind} text={work.prompt_summaries.get(item.knoxel_id, item.text)!r}"
              for item in work.request.stimuli if item.knoxel_id in group.stimulus_ids]
     return "\n".join(lines) or "(none)"
 
@@ -114,48 +123,77 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
     """Return the shared story prefix and then the routing instruction for one decision as the last turn."""
     request = work.request
     group = group_of(work, decision)
-    instruction = format_content(prefix.fill(prompts.user_template),
+    values = RouteTemplateValues(
         part=group_part(work, prompts, prefix, group),
         decision=decision.text,
         stimuli=render_group_stimuli(work, group),
         memories=render_memories(work),
-        goals=render_context(work.goals) if work.goals.changes else "(none)",
-        managed_runs=render_context(request.managed_runs) if request.managed_runs else "(none)",
+        goals=render_goal_changes(work.goals) if work.goals.changes else "(none)",
+        managed_runs=render_managed_runs(request.managed_runs) if request.managed_runs else "(none)",
         capabilities="\n".join(f"- {item}" for item in request.capabilities) or "(none)",
         workflows="\n".join(f"- {item.name}: {item.description}" for item in available_workflows(work)),
-        wait_default_seconds=request.wait_default_seconds,
-    ).text
+        wait_default_seconds=request.wait_default_seconds)
+    instruction = fit_shard_instruction(prefix.fill(prompts.user_template), values,
+        frozenset({"decision", "stimuli", "memories", "goals", "managed_runs", "capabilities"}),
+        request.images, prefix.settings)
     return prefix.ask(instruction)
 
 
 def route(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix,
           decision: ActionDecision) -> RouteAnswer:
     """Run the routing call of one decision. Runs in a worker thread and does not change ``work``."""
-    check = RouteCheck(workflow_names=[item.name for item in available_workflows(work)])
-    return complete(context, work, build_messages(work, prompts, prefix, decision), RouteAnswer,
-                    grounded=True, emotion=False, grounding_at=len(prefix.turns), capabilities=True,
-                    validation_context=check.model_dump())
+    runs = work.request.managed_runs
+    changed_goal = any(item.change in {"add", "complete", "defer", "refuse", "reprioritize"}
+                       for item in work.goals.changes)
+    change_sources = {item.knoxel_id for item in work.request.stimuli
+                      if item.knoxel_id in decision.stimulus_ids and
+                      (item.kind in {"user.input", "minecraft.world", "workflow.question", "workflow.event"}
+                       or changed_goal and item.kind == "thought.created")}
+    check = RouteCheck(workflow_names=[item.name for item in available_workflows(work)],
+        visible_run_ids=frozenset(run.run_id for run in runs if run.run_id),
+        updatable_run_ids=frozenset(run.run_id for run in runs if run.run_id and run.updates_open
+            and run.state in {"running", "accepted", "waiting_for_input"}),
+        pending_revision_run_ids=frozenset(run.run_id for run in runs if run.run_id and run.revision > run.applied_revision),
+        partner_sources=frozenset(item.knoxel_id for item in work.request.stimuli if item.kind == "user.input"),
+        change_sources=frozenset(change_sources))
+    try:
+        return complete(context, build_messages(work, prompts, prefix, decision), RouteAnswer,
+                        validation_context=check)
+    except AnswerAttemptsExhausted as error:
+        assert context.runtime is not None
+        decision_key = hashlib.sha256(decision.model_dump_json().encode()).hexdigest()[:16]
+        context.runtime.environment.write_text(f"scratch/route-rejected-{decision_key}.txt",
+            f"{error}\n\n{error.raw_answer}")
+        return RouteAnswer(action_type="Idle", reasoning="Route validation exhausted. No action dispatched.")
 
 
 def routed_decisions(work: CycleWork, answers: list[RouteAnswer]) -> list[RoutedDecision]:
     """Pair each decision with its group facts and its route."""
-    routed = []
+    routed: list[RoutedDecision] = []
     for decision, answer in zip(work.state.decisions, answers, strict=True):
         group = group_of(work, decision)
-        routed.append(RoutedDecision(group=group.key, stimulus_ids=list(group.stimulus_ids),
+        routed.append(RoutedDecision(group=group.key, stimulus_ids=list(decision.stimulus_ids),
                                      correlation_id=group.correlation_id, decision=decision.text,
-                                     route=RouteChoice.model_validate(answer.model_dump())))
+                                     route=RouteChoice(action_type=answer.action_type, workflow_name=answer.workflow_name,
+                                         arguments=answer.arguments, presentation=answer.presentation, reasoning=answer.reasoning)))
+        if answer.parallel_inquiry:
+            related = answer.arguments.related_run_id or answer.arguments.run_id
+            routed.append(RoutedDecision(group=group.key, stimulus_ids=list(decision.stimulus_ids),
+                correlation_id=group.correlation_id, decision=answer.parallel_inquiry,
+                route=RouteChoice(action_type="ToolCall", workflow_name="assistant",
+                                  arguments=ActionArguments(related_run_id=related),
+                                  reasoning="Independent observation selected with the task.")))
     return routed
 
 
-def action_dispatches(routes: list[RoutedDecision]) -> list[ActionDispatch]:
+def action_dispatches(routes: list[RoutedDecision], decision_tick: int) -> list[ActionDispatch]:
     """Return one dispatch proposal for each route that is not quiet, without external effects.
 
     ``content`` is the decision text, unchanged. Quiet routes stay in the
     decision record. They cannot invoke a body or public workflow, even when
     they carry a valid workflow name.
     """
-    dispatches = []
+    dispatches: list[ActionDispatch] = []
     for index, item in enumerate(routes):
         answer = item.route
         if answer.action_type in QUIET_ACTIONS:
@@ -163,9 +201,13 @@ def action_dispatches(routes: list[RoutedDecision]) -> list[ActionDispatch]:
         dispatch = ActionDispatch(
             workflow_name=answer.workflow_name, action_type=answer.action_type, content=item.decision,
             arguments=decision_goal_arguments(answer.workflow_name, answer.arguments),
-            presentation=pickle_copy(answer.presentation),
+            presentation=deepcopy(answer.presentation),
             group=item.group, stimulus_ids=list(item.stimulus_ids), correlation_id=item.correlation_id)
         dispatch.action_id = stable_action_id(dispatch, index)
+        if dispatch.workflow_name == "memory_reconsolidation" and not dispatch.arguments.run_id:
+            # The same sleep intention can recur when new history builds up.
+            # Replays of this particular decision still address the same run.
+            dispatch.action_id += f"-{decision_tick}"
         dispatches.append(dispatch)
     return dispatches
 
@@ -178,13 +220,13 @@ def decision_goal_arguments(workflow_name: str, arguments: ActionArguments) -> A
     starts the run with the decision text, unchanged (decision D28).
     """
     target = arguments.workflow_name if workflow_name == "self_management" and arguments.operation == "start" else workflow_name
-    if target not in DECISION_GOAL_WORKFLOWS:
-        return pickle_copy(arguments)
+    if target not in DECISION_GOAL_WORKFLOWS or arguments.run_id:
+        return deepcopy(arguments)
     return ActionArguments.model_validate({key: value for key, value in arguments.payload().items()
                                            if key not in {"instructions", "instruction"}})
 
 
-def body_lease(dispatch: ActionDispatch) -> str:
+def body_lease(dispatch: ActionDispatch, workflows: list[WorkflowOption] | None = None) -> str:
     """Return the body that a dispatch claims for its whole run, or empty text.
 
     A start of ``minecraft`` or ``minecraft_project``, directly or through
@@ -197,10 +239,15 @@ def body_lease(dispatch: ActionDispatch) -> str:
     if target == "self_management" and arguments.operation == "start":
         target = arguments.workflow_name
     operation = arguments.operation or ("update" if arguments.run_id else "start")
-    return BODY_WORKFLOWS[target] if target in BODY_WORKFLOWS and operation == "start" else ""
+    if operation != "start":
+        return ""
+    if workflows is None:
+        return BODY_WORKFLOWS.get(target, "")
+    return next((option.exclusive_resource for option in workflows if option.name == target), "")
 
 
-def resolve_conflicts(dispatches: list[ActionDispatch], groups: list[StimulusGroup]) -> list[ActionDispatch]:
+def resolve_conflicts(dispatches: list[ActionDispatch], groups: list[StimulusGroup],
+                      workflows: list[WorkflowOption] | None = None) -> list[ActionDispatch]:
     """Reject the dispatches that conflict with a dispatch of higher priority. Deterministic.
 
     Priority follows the triage category of the group (``Critical`` first),
@@ -214,22 +261,41 @@ def resolve_conflicts(dispatches: list[ActionDispatch], groups: list[StimulusGro
     by_priority = sorted(range(len(dispatches)), key=lambda index: (-rank[dispatches[index].group],
                                                                      order[dispatches[index].group], index))
     resolved = list(dispatches)
-    acting: dict[ShardKey, str] = {}
+    acting: dict[tuple[ShardKey, bool], str] = {}
+    sleep_action: str | None = None
     leases: dict[str, str] = {}
+    updates: set[str] = set()
     for index in by_priority:
         dispatch = dispatches[index]
         if dispatch.status != "dispatched":
             continue
-        lease = body_lease(dispatch)
+        lease = body_lease(dispatch, workflows)
         reason = ""
-        if dispatch.group in acting:
-            reason = f"group {dispatch.group.kind}:{dispatch.group.ref} already acts through {acting[dispatch.group]}"
+        channel = (dispatch.group, dispatch.workflow_name == "assistant")
+        starts_sleep = dispatch.starts_memory_sleep()
+        if sleep_action is not None:
+            reason = f"higher-priority action {sleep_action} puts the character to sleep"
+        elif starts_sleep and acting:
+            reason = "a higher-priority action needs the character awake this cycle"
+        elif channel in acting:
+            reason = f"group {dispatch.group.kind}:{dispatch.group.ref} already acts through {acting[channel]}"
         elif lease and lease in leases:
             reason = f"body lease {lease} already claimed by {leases[lease]}"
+        updating = dispatch.arguments.operation == "update" or (
+            bool(dispatch.arguments.run_id) and not dispatch.arguments.operation and dispatch.workflow_name != "self_management")
+        if updating and dispatch.arguments.run_id in updates:
+            reason = f"another group already revised run {dispatch.arguments.run_id} this cycle"
         if reason:
-            resolved[index] = dispatch.model_copy(update={"status": "rejected", "rejection_reason": reason})
+            rejected = dispatch.model_copy()
+            rejected.status = "rejected"
+            rejected.rejection_reason = reason
+            resolved[index] = rejected
             continue
-        acting[dispatch.group] = dispatch.action_id
+        acting[channel] = dispatch.action_id
+        if starts_sleep:
+            sleep_action = dispatch.action_id
+        if updating:
+            updates.add(dispatch.arguments.run_id)
         if lease:
             leases[lease] = dispatch.action_id
     return resolved
@@ -258,33 +324,55 @@ def anticipate(context: RoleContext, work: CycleWork, prompts: PhasePrompts, pre
                                    embedder=Embedder(context, work.records))
 
 
-def run(context: RoleContext, work: CycleWork) -> CycleWork:
-    """Route the decisions, check conflicts, and record the expected reactions.
-
-    No receipts of earlier actions reach the cycle yet, so every success
-    prerequisite stays queued.
-    """
+def select_routes(context: RoleContext, work: CycleWork) -> CycleWork:
+    """Route character decisions without anticipating or executing their effects."""
     prompts = phase_prompts("route")
     # The route of a decision reads the prefix of the decision's group, like the decision itself.
-    prefixes = {decision.group: StoryPrefix(work, group=decision.group) for decision in work.state.decisions}
-    stop = context.runtime.stop_event
-    answers = ordered_parallel_map(lambda decision: route(context, work, prompts, prefixes[decision.group], decision),
-                                   work.state.decisions, workers=DECISION_WORKERS, cancel=stop)
+    prefixes = {decision.group: StoryPrefix(work, group=decision.group, settings=role_model(context.runtime).render_settings(),
+            capture_settings=role_model(context.runtime).capture_settings("main-cognition")) for decision in work.state.decisions}
+    stop = role_model(context.runtime).cancel
+    if role_model(context.runtime).model.connection.disable_threading:
+        answers = [route(context, work, prompts, prefixes[decision.group], decision)
+            for decision in work.state.decisions]
+    else:
+        with ThreadPoolExecutor(max_workers=DECISION_WORKERS) as executor:
+            futures = [executor.submit(copy_context().run, route, context, work, prompts, prefixes[decision.group], decision)
+                       for decision in work.state.decisions]
+            answers = wait_model_futures(futures, stop)
     work.routes = routed_decisions(work, answers)
-    dispatches = resolve_prerequisites(resolve_same_cycle(action_dispatches(work.routes)), {})
-    dispatches = resolve_conflicts(dispatches, work.state.stimulus_groups)
-    released = [item for item in dispatches if item.status == "dispatched"]
-    drafts = ordered_parallel_map(lambda item: anticipate(context, work, prompts, prefixes[item.group], item), released,
-                                  workers=DECISION_WORKERS, cancel=stop)
+    proposals = action_dispatches(work.routes, provisional_tick(work))
+    dispatches = resolve_prerequisites(resolve_same_cycle(proposals), {})  # pm-lint: allow PM005 -- no prerequisite action IDs have completed at this stage
+    dispatches = resolve_conflicts(dispatches, work.state.stimulus_groups, work.request.available_workflows or None)
+    work.dispatches = dispatches
+    return work
+
+
+def anticipate_dispatches(context: RoleContext, work: CycleWork) -> CycleWork:
+    """Add expectations only for the dispatches this owner can release."""
+    prompts = phase_prompts("route")
+    prefixes = {decision.group: StoryPrefix(work, group=decision.group, settings=role_model(context.runtime).render_settings(),
+            capture_settings=role_model(context.runtime).capture_settings("main-cognition")) for decision in work.state.decisions}
+    released = [item for item in work.dispatches if item.status == "dispatched"]
+    stop = role_model(context.runtime).cancel
+    if role_model(context.runtime).model.connection.disable_threading:
+        drafts = [anticipate(context, work, prompts, prefixes[item.group], item) for item in released]
+    else:
+        with ThreadPoolExecutor(max_workers=DECISION_WORKERS) as executor:
+            futures = [executor.submit(copy_context().run, anticipate, context, work, prompts, prefixes[item.group], item) for item in released]
+            drafts = wait_model_futures(futures, stop)
     for dispatch, expected in zip(released, drafts, strict=True):
         dispatch.expectations = expected
-    work.dispatches = dispatches
     work.state.dispatches = [ActionDispatchRef(group=item.group, correlation_id=item.correlation_id,
                                                workflow=item.workflow_name, action_type=item.action_type)
                              for item in released]
     work.receipt("route", f"routed {len(work.routes)} decisions; released {len(released)} of "
-                          f"{len(dispatches)} dispatches; {sum(len(item) for item in drafts)} expectations")
+                          f"{len(work.dispatches)} dispatches; {sum(len(item) for item in drafts)} expectations")
     return work
+
+
+def run(context: RoleContext, work: CycleWork) -> CycleWork:
+    """Route decisions, resolve dispatch conflicts, and anticipate released actions."""
+    return anticipate_dispatches(context, select_routes(context, work))
 
 
 __all__ = [

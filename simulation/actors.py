@@ -14,14 +14,14 @@ import hashlib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from pm.memory.store import MemoryStore
 from pm.records.enums import FeatureType, InterlocusType
 
 
 def world_time(value: datetime) -> datetime:
-    """Normalize persisted world times; legacy naive seed times are UTC."""
+    """Normalize world times; offset-free checkpoint and runtime times are UTC."""
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
@@ -47,7 +47,23 @@ class ActorProfile(BaseModel):
     relationship: Literal["user_and_ai_companion"] = "user_and_ai_companion"
     source_checkpoint_sha256: str
     continuity_at: datetime = Field(description="Latest saved public dialogue, cognitive cycle, or world-clock time.")
-    dialogue: list[HistoricalTurn] = Field(min_length=1, description="Complete public history; text is unchanged.")
+    dialogue: list[HistoricalTurn] = Field(description="Complete public history, empty before first contact.")
+
+
+class ActorIdentity(BaseModel):
+    """Prompt-facing identity without the full public history.
+
+    The actor prompt carries this identity plus a bounded history selection.
+    The complete dialogue stays in :class:`ActorProfile` on disk for audit and
+    for the retrieval index.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    speaker_name: str = Field(min_length=1, description="Real user name from the character home.")
+    companion_name: str = Field(min_length=1, description="Actual AI companion name; never a transport ID.")
+    relationship: Literal["user_and_ai_companion"] = "user_and_ai_companion"
+    continuity_at: datetime = Field(description="Latest saved public dialogue, cognitive cycle, or world-clock time.")
+    source_checkpoint_sha256: str
 
 
 class ActorSummary(BaseModel):
@@ -70,15 +86,28 @@ class ConversationTurn(BaseModel):
 
 
 class DeliveryEvidence(BaseModel):
-    """Public delivery metadata available to the director, never the actor."""
+    """Public delivery metadata available to the director, never the actor.
+
+    Runtime records use offset-free UTC; scenario deliveries include offsets.
+    Normalize both to aware UTC before comparing them with scenario times.
+    The original controller timeline remains unchanged.
+    """
 
     kind: Literal["actor", "speech"]
     speaker: str
-    timestamp: datetime
+    timestamp: datetime = Field(description="Delivery instant normalized to timezone-aware UTC.")
     content: str
+    output_id: int | None = None
+    addressee_entity_id: int | None = None
     delivery_id: str | None = None
     target: str | None = None
     source: str | None = None
+
+    @field_validator("timestamp")
+    @classmethod
+    def timestamp_utc(cls, value: datetime) -> datetime:
+        """Preserve the delivery instant under the runtime's UTC convention."""
+        return world_time(value)
 
 
 class SavedClock(BaseModel):
@@ -103,9 +132,10 @@ def profile_from_store(store: MemoryStore, checkpoint: Path) -> ActorProfile:
                                        at=world_time(record.timestamp_world_begin), text=record.content))
     dialogue.sort(key=lambda row: (row.at, row.record_id))
     speaker = store.ghost_config.user_name
-    if not any(row.speaker == speaker for row in dialogue):
-        raise ValueError(f"No public {speaker} utterances exist to ground this simulation actor.")
-    continuity = dialogue[-1].at
+    if not store.all_knoxels:
+        raise ValueError(f"No public {speaker} utterances or initialized character records exist.")
+    continuity = (dialogue[-1].at if dialogue else
+                  max(world_time(record.timestamp_world_begin) for record in store.all_knoxels.values()))
     if store.states:
         continuity = max(continuity, world_time(store.states[-1].timestamp))
     clock_path = checkpoint.parent / "runtime" / "clock.json"
@@ -121,8 +151,15 @@ def profile_from_store(store: MemoryStore, checkpoint: Path) -> ActorProfile:
 
 def load_profile(home: Path) -> ActorProfile:
     """Load an accepted source checkpoint and derive its public actor profile."""
-    checkpoint = home / "ghost.pickle"
+    checkpoint = home / "ghost.db"
     return profile_from_store(MemoryStore.from_checkpoint(checkpoint), checkpoint)
+
+
+def identity(profile: ActorProfile) -> ActorIdentity:
+    """Return the prompt-facing identity for one full profile."""
+    return ActorIdentity(speaker_name=profile.speaker_name, companion_name=profile.companion_name,
+                         continuity_at=profile.continuity_at,
+                         source_checkpoint_sha256=profile.source_checkpoint_sha256)
 
 
 def suggested_start(profile: ActorProfile) -> datetime:

@@ -10,29 +10,36 @@ Every story-framed call starts with the same three turns (plan section
    each in world-time order. Then the feeling in words and the new stimuli.
 3. The acknowledgement of the story.
 
-The instruction of the call comes last. The prefix reads only the cycle
-state, so all calls that read the same workspace get the same bytes and the
-provider can reuse its cache. The triage, appraise, retrieve, codelets,
+The instruction of the call comes last. Calls can reuse the provider's
+cached prefix when their evidence and image attachments match.
+The triage, appraise, retrieve, codelets,
 structures, and attention phases read the workspace before attention changes
 it. The experience, goals, decide, and route phases build the prefix again
 and read the updated shards. The experience phase adds the subjective
 experience to the self tail, so the later phases read it too.
 
-The prompt texts are in ``phases/prompts/story.yaml``. The prefix holds no
-record ids and no embeddings.
+The prompt texts are in ``phases/prompts/story.yaml``. The renderer retains
+the selected workspace record IDs so codelet views can reuse that evidence.
 """
 from __future__ import annotations
+
+from dataclasses import replace
+from uuid import uuid4
+from pm.context_render.shards import select_shards, shard_prompt_turns
+from pm.context_render.budget import TokenEstimator
+from pm.context_render.prompt import RenderSettings, RendererCaptureSettings, require_rendered_prompt
+from workflows.main_cognition.rendering import CognitionStoryInput, render_cognition_story, shard_prompt, render_cognition_guidance
 
 from pm.context_render.story import (
     RecordView, shard_block_text, shard_name, story_entity_names, story_shards,
 )
-from pm.context_render.turns import Role, Turn, format_content
+from pm.context_render.turns import Turn
 from pm.records.workspace import SELF_SHARD, ShardKey, WorkspaceShard
 
 from workflows.main_cognition.codelet_registry import fill
 from workflows.main_cognition.csm_view import render_story
 from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
-from workflows.main_cognition.model_json import PhasePrompts
+from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.model import phase_prompts
 
 
@@ -45,7 +52,7 @@ def shard_label(key: ShardKey, request: CycleRequest) -> str:
     lives in :func:`pm.context_render.story.shard_name`, which the memory
     inspector calls with the names of the checkpoint.
     """
-    return shard_name(key, user_entity_id=request.user_entity_id, user_name=request.user_name,
+    return shard_name(key, user_entity_id=request.user_entity_id or 0, user_name=request.user_name,
                       entity_names=request.entity_names)
 
 
@@ -80,7 +87,7 @@ def story_entities(work: CycleWork) -> str:
     :func:`pm.context_render.story.story_entity_names`.
     """
     return story_entity_names([group.key for group in work.state.stimulus_groups],
-                              user_entity_id=work.request.user_entity_id, user_name=work.request.user_name,
+                              user_entity_id=work.request.user_entity_id or 0, user_name=work.request.user_name,
                               entity_names=work.request.entity_names)
 
 
@@ -139,14 +146,15 @@ class StoryPrefix:
     """
 
     def __init__(self, work: CycleWork, prompts: PhasePrompts | None = None,
-                 group: ShardKey | None = None) -> None:
+                 group: ShardKey | None = None, *, settings: RenderSettings,
+                 capture_settings: RendererCaptureSettings | None = None, select_context: bool = True) -> None:
         """Build the prefix of the whole moment, or with ``group`` the prefix of one stimulus group.
 
         The prefix of one group shows the self shard and that group's shard,
         the group's stimuli as new events, and the group's entity as the
         other character. The self tail leaves out the experiences of this
         cycle that belong to the other groups (``ExperienceResult.hidden_for``).
-        Without ``group``, every call of the cycle gets the same bytes.
+        Without ``group``, the story includes all current stimulus groups.
         """
         request = work.request
         self.prompts = prompts or phase_prompts("story")
@@ -155,22 +163,51 @@ class StoryPrefix:
         self.entity = story_entities(work) if group is None else (
             shard_label(group, request) if group.kind == "entity" else request.user_name)
         hidden = set(work.experience.hidden_for(group))
-        blocks = [shard_block(self.prompts, shard.key, shard_label(shard.key, request), self.companion,
-                              work.records, shard.item_ids(),
-                              [record_id for record_id in shard.tail_ids if record_id not in hidden])
-                  for shard in shown_shards(work, group)]
         new_ids = [record_id for item in groups for record_id in item.stimulus_ids] if group is not None else [
             item.knoxel_id for item in request.stimuli]
         system = self.fill(self.prompts.system_prompt).strip()
-        story = format_content(self.fill(self.prompts.story_template),
-            character_card=request.character_card.strip() or "(no character card)",
-            shards="\n\n".join(blocks),
-            feeling=work.affect.felt or work.state_summary or "(no feeling recorded)",
-            new=render_story(work.records, new_ids, with_id=False) or "(nothing new happens)",
-        ).text.strip()
-        self.turns = [Turn(Role.System, system), Turn(Role.User, story),
-                      Turn(Role.Assistant, self.fill(self.prompts.story_ack).strip())]
-        self.story_text = f"{system}\n\n{story}"
+        if request.runtime_orientation:
+            system += "\n\n" + request.runtime_orientation
+        if request.latest_body_observation:
+            system += "\n" + request.latest_body_observation
+        target_id = int(group.ref) if group is not None and group.kind == "entity" else request.user_entity_id
+        situations = request.situational_guidance
+        if group is not None:
+            situations = [situation for situation in situations
+                          if situation.partner is not None and situation.partner.entity_id == target_id]
+        shard_inputs = select_shards(work.state.workspace, [item.key for item in groups], hidden_tail=hidden,
+            user_id=request.user_entity_id or 0, user_name=request.user_name, entity_names=request.entity_names)
+        record_ids = set(new_ids)
+        for shard in shard_inputs:
+            record_ids.update(shard.item_ids)
+            record_ids.update(shard.tail_ids)
+        self.render_input = CognitionStoryInput("main cognition story", self.companion, system,
+            self.fill(self.prompts.story_template), self.fill(self.prompts.story_ack).strip(),
+            self.prompts.shard_template, self.prompts.shard_labels,
+            request.character_card.strip() or "(no character card)",
+            work.affect.felt or work.state_summary or "(no feeling recorded)",
+            f"Runtime world time: {request.cycle_time.isoformat()} UTC. Partner receptivity is unknown without evidence.",
+            render_story(work.records, new_ids, with_id=False) or "(nothing new happens)",
+            frozenset(new_ids), {record_id: work.records[record_id] for record_id in record_ids}, shard_inputs, situations=tuple(situations), images=request.images)
+        self.select_context = select_context
+        self.settings = settings
+        self.capture_settings = capture_settings
+        prefix_input = replace(self.render_input, optional_ceiling=settings.input_ceiling * 2 // 3)
+        if situations:
+            guidance = render_cognition_guidance(situations, settings)
+            prefix_input = replace(prefix_input, guidance=guidance, situations=())
+        self.shared_input: CognitionStoryInput = prefix_input
+        self.prefix_record_ids: frozenset[int]
+        if select_context:
+            rendered = render_cognition_story(prefix_input, settings)
+            self.prefix_record_ids = frozenset(item.record_id for item in rendered.evidence if item.included)
+        else:
+            # Triage measures each exact candidate set and owns its evidence receipt.
+            self.prefix_record_ids = frozenset(prefix_input.records) - prefix_input.new_ids
+            turns = shard_prompt_turns(shard_prompt(prefix_input), self.prefix_record_ids)
+            rendered = require_rendered_prompt(prefix_input.operation, turns, settings)
+        self.turns = list(rendered.turns)
+        self.story_text = rendered.raw_text
         self.targets: dict[str, ShardKey] = {"self": SELF_SHARD}
         for item in groups:
             if item.key != SELF_SHARD:
@@ -180,9 +217,26 @@ class StoryPrefix:
         """Replace the name placeholders ``{companion_name}`` and ``{entity_name}``."""
         return fill(text, self.companion, self.entity)
 
+    def ask_with_shared_evidence(self, instruction: str) -> list[Turn]:
+        """Keep the selected prefix records and resolve images across the prefix and instruction together."""
+        input = replace(self.shared_input, instruction=instruction)
+        turns = shard_prompt_turns(shard_prompt(input), self.prefix_record_ids)
+        estimator = TokenEstimator(estimate_factor=self.settings.estimate_factor)
+        if estimator.estimate(turns) <= self.settings.input_ceiling:
+            return list(turns)
+        return list(render_cognition_story(input, self.settings).turns)
+
     def ask(self, instruction: str) -> list[Turn]:
         """Return the prefix and then ``instruction`` as the last user turn."""
-        return [*self.turns, Turn(Role.User, instruction.strip())]
+        if not self.select_context:
+            input = replace(self.shared_input, instruction=instruction.strip())
+            return list(shard_prompt_turns(shard_prompt(input), self.prefix_record_ids))
+        input = replace(self.render_input, instruction=instruction.strip(), optional_ceiling=self.settings.input_ceiling - 1500)
+        settings = self.settings
+        if self.capture_settings is None:
+            return list(render_cognition_story(input, settings).turns)
+        rendered = render_cognition_story(input, settings)
+        return list(rendered.turns)
 
     def label(self, key: ShardKey) -> str:
         """Return the target label of ``key``. A key that is not a target raises StopIteration."""

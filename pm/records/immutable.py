@@ -41,6 +41,7 @@ def freeze(value):
 
 def freeze_record(record) -> None:
     """Protect logical fields. Derived embeddings and access times remain writable."""
+    record._committed = True
     for name in type(record).model_fields:
         if name not in {"embedding", "embedding_model", "last_accessed"}:
             object.__setattr__(record, name, freeze(getattr(record, name)))

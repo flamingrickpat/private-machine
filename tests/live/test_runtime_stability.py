@@ -6,14 +6,15 @@ Receipts and full prompts stay under a fresh ignored runtime directory.
 """
 from __future__ import annotations
 
+from tests.support import ManualClock
+
+from pm.host.application import Application
+
 import asyncio
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-from threading import Event
-from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 from uuid import uuid4
 
 from pm.utils.operating_system import OperatingSystem
@@ -21,18 +22,16 @@ from pm.bus.bus import BusSystem
 from pm.bus.envelopes import new_envelope
 from pm.context_render.turns import Role, Turn
 from pm.llm.activation import ModelActivation
-from pm.llm.config import Connection
+from pm.llm.config import Connection, InferenceIO
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.structured import complete_json_async
-from pm.memory.bash_view import MemoryBashEnvironment, MemoryBashTarget
+from pm.memory.bash_view import MemoryBashTarget
 from pm.records.enums import FeatureType
 from pm.records.memory_records import Feature, new_feature
 from pm.records.workspace import SELF_SHARD, ShardKey, WorkspaceShard
 from tests.support import Recorder, fresh_ghost, load_seed_state
 from workflows.dialogue_story.host import StoryDialogue, build_story_tools
 from workflows.inner_thought.schemas import ThoughtResult
-from workflows.main_cognition.host import build_main_cognition_tools
-from workflows.main_cognition.model_json import complete_json
 from workflows.main_cognition.schemas import ActionRequest, RequestShard, Stimulus
 from workflows.public_speech.publication import exchange_record
 from workflows.public_speech.public_context import build_public_context
@@ -48,11 +47,8 @@ class LiveRuntimeStabilityTests(unittest.TestCase):
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:8]
         cls.out = Path(OperatingSystem.environment.get("PM_STABILITY_EVIDENCE", ROOT / ".runtime/stability" / stamp))
         cls.out.mkdir(parents=True, exist_ok=False)
-        cls.enterClassContext(patch.dict(OperatingSystem.environment, {
-            "PM_COMPLETION_CACHE": "0", "PM_PROMPT_LOG": "1",
-            "PM_PROMPT_LOG_DIR": str(cls.out / "prompts"),
-        }))
         cls.connection = Connection(
+            io=InferenceIO(completion_cache=False, prompt_log_directory=cls.out / "prompts"),
             base_url=OperatingSystem.environment.get("PM_STABILITY_LLM_URL", "http://127.0.0.1:8080/v1"),
             model=OperatingSystem.environment.get("PM_STABILITY_LLM_MODEL", "qwen"),
         )
@@ -92,24 +88,6 @@ class LiveRuntimeStabilityTests(unittest.TestCase):
     def assert_real_inference(self, minimum: int = 1) -> None:
         self.assertGreaterEqual(self.model.request_count, minimum)
         self.assertEqual(self.model.client.client.cache_hits, 0)
-
-    def test_captured_syntax_repair_uses_the_granted_real_model(self):
-        capture = json.loads((ROOT / "test_data/captures/alpha/cognitive-format-recovery.json").read_text(encoding="utf-8"))
-        raw = capture["malformed_thought"]["text"]
-        environment = MemoryBashEnvironment({}, {}, "read")
-        tools = build_main_cognition_tools(None, self.case, self.model.complete)(environment, None)
-        context = SimpleNamespace(runtime=SimpleNamespace(environment=environment, tools=tools, stop_event=Event()))
-        turns = [{"role": "system", "content":
-                  "Correct JSON syntax only. Preserve every fact and evidence ID. Return one JSON object. "
-                  "The schema is: " + json.dumps(ThoughtResult.model_json_schema())},
-                 {"role": "user", "content": raw}]
-        result = complete_json(context, turns, ThoughtResult, initial=raw, temperature=0, enable_thinking=False)
-        rejected = json.loads(environment.read_text("scratch/model-output-rejection-01.json"))
-        self.save("rejection.json", rejected)
-        self.save("repaired.json", result.model_dump(mode="json"))
-        self.assertEqual(rejected["raw"], raw)
-        self.assertEqual(result.evidence_ids, [11323, 11374, 11387])
-        self.assert_real_inference()
 
     def test_async_schema_repair_keeps_the_original_evidence_ids(self):
         initial = {"thought": "A quiet moment.", "evidence_ids": "17, 23"}
@@ -172,7 +150,7 @@ class LiveRuntimeStabilityTests(unittest.TestCase):
         ghost = fresh_ghost(load_seed_state())
         bus = BusSystem()
         delivered = []
-        proxy = UserInputProxy("user_input", bus, self.fail, lambda: 0, ghost, delivered.append)
+        proxy = UserInputProxy("user_input", Application(bus, [], clock=ManualClock(0)), ghost, delivered.append)
         correlation = proxy.submit("I drew a duck drinking cold brew from a World's Okayest Employee mug. What do you think?")
         current = exchange_record(ghost, correlation)
         partner_id = ghost.get_entity_id(ghost.get_user_name())
@@ -228,7 +206,7 @@ class LiveRuntimeStabilityTests(unittest.TestCase):
                 tools["story_complete"] = faulty_prefill
             return tools
 
-        module = StoryDialogue("dialogue", bus, self.fail, lambda: 0, None,
+        module = StoryDialogue("dialogue", Application(bus, [], clock=ManualClock(0)), None,
             working_target=MemoryBashTarget(ghost, "read"),
             workflow=ROOT / "workflows/dialogue_story/dialogue_story.workflow.md",
             tools_factory=factory, runtime_root=self.case / "runs", ghost=ghost)

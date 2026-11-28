@@ -32,9 +32,14 @@ memory.
 """
 from __future__ import annotations
 
+from workflows.main_cognition.prompt_values import AppraisalTemplateValues
+
+from pm.llm.role_model import role_model
+
 from pm_workflows.python_role import RoleContext
 
 from pm.context_render.turns import Turn, format_content
+from pm.records.enums import FeatureType
 from pm.records.mental_state import (
     MentalStateSample,
     alpha_clamp_delta,
@@ -50,7 +55,8 @@ from workflows.main_cognition import expectations
 from workflows.main_cognition.affect import appraise_state, describe_mental_state, regulation_mode
 from workflows.main_cognition.csm_view import Embedder
 from workflows.main_cognition.cycle_work import CycleWork, primary_group
-from workflows.main_cognition.model_json import PhasePrompts
+from workflows.main_cognition.interval_review import render_interval_review
+from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.model import complete, phase_prompts
 from workflows.main_cognition.schemas import AppraisalAffect, AppraisalResult, ExpectationOutcome
 from workflows.main_cognition.story_prefix import StoryPrefix
@@ -58,8 +64,8 @@ from workflows.main_cognition.story_prefix import StoryPrefix
 
 def render_triage(work: CycleWork) -> str:
     """Render each triage item with its reasoning and the matching stimulus text."""
-    stimuli = {item.knoxel_id: item.text for item in work.request.stimuli}
-    lines = []
+    stimuli = {item.knoxel_id: work.prompt_summaries.get(item.knoxel_id, item.text) for item in work.request.stimuli}
+    lines: list[str] = []
     for item in work.triage.items:
         lines.append(
             f"- id={item.knoxel_id} category={item.category} "
@@ -74,13 +80,19 @@ def render_triage(work: CycleWork) -> str:
 def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix) -> list[Turn]:
     """Return the shared story prefix and then the appraisal instruction as the last turn."""
     request = work.request
-    user = format_content(prefix.fill(prompts.user_template),
+    review = request.interval_review
+    if review is None:
+        raise ValueError("The appraise phase requires the cycle's interval review.")
+    user = format_content(prefix.fill(prompts.user_template), AppraisalTemplateValues(
+        interval_review=render_interval_review(review, companion_name=request.companion_name),
         state_summary=work.state_summary or "(no feeling recorded yet)",
         active_goals="; ".join(request.active_goals) or "(nothing in particular)",
         triage=render_triage(work),
-        expectations=expectations.render_outcomes(work.expectations),
-    )
-    return prefix.ask(user.text)
+        expectations=expectations.render_outcomes(work.expectations)))
+    instruction = user.text
+    if request.public_context is not None:
+        instruction += "\nPrior accepted feeling: " + request.public_context.feelings
+    return prefix.ask(instruction)
 
 
 def merge_expectations(result: AppraisalResult, outcomes: list[ExpectationOutcome]) -> AppraisalResult:
@@ -95,7 +107,10 @@ def merge_expectations(result: AppraisalResult, outcomes: list[ExpectationOutcom
     error, fear = expectations.effect(outcomes)
     deltas = dict(result.emotion_delta)
     deltas["fear"] = max(-1.0, min(1.0, (deltas["fear"] if "fear" in deltas else 0.0) + fear))
-    return result.model_copy(update={"expectation_error": error, "emotion_delta": deltas})
+    merged = result.model_copy()
+    merged.expectation_error = error
+    merged.emotion_delta = deltas
+    return merged
 
 
 def partner_entity(work: CycleWork) -> int | None:
@@ -138,7 +153,22 @@ def update_affect(work: CycleWork, appraisal: AppraisalResult) -> AppraisalAffec
     current = compute_mental_state(history, now=now, half_life_s=half_life, personality=request.personality)
     if entity is not None:
         current.state_relationship = compute_relationship_state(history, entity, now=now, half_life_s=half_life)
-    appraisal_state, delta = appraise_state(current, appraisal, entity_id=entity)
+    # Recalling or reinterpreting a partner does not supply another observation.
+    # Only cited dialogue in this cycle's newly claimed inputs can update the
+    # relationship. Codelet interpretations have their own mood-only path.
+    cited_ids = set(appraisal.evidence_ids)
+    observed_ids = set(request.observed_stimulus_ids)
+    relationship_evidence = False
+    for stimulus in request.stimuli:
+        if (entity is not None and stimulus.entity_id == entity
+                and stimulus.knoxel_id in cited_ids
+                and stimulus.knoxel_id in observed_ids
+                and stimulus.knoxel_id not in request.appraised_partner_input_ids
+                and work.records[stimulus.knoxel_id].feature_type == FeatureType.Dialogue.value):
+            relationship_evidence = True
+            break
+    appraisal_state, delta = appraise_state(current, appraisal, entity_id=entity,
+                                           relationship_evidence=relationship_evidence)
     # !!! ALPHA RUN ONLY: TEMPORARY FAILSAFE. FIX PROPERLY LATER. !!!
     # One stimulus moves one axis by a third at most. The commit stores the
     # clamped delta, so the next cycle reads the same sample.
@@ -167,11 +197,11 @@ def update_affect(work: CycleWork, appraisal: AppraisalResult) -> AppraisalAffec
 
 def run(context: RoleContext, work: CycleWork) -> CycleWork:
     prompts = phase_prompts("appraise")
-    prefix = StoryPrefix(work)
+    prefix = StoryPrefix(work, settings=role_model(context.runtime).render_settings(),
+            capture_settings=role_model(context.runtime).capture_settings("main-cognition"))
     relevant = expectations.relevant_expectations(work, Embedder(context, work.records))
     work.expectations = expectations.check(context, work, prefix, prompts, relevant)
-    result = complete(context, work, build_messages(work, prompts, prefix), AppraisalResult,
-                      grounded=True, emotion=True, grounding_at=len(prefix.turns))
+    result = complete(context, build_messages(work, prompts, prefix), AppraisalResult)
     result = merge_expectations(result, work.expectations)
     work.appraisal = result
     work.affect = update_affect(work, result)

@@ -6,34 +6,47 @@ source ids; a rejected answer never becomes accepted state. Only syntax and
 declared validation errors receive repair turns. Completion, measurement,
 recording, and programming errors keep their original boundary and propagate.
 
-Reading map: :func:`extract_json` reads the object, :class:`_Repair` owns the
-conversation and its rejections, :func:`complete_json` and
-:func:`complete_json_async` run the loop for synchronous and asynchronous
-completions, and :func:`repair_agent_result` applies the same policy to the
-final report of an agent session without replaying its tool actions.
+Each repair starts with the same fitted evidence and the latest bounded
+diagnostics. Each rejected sample consumes one configured validation attempt. Repairing a
+completed agent report never runs the agent's tools again.
 """
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
-import inspect
+from collections.abc import Sequence
 import json
-from functools import partial
+import re
 from threading import Event
-from typing import TypeVar, Protocol, runtime_checkable, cast, Awaitable
-from types import MethodType
+from typing import TypeVar
+from dataclasses import dataclass
 
 from json_repair import json_repair
-from json_repair.schema_repair import SchemaDefinitionError, schema_from_input
+from json_repair.schema_repair import SchemaDefinitionError
 from pm_workflows.protocol import AgentResult
 from pm_workflows.runtime import AgentModel
-from pydantic import BaseModel, SecretStr, ValidationError
+from pydantic import BaseModel, SecretStr, ValidationError, JsonValue, TypeAdapter
 
 from pm.llm.prompt_encoding import TurnInput
-from pm.llm.contracts import ContextMeasurement, ContextMeasurer
+from pm.llm.session import ModelSession
+from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.workflow_sessions import ConfiguredAgentModel
+from pm.llm.generation import GenerationSettings
+from pm.context_render.prompt import require_rendered_prompt
+from pm.context_render.correction import (
+    AgentReportCorrectionInput, CorrectionHistory, JsonCorrectionInput, render_agent_report_correction,
+    render_json_correction,
+)
+from pm.llm.prompt_encoding import normalize_turns
 
 T = TypeVar("T", bound=BaseModel)
-_MISSING = object()
+@dataclass(frozen=True, slots=True)
+class InitialResponse:
+    raw_text: str
+
+
+
+class InternalResponseSchemaError(RuntimeError):
+    pass
 
 
 class JsonOutputError(ValueError):
@@ -44,206 +57,267 @@ class ModelFormatError(JsonOutputError):
     """Repair history exhausted the input budget before a valid answer."""
 
 
-def extract_json(text: str) -> dict[str, object]:
+class RepeatedRejectionError(ModelFormatError):
+    """One identical problem rejected every answer of two complete repair conversations.
+
+    The second conversation started from the original messages, so the model
+    made the same mistake again and the same correction text failed again. A
+    further sample cannot plausibly help. The rejected answers stay where the
+    caller's ``on_rejection`` callback wrote them.
+    """
+
+    def __init__(self, problem: str, rejected_answers: int) -> None:
+        self.problem: str = problem
+        self.rejected_answers: int = rejected_answers
+        super().__init__(
+            f"The same validation problem rejected {rejected_answers} consecutive answers across a fresh "
+            f"repair conversation, so the correction text does not lead to a valid answer: {problem}")
+
+
+def extract_json(text: str) -> dict[str, JsonValue]:
     """Read an object, including an object inside a Markdown fence.
 
     Raise JsonOutputError for missing or malformed JSON. A non-text result
     raises TypeError because it violates the completion interface.
     """
-    if not isinstance(text, str):
-        raise TypeError("The completion must return text.")
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end < start:
         raise JsonOutputError("The model returned no JSON object.")
     try:
-        return cast(dict[str, object], json.loads(text[start:end + 1]))
-    except json.JSONDecodeError as error:
+        return TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_json(text[start:end + 1])
+    except ValidationError as error:
         raise JsonOutputError(f"The model returned invalid JSON: {error}") from None
 
 
-@runtime_checkable
-class MeasuredModel(Protocol):
-    """A model or callable that exposes an explicit context measurement API."""
-
-    def measure_context(self, messages: Sequence[TurnInput], *, cancel: Event | None = None,
-                        **generation: object) -> ContextMeasurement:
-        """Return estimated input usage and the configured input ceiling."""
-        ...
+#: JSON Schema keywords whose value is a list of alternative branches.
+_UNION_KEYWORDS = ("anyOf", "oneOf")
 
 
-def context_measure(complete: Callable[..., object]) -> ContextMeasurer | None:
-    """Resolve the supported completion forms through their named interfaces."""
-    if isinstance(complete, MeasuredModel):
-        return complete.measure_context
-    if isinstance(complete, MethodType):
-        owner = complete.__self__
-        if isinstance(owner, MeasuredModel):
-            return owner.measure_context
-    if isinstance(complete, partial):
-        return context_measure(complete.func)
-    return None
+def _null_branches_first(node: JsonValue) -> JsonValue:
+    if isinstance(node, list):
+        return [_null_branches_first(item) for item in node]
+    if isinstance(node, dict):
+        return _reorder_schema(node)
+    return node
 
 
-class _Repair[T: BaseModel]:
-    """Own one uncommitted conversation and its validation failures."""
+def _reorder_schema(schema: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    reordered: dict[str, JsonValue] = {}
+    for keyword, value in schema.items():
+        copied = _null_branches_first(value)
+        if keyword in _UNION_KEYWORDS and isinstance(copied, list):
+            null_branches = [branch for branch in copied if branch == {"type": "null"}]
+            other_branches = [branch for branch in copied if branch != {"type": "null"}]
+            copied = [*null_branches, *other_branches]
+        reordered[keyword] = copied
+    return reordered
 
-    def __init__(self, messages: Sequence[TurnInput], schema: type[T],
-                 validation_context: dict[str, object] | None,
-                 on_rejection: Callable[[int, str, str], None] | None,
-                 validate: Callable[[dict[str, object], str], T] | None, cancel: Event | None) -> None:
-        self.turns = list(messages)
-        self.schema = schema
-        self.validation_context = validation_context
-        self.on_rejection = on_rejection
-        self.validate = validate
-        self.cancel = cancel
-        self.attempt = 0
-        self.last_error = ""
 
-    def check_cancelled(self) -> None:
-        """Stop before validation, measurement, or another completion."""
-        if self.cancel is not None and self.cancel.is_set():
-            raise asyncio.CancelledError
+def _unmasked_problem(extracted: str, repair_schema: dict[str, JsonValue] | bool, problem: str) -> str:
+    """Return the rejection a model can act on when an optional field hid it.
 
-    def accept(self, raw: str) -> T | None:
-        """Validate an answer or append its correction turn."""
-        self.check_cancelled()
-        self.attempt += 1
-        # Resolve model metadata before the repair boundary so schema errors propagate.
-        repair_schema = schema_from_input(self.schema)
-        try:
-            try:
-                extracted = json.dumps(extract_json(raw))
-            except JsonOutputError:
-                extracted = raw
-            try:
-                payload = json_repair.loads(extracted, schema=repair_schema)
-            except SchemaDefinitionError:
-                raise
-            except ValueError as error:
-                # The library uses ValueError for malformed values and schema rejections.
-                raise JsonOutputError(str(error)) from error
-            return (self.validate(cast(dict[str, object], payload), raw) if self.validate is not None else
-                    self.schema.model_validate(payload, context=self.validation_context))
-        except (JsonOutputError, ValidationError) as error:
-            problem = str(error)
-        except SchemaDefinitionError:
-            raise
-        except ValueError as error:
-            if self.validate is None:
-                raise
-            problem = str(error)
-        self.last_error = problem
-        if self.on_rejection is not None:
-            self.on_rejection(self.attempt, raw, problem)
-        self.turns = [*self.turns, {"role": "assistant", "content": raw},
-                      {"role": "user", "content":
-                       f"The answer failed JSON or schema validation: {problem}\n"
-                       "Return one corrected JSON object only. Keep the original task facts and source IDs. "
-                       "Do not use Markdown fences. Escape quotation marks inside strings."}]
+    The repair library reports the last branch of a union that matched nothing.
+    Pydantic writes an optional field as ``[value, null]``, so a wrong value in
+    an optional field is reported as "Expected null at <path>". A model that
+    reads this drops the field instead of correcting it. This function repeats
+    the check with the null branch first, so the reported branch is the value
+    branch, and returns that problem.
+
+    Only the correction text changes. The accepted payload still comes from
+    the original schema, and a rejection that no null branch hid keeps its
+    original text.
+    """
+    null_first = repair_schema if isinstance(repair_schema, bool) else _reorder_schema(repair_schema)
+    if null_first == repair_schema:
+        return problem
+    try:
+        json_repair.loads(extracted, schema=null_first)
+    except SchemaDefinitionError as error:
+        raise InternalResponseSchemaError("The internal response schema is invalid.") from error
+    except ValueError as error:
+        return str(error)
+    # The reordered schema accepted the answer. Keep the original rejection.
+    return problem
+
+
+#: The repair library's enum rejection, which names the path but nothing else.
+_ENUM_PROBLEM = re.compile(r"Value at (?P<path>\S+) does not match enum")
+
+
+def _path_parts(path: str) -> list[str | int]:
+    """Split a reported path such as ``$.facts[21].record_type`` into its parts."""
+    parts: list[str | int] = []
+    for segment in path.split("."):
+        if segment in ("", "$"):
+            continue
+        name = segment.split("[", 1)[0]
+        if name:
+            parts.append(name)
+        for index in re.findall(r"\[(\d+)\]", segment):
+            parts.append(int(index))
+    return parts
+
+
+def _follow_reference(schema: dict[str, JsonValue], node: dict[str, JsonValue]) -> dict[str, JsonValue] | None:
+    """Return the definition a ``$ref`` such as ``#/$defs/FactFiling`` points at."""
+    reference = node.get("$ref")
+    if not isinstance(reference, str) or not reference.startswith("#/"):
+        return node
+    resolved: dict[str, JsonValue] | None = schema
+    for part in reference[2:].split("/"):
+        if resolved is None:
+            return None
+        child = resolved.get(part)
+        resolved = child if isinstance(child, dict) else None
+    return resolved
+
+
+def _schema_node(schema: dict[str, JsonValue], path: str) -> dict[str, JsonValue] | None:
+    """Return the JSON Schema node a reported path names, following ``$ref`` links.
+
+    Array indices are ignored while walking the schema because one ``items`` node
+    describes every element. The schema is foreign wire format, which is why this
+    module, and not the domain layer, walks it as a mapping.
+    """
+    node: dict[str, JsonValue] | None = schema
+    for part in _path_parts(path):
+        if node is None:
+            return None
+        node = _follow_reference(schema, node)
+        if node is None:
+            return None
+        if isinstance(part, int):
+            items = node.get("items")
+            node = items if isinstance(items, dict) else None
+            continue
+        properties = node.get("properties")
+        child = properties.get(part) if isinstance(properties, dict) else None
+        node = child if isinstance(child, dict) else None
+    if node is None:
         return None
-
-# Reset the repair history after more than this many rejected answers.
-RESET_STATE_LIMIT = 8
+    return _follow_reference(schema, node)
 
 
-def complete_json(complete: Callable[..., str], messages: Sequence[TurnInput], schema: type[T], *,
-                  measure: ContextMeasurer | None = None, validation_context: dict[str, object] | None = None,
-                  on_rejection: Callable[[int, str, str], None] | None = None,
-                  validate: Callable[[dict[str, object], str], T] | None = None,
-                  initial: object = _MISSING, cancel: Event | None = None, **generation: object) -> T:
-    """Repair local JSON syntax, then request corrections for rejected answers.
+def _answer_value(answer: JsonValue, path: str) -> JsonValue:
+    """Return the value a reported path names in the decoded model answer."""
+    current: JsonValue = answer
+    for part in _path_parts(path):
+        if isinstance(part, int):
+            if not isinstance(current, list) or part >= len(current):
+                return None
+            current = current[part]
+            continue
+        if not isinstance(current, dict) or part not in current:
+            return None
+        current = current[part]
+    return current
 
-    After nine consecutive rejections, start again with the original messages.
-    Each reset retains the validator, validation context, and cancellation event.
 
-    ``initial`` validates an existing agent result before any new completion.
-    ``measure`` returns input_tokens and input_budget_tokens with output space
-    reserved. It defaults to the completion model's measure_context method.
-    Missing measurement raises ValueError when repair is necessary. Cancellation
-    propagates. No tool actions or accepted state changes occur here.
+def _enum_detail(extracted: str, schema: dict[str, JsonValue] | bool, problem: str) -> str:
+    """Name the rejected value and the values its schema allows.
+
+    The repair library reports an enum violation as ``Value at $.facts[21].record_type
+    does not match enum.`` A model that cannot see what it wrote, or what the schema
+    accepts, sends the same value back. Measured on 2026-11-22: one fact
+    classification was repaired 164 times in 108 minutes with that text alone. This
+    appends one line per enum violation the schema can describe. A path the schema
+    does not describe keeps the original text, because a guessed allowed set would
+    be a guess about our own schema.
     """
-    if cancel is None and isinstance(complete, partial):
-        cancel = complete.keywords.get("cancel")
-    state = _Repair(messages, schema, validation_context, on_rejection, validate, cancel)
-    measure = measure or context_measure(complete)
-    rejections_since_reset = 0
+    matches = list(_ENUM_PROBLEM.finditer(problem))
+    if not matches or isinstance(schema, bool):
+        return problem
+    try:
+        answer = json.loads(extracted)
+    except ValueError:
+        return problem
+    details: list[str] = []
+    for match in matches:
+        path = match.group("path")
+        node = _schema_node(schema, path)
+        allowed = node.get("enum") if node is not None else None
+        if not isinstance(allowed, list):
+            continue
+        chosen = _answer_value(answer, path)
+        allowed_names = ", ".join(str(option) for option in allowed)
+        details.append(f"{path} is {chosen!r}, which the schema does not allow. Use one of {allowed_names}.")
+    if not details:
+        return problem
+    return problem + "\n" + "\n".join(details)
+
+
+def parse_response(raw: str, schema: type[T], *, validation_context: BaseModel | None = None) -> T:
+    try:
+        repair_schema = TypeAdapter[dict[str, JsonValue] | bool](dict[str, JsonValue] | bool).validate_python(schema.model_json_schema())
+    except ValidationError as error:
+        raise InternalResponseSchemaError(f"Invalid internal response schema: {schema.__name__}.") from error
+    try:
+        extracted = json.dumps(extract_json(raw))
+    except JsonOutputError:
+        extracted = raw
+    try:
+        payload = json_repair.loads(extracted, schema=repair_schema)
+    except SchemaDefinitionError as error:
+        raise InternalResponseSchemaError("The internal response schema is invalid.") from error
+    except ValueError as error:
+        problem = _unmasked_problem(extracted, repair_schema, str(error))
+        raise JsonOutputError(_enum_detail(extracted, repair_schema, problem)) from error
+    return schema.model_validate(payload, context=validation_context)
+
+
+def complete_json(session: ModelSession, messages: Sequence[TurnInput], schema: type[T], *,
+                  validation_context: BaseModel | None = None,
+                  initial: InitialResponse | None = None, initial_problem: str = "", cancel: Event | None = None,
+                  settings: GenerationSettings = GenerationSettings()) -> T:
+    original = tuple(normalize_turns(messages))
+    render_settings = session.renderer_settings_for(settings)
+    prompt = require_rendered_prompt(schema.__name__, original, render_settings)
+    corrections = CorrectionHistory()
+    if initial_problem:
+        correction = JsonCorrectionInput(schema.__name__, original, "", initial_problem)
+        prompt = render_json_correction(correction, render_settings)
     while True:
-        state.check_cancelled()
-        if initial is _MISSING:
-            if state.attempt and measure is None:
-                raise ValueError("JSON repair requires context measurement from the selected model.")
-            if measure is not None:
-                measurement = measure(state.turns, cancel=cancel, **generation)
-                if measurement["input_tokens"] > measurement["input_budget_tokens"]:
-                    if state.attempt:
-                        # Discard model repair chatter, retaining the original task and evidence.
-                        state = _Repair(messages, schema, validation_context, on_rejection, validate, cancel)
-                        rejections_since_reset = 0
-                        continue
-                    from pm.context_render.budget import RequiredContextTooLarge
-                    raise RequiredContextTooLarge("The initial rendered prompt exceeds its input ceiling.")
-        raw = (initial if isinstance(initial, str) else json.dumps(initial, ensure_ascii=False)) if initial is not _MISSING else complete(
-            state.turns, cancel=cancel, **generation)
-        initial = _MISSING
-        result = state.accept(raw)
-        if result is not None:
-            return result
-        rejections_since_reset += 1
-        if rejections_since_reset > RESET_STATE_LIMIT:
-            state = _Repair(messages, schema, validation_context, on_rejection, validate, cancel)
-            rejections_since_reset = 0
+        if cancel is not None and cancel.is_set():
+            raise asyncio.CancelledError
+        generation = settings.for_request(fresh_sample=corrections.rejected_answers > 0)
+        raw = initial.raw_text if initial is not None else session.complete(prompt.turns, settings=generation)
+        initial = None
+        try:
+            return parse_response(raw, schema, validation_context=validation_context)
+        except (JsonOutputError, ValidationError) as error:
+            diagnostic = corrections.record_rejection(schema.__name__, str(error))
+            if corrections.rejected_answers >= session.validation_attempts:
+                raise AnswerAttemptsExhausted(raw, diagnostic) from error
+            correction = JsonCorrectionInput(schema.__name__, original, raw, diagnostic)
+            prompt = render_json_correction(correction, render_settings)
 
 
-async def complete_json_async(complete: Callable[..., Awaitable[str]], messages: Sequence[TurnInput], schema: type[T], *,
-                              measure: ContextMeasurer | None = None, validation_context: dict[str, object] | None = None,
-                              on_rejection: Callable[[int, str, str], None] | None = None,
-                              validate: Callable[[dict[str, object], str], T] | None = None,
-                              initial: object = _MISSING, cancel: Event | None = None, **generation: object) -> T:
-    """Apply complete_json's repair policy to an asynchronous completion.
-
-    Synchronous context measurement runs in a worker thread. Cancellation
-    reaches measurement and completion through the supplied event.
-    """
-    if cancel is None and isinstance(complete, partial):
-        cancel = complete.keywords.get("cancel")
-    state = _Repair(messages, schema, validation_context, on_rejection, validate, cancel)
-    measure = measure or context_measure(complete)
-    rejections_since_reset = 0
+async def complete_json_async(session: ModelSession, messages: Sequence[TurnInput], schema: type[T], *,
+                              validation_context: BaseModel | None = None,
+                              initial: InitialResponse | None = None, cancel: Event | None = None,
+                  settings: GenerationSettings = GenerationSettings()) -> T:
+    original = tuple(normalize_turns(messages))
+    render_settings = session.resolved_renderer_settings_for(settings)
+    prompt = require_rendered_prompt(schema.__name__, original, render_settings)
+    corrections = CorrectionHistory()
     while True:
-        state.check_cancelled()
-        if initial is _MISSING:
-            if state.attempt and measure is None:
-                raise ValueError("JSON repair requires context measurement from the selected model.")
-            if measure is not None:
-                if inspect.iscoroutinefunction(measure):
-                    measurement = await measure(state.turns, cancel=cancel, **generation)
-                else:
-                    measurement = await asyncio.to_thread(measure, state.turns, cancel=cancel, **generation)
-                if measurement["input_tokens"] > measurement["input_budget_tokens"]:
-                    if state.attempt:
-                        # Discard model repair chatter, retaining the original task and evidence.
-                        state = _Repair(messages, schema, validation_context, on_rejection, validate, cancel)
-                        rejections_since_reset = 0
-                        continue
-                    from pm.context_render.budget import RequiredContextTooLarge
-                    raise RequiredContextTooLarge("The initial rendered prompt exceeds its input ceiling.")
-        raw = (initial if isinstance(initial, str) else json.dumps(initial, ensure_ascii=False)) if initial is not _MISSING else await complete(
-            state.turns, cancel=cancel, **generation)
-        initial = _MISSING
-        result = state.accept(raw)
-        if result is not None:
-            return result
-        rejections_since_reset += 1
-        if rejections_since_reset > RESET_STATE_LIMIT:
-            state = _Repair(messages, schema, validation_context, on_rejection, validate, cancel)
-            rejections_since_reset = 0
-
+        if cancel is not None and cancel.is_set():
+            raise asyncio.CancelledError
+        generation = settings.for_request(fresh_sample=corrections.rejected_answers > 0)
+        raw = initial.raw_text if initial is not None else await session.complete_async(prompt.turns, settings=generation)
+        initial = None
+        try:
+            return parse_response(raw, schema, validation_context=validation_context)
+        except (JsonOutputError, ValidationError) as error:
+            diagnostic = corrections.record_rejection(schema.__name__, str(error))
+            if corrections.rejected_answers >= session.validation_attempts:
+                raise AnswerAttemptsExhausted(raw, diagnostic) from error
+            correction = JsonCorrectionInput(schema.__name__, original, raw, diagnostic)
+            prompt = render_json_correction(correction, render_settings)
 
 
 def repair_agent_result(result: AgentResult, schema: type[T], model: AgentModel, *, instruction: str,
-                        cancel: Event | None = None,
-                        validate: Callable[[dict[str, object], str], T] | None = None) -> T:
+                        cancel: Event | None = None) -> T:
     """Validate an agent's final answer without replay of its tool actions.
 
     A correction uses the same endpoint and the agent's final text. It has no
@@ -254,19 +328,32 @@ def repair_agent_result(result: AgentResult, schema: type[T], model: AgentModel,
     parsed mapping and the raw answer, so a workflow can apply checks that the
     schema alone cannot express.
     """
+    if cancel is not None and cancel.is_set():
+        raise asyncio.CancelledError
+    raw = json.dumps(result.result_json, ensure_ascii=False) if result.result_json is not None else result.stdout
+    try:
+        return parse_response(raw, schema)
+    except (JsonOutputError, ValidationError) as error:
+        initial_problem = str(error)
     from pm.llm.activation import ModelActivation
     from pm.llm.config import Connection
     from pm.llm.stage_model import LazyStageModel
     # The session hands over a plain secret string; the connection field owns
     # the masking, so wrap it here instead of keeping a bare string around.
-    connection = Connection(base_url=model.base_url, model=model.model, api_key=SecretStr(model.api_key),
-                            context_window=model.context_window)
-    stage = LazyStageModel(connection, ModelActivation(), live_test=model.live_test)
-    messages = [{"role": "system", "content":
-                 "Correct the final report of a completed agent session. No tools are available. "
-                 "Keep recorded facts and source IDs. Do not invent tool results or repeat actions. "
-                 "The required JSON schema is: " + json.dumps(schema.model_json_schema(), ensure_ascii=False)},
-                {"role": "user", "content": instruction}]
-    initial = result.result_json if result.result_json is not None else result.stdout
-    return complete_json(stage.complete, messages, schema, initial=initial, cancel=cancel, validate=validate,
-                         measure=stage.measure_context, enable_thinking=False)
+    if isinstance(model, ConfiguredAgentModel):
+        connection = model.connection
+        activation = model.activation
+    else:
+        # Standalone native callers supply their endpoint directly, without a PM preset.
+        connection = Connection(base_url=model.base_url, model=model.model, api_key=SecretStr(model.api_key),
+                                context_window=model.context_window)
+        activation = ModelActivation()
+    stage = LazyStageModel(connection, activation, live_test=model.live_test)
+    session = ModelSession(stage, cancel)
+    generation = GenerationSettings(enable_thinking=model.enable_thinking)
+    render_settings = session.renderer_settings_for(generation)
+    input = AgentReportCorrectionInput(schema.__name__, instruction,
+        json.dumps(schema.model_json_schema(), ensure_ascii=False), raw, initial_problem)
+    prompt = render_agent_report_correction(input, render_settings)
+    return complete_json(session, prompt.turns, schema, initial=InitialResponse(raw), cancel=cancel,
+                         settings=generation)

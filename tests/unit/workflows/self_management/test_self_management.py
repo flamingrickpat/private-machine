@@ -5,6 +5,8 @@ workflow. No model endpoint or module thread is required.
 """
 from __future__ import annotations
 
+from pm.host.application import Application
+
 import threading
 import json
 import time
@@ -16,7 +18,6 @@ from pm_workflows.runtime import WorkflowRuntime
 
 from pm.bus.bus import BusSystem
 from pm.bus.envelopes import Envelope
-from pm.memory.store_tools import build_tools
 from workflows.companion import build_app
 from workflows.self_management.host import SelfManagement
 from pm.memory.store import MemoryStore
@@ -137,7 +138,7 @@ class SelfManagementModuleTests(unittest.TestCase):
         capture = json.loads((PROJECT_ROOT / "test_data/captures/alpha/game-existing-run-alias.json").read_text(encoding="utf-8"))["request"]
         with TemporaryDirectory() as tmp:
             ghost = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"))
-            module = SelfManagement("self_management", BusSystem(), self.fail, time.monotonic, None,
+            module = SelfManagement("self_management", Application(BusSystem(), []), None,
                 working_target=None, workflow=MANIFEST, tools_factory=lambda environment, batch: {},
                 runtime_root=Path(tmp), ghost=ghost)
             module.managed_workflows = frozenset({"minecraft_project"})
@@ -152,6 +153,12 @@ class SelfManagementModuleTests(unittest.TestCase):
             for operation in ("status", "cancel", "resume"):
                 request.payload = {**payload, "arguments": {**payload["arguments"], "operation": operation}}
                 self.assertEqual(module.prepare_input([request])["operation"], operation)
+            request.payload = {**payload, "content": "Inspect the original site",
+                               "arguments": {"operation": "", "run_id": "", "instructions": "", "tool_goal": "inspect"}}
+            direct = module.prepare_input([request])
+            self.assertEqual(direct["operation"], "start")
+            self.assertEqual(direct["instructions"], "Inspect the original site")
+            self.assertEqual(direct["arguments"]["tool_goal"], "inspect")
 
     def test_module_maps_action_arguments_to_a_receipt(self):
         with TemporaryDirectory() as tmp:
@@ -170,9 +177,9 @@ class SelfManagementModuleTests(unittest.TestCase):
                 clock=time.monotonic,
                 task_root=root / "tasks",
             )
-            app = build_app(None, root / "app-runtime", ghost=ghost, clock=time.monotonic)
+            app = build_app(None, root / "app-runtime", ghost=ghost, clock=None)
             module = SelfManagement(
-                "self_management", app.bus, self.fail, time.monotonic, None,
+                "self_management", Application(app.bus, []), None,
                 working_target=app.main_cog.working_target,
                 workflow=MANIFEST,
                 tools_factory=lambda environment, batch: build_management_tools(supervisor),

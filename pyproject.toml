@@ -1,9 +1,9 @@
 [project]
 name = "pm-next-v2"
-version = "1.0.2"
+version = "1.1.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "pm-workflows>=0.7.2",
+    "pm-workflows>=0.7.3",
     "pm-coder @ git+https://github.com/flamingrickpat/pm-coder.git@main",
     "pydantic>=2.9,<3",
     "PyYAML>=6,<7",
@@ -13,9 +13,9 @@ dependencies = [
     "tiktoken>=0.14,<1",
     "pillow>=10.0,<12",
     "json-repair",
-    "faiss-cpu>=1.12,<2",
     "numpy>=2,<3",
     "websockets>=17.1,<18",
+    "sqliteai-vector>=1.2,<2",
 ]
 
 [tool.uv.sources]

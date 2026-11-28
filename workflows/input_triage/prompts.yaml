@@ -1,0 +1,49 @@
+workflow_requests: |
+  On each triage item, set workflow_task only if that input itself explicitly asks the companion
+  to start a concrete task that one of the workflows below can perform. Indirect phrasing
+  such as "could you gather three logs?" can still be a direct request to do the work.
+  A capability question, current-state question, quoted request, joke, hypothetical,
+  request to change or check an existing run, or Critical input has workflow_task: null.
+  When one available worker can perform the requested work and answer an accompanying question
+  from its observations, select that worker now. Pass both parts as one task. Its admission
+  gets an immediate acknowledgment and its eventual result gets a separate reply. Leave genuinely
+  independent tasks that require different capabilities to action selection.
+  Use the current speaker's words. Do not take an earlier request, private thought, or persona
+  idea as permission. Do not add, relax, or infer requirements. Use the workflow's exact name.
+  The task object has the fields workflow_name and constraints.
+  In workflow_task.constraints, copy exact quotes from that input for explicit quantities,
+  items, locations, return conditions, and other task boundaries. Use [] if there are none.
+  The worker receives the whole original message, including any requirements you do not quote.
+
+extraction: |
+  In this same answer, also supply entity_extraction: {"claims": []}.
+  Propose at most four useful entity claims across the new inputs. An empty list is valid.
+  Every claim requires subject_entity_id (integer), source_ids (list of evidence integers), layer,
+  claim_key, statement (short attributed assertion), epistemic_kind, and confidence (number from 0 to 1).
+  Use source_ids, never source_id. Use epistemic_kind: observation, report, inference, or hypothetical.
+  A report also requires exact_quote containing a verbatim substring from its source.
+  This is evidence maintenance, not a decision about permission to speak or act.
+  Use only subject entity IDs and source IDs supplied in the frozen context.
+  Copy an exact_quote for a report. A report records what the speaker said, not proof of external truth.
+  A report may restate only what the speaker actually said. Treat interpreting a request as pretend, role-play, or literal as an inference unless the speaker explicitly establishes that frame.
+  Keep observations, reports, inferences, and hypotheticals distinct. Dialogue alone does not establish an observation.
+  Preserve who asks and who should act. If someone repeats the companion's description, cite it as a reply to that description.
+  Use the layer background, relationship, pattern, situation, perspective, or open_question as appropriate.
+  Give claim_key a stable, meaningful proposition name. Reuse a supplied key for the same proposition.
+  Confidence describes support for this attributed claim, not certainty about another mind.
+  Use perspective_entity_id only for a claim about another entity's attributed knowledge or belief.
+  Receiving and responding differ. Use interaction.dimension receive or respond only when this estimate has evidence.
+  Use interaction.ability can, cannot, or unknown. Recent sending does not establish future receiving or responding.
+  When a claim describes an evidenced ability to receive or respond, include its structured interaction estimate.
+  Prose alone does not maintain that estimate. Keep the dimension separate from activity or willingness.
+  When replacing an existing interaction claim, include the replacement dimension and ability on the new claim.
+  If the evidence withdraws the old estimate without supporting a replacement, use unknown rather than inventing an ability.
+  Presence, activity, willingness, and interruptibility can remain separate attributed situation statements.
+  Time cannot establish an unobserved replacement state. Unknown time zones remain unresolved.
+  The host supplies observed time. Supply applicable_from_utc or applicable_until_utc only for an evidenced interval.
+  review_after_utc can mark an uncertain situation estimate due for reconsideration. It never establishes the opposite estimate.
+  For an explicit correction, copy exact existing IDs into correction_target_ids from the supplied current claims.
+  A competing interpretation can use challenge_target_ids. Do not retract an unrelated claim or an entire topic by matching words.
+  When no existing target is supplied, preserve the report as new evidence without inventing a correction ID.
+  Never invent claim IDs, proposal IDs, fingerprints, commit IDs, or hashes. The host supplies these fields.
+  Add entity_extraction beside the existing items and codelet_budget fields. Return only the combined JSON object.

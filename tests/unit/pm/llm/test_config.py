@@ -13,6 +13,20 @@ class ModelConfigTests(unittest.TestCase):
     def setUp(self):
         self.config = load_config("config.example.yaml")
 
+    def test_validation_budget_is_shared_by_presets_and_must_be_positive(self) -> None:
+        template = Path("config.example.yaml").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.yaml"
+            for value in ("1", "3", "0", "true"):
+                path.write_text(template.replace("validation_attempts: 10", f"validation_attempts: {value}"), encoding="utf-8")
+                if value in {"0", "true"}:
+                    with self.assertRaises(ValidationError):
+                        load_config(path)
+                    continue
+                config = load_config(path)
+                for preset in LlmPreset:
+                    self.assertEqual(resolve_connection(config, preset=preset).io.validation_attempts, int(value))
+
     def test_default_and_named_startup_forms(self):
         default = resolve_connection(self.config)
         self.assertEqual(default, resolve_connection(self.config, preset="Default"))

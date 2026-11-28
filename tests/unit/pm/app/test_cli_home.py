@@ -10,6 +10,7 @@ from pathlib import Path
 
 from pm.app.character_home import CharacterHome
 from pm.app.cli import build_from_plan, launch_plan
+from pm.memory.store import MemoryStore
 from pm.constants import WEB_CHAT_PORT
 from pm.records.cycle_records import StimulusGroup
 from pm.records.cycle_state import CycleState
@@ -35,7 +36,7 @@ class LaunchPlanTests(unittest.TestCase):
         home = Path(tempfile.gettempdir()) / "pm-home"
         plan = launch_plan(["--home", str(home), "--config", "models.yaml", "--cognition", "dummy"], SEED)
         self.assertEqual(plan.home, home.resolve())
-        self.assertEqual(plan.checkpoint, home.resolve() / "ghost.pickle")
+        self.assertEqual(plan.checkpoint, home.resolve() / "ghost.db")
         self.assertEqual(plan.runtime_root, home.resolve() / "runtime")
         self.assertIsNone(plan.seed)
         self.assertEqual((plan.config, plan.cognition, plan.web, plan.web_port), ("models.yaml", "dummy", True, WEB_CHAT_PORT))
@@ -48,7 +49,7 @@ class LaunchPlanTests(unittest.TestCase):
     def test_terminal_mode_keeps_its_defaults(self):
         plan = launch_plan([], SEED)
         self.assertEqual((plan.home, plan.seed, plan.web), (None, SEED, False))
-        self.assertEqual(plan.checkpoint, Path.cwd() / ".runtime" / "ghost.pickle")
+        self.assertEqual(plan.checkpoint, Path.cwd() / ".runtime" / "ghost.db")
         plan = launch_plan(["--runtime-root", "r", "--ephemeral", "--web"], SEED)
         self.assertEqual((plan.runtime_root, plan.checkpoint, plan.web), (Path("r"), None, True))
 
@@ -78,7 +79,10 @@ class RestartTests(unittest.TestCase):
         self.assertEqual(reopened.current_tick_id, tick)
         self.assertEqual(sorted(reopened.gwt_turns), [tick])
         self.assertEqual(reopened.states[-1], store.states[-1])
-        self.assertEqual(reopened.get_knoxel_by_id(reply.id).content, "hi!")
+        # The reply is provisional until a main cycle depends on it, so the
+        # accepted view omits it while the raw history still holds it.
+        raw = MemoryStore.from_checkpoint(reopened.checkpoint, raw=True)
+        self.assertEqual(raw.get_knoxel_by_id(reply.id).content, "hi!")
         # The next tick continues after the saved one and never reuses it.
         self.assertEqual(reopened.begin_batch("cycle-2", new_tick=True).tick_id, tick + 1)
 

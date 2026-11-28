@@ -19,18 +19,19 @@ from workflows.dialogue_story.steps import generate_reviewed, load_prompts, revi
 from workflows.public_speech.public_context import PublicContext
 from workflows.public_speech.speech_review import (
     build_review_messages, is_blocked, load_prompts as load_review_prompts, parse_review,
-    review_speech,
+    review_speech, select_spoken_text,
 )
 
 REPLY = "Oh, fantastic. Four months of silence and you open with a guilt trip?"
 
 
 class ParseReviewTests(unittest.TestCase):
-    def test_minor_and_equivalent_judgments_pass_without_erasing_the_finding(self):
+    def test_minor_and_equivalent_judgments_pass_without_erasing_the_finding(self) -> None:
         for judgment in ("good_enough", "equivalent_or_better"):
             with self.subTest(judgment=judgment):
-                review = parse_review({"judgment": judgment, "reason": "The discrepancy does not affect the requested outcome.",
+                raw = json.dumps({"judgment": judgment, "reason": "The discrepancy does not affect the requested outcome.",
                     "false_task_result": False, "findings": [{"kind": "minor_discrepancy", "quote": "63 logs"}]})
+                review = parse_review(raw)
                 self.assertFalse(is_blocked(review))
                 self.assertEqual(review.judgment, judgment)
                 self.assertEqual(review.findings[0].quote, "63 logs")
@@ -92,22 +93,14 @@ class ParseReviewTests(unittest.TestCase):
             with self.subTest(findings=findings), self.assertRaises(ValueError):
                 parse_review({"reason": "ok", "false_task_result": False, "findings": findings})
 
-    def test_invalid_speech_extraction_is_repaired_with_the_same_draft(self):
-        calls = []
-        draft = "Jesse asks an honest question.\n\nI can talk to you."
-
-        async def complete(messages, **generation):
-            calls.append(messages)
-            return json.dumps({"reason": "ok", "false_task_result": False,
-                "spoken_text": "Invented words." if len(calls) == 1 else "I can talk to you."})
-
-        complete.measure_context = lambda *args, **kwargs: {"input_tokens": 100, "input_budget_tokens": 1000}
-        result = asyncio.run(review_speech(complete, draft,
-            PublicContext(companion_name="Spamuel", user_name="Jesse"), prompts=load_review_prompts()))
-        self.assertEqual(result.spoken_text, "I can talk to you.")
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[1][:2], calls[0])
-        self.assertIn("nonempty verbatim span", calls[1][-1]["content"])
+    def test_invalid_speech_extraction_keeps_draft_and_verdict(self) -> None:
+        draft = "I can talk to you."
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                review = parse_review(json.dumps({"reason": "Reviewed.", "false_task_result": blocked,
+                                                  "spoken_text": "Invented words."}))
+                self.assertEqual(select_spoken_text(draft, review), draft)
+                self.assertEqual(is_blocked(review), blocked)
 
 
 class ReviewMessageTests(unittest.TestCase):
@@ -309,7 +302,9 @@ class NoContextReviewTests(unittest.TestCase):
                 PublicContext(companion_name="Spamuel", user_name="Jesse")))
         self.assertEqual(result.reason, "ok")
         self.assertEqual(client.complete.await_count, 2)
-        self.assertEqual(measure.await_count, 1)
+        # The repair turn appends its correction to the conversation, so the
+        # second attempt is a different prompt and must be measured again.
+        self.assertEqual(measure.await_count, 2)
         self.assertIs(measure.call_args.args[0], connection)
 
     def test_request_context_keeps_abilities_and_memories(self):

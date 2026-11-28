@@ -7,8 +7,8 @@ Port of the codelet part of ``GhostCodelets.cognitive_cycle`` in
    (:class:`~workflows.main_cognition.story_prefix.StoryPrefix`): the
    story-simulator system prompt, the story (character card, the self shard
    and the group shards with their tails, the feeling, and the new stimuli),
-   and an acknowledgement. Every model call of this phase starts with these
-   exact bytes, so the provider can reuse the cache.
+   and an acknowledgement. Calls share the selected story records. The
+   renderer applies the image limit across the story and each codelet's view.
 2. Score every registered codelet
    (:func:`~workflows.main_cognition.codelet_registry.activation_score`).
 3. The selector call rates the top candidates. Each rating adds to the
@@ -39,13 +39,21 @@ retries the whole cycle.
 """
 from __future__ import annotations
 
+from workflows.main_cognition.prompt_values import CodeletViewTemplateValues, CodeletJobTemplateValues, CodeletConversionTemplateValues, CodeletSelectionTemplateValues
+
+from workflows.main_cognition.runtime import cognition_runtime
+
+from pm.llm.role_model import role_model
+from pm.llm.completion import AnswerAttemptsExhausted
+import logging
+
 import math
 import random
 import time
 from collections.abc import Sequence
 
 from pm_workflows.python_role import RoleContext
-from pydantic import BaseModel, Field, create_model, model_validator
+from pydantic import BaseModel, Field
 
 from pm.constants import (
     CODELET_ECHO_SIMILARITY,
@@ -58,17 +66,20 @@ from pm.constants import (
     CSM_SELECTED_MEMORY_ACTIVATION,
 )
 from pm.context_render.turns import Role, Turn, format_content
-from pm.llm.concurrency import ordered_parallel_map
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from pm.llm.concurrency import wait_model_futures
 from pm.llm.context_window import estimate_tokens
+from workflows.main_cognition.response_checks import CheckedCodeletRatings, CodeletRatingCheck
 from pm.llm.prompt_encoding import TurnInput
 from pm.records.mental_state import compute_attention_bias
-from pm.records.situational_model import SituationalItem, affect_term, cosine
+from pm.records.situational_model import SituationalItem, SnapshotEvidence, SnapshotSelectionSettings, affect_term, cosine
 from pm.records.workspace import ShardKey
 
 from workflows.inference_settings import CODELET_WORKERS
 from workflows.main_cognition.affect import percept_affect
 from workflows.main_cognition.codelet_percepts import (
-    HEADER_FIELDS, CodeletPerceptType, container_model, percept_items, percept_text, sample_percept_types, schema_text,
+    PerceptConversionCheck, CodeletPerceptType, container_model, percept_items, percept_text, sample_percept_types, schema_text,
 )
 from workflows.main_cognition.codelet_registry import (
     CodeletDefinition, activation_score, add_rating, apply_pathway_boost, fill,
@@ -76,7 +87,7 @@ from workflows.main_cognition.codelet_registry import (
 )
 from workflows.main_cognition.csm_view import Embedder, csm_protected, render_story, story_line, story_tokens
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
-from workflows.main_cognition.model_json import PhasePrompts
+from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.appraise import partner_entity
 from workflows.main_cognition.phases.model import complete, complete_prose, phase_prompts
 from workflows.main_cognition.schemas import (
@@ -103,17 +114,18 @@ class CodeletJob(BaseModel):
     mode: str = ""
     wave: int = 0
     score: float = 0.0
-    view_ids: list[int] = Field(default_factory=list)
+    view_ids: list[int] = Field(default_factory=list[int])
     view: str = ""
-    precursor_ids: list[int] = Field(default_factory=list)
-    percept_types: list[list[CodeletPerceptType]] = Field(default_factory=list)
+    precursor_ids: list[int] = Field(default_factory=list[int])
+    percept_types: list[list[CodeletPerceptType]] = Field(default_factory=list[list[CodeletPerceptType]])
 
 
 class JobResult(BaseModel):
     """The model output of one codelet run, before it changes any state."""
 
-    variants: list[CodeletVariant] = Field(default_factory=list)
-    records: list[RecordView] = Field(default_factory=list)
+    validation_failure: str = ""
+    variants: list[CodeletVariant] = Field(default_factory=list[CodeletVariant])
+    records: list[RecordView] = Field(default_factory=list[RecordView])
     calls: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -128,18 +140,17 @@ def tokens(messages: Sequence[TurnInput]) -> int:
 class CodeletFrame:
     """The prompt frame of one cycle: names, shared prefix, and targets.
 
-    The frame uses the shared story prefix of the cycle. Every call of the
-    phase starts with :attr:`prefix`, so the bytes stay equal across calls.
+    Each call uses the same selected story records. The renderer resolves
+    image references across those records and the codelet's own view.
     ``targets`` maps each shard label that the conversion call may name to
     its shard key: ``self`` and one label for each stimulus group.
     """
 
-    def __init__(self, work: CycleWork, prompts: PhasePrompts) -> None:
-        story = StoryPrefix(work)
+    def __init__(self, story: StoryPrefix, prompts: PhasePrompts) -> None:
         self.prompts = prompts
         self.companion = story.companion
         self.entity = story.entity
-        self.prefix = story.turns
+        self.story: StoryPrefix = story
         #: The prefix as plain text, for agent sessions.
         self.story_text = story.story_text
         self.targets: dict[str, ShardKey] = story.targets
@@ -150,45 +161,25 @@ class CodeletFrame:
 
     def view_text(self, view: str) -> str:
         """Return the view part of a codelet call."""
-        return format_content(self.fill(self.prompts.view_template), view=view).text.strip()
+        return format_content(self.fill(self.prompts.view_template), CodeletViewTemplateValues(
+        view=view)).text.strip()
 
     def job_text(self, definition: CodeletDefinition) -> str:
         """Return the codelet instruction. It comes last in call 1."""
-        return format_content(self.fill(self.prompts.job_template), codelet_name=definition.name,
-                              description=self.fill(definition.description),
-                              instructions=self.fill(definition.prompt).strip()).text.strip()
+        return format_content(self.fill(self.prompts.job_template), CodeletJobTemplateValues(
+        codelet_name=definition.name,
+        description=self.fill(definition.description),
+        instructions=self.fill(definition.prompt).strip())).text.strip()
 
     def ask(self, definition: CodeletDefinition, job: CodeletJob) -> list[Turn]:
         """Return the turns of call 1: the prefix, then the view and the instruction."""
-        return [*self.prefix, Turn(Role.User, f"{self.view_text(job.view)}\n\n{self.job_text(definition)}")]
-
-    def conversion_schema(self, types: list[CodeletPerceptType], allowed_ids: set[int]) -> type[BaseModel]:
-        """Return the answer model of call 2 for the offered percept types.
-
-        The answer holds ``target``, ``about_ids``, and one optional field
-        for each offered percept type, all at the top level.
-
-        An unknown ``target`` is not a repair case. The model often names the
-        partner instead of a shard label, and a repair round repeats the whole
-        story prefix for a word that carries no information. The caller
-        resolves the target instead. An id outside ``allowed_ids`` stays a
-        repair case, because the caller cannot choose the record for the model.
-        """
-        def check(answer: BaseModel) -> BaseModel:
-            unknown = sorted(set(answer.about_ids) - allowed_ids)
-            if unknown:
-                raise ValueError(f"about_ids {unknown} are not in the MIND list. Use only ids from that list.")
-            return answer
-
-        model = container_model(types, "PerceptConversion", target=(str, "self"), about_ids=(list[int], []))
-        return create_model("PerceptConversion", __base__=model,
-                            __validators__={"check": model_validator(mode="after")(check)})
+        return self.story.ask_with_shared_evidence(f"{self.view_text(job.view)}\n\n{self.job_text(definition)}")
 
     def conversion_text(self, types: list[CodeletPerceptType]) -> str:
         """Return the instruction of call 2."""
-        return format_content(self.fill(self.prompts.conversion_template),
-                              schema=schema_text(types, self.companion),
-                              targets=", ".join(f'"{label}"' for label in self.targets)).text.strip()
+        return format_content(self.fill(self.prompts.conversion_template), CodeletConversionTemplateValues(
+        schema=schema_text(types, self.companion),
+        targets=", ".join(f'"{label}"' for label in self.targets))).text.strip()
 
 
 def convert(context: RoleContext, work: CycleWork, frame: CodeletFrame, asked: list[Turn], prose: str,
@@ -200,10 +191,10 @@ def convert(context: RoleContext, work: CycleWork, frame: CodeletFrame, asked: l
     Returns the variant and the estimated input and output tokens.
     """
     messages = [*asked, Turn(Role.Assistant, prose), Turn(Role.User, frame.conversion_text(types))]
-    answer = complete(context, work, messages, frame.conversion_schema(types, allowed_ids))
+    answer = complete(context, messages, container_model(types, "PerceptConversion"),
+                      validation_context=PerceptConversionCheck(allowed_ids=frozenset(allowed_ids)))
     percepts = [VariantPercept(percept_type=kind.value, text=percept_text(kind, percept),
-                               details={name: getattr(percept, name) for name in type(percept).model_fields
-                                        if name not in HEADER_FIELDS},
+                               details=percept.story_fields(),
                                salience=percept.salience, valence=percept.valence,
                                appraisal_general=percept.general(), appraisal_social=percept.social())
                 for kind, percept in percept_items(answer)]
@@ -223,17 +214,38 @@ def execute(context: RoleContext, work: CycleWork, frame: CodeletFrame, definiti
     the view; they become allowed ``about_ids`` and the result returns their
     views.
     """
+    runtime = cognition_runtime(context.runtime)
+    try:
+        if runtime.profiler is None:
+            return evaluate_job(context, work, frame, definition, job)
+        from pm.host.cognition_profiler import SpanEvidence, SpanKind
+        evidence = SpanEvidence(kind=SpanKind.Codelet, parent=runtime.phase_span_id,
+                                knoxel_ids=job.view_ids, wave=job.wave, score=job.score)
+        with runtime.profiler.operation(job.codelet, context.task_id, evidence) as span:
+            result = evaluate_job(context, work, frame, definition, job)
+            span.evidence.retrieved_record_ids = [record.record_id for record in result.records]
+            return result
+    except AnswerAttemptsExhausted as error:
+        logging.getLogger(__name__).warning("Omitting exhausted codelet %s: %s", job.codelet, error)
+        return JobResult(validation_failure=str(error))
+
+
+def evaluate_job(context: RoleContext, work: CycleWork, frame: CodeletFrame, definition: CodeletDefinition,
+                 job: CodeletJob) -> JobResult:
+    """Evaluate the selected concern and collect its percept variants for integration."""
     started = time.perf_counter()
     result = JobResult()
     asked = frame.ask(definition, job)
     for types in job.percept_types:
         allowed = set(job.view_ids)
+        agent_evidence_ids: list[int] = []
         if job.mode == "agent":
-            answer = context.runtime.tools["codelet_agent"](context, AgentCodeletJob(
+            answer = cognition_runtime(context.runtime).codelet_agent.execute(context, AgentCodeletJob(
                 codelet=definition.name, story=frame.story_text,
                 instruction=frame.job_text(definition),
                 retrieval_plan=[frame.fill(item) for item in definition.data_aquisation],
                 view=frame.view_text(job.view), view_ids=list(job.view_ids), known_ids=list(work.records)))
+            agent_evidence_ids = list(answer.evidence_ids)
             prose = answer.recommendation.strip()
             allowed |= set(answer.evidence_ids)
             result.records.extend(answer.records)
@@ -245,7 +257,7 @@ def execute(context: RoleContext, work: CycleWork, frame: CodeletFrame, definiti
             result.output_tokens += tokens([Turn(Role.Assistant, prose)])
         variant, used, produced = convert(context, work, frame, asked, prose, types, allowed)
         if job.mode == "agent":
-            variant.about_ids = list(dict.fromkeys([*variant.about_ids, *answer.evidence_ids]))
+            variant.about_ids = list(dict.fromkeys([*variant.about_ids, *agent_evidence_ids]))
         result.variants.append(variant)
         result.calls += 1
         result.input_tokens += used
@@ -292,18 +304,12 @@ def select(context: RoleContext, work: CycleWork, frame: CodeletFrame, candidate
     listing = "\n".join(f"- {item.name}: {frame.fill(item.description)}" for item in candidates)
     lines = render_story(work.records, echo_ids, with_id=False)
     echo = frame.fill(frame.prompts.echo_template).format(count=len(echo_ids), lines=lines) if echo_ids else ""
-    text = format_content(frame.fill(frame.prompts.selector_template), candidates=listing,
-                          echoes=echo).text.strip()
+    text = format_content(frame.fill(frame.prompts.selector_template), CodeletSelectionTemplateValues(
+        candidates=listing,
+        echoes=echo)).text.strip()
 
-    def known(answer: CodeletRatings) -> CodeletRatings:
-        unknown = sorted(set(answer.ratings) - names)
-        if unknown:
-            raise ValueError(f"Unknown mechanism names {', '.join(unknown)}. Use only: {', '.join(sorted(names))}.")
-        return answer
-
-    schema = create_model("SelectorRatings", __base__=CodeletRatings,
-                          __validators__={"known": model_validator(mode="after")(known)})
-    return complete(context, work, [*frame.prefix, Turn(Role.User, text)], schema)
+    return complete(context, frame.story.ask_with_shared_evidence(text), CheckedCodeletRatings,
+                    validation_context=CodeletRatingCheck(names=frozenset(names)))
 
 
 def enter(work: CycleWork, embedder: Embedder, *, record_id: int, codelet: str, content: str, activation: float,
@@ -314,7 +320,7 @@ def enter(work: CycleWork, embedder: Embedder, *, record_id: int, codelet: str, 
                                          source=codelet, content=content, timestamp=work.request.cycle_time)
     work.state.csm.add_or_boost(SituationalItem(
         record_id=record_id, entered_tick=tick, last_boost_tick=tick, activation=activation,
-        valence=valence, salience=salience, shard_hint=shard), codelet, embedder.record)
+        valence=valence, salience=salience, shard_hint=shard), codelet, embedder.comparison_vectors(work.state.csm, record_id))
 
 
 def integrate(work: CycleWork, embedder: Embedder, definition: CodeletDefinition, job: CodeletJob,
@@ -325,6 +331,10 @@ def integrate(work: CycleWork, embedder: Embedder, definition: CodeletDefinition
     recommendation into the CSM, and endorse the records that the variant is
     about. Then mark the codelet as fired and apply its pathway boosts.
     """
+    if result.validation_failure:
+        codelets.runs.append(CodeletRun(codelet=job.codelet, mode=job.mode, wave=job.wave, score=job.score,
+            status="rejected", reason=result.validation_failure, view_ids=job.view_ids, precursor_ids=job.precursor_ids))
+        return
     state = work.state
     tick = provisional_tick(work)
     bias = compute_attention_bias(state.mental_state)
@@ -359,7 +369,7 @@ def integrate(work: CycleWork, embedder: Embedder, definition: CodeletDefinition
         for record_id in variant.about_ids:
             state.csm.add_or_boost(SituationalItem(record_id=record_id, entered_tick=tick, last_boost_tick=tick,
                                                    activation=CSM_SELECTED_MEMORY_ACTIVATION),
-                                   definition.name, embedder.record)
+                                   definition.name, embedder.comparison_vectors(state.csm, record_id))
     mark_fired(state.codelets.runtime(definition.name), tick, produced)
     for boost in pathway_boosts(definition.name, registered):
         boost.precursor_ids = list(produced)
@@ -382,7 +392,10 @@ def collect(context: RoleContext, work: CycleWork, prompts: PhasePrompts) -> Cod
     loaded = load_definitions(request.codelet_definitions or None)
     definitions = loaded.by_name()
     registered = set(definitions)
-    frame = CodeletFrame(work, prompts)
+    session = role_model(context.runtime)
+    story = StoryPrefix(work, settings=session.render_settings(),
+                        capture_settings=session.capture_settings("main-cognition"))
+    frame = CodeletFrame(story, prompts)
     embedder = Embedder(context, work.records)
     rng = random.Random(f"{request.run_id}:codelets")
     tick = provisional_tick(work)
@@ -407,7 +420,9 @@ def collect(context: RoleContext, work: CycleWork, prompts: PhasePrompts) -> Cod
     candidates = [definitions[item.codelet] for item in codelets.scores[:CODELET_SELECTOR_CANDIDATES]]
     codelets.echo_ids = echoes(work, embedder)
     answer = select(context, work, frame, candidates, codelets.echo_ids)
-    codelets.ratings, codelets.patterns = answer.ratings, answer.patterns
+    codelets.patterns = answer.patterns
+    for candidate in candidates:
+        codelets.ratings[candidate.name] = answer.ratings.get(candidate.name, 0.0)
     codelets.cost.llm_calls += 1
     for name, rating in codelets.ratings.items():
         add_rating(registry.runtime(name), rating)
@@ -418,14 +433,16 @@ def collect(context: RoleContext, work: CycleWork, prompts: PhasePrompts) -> Cod
         waiting = [name for name in definitions if name not in ran]
         chosen = score(waiting)[:size]
         embedder.prefetch_records(work.state.csm.items)
-        jobs = []
+        jobs: list[CodeletJob] = []
         for item in chosen:
             definition = definitions[item.codelet]
             precursors = list(registry.runtime(item.codelet).precursor_ids)
-            view_ids = work.state.csm.snapshot_for(
-                signatures[item.codelet], embedder.record,
-                lambda record_id: story_tokens(story_line(work.records[record_id], with_id=True)),
-                attention_bias=bias, max_tokens=CODELET_VIEW_TOKENS, rng=rng, precursor_ids=precursors)
+            snapshot_evidence = SnapshotEvidence(
+                vectors={record_id: embedder.record(record_id) for record_id in work.state.csm.items},
+                token_costs={record_id: story_tokens(story_line(work.records[record_id], with_id=True))
+                             for record_id in work.state.csm.items})
+            snapshot_settings = SnapshotSelectionSettings(bias[0], bias[1], CODELET_VIEW_TOKENS, frozenset(precursors))
+            view_ids = work.state.csm.snapshot_for(signatures[item.codelet], snapshot_evidence, snapshot_settings, rng)
             jobs.append(CodeletJob(
                 codelet=item.codelet, mode=definition.mode(), wave=wave, score=item.score,
                 view_ids=view_ids, view=render_story(work.records, view_ids, with_id=True) or EMPTY_VIEW,
@@ -433,9 +450,13 @@ def collect(context: RoleContext, work: CycleWork, prompts: PhasePrompts) -> Cod
                 percept_types=[sample_percept_types(definition.families, CODELET_PERCEPT_TYPES,
                                                     CODELET_PERCEPT_TEMPERATURE, rng)
                                for _ in range(CODELET_OUTPUT_VARIANTS)]))
-        results = ordered_parallel_map(
-            lambda job: execute(context, work, frame, definitions[job.codelet], job), jobs,
-            workers=CODELET_WORKERS, cancel=context.runtime.stop_event)
+        session = role_model(context.runtime)
+        if session.model.connection.disable_threading:
+            results = [execute(context, work, frame, definitions[job.codelet], job) for job in jobs]
+        else:
+            with ThreadPoolExecutor(max_workers=CODELET_WORKERS) as executor:
+                futures = [executor.submit(copy_context().run, execute, context, work, frame, definitions[job.codelet], job) for job in jobs]
+                results = wait_model_futures(futures, session.cancel)
         for job, result in zip(jobs, results, strict=True):
             integrate(work, embedder, definitions[job.codelet], job, result, registered, codelets)
             ran.append(job.codelet)

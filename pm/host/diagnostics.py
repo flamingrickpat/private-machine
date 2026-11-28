@@ -89,6 +89,10 @@ def close_logging() -> None:
     global _HANDLER, _THREAD_HOOK, _EXCEPTION_HOOK
     if _HANDLER is None:
         return
+    global _STALL_STOP
+    if _STALL_STOP is not None:
+        _STALL_STOP.set()
+        _STALL_STOP = None
     logging.getLogger(__name__).info("Process diagnostics closed")
     faulthandler.disable()
     if _FAULTS_WERE_ENABLED:
@@ -105,6 +109,42 @@ def close_logging() -> None:
     if _EXCEPTION_HOOK is not None:
         sys.excepthook = _EXCEPTION_HOOK
         _EXCEPTION_HOOK = None
+
+
+_STALL_STOP: threading.Event | None = None
+
+
+def start_stall_watchdog(interval_seconds: float) -> threading.Thread:
+    """Record every thread's stack every ``interval_seconds`` until the process ends.
+
+    A wedged session leaves no evidence on its own: the log stops, the process
+    stays alive, and nothing says where each module thread stopped. Repeated
+    samples make a stack that never moves obvious without a debugger, and show
+    whether the process is spinning on one operation or waiting for a lock.
+    A thread parked in its mailbox wait is summarized, not dumped, to keep the
+    samples readable.
+    """
+    global _STALL_STOP
+    stop = threading.Event()
+    _STALL_STOP = stop
+
+    def sample() -> None:
+        logger = logging.getLogger(__name__)
+        while not stop.wait(interval_seconds):
+            frames = sys._current_frames()
+            for ident, frame in frames.items():
+                name = next((thread.name for thread in threading.enumerate() if thread.ident == ident), "?")
+                if frame.f_code.co_name in {"wait_for_items", "wait", "select", "poll", "read"}:
+                    logger.warning("Stall sample thread=%s ident=%s parked in %s",
+                                   name, ident, frame.f_code.co_name)
+                    continue
+                logger.warning("Stall sample thread=%s ident=%s stack=\n%s",
+                               name, ident, "".join(traceback.format_stack(frame)))
+
+    thread = threading.Thread(target=sample, name="stall_watchdog", daemon=True)
+    thread.start()
+    logging.getLogger(__name__).info("Stall watchdog started interval_seconds=%s", interval_seconds)
+    return thread
 
 
 def exit_after_repeated_signal() -> None:

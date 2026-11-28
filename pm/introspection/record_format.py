@@ -26,7 +26,7 @@ from typing import TypedDict
 
 from pydantic import JsonValue
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 
 
 class RecordLink(TypedDict):
@@ -131,7 +131,7 @@ def record_card(wrapped: dict) -> dict:
     if data.get("frame_reason"):
         details["frame_reason"] = data["frame_reason"]
     return {"id": data["id"], "tick": data["tick_id"], "kind": kind, "role": role,
-            "text": str(data.get("content", "")), "source": provenance.get("source_ref", ""),
+            "text": str(data.get("content", "")), "source": provenance.get("source_ref") or "",
             "operation": metadata.get("operation", ""), "codelet": data.get("from_codelet") or data.get("codelet_name", ""),
             "selected": data.get("selected"), "status": metadata.get("status", metadata.get("state", "")),
             "fixture": bool(metadata.get("gate_supplied")), "details": details,
@@ -365,7 +365,7 @@ def present_packages(item: dict) -> dict:
     for package in item["packages"]:
         for key, value in (package.get("decoded_vectors") or {}).items():
             cards[int(key)]["decoded"] = value
-    result = {key: pickle_copy(value) for key, value in item.items() if key != "packages"}
+    result = {key: deepcopy(value) for key, value in item.items() if key != "packages"}
     result.update(conversation=conversation, cycles=cycles,
                   cognition={"episodes": episodes, "primary_ids": primary,
                              "records": {str(key): value for key, value in cards.items()}},

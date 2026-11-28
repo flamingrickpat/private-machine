@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pm.utils.operating_system import OperatingSystem
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 
 from graphlib import TopologicalSorter
 import json
@@ -16,7 +16,7 @@ from pm_workflows.manifest import parse_workflow
 from pydantic import ValidationError
 
 from workflows.minecraft.specialist_session import ActorOutcome
-from workflows.minecraft_project.schemas import Condition, Node, PlanProposal, ProjectRequest, TaskTree
+from workflows.minecraft_project.schemas import Condition, Node, PlanProposal, Point, ProjectRequest, TaskTree
 from workflows.minecraft_project.tree_store import TreeStore, acceptance_requirements, digest, validate_tree
 from workflows.minecraft_project.acceptance import evaluate
 from workflows.minecraft_project.planning.run_context import progress_facts, scoped_reads
@@ -33,7 +33,7 @@ def tree() -> TaskTree:
     nodes = [Node(id="goal", kind="goal", children=["gather", "craft", "build", "use"],
                   instruction="A usable structure.", criteria=[alive])]
     for key, dependencies in [("gather", []), ("craft", ["gather"]), ("build", ["craft"]), ("use", ["build"])]:
-        nodes.append(Node(id=key, kind="leaf", parent="goal", depends_on=dependencies, instruction=key, criteria=[pickle_copy(alive)]))
+        nodes.append(Node(id=key, kind="leaf", parent="goal", depends_on=dependencies, instruction=key, criteria=[deepcopy(alive)]))
     return TaskTree(goal_id="goal", nodes=nodes)
 
 
@@ -52,7 +52,7 @@ def retain_contract_node(store: TreeStore, node: Node) -> None:
     """Retain a generated certificate envelope around captured live body reads."""
     reads = []
     for condition in node.criteria:
-        original = pickle_copy(CAPTURED["reads"][0])
+        original = deepcopy(CAPTURED["reads"][0])
         original["criterion_id"] = condition.id
         if condition.kind == "accepted":
             record = store.state["acceptances"][condition.node_id]
@@ -69,6 +69,21 @@ def retain_contract_node(store: TreeStore, node: Node) -> None:
 
 
 class TaskGraphTests(unittest.TestCase):
+    def test_reject_persistent_starting_block_before_world_work(self) -> None:
+        cell = Point(x=69, y=68, z=-1)
+        proposed = tree()
+        leaf = proposed.nodes[1]
+        leaf.assumptions = [Condition(id="bush_present", description="Initial bush", kind="block",
+                                      names=["dead_bush"], position=cell)]
+        leaf.criteria = [Condition(id="harvested", description="Harvested bush", kind="block",
+                                   names=["air"], positions=[cell])]
+        with TemporaryDirectory() as directory:
+            store = TreeStore(Path(directory))
+            with self.assertRaisesRegex(ValueError, "bush_present.*harvested"):
+                store.check_revision(proposed)
+            leaf.assumptions.clear()
+            store.check_revision(proposed)
+
     def test_original_repair_cannot_drop_or_rename_stable_children(self):
         from workflows.minecraft_project.planning.proposals import revision_candidate
         capture = json.loads((ROOT / "test_data/captures/alpha/project-stable-child-rejection.json").read_text(encoding="utf-8"))
@@ -117,12 +132,12 @@ class TaskGraphTests(unittest.TestCase):
             proposed.nodes[2].criteria.append(Condition(id="gathered", description="Gathering passed.", kind="accepted", node_id="gather"))
             proposed.nodes[3].criteria.append(Condition(id="supplied", description="Crafting passed.", kind="accepted", node_id="craft"))
             first = store.revise(proposed)
-            refined = pickle_copy(first)
+            refined = deepcopy(first)
             refined.nodes[2].kind = "story"
             refined.nodes[2].children = ["craft_a", "craft_b"]
             for key in refined.nodes[2].children:
                 refined.nodes.append(Node(id=key, kind="leaf", parent="craft", instruction=key,
-                                          criteria=pickle_copy(refined.nodes[0].criteria)))
+                                          criteria=deepcopy(refined.nodes[0].criteria)))
             revised = store.revise(refined, target="craft")
             self.assertEqual(revised.nodes[2].criteria, first.nodes[2].criteria)
             self.assertEqual(revised.nodes[3], first.nodes[3])
@@ -143,7 +158,7 @@ class TaskGraphTests(unittest.TestCase):
             proposed.nodes[2].kind = "story"
             proposed.nodes[2].children = ["craft_a"]
             proposed.nodes.append(Node(id="craft_a", kind="leaf", parent="craft", instruction="Craft supplies.",
-                                       criteria=pickle_copy(proposed.nodes[0].criteria)))
+                                       criteria=deepcopy(proposed.nodes[0].criteria)))
             store.revise(proposed)
             for key in ("gather", "craft_a"):
                 retain_contract_node(store, next(node for node in store.load().nodes if node.id == key))
@@ -277,7 +292,7 @@ class TaskGraphTests(unittest.TestCase):
             store = TreeStore(Path(folder))
             first = store.revise(tree())
             before = (Path(folder) / "planning/specs/0001.json").read_bytes()
-            proposed = pickle_copy(first)
+            proposed = deepcopy(first)
             proposed.nodes[3].instruction = "Build the revised footprint."
             second = store.revise(proposed)
             self.assertEqual([n.revision for n in second.nodes], [1, 1, 1, 2, 1])
@@ -311,7 +326,7 @@ class TaskGraphTests(unittest.TestCase):
     def test_controlled_refinement_preserves_unrelated_specs(self):
         with TemporaryDirectory() as folder:
             store = TreeStore(Path(folder))
-            proposed = pickle_copy(store.revise(tree()))
+            proposed = deepcopy(store.revise(tree()))
             proposed.nodes[1].kind = "story"
             proposed.nodes[1].children = ["gather_a", "gather_b"]
             for key in proposed.nodes[1].children:
@@ -322,7 +337,7 @@ class TaskGraphTests(unittest.TestCase):
     def test_refinement_cannot_change_unrelated_node(self):
         with TemporaryDirectory() as folder:
             store = TreeStore(Path(folder))
-            proposed = pickle_copy(store.revise(tree()))
+            proposed = deepcopy(store.revise(tree()))
             proposed.nodes[2].instruction = "Different unrelated work."
             with self.assertRaisesRegex(ValueError, "unrelated"):
                 store.revise(proposed, target="gather")
@@ -330,7 +345,7 @@ class TaskGraphTests(unittest.TestCase):
     def test_refinement_cannot_weaken_acceptance(self):
         with TemporaryDirectory() as folder:
             store = TreeStore(Path(folder))
-            proposed = pickle_copy(store.revise(tree()))
+            proposed = deepcopy(store.revise(tree()))
             proposed.nodes[1].criteria[0].description = "Different requirement."
             with self.assertRaisesRegex(ValueError, "preserve"):
                 store.revise(proposed, target="gather")
@@ -413,14 +428,14 @@ class CapturedEvidenceTests(unittest.TestCase):
                               names=["birch_log"], positions=[point])
         nodes = tree().nodes
         nodes[0].criteria.append(condition)
-        nodes[1].criteria.append(pickle_copy(condition))
+        nodes[1].criteria.append(deepcopy(condition))
         queries = survey_conditions(nodes)
         self.assertEqual(len(queries), 2)
         self.assertEqual(queries[1].position.model_dump(), point)
         self.assertEqual(queries[1].positions, [])
 
     def test_scoped_survey_preserves_original_block_facts_and_digest(self):
-        original = pickle_copy(next(row for row in CAPTURED["reads"] if row["tool"] == "minecraft_inspect_block"))
+        original = deepcopy(next(row for row in CAPTURED["reads"] if row["tool"] == "minecraft_inspect_block"))
         reduced = scoped_reads([original])[0]
         self.assertEqual(reduced["result"]["position"], original["result"]["position"])
         self.assertEqual(reduced["result"]["block_name"], original["result"]["block_name"])
@@ -428,8 +443,8 @@ class CapturedEvidenceTests(unittest.TestCase):
         self.assertEqual(reduced["original_digest"], digest(original["result"]))
 
     def test_clock_and_view_changes_do_not_count_as_yielded_progress(self):
-        original = pickle_copy(CAPTURED["reads"][0]["result"])
-        changed = pickle_copy(original)
+        original = deepcopy(CAPTURED["reads"][0]["result"])
+        changed = deepcopy(original)
         changed["player"]["time_of_day"] += 100
         changed["camera"]["yaw"] += 90
         self.assertEqual(progress_facts(original), progress_facts(changed))
@@ -445,7 +460,7 @@ class CapturedEvidenceTests(unittest.TestCase):
             Condition.model_validate(captured["condition"])
 
     def test_grouped_cells_require_every_original_read(self):
-        original = pickle_copy(next(row for row in CAPTURED["reads"] if row["tool"] == "minecraft_inspect_block"))
+        original = deepcopy(next(row for row in CAPTURED["reads"] if row["tool"] == "minecraft_inspect_block"))
         original.update(criterion_id="trunk", observed_dimension="overworld")
         condition = Condition(id="trunk", description="The exact trunk cell exists.", kind="block",
                               names=["minecraft:birch_log"], positions=[original["result"]["position"]])
@@ -457,7 +472,7 @@ class CapturedEvidenceTests(unittest.TestCase):
         self.assertFalse(evaluate([condition], [{"criterion_id": "wood", "summary": "complete", "tool": "actor_report", "result": {}, "ok": True}])["wood"])
 
     def test_original_inventory_and_absent_item(self):
-        original = pickle_copy(CAPTURED["reads"][0])
+        original = deepcopy(CAPTURED["reads"][0])
         original["criterion_id"] = "inventory"
         present = Condition(id="inventory", description="Birch logs exist.", kind="inventory", names=["birch_log"], minimum=1)
         absent = present.model_copy(update={"names": ["diamond_pickaxe"]})
@@ -465,7 +480,7 @@ class CapturedEvidenceTests(unittest.TestCase):
         self.assertFalse(evaluate([absent], [original])["inventory"])
 
     def test_block_coordinates_and_dimension_are_required(self):
-        original = pickle_copy(next(row for row in CAPTURED["reads"] if row["tool"] == "minecraft_inspect_block"))
+        original = deepcopy(next(row for row in CAPTURED["reads"] if row["tool"] == "minecraft_inspect_block"))
         original.update(criterion_id="trunk", observed_dimension="overworld")
         condition = Condition(id="trunk", description="The inspected trunk exists.", kind="block",
                               names=["birch_log"], position=original["result"]["position"])
@@ -477,7 +492,7 @@ class CapturedEvidenceTests(unittest.TestCase):
         self.assertFalse(evaluate([condition], [original])["trunk"])
 
     def test_missing_or_duplicate_original_read_fails(self):
-        original = pickle_copy(CAPTURED["reads"][0])
+        original = deepcopy(CAPTURED["reads"][0])
         original["criterion_id"] = "living"
         condition = Condition(id="living", description="Alive.", kind="alive")
         self.assertFalse(evaluate([condition], [])["living"])

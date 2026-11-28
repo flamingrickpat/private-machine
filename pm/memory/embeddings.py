@@ -1,22 +1,25 @@
-"""Embed text directly. Records own durable vectors and FAISS owns search."""
+"""Embed text directly. SQLite stores and searches durable FP16 vectors."""
 from __future__ import annotations
 
+
 import asyncio
+import logging
 import math
 from dataclasses import dataclass
 from itertools import combinations
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, TypeVar
+from typing import Any, TypedDict, TypeVar
 
 from pm.records.base import RecordBase
-from pm.memory.vector_index import VectorIndex
+from pm.memory.vector_index import RecordVectors, VectorIndex
 from threading import Event
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+from pydantic import BaseModel, ConfigDict, JsonValue
 
-from pm.llm.http_client import JsonClient, ModelError, cancellable, wait_until_ready
+from pm.llm.http_client import JsonClient, ModelError, ModelRequestRejected, cancellable, EndpointRetry
 from pm.llm.config import Connection, EmbeddingConfig
 from pm.llm.workflow_sessions import serving_context
 from pm.records.media import alt_text_view, image_ids, media_lookup
@@ -70,7 +73,7 @@ def embedding_text(text: str) -> str:
     return alt_text_view(text) if image_ids(text) else text
 
 
-def valid_vector(vector: list[float], dimensions: int) -> list[float]:
+def valid_vector[V: Sequence[float]](vector: V, dimensions: int) -> V:
     if len(vector) != dimensions:
         raise ValueError("The embedding dimension does not match the configured model.")
     if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in vector):
@@ -158,8 +161,21 @@ def check_embedding_quality(vectors: list[list[float]], *, model: str = "", dime
     )
 
 
+class EmbeddingFitReceipt(TypedDict):
+    context_window: int | None
+    context_source: str | None
+    original_tokens: int | None
+    input_tokens: int | None
+    truncated: bool
+
+
+@dataclass(slots=True)
+class TokenizerRoute:
+    available: bool = True
+
+
 async def fit_embedding_text(connection: Connection, text: str, cancel: Event | None = None, *,
-                             live_test: bool = False) -> tuple[str, dict]:
+                             live_test: bool = False, route: TokenizerRoute | None = None) -> tuple[str, EmbeddingFitReceipt]:
     """Cut text to the serving context before an embedding request.
 
     llama.cpp rejects an embedding when the tokenized input is larger than
@@ -176,7 +192,8 @@ async def fit_embedding_text(connection: Connection, text: str, cancel: Event | 
     error for diagnostics and tests.
     """
     try:
-        context, source = await serving_context(connection, cancel, live_test=live_test)
+        context_cancel = cancel if cancel is not None else Event()
+        context, source = await serving_context(connection, context_cancel, live_test=live_test)
     except ModelError:
         return text, {"context_window": None, "context_source": None,
                       "original_tokens": None, "input_tokens": None, "truncated": False}
@@ -184,13 +201,15 @@ async def fit_embedding_text(connection: Connection, text: str, cancel: Event | 
     root = urlunsplit((parts.scheme, parts.netloc, parts.path.removesuffix("/v1"), "", ""))
     key = connection.api_key.get_secret_value()
     headers = {"Authorization": "Bearer " + key} if key else {}
-    async def count_with_server() -> tuple[str, dict]:
+    async def count_with_server() -> tuple[str, EmbeddingFitReceipt]:
         """Ask the endpoint for its own token count and clipped text. Retried until it answers."""
         try:
             async with httpx.AsyncClient(timeout=10) as client:
                 special = await cancellable(client.post(root + "/tokenize", headers=headers, json={
                     "content": text, "add_special": True, "parse_special": True}), cancel)
                 if special.status_code in {404, 405, 501}:
+                    if route is not None:
+                        route.available = False
                     return text, {"context_window": context, "context_source": source,
                                   "original_tokens": None, "input_tokens": None, "truncated": False}
                 special.raise_for_status()
@@ -221,24 +240,39 @@ async def fit_embedding_text(connection: Connection, text: str, cancel: Event | 
         return clipped, {"context_window": context, "context_source": source,
                          "original_tokens": len(special_tokens), "input_tokens": keep, "truncated": True}
 
-    return await wait_until_ready(count_with_server, cancel, live_test=live_test,
-                                  label=f"Embedding token count at {connection.base_url}")
+    retry = EndpointRetry(f"Embedding token count at {connection.base_url}", cancel, live_test=live_test)
+    while True:
+        try:
+            return await count_with_server()
+        except (ModelError, httpx.HTTPError) as error:
+            await retry.wait(error)
 
 
-def parse_embedding_response(response: dict, config: EmbeddingConfig) -> list[float]:
-    """Validate provider output once, including its explicit response alias."""
-    try:
-        if len(response["data"]) != 1 or response["data"][0]["index"] != 0:
-            raise ValueError("Expected exactly one embedding.")
-        vector = valid_vector(response["data"][0]["embedding"], config.dimensions)
-        allowed_models = {config.model}
-        if config.response_model is not None:
-            allowed_models.add(config.response_model)
-        if response["model"] not in allowed_models:
+class EmbeddingRow(BaseModel):
+    model_config = ConfigDict(strict=True)
+    index: int
+    embedding: list[float]
+
+
+class EmbeddingResponse(BaseModel):
+    model: str
+    data: list[EmbeddingRow]
+
+    def ordered_vectors(self, count: int, config: EmbeddingConfig) -> list[list[float]]:
+        if self.model not in (config.model, config.response_model):
             raise ValueError("Unexpected embedding model.")
-    except (KeyError, TypeError, ValueError):
-        raise ModelError("The embedding service returned incompatible vector data.") from None
-    return vector
+        rows = {row.index: row for row in self.data}
+        if len(self.data) != count or set(rows) != set(range(count)):
+            raise ValueError("The embedding response contains incomplete or duplicate indices.")
+        return [valid_vector(rows[index].embedding, config.dimensions) for index in range(count)]
+
+
+def parse_embedding_response(response: dict[str, JsonValue], config: EmbeddingConfig) -> list[float]:
+    """Read a single provider vector and validate its configured model alias."""
+    try:
+        return EmbeddingResponse.model_validate(response).ordered_vectors(1, config)[0]
+    except ValueError as error:
+        raise ModelError("The embedding service returned incompatible vector data.") from error
 
 
 @dataclass
@@ -254,6 +288,7 @@ class EmbeddingService:
         self.config = config
         self.client = JsonClient(config.resolve(), live_test=live_test)
         self.dimensions = config.dimensions
+        self.tokenizer_route = TokenizerRoute()
         self.last_response_model: str | None = None
 
     async def embed(self, text: str, *, cancel: Event | None = None) -> list[float]:
@@ -276,22 +311,38 @@ class EmbeddingService:
             if lookup is not None:
                 await lookup.complete_alt_text(ids, cancel=cancel)
             texts = [embedding_text(text) for text in texts]
-        inputs = []
+        inputs: list[str] = []
         for text in texts:
-            if len(text.encode("utf-8")) > _SHORT_TEXT_BYTES:
+            if self.tokenizer_route.available and len(text.encode("utf-8")) > _SHORT_TEXT_BYTES:
                 text, _ = await fit_embedding_text(self.client.connection, text, cancel,
-                                                   live_test=self.client.live_test)
+                                                   live_test=self.client.live_test, route=self.tokenizer_route)
             inputs.append(text)
-        response = await self.client.request("POST", "embeddings", payload={
-            "model": self.client.connection.model, "input": inputs[0] if len(inputs) == 1 else inputs,
-            "encoding_format": "float",
-        }, cancel=cancel)
-        rows = sorted(response["data"], key=lambda row: row["index"])
-        if [row["index"] for row in rows] != list(range(len(inputs))):
-            raise ModelError("The embedding service returned an incomplete batch.")
-        vectors = [parse_embedding_response({"model": response["model"], "data": [{**row, "index": 0}]}, self.config)
-                   for row in rows]
-        self.last_response_model = response["model"]
+        try:
+            return await self.request_vectors(inputs, cancel)
+        except ModelRequestRejected as error:
+            if error.status_code != 400 or len(inputs) == 1:
+                raise
+            # An OpenRouter backend rejected a valid multi-input request during a body
+            # milestone. Each embedding is independent. Keep every input in order.
+            logging.getLogger(__name__).warning("Embedding batch of %d rejected (HTTP 400). Sending each input separately.", len(inputs))
+            vectors: list[list[float]] = []
+            for text in inputs:
+                vectors.extend(await self.request_vectors([text], cancel))
+            return vectors
+
+    async def request_vectors(self, inputs: list[str], cancel: Event | None) -> list[list[float]]:
+        """Send fitted texts and validate the provider's batch indices and dimensions."""
+        batch: list[JsonValue] = list(inputs)
+        payload: dict[str, JsonValue] = {  # pm-lint: allow PM004 -- embedding provider wire payload
+            "model": self.client.connection.model, "input": inputs[0] if len(inputs) == 1 else batch,
+            "encoding_format": "float"}
+        response = await self.client.request("POST", "embeddings", payload=payload, cancel=cancel)
+        try:
+            parsed = EmbeddingResponse.model_validate(response)
+            vectors = parsed.ordered_vectors(len(inputs), self.config)
+        except ValueError as error:
+            raise ModelError("The embedding service returned incompatible vector data.") from error
+        self.last_response_model = parsed.model
         return vectors
 
     async def smoke_test(self) -> dict[str, float]:
@@ -305,32 +356,55 @@ class EmbeddingService:
         vectors = await self.embed_many(list(SMOKE_TEST_TEXTS))
         return check_embedding_quality(vectors, model=self.config.model, dimensions=self.dimensions)
 
-    def inspect_index(self, records: dict[int, RecordBase]) -> IndexPlan:
-        """Inspect vectors on records. This method performs no disk or network work."""
-        return IndexPlan(
-            hits=[key for key, record in records.items() if record.embedding],
-            missing=[key for key, record in records.items() if not record.embedding],
-        )
+    def inspect_index(self, records: Mapping[int, RecordBase],
+                      index: VectorIndex | None = None) -> IndexPlan:
+        """Split records into those that have a vector and those that do not.
+
+        Pass ``index`` when the records may come from disk. A body loaded from the
+        character database carries no vector of its own, so its vector is the one
+        stored in the index; without ``index`` only the vector held in this process
+        counts. This method performs no network work.
+        """
+        stored = index.ids.intersection(records) if index is not None else set()
+        hits: list[int] = []
+        missing: list[int] = []
+        for key in records:
+            if key in stored or records[key].embedding:
+                hits.append(key)
+            else:
+                missing.append(key)
+        return IndexPlan(hits=hits, missing=missing)
 
     async def record_embedding(self, record: RecordBase, *, cancel: Event | None = None) -> list[float]:
         """Return the record's vector. A missing vector is stored and auto-indexed."""
-        if record.embedding_model and record.embedding_model != self.config.model:
-            record.embedding = []
-        if not record.embedding:
-            record.embedding = await self.embed(record.content or record.get_story_element(), cancel=cancel)
-        record.embedding_model = self.config.model
+        if record.embedding_model in ("", self.config.model):
+            if record.embedding:
+                return record.embedding
+            if record._committed and record._owner is not None:
+                stored = record._owner.stored_vector(record.id)
+                if stored:
+                    return stored
+        vector = await self.embed(record.content or record.get_story_element(), cancel=cancel)
+        record.set_embedding(vector, self.config.model)
         return record.embedding
 
-    async def prepare_index(self, records: dict[int, RecordBase], *, cancel: Event | None = None,
-                            progress: Callable[[int, int], None] | None = None) -> IndexPlan:
-        """Embed all missing records in batches of 32, with up to four requests at once."""
-        for record in records.values():
-            if record.embedding_model and record.embedding_model != self.config.model:
-                record.embedding = []
-        plan = self.inspect_index(records)
+    async def prepare_index(self, records: Mapping[int, RecordBase], *, cancel: Event | None = None,
+                            progress: Callable[[int, int], None] | None = None,
+                            index: VectorIndex | None = None) -> IndexPlan:
+        """Embed missing or stale records while leaving valid SQLite rows untouched."""
+        plan = self.inspect_index(records, index)
+        missing = list(plan.missing)
+        hits: list[int] = []
         for key in plan.hits:
-            records[key].embedding_model = self.config.model
-        completed = len(plan.hits)
+            record = records[key]
+            if (record.embedding_model and record.embedding_model != self.config.model
+                    or record.embedding and len(record.embedding) != self.dimensions):
+                missing.append(key)
+            else:
+                hits.append(key)
+                if record.embedding and not record.embedding_model:
+                    record.embedding_model = self.config.model
+        completed = len(hits)
         if progress is not None:
             progress(completed, len(records))
         gate = asyncio.Semaphore(4)
@@ -341,13 +415,12 @@ class EmbeddingService:
                 vectors = await self.embed_many([records[key].content or records[key].get_story_element() for key in keys],
                                                 cancel=cancel)
                 for key, vector in zip(keys, vectors, strict=True):
-                    records[key].embedding = vector
-                    records[key].embedding_model = self.config.model
+                    records[key].set_embedding(vector, self.config.model)
                 completed += len(keys)
                 if progress is not None:
                     progress(completed, len(records))
 
-        tasks = [asyncio.create_task(one(plan.missing[start:start + 32])) for start in range(0, len(plan.missing), 32)]
+        tasks = [asyncio.create_task(one(missing[start:start + 32])) for start in range(0, len(missing), 32)]
         try:
             await asyncio.gather(*tasks)
         finally:
@@ -355,13 +428,30 @@ class EmbeddingService:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-        return self.inspect_index(records)
+        return IndexPlan(hits=list(records), missing=[])
+
+    async def encode_stored_records(self, records: Mapping[int, RecordBase], keys: Sequence[int],
+                                    index: VectorIndex, *, cancel: Event | None = None) -> None:
+        for start in range(0, len(keys), 32):
+            group = [records[key] for key in keys[start:start + 32]]
+            texts = [record.content or record.get_story_element() for record in group]
+            vectors = await self.embed_many(texts, cancel=cancel)
+            by_id: RecordVectors = {record.id: vector for record, vector in zip(group, vectors, strict=True)}
+            index.replace_stored_vectors(by_id, self.config.model)
+            for record in group:
+                record.use_stored_embedding(self.config.model)
 
     async def search(self, query: str | list[float], records: dict[int, RecordBase], *, cancel: Event | None = None,
                      index: VectorIndex | None = None) -> list[tuple[int, float]]:
-        """Search stored record vectors with FAISS after embedding missing records."""
+        """Search stored record vectors with SQLite after embedding missing records."""
         if not records:
             return []
+        if index is not None and index.path is not None:
+            missing = index.require_encoding(records, self.config.model, self.dimensions)
+            if missing:
+                await self.encode_stored_records(records, missing, index, cancel=cancel)
+            query_vector = await self.embed(query, cancel=cancel) if isinstance(query, str) else query
+            return index.search(query_vector, records)
         await self.prepare_index(records, cancel=cancel)
         # Historical grants can include versions outside the live head index.
         # Keep their vectors in a private index so model changes stay isolated.

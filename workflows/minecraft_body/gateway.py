@@ -8,17 +8,21 @@ import json
 import math
 import threading
 import time
-from typing import Any
 
 from pm_workflows.runtime import WorkflowRuntime
+from pm.runs.role_runtime import PMWorkflowRuntime
+from pm.host.cognition_profiler import SpanEvidence, SpanKind
+from workflows.minecraft.runtime import MinecraftWorkflowRuntime, require_minecraft_runtime
+from pm.runs.managed_boundary import BoundaryInstructions, BoundaryReadSettings
+from dataclasses import dataclass
 from pm_workflows.working_target import WorkingEnvironment
 
 from fastmcp import FastMCP
 from fastmcp.tools import Tool, ToolResult
 from jsonschema.validators import validator_for
-from pydantic import Field
+from pydantic import ConfigDict, Field, JsonValue
 
-from workflows.minecraft_body.lease import BODY_LEASES, StaleEpoch
+from workflows.minecraft_body.lease import BodyEpoch, StaleEpoch
 from workflows.minecraft_body.call_outcomes import GameplayEvidence
 from workflows.minecraft_body.journal import read_actor_journal
 
@@ -28,7 +32,7 @@ READ_TOOLS = frozenset({
     "minecraft_find_block", "minecraft_find_interactables", "minecraft_raytrace",
     "minecraft_recipe_search", "minecraft_info", "minecraft_list_capabilities",
     "minecraft_list_waypoints", "minecraft_relative", "minecraft_distance",
-    "minecraft_screenshot", "minecraft_analyze_area", "minecraft_find_path",
+    "minecraft_status", "minecraft_screenshot", "minecraft_analyze_area", "minecraft_find_path",
     "minecraft_is_safe_to_dig", "minecraft_recall",
 })
 
@@ -96,6 +100,10 @@ def argument_errors(schema: dict, arguments: dict) -> list[dict]:
             for error in validator.iter_errors(arguments)]
 
 
+class ActorBoundary(BoundaryInstructions):
+    body_owner: str | None
+
+
 class BodyGateway:
     """Serialize actions, retain receipts, and apply instructions before dispatch.
 
@@ -105,7 +113,7 @@ class BodyGateway:
     """
 
     def __init__(self, endpoint: str, owner: str, environment: WorkingEnvironment,
-                 runtime: WorkflowRuntime, raw_tools: dict[str, Any],
+                 runtime: MinecraftWorkflowRuntime,
                  *, visual: bool = False) -> None:
         """Bind one leased gateway for one run's environment and tools.
 
@@ -114,27 +122,17 @@ class BodyGateway:
         """
         self.endpoint, self.owner = endpoint, owner
         self.environment, self.runtime = environment, runtime
-        self.raw_tools = dict(raw_tools)
-        transport = raw_tools["minecraft_call"]
-        for name, attribute in (("minecraft_claim", "claim"), ("minecraft_release", "release"),
-                                ("minecraft_fenced_call", "fenced_call")):
-            capability = getattr(transport, attribute, None)
-            if capability is not None:
-                self.raw_tools.setdefault(name, capability)
-        authorization = getattr(raw_tools.get("managed_instructions"), "authorize", None)
-        if authorization is not None:
-            self.raw_tools.setdefault("managed_authorize", authorization)
-        cancellation = getattr(raw_tools.get("managed_instructions"), "cancelled", None)
-        if cancellation is not None:
-            self.raw_tools.setdefault("managed_cancelled", cancellation)
+        self.transport = runtime.minecraft_transport
         self.visual = visual
-        self.tool_schemas = raw_tools["minecraft_tool_schemas"]()
+        self.tool_schemas = self.transport.tool_schema_wire()
         self._argument_schemas = {row["name"]: row["parameters"] for row in self.tool_schemas}
         self._tool_names = frozenset(row["name"] for row in self.tool_schemas) - {"minecraft_execute_typescript", "minecraft_suicide"}
         self._lock = threading.Lock()
         self._journal_lock = threading.RLock()
+        self.admission_lock = threading.Lock()
+        self.closed = False
         self.receipts: list[dict] = []
-        self.token: dict | None = None
+        self.token: BodyEpoch | None = None
         self.observed_epoch = False
         path = environment._path("scratch/actor-journal.jsonl")
         self.previous = read_actor_journal(path)
@@ -144,22 +142,36 @@ class BodyGateway:
             self.gameplay.consume(row, self.journal_source)
         self.receipts = [row for row in self.previous if row.get("event") == "result"]
         self.sequence = max((row.get("seq", 0) for row in self.previous), default=0)
-        self.revision = runtime.tools["managed_instructions"]()["revision"]
+        self.revision = runtime.instructions()["revision"]
 
-    def boundary(self) -> dict:
+    def boundary(self) -> ActorBoundary:
         """Return the current instruction and revision without a world call."""
         self.runtime.check_cancelled()
-        current = self.runtime.tools["managed_instructions"]()
+        current = self.runtime.instructions()
         self.revision = current["revision"]
-        return {**current, "body_owner": BODY_LEASES.owner(self.endpoint)}
+        return ActorBoundary(instruction=current["instruction"], revision=current["revision"],
+                             body_owner=self.transport.leases.owner(self.endpoint))
 
     def call(self, name: str, arguments: dict, *, close: bool = False) -> dict:
         """Reject overlapping actor plans and wait for a direct read boundary."""
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("Another actor call is still active.")
         try:
-            with BODY_LEASES.command(self.endpoint, self.runtime.stop_event):
-                return self._dispatch(name, arguments, close=close)
+            with self.transport.leases.command(self.endpoint, self.runtime.stop_event):
+                profiler = self.runtime.profiler
+                if profiler is None:
+                    return self._dispatch(name, arguments, close=close)
+                sequence_before = self.sequence
+                evidence = SpanEvidence(kind=SpanKind.Minecraft, parent=self.runtime.phase_span_id,
+                                        instruction_revision=self.revision)
+                with profiler.operation(name, self.owner, evidence) as span:
+                    try:
+                        result = self._dispatch(name, arguments, close=close)
+                        span.evidence.tool_succeeded = result["ok"]
+                        return result
+                    finally:
+                        if self.sequence > sequence_before:
+                            span.evidence.journal_sequence = self.sequence
         finally:
             self._lock.release()
 
@@ -170,17 +182,20 @@ class BodyGateway:
         outcome and cancels future work. No automatic action retry occurs.
         """
         self.runtime.check_cancelled()
+        if self.closed:
+            raise StaleEpoch("This MCP session has closed.")
+        if name.startswith("minecraft_body_") or name in {"minecraft_connect", "minecraft_disconnect", "minecraft_execute_typescript", "minecraft_suicide"}:
+            raise PermissionError("Body control belongs to the host.")
         if self.token is not None:
-            BODY_LEASES.validate(self.endpoint, self.token)
-        elif BODY_LEASES.owner(self.endpoint) == self.owner:
-            self.token = BODY_LEASES.token(self.endpoint, self.owner)
-            if "minecraft_claim" in self.raw_tools:
-                claim = self.raw_tools["minecraft_claim"](self.token)
-                if not claim["ok"]:
-                    raise StaleEpoch("The Minecraft server refused this execution epoch.")
-            self._append({"event": "epoch_acquired", "epoch": self.token["epoch"],
-                          "session": self.token["session"], "owner": self.owner, "time": time.time()})
-        current = self.runtime.tools["managed_instructions"](close=close)
+            self.transport.leases.validate(self.endpoint, self.token)
+        elif self.transport.leases.owner(self.endpoint) == self.owner:
+            self.token = self.transport.leases.token(self.endpoint, self.owner)
+            claim = self.transport.claim(self.token)
+            if not claim["ok"]:
+                raise StaleEpoch("The Minecraft server refused this execution epoch.")
+            self._append({"event": "epoch_acquired", "epoch": self.token.epoch,
+                          "session": self.token.session, "owner": self.owner, "time": time.time()})
+        current = self.runtime.instructions(BoundaryReadSettings(close=close))
         if current["revision"] != self.revision:
             self.revision = current["revision"]
             self._append({"event": "instruction_changed", "tool": name, "arguments": arguments,
@@ -210,40 +225,31 @@ class BodyGateway:
         seq = self.sequence
         start = {"seq": seq, "event": "dispatch", "tool": name,
                  "arguments": arguments, "revision": self.revision, "time": time.time(),
-                 "epoch": self.token["epoch"] if self.token else None,
-                 "session": self.token["session"] if self.token else None}
-        authorize = self.raw_tools.get("managed_authorize")
-        if authorize is not None and not authorize(self.revision, lambda: self._append(start)):
-            current = self.runtime.tools["managed_instructions"]()
-            self.revision = current["revision"]
-            return {"ok": False, "reason": "instruction_changed", **current,
-                    "message": "No action was sent. Choose again from the new instruction."}
-        if authorize is None:
+                 "epoch": self.token.epoch if self.token else None,
+                 "session": self.token.session if self.token else None}
+        managed = self.runtime.managed_boundary if isinstance(self.runtime, PMWorkflowRuntime) else None
+        if managed is not None:
+            with managed.authorize(self.revision) as authorized:
+                if authorized:
+                    self._append(start)
+            if not authorized:
+                current = managed.read()
+                self.revision = current["revision"]
+                return {"ok": False, "reason": "instruction_changed", **current,
+                        "message": "No action was sent. Choose again from the new instruction."}
+        else:
             self._append(start)
         finished = threading.Event()
         watcher = None
-        if name not in READ_TOOLS and self.token is not None and "minecraft_fenced_call" in self.raw_tools:
-            def cancel_command() -> None:
-                """Stop only this epoch's active command after accepted cancellation."""
-                while not finished.wait(0.05):
-                    poll = self.raw_tools.get("managed_cancelled")
-                    if self.runtime.stop_event.is_set() or (poll is not None and poll()):
-                        self._append({"event": "stop_dispatch", "epoch": self.token["epoch"], "time": time.time()})
-                        try:
-                            stopped = self.raw_tools["minecraft_fenced_call"]("minecraft_stop", {"scope": "both"}, self.token)
-                            self._append({"event": "stop_result", "epoch": self.token["epoch"],
-                                          "result": stopped, "time": time.time()})
-                        except Exception as error:
-                            self._append({"event": "stop_uncertain", "epoch": self.token["epoch"],
-                                          "error": f"{type(error).__name__}: {error}", "time": time.time()})
-                        return
-            watcher = threading.Thread(target=cancel_command, name="body-cancel", daemon=True)
+        if name not in READ_TOOLS and self.token is not None:
+            cancellation = CommandCancellation(self, finished)
+            watcher = threading.Thread(target=cancellation.watch, name="body-cancel", daemon=True)
             watcher.start()
         try:
-            if self.token is not None and "minecraft_fenced_call" in self.raw_tools:
-                result = self.raw_tools["minecraft_fenced_call"](name, arguments, self.token)
+            if self.token is not None:
+                result = self.transport.fenced_call(name, arguments, self.token)
             else:
-                result = self.raw_tools["minecraft_call"](name, arguments)
+                result = self.transport.call(name, arguments)
         except Exception as error:
             self._append({**start, "event": "uncertain", "error": f"{type(error).__name__}: {error}"})
             self.runtime.stop_event.set()
@@ -360,7 +366,7 @@ class BodyGateway:
         reads = [self.call("minecraft_inspect_block", {"position": point}) for point in positions.values()]
         if any(not observed_target(row, point) for row, point in zip(reads, positions.values())):
             raise RuntimeError("An interrupted action target could not be observed. Do not resume mutation.")
-        receipt = {"schema": "pm.body-reconciliation.v1", "epoch": self.token["epoch"] if self.token else None,
+        receipt = {"schema": "pm.body-reconciliation.v1", "epoch": self.token.epoch if self.token else None,
                    "instruction_revision": self.revision, "observation_seq": next(
                        row["seq"] for row in reversed(self.receipts) if row["tool"] == "minecraft_observe"),
                    "uncertain_world_effects": uncertain,
@@ -372,11 +378,11 @@ class BodyGateway:
     def wait_idle(self) -> None:
         """Wait for an external call before releasing its body lease."""
         with self._lock:
-            if self.token is not None and "minecraft_release" in self.raw_tools:
+            if self.token is not None and self.runtime.body_lease.ownership is None:
                 try:
-                    self.raw_tools["minecraft_release"](self.token)
+                    self.transport.release(self.token)
                 except Exception as error:
-                    self._append({"event": "release_uncertain", "epoch": self.token["epoch"],
+                    self._append({"event": "release_uncertain", "epoch": self.token.epoch,
                                   "error": f"{type(error).__name__}: {error}", "time": time.time()})
 
     def server(self, schemas: list[dict]) -> FastMCP:
@@ -386,10 +392,34 @@ class BodyGateway:
         for schema in schemas:
             server.add_tool(GatewayTool(name=schema["name"], description=schema["description"],
                                       parameters=schema["parameters"], gateway=self))
-        server.add_tool(Tool.from_function(self.boundary, name="actor_instructions"))
+        if not isinstance(self, SessionBodyGateway):
+            server.add_tool(Tool.from_function(self.boundary, name="actor_instructions"))
         server.add_tool(Tool.from_function(self.diagnose, name="actor_diagnose"))
         return server
 
+
+
+@dataclass(frozen=True, slots=True)
+class CommandCancellation:
+    gateway: BodyGateway
+    finished: threading.Event
+
+    def watch(self) -> None:
+        gateway = self.gateway
+        token = gateway.token
+        if token is None:
+            raise RuntimeError("Command cancellation requires the dispatched body epoch.")
+        while not self.finished.wait(0.05):
+            boundary = gateway.runtime.managed_boundary
+            if gateway.runtime.stop_event.is_set() or (boundary is not None and boundary.cancelled()):
+                gateway._append({"event": "stop_dispatch", "epoch": token.epoch, "time": time.time()})
+                try:
+                    stopped = gateway.transport.fenced_call("minecraft_stop", {"scope": "both"}, token)
+                    gateway._append({"event": "stop_result", "epoch": token.epoch, "result": stopped, "time": time.time()})
+                except Exception as error:
+                    gateway._append({"event": "stop_uncertain", "epoch": token.epoch,
+                        "error": f"{type(error).__name__}: {error}", "time": time.time()})
+                return
 
 def target_block_cell(point: dict) -> dict[str, int]:
     """Map a world position to its containing integer block cell.
@@ -412,10 +442,39 @@ def observed_target(receipt: dict, point: dict) -> bool:
         and result.get("position") == point))
 
 
+class SessionBodyGateway(BodyGateway):
+    """A configured assistant acquires the endpoint only when it dispatches a body tool."""
+
+    def call(self, name: str, arguments: dict[str, JsonValue], *, close: bool = False) -> dict[str, JsonValue]:
+        ownership = self.runtime.body_lease.ownership
+        assert ownership is not None
+        self.runtime.check_cancelled()
+        from pm.host.durable_files import BodyBusy
+        try:
+            with self.admission_lock:
+                if self.closed:
+                    raise StaleEpoch("This MCP session has closed.")
+                ownership.reserve(self.owner)
+                ownership.activate(self.owner)
+        except BodyBusy as error:
+            return {"ok": False, "reason": "body_busy", "owner": ownership.owner(), "message": str(error), "images": []}
+        self.observed_epoch = True
+        return super().call(name, arguments, close=close)
+
+
+    def close_admission(self) -> None:
+        with self.admission_lock:
+            self.closed = True
+        with self._lock:
+            # A command that already passed admission must have returned before release.
+            pass
+
+
 class GatewayTool(Tool):
     """Forward one upstream schema through its owning actor gateway."""
 
-    gateway: Any = Field(exclude=True)
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    gateway: BodyGateway = Field(exclude=True)
 
     async def run(self, arguments: dict) -> ToolResult:
         """Await external cleanup even if the MCP caller disconnects."""
@@ -434,5 +493,9 @@ class GatewayTool(Tool):
                 data = self.gateway.environment._path(frame["path"]).read_bytes()
                 blocks.append(ImageContent(type="image", mimeType=frame["media_type"],
                                            data=base64.b64encode(data).decode("ascii")))
+        if isinstance(self.gateway, SessionBodyGateway):
+            wire = result.get("result", content)
+            blocks[0] = self.convert_result(wire).content[0]
+            return ToolResult(content=blocks, structured_content=wire)
         return ToolResult(content=blocks)
 

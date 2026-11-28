@@ -5,6 +5,8 @@ commit boundary are real.
 """
 from __future__ import annotations
 
+from pm.host.application import Application
+
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -18,7 +20,8 @@ from pm.runs.workflow_module import PROJECT_ROOT
 from tests.support import ManualClock
 from workflows.inner_thought.host import PrivateThoughtLoop
 from workflows.inner_thought.schemas import InnerReport, InnerRequest
-from workflows.inner_thought.stages.thought.steps import _render_inspection
+from workflows.inner_thought.rendering import inspection as _render_inspection
+from workflows.inner_thought.request_views import PrivateInspection
 from workflows.inner_thought.triggers import evaluate_triggers
 
 MANIFEST = PROJECT_ROOT / "workflows" / "inner_thought" / "inner_thought.workflow.md"
@@ -34,6 +37,7 @@ def _inspection(*, stale=False, state="implemented"):
         "status": "ok",
         "capability_overlay": {
             "available": True,
+            "stale": ["source_inspection"] if stale else [],
             "capabilities": [
                 {"name": "source_inspection", "state": state, "summary": "Read selected source.",
                  "revision": "rev1"},
@@ -42,9 +46,10 @@ def _inspection(*, stale=False, state="implemented"):
             ],
         },
         "episodes": [{"episode_id": 7, "loop": "inner", "operation": "memory_search",
-                      "outcome": "committed", "summary": "a private recollection"}],
+                      "outcome": "committed", "summary": "a private recollection", "kind": "private_cycle",
+                      "tick_id": 1, "owner": "inner_thought", "revision": 1, "inputs": [],
+                      "outputs": [], "links": {}, "metadata": {}}],
         "newest_episode_answers": {},
-        "stale": stale,
     }
 
 
@@ -68,16 +73,16 @@ class CapabilityDoubtTriggerTests(unittest.TestCase):
 
 class InspectionRenderTests(unittest.TestCase):
     def test_render_lists_capabilities_and_episodes(self):
-        rendered = _render_inspection(InnerRequest(inspection=_inspection()))
+        rendered = _render_inspection(PrivateInspection.model_validate(_inspection()))
         self.assertIn("capability=source_inspection", rendered)
         self.assertIn("episode=7", rendered)
 
     def test_missing_inspection_is_an_explicit_limit(self):
-        self.assertIn("no implementation evidence", _render_inspection(InnerRequest()))
+        self.assertIn("no implementation evidence", _render_inspection(None))
 
     def test_failed_inspection_is_reported(self):
-        rendered = _render_inspection(InnerRequest(inspection={"status": "unavailable",
-                                                               "reason": "SourceDenied: no grant"}))
+        rendered = _render_inspection(PrivateInspection.model_validate(
+            {"status": "unavailable", "reason": "SourceDenied: no grant"}))
         self.assertIn("inspection unavailable", rendered)
 
 
@@ -86,7 +91,7 @@ class CapabilityBeliefCommitTests(unittest.TestCase):
         bus = BusSystem()
         errors: list[BaseException] = []
         module = PrivateThoughtLoop(
-            "inner_thought", bus, errors.append, ManualClock(), None,
+            "inner_thought", Application(bus, [], clock=ManualClock()), None,
             working_target=MemoryBashTarget(ghost, "read"),
             workflow=MANIFEST,
             tools_factory=lambda environment, batch: {},

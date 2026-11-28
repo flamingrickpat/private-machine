@@ -3,9 +3,8 @@
 An imported persona seed is free-form YAML, and a JSON export is a flat
 mapping of persona fields plus a list of tagged record payloads.
 :class:`RecordPayload` turns one tagged mapping into the typed record that its
-``__type__`` names, so nothing downstream sees an untyped record. Runtime
-state does not use this module: an accepted store is saved as a typed pickle
-checkpoint (:mod:`pm.memory.checkpoint`). Load order and ownership live in
+``__type__`` names, so nothing downstream sees an untyped record. SQLite uses the same envelope to load one record by ID
+(:mod:`pm.memory.checkpoint`). Load order and ownership live in
 :mod:`pm.memory.store`; the package overview is :mod:`pm.memory`.
 
 Invalid input fails here and never becomes partial memory: an unknown type tag

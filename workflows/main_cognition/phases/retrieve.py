@@ -4,10 +4,17 @@ This phase ports the old context stage. The host already retrieved the
 memory candidates by embedding before the run. The call is story-framed
 (A19F step 7): it starts with the shared story prefix and ends with the
 recall instruction. The model selects the relevant candidates and reports
-user beliefs. Every selected id must come
-from the supplied candidates. An invalid id gets one repair turn. A failed
-repair keeps only the supplied sources and records the dropped ids, so the
-conversation can continue without false memory references.
+user beliefs. Every selected id must come from the supplied candidates. That
+rule lives in the answer schema itself: the call validates
+:class:`~workflows.main_cognition.schemas.ContextResult` with a
+:class:`~workflows.main_cognition.schemas.RecallValidationContext` that holds
+the offered ids, so a wrong id is a rejected answer and
+:func:`pm.llm.structured.complete_json` asks the model again with the problem
+text until an answer fits or the run is cancelled. The phase runs no second
+check after the model answers, so one copied id cannot end the cycle.
+The prompt shows many ids that are not selectable, which is why the marker of
+a candidate is written differently from every other id (see
+:func:`workflows.main_cognition.rendering.memory_candidate_text`).
 
 The selected memory text always comes from the supplied snapshot. A model
 paraphrase cannot replace the source text.
@@ -19,35 +26,26 @@ candidates, the narratives, and the goals to the CSM with the endorser
 """
 from __future__ import annotations
 
-import json
+from workflows.main_cognition.prompt_values import RetrievalTemplateValues
+
+from pm.llm.role_model import role_model
 
 from pm_workflows.python_role import RoleContext
 
-from pm.context_render import render_context
 from pm.context_render.turns import Turn, format_content
 
 from workflows.main_cognition.csm_view import Embedder, enter_retrieval
+from workflows.main_cognition.rendering import render_appraisal, render_reflection_guidance, memory_candidate_text, select_recall_candidates
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.expectations import csm_expectation_ids
-from workflows.main_cognition.model_json import PhasePrompts, StageOutputError
+from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.model import complete, phase_prompts
-from workflows.main_cognition.schemas import ContextResult, MemoryCandidate
+from workflows.main_cognition.schemas import ContextResult, MemoryCandidate, RecallValidationContext
 from workflows.main_cognition.story_prefix import StoryPrefix
 
 
 def render_memories(candidates: list[MemoryCandidate]) -> str:
-    lines = []
-    for candidate in candidates:
-        lines.append(
-            f"- knoxel_id={candidate.knoxel_id} "
-            f"kind={candidate.memory_kind} "
-            f"evidence_role={candidate.evidence_role} "
-            f"scope={candidate.scope} "
-            f"source_ids={candidate.source_ids} "
-            f"historical={candidate.historical} "
-            f"text={candidate.text!r}"
-        )
-    return "\n".join(lines) or "(none)"
+    return "\n".join(memory_candidate_text(candidate) for candidate in candidates) or "(none)"
 
 
 def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix) -> list[Turn]:
@@ -60,82 +58,42 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix) 
     if request.reflection_guidance:
         guidance = ("\nScoped private experiments in effect. Use a strategy only within its scope. Its prediction "
                     "stays unverified until later evidence:\n"
-                    + json.dumps([item.model_dump(mode="json") for item in request.reflection_guidance]) + "\n")
-    user = format_content(prefix.fill(prompts.user_template),
+                    + render_reflection_guidance(request.reflection_guidance) + "\n")
+    user = format_content(prefix.fill(prompts.user_template), RetrievalTemplateValues(
         state_summary=work.state_summary or "(no feeling recorded yet)",
-        appraisal_summary=render_context(work.appraisal_view()),
+        appraisal_summary=render_appraisal(work.appraisal_view()),
         active_goals="\n".join(f"- {goal}" for goal in request.active_goals) or "(nothing in particular)",
         memory_candidates=render_memories(request.memory_candidates),
-        guidance=guidance,
-    )
+        guidance=guidance))
     return prefix.ask(user.text)
 
 
-def validate_selection(result: ContextResult, candidates: list[MemoryCandidate]) -> None:
-    """Raise if the model selected an id outside the supplied candidate set."""
-    allowed = {candidate.knoxel_id for candidate in candidates}
-    for candidate_id in result.candidate_ids:
-        if candidate_id not in allowed:
-            raise StageOutputError(
-                f"Context selected knoxel_id {candidate_id} that is not a "
-                "supplied memory candidate."
-            )
-
-
-def retain_valid_selection(result: ContextResult, candidates: list[MemoryCandidate]) -> tuple[ContextResult, list[int]]:
-    """Drop unavailable memory IDs after a failed repair, retaining real sources.
-
-    Rebuild memory text from the supplied snapshot. This avoids promoting an
-    unsupported model summary when its reference cannot be resolved. Current
-    stimuli remain in the cycle, so failed recall does not block conversation.
-    Return the repaired result and dropped IDs for the diagnostic receipt.
-    """
-    sources = {item.knoxel_id: item.text for item in candidates}
-    retained = list(dict.fromkeys(key for key in result.candidate_ids if key in sources))
-    dropped = [key for key in result.candidate_ids if key not in sources]
-    return result.model_copy(update={"candidate_ids": retained,
-        "memories": [str(sources[key]) for key in retained]}), dropped
-
-
 def select(context: RoleContext, work: CycleWork, prompts: PhasePrompts) -> ContextResult:
-    """Ask the model for a selection and repair invalid ids once.
+    """Ask the model for one selection of the candidates that fit the budget.
 
-    Diagnostic files go to ``outbox/`` of the working target.
+    Only the candidates that the rendered prompt can hold are offered, and
+    their ids become the validation context of the answer. An id outside them
+    is repaired inside the model call, which logs each rejected attempt
+    (``Answer rejected operation=ContextResult``) and keeps the rejected
+    attempts in the prompt log.
     """
-    prefix = StoryPrefix(work)
-    messages = build_messages(work, prompts, prefix)
-    at = len(prefix.turns)
-    candidates = work.request.memory_candidates
-    result = complete(context, work, messages, ContextResult, grounded=True, emotion=False, grounding_at=at)
-    try:
-        validate_selection(result, candidates)
-    except StageOutputError as error:
-        # The public domain context also contains IDs. They are not a grant
-        # for memory selection. Retain the invalid response and repair once.
-        allowed = [item.knoxel_id for item in candidates]
-        context.runtime.environment.write_text("outbox/selection-rejection.json", json.dumps({
-            "error": str(error), "rejected_result": result.model_dump(mode="json"),
-            "allowed_ids": allowed}, indent=2))
-        recovery = [*messages, {"role": "assistant", "content": result.model_dump_json()},
-                    {"role": "user", "content": str(error) + " Select only from these candidate IDs: "
-                     + str(allowed)
-                     + ". IDs in other context fields are not granted. Return an empty selection if none fits."}]
-        result = complete(context, work, recovery, ContextResult, grounded=True, emotion=False, grounding_at=at)
-        try:
-            validate_selection(result, candidates)
-        except StageOutputError as repair_error:
-            rejected = result.model_dump(mode="json")
-            result, dropped = retain_valid_selection(result, candidates)
-            context.runtime.environment.write_text("outbox/selection-recovery.json", json.dumps({
-                "error": str(repair_error), "rejected_result": rejected,
-                "dropped_ids": dropped, "retained_ids": result.candidate_ids,
-                "outcome": "continued_with_supplied_memories"}, indent=2))
-    return result
+    assert context.runtime is not None
+    prefix = StoryPrefix(work, settings=role_model(context.runtime).render_settings(),
+            capture_settings=role_model(context.runtime).capture_settings("main-cognition"))
+    selected_candidates = select_recall_candidates(work.request.memory_candidates, prefix.settings)
+    request = work.request.model_copy()
+    request.memory_candidates = selected_candidates
+    shown = work.model_copy()
+    shown.request = request
+    messages = build_messages(shown, prompts, prefix)
+    offered = RecallValidationContext(candidate_ids=frozenset(item.knoxel_id for item in selected_candidates))
+    return complete(context, messages, ContextResult, validation_context=offered)
 
 
 def run(context: RoleContext, work: CycleWork) -> CycleWork:
     """Select memories and bind them to their original candidate records."""
     result = select(context, work, phase_prompts("retrieve"))
+    # The snapshot, not the model, supplies the text of a selected memory.
     by_id = {item.knoxel_id: item for item in work.request.memory_candidates}
     selected = list({key: by_id[key] for key in result.candidate_ids}.values())
     result.memories = [item.text for item in selected]
@@ -148,4 +106,4 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
     return work
 
 
-__all__ = ["build_messages", "render_memories", "retain_valid_selection", "run", "select", "validate_selection"]
+__all__ = ["build_messages", "render_memories", "run", "select"]

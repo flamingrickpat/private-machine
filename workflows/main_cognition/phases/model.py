@@ -3,7 +3,7 @@
 Every phase calls the model through :func:`complete`. It uses the
 ``llm_complete`` tool that the host grants to the run, and the repair loop of
 :func:`workflows.main_cognition.model_json.complete_json`. The model tool
-writes each attempt to the prompt log (``PM_PROMPT_LOG_DIR``).
+writes each attempt to the configured prompt log.
 
 Some phases read private grounding context: the public-context snapshot that
 the host froze for this cycle. :func:`complete` inserts it as the second turn
@@ -14,19 +14,24 @@ current phase input stays last and authoritative.
 from __future__ import annotations
 
 from collections.abc import Sequence
+import logging
 from pathlib import Path
 from typing import TypeVar
 
 from pm_workflows.python_role import RoleContext
 from pydantic import BaseModel
 
-from pm.constants import CODELET_TEXT_ATTEMPTS, Sampler
-from pm.context_render import ContextKind, render_context
+from pm.constants import Sampler
 from pm.context_render.turns import Role, Turn
-from pm.llm.prompt_encoding import TurnInput
+from pm.llm.prompt_encoding import TurnInput, normalize_turns
 
 from workflows.main_cognition.cycle_work import CycleWork
-from workflows.main_cognition.model_json import PhasePrompts, complete_json, complete_text, load_prompts
+from workflows.main_cognition.prompt_config import PhasePrompts, load_prompts
+from pm.llm.structured import complete_json
+from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.generation import GenerationSettings
+from pm.llm.role_model import role_model
+from pm.context_render.prompt import require_rendered_prompt
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 
@@ -53,56 +58,57 @@ def grounding_turn(work: CycleWork, *, emotion: bool, capabilities: bool = False
     public = work.request.public_context
     if public is None:
         return None
-    kinds = ContextKind.All if emotion else ContextKind.All & ~ContextKind.Emotion
-    stimuli = {item.knoxel_id: item.text for item in work.request.stimuli}
-    evidence = []
-    for row in public.evidence:
-        if row.knoxel_id not in stimuli or row.text != stimuli[row.knoxel_id]:
-            evidence.append(row)
-    update = {"evidence": evidence, "memories": [] if public.evidence else public.memories}
-    if not capabilities:
-        update["capabilities"] = {}
-    selected = public.model_copy(update=update)
-    grounding = "Private context. Keep source attribution. "
+    lines = ["Private accepted state. Private thoughts remain private."]
+    if emotion:
+        lines.append("Feeling: " + public.feelings)
     if capabilities:
-        grounding += "Respect domain capabilities. An emotion word cannot create an unimplemented state or sense. "
-    grounding += "Private thoughts remain private.\n"
-    return Turn(Role.User, grounding + render_context(selected, kinds))
+        lines.append("Actual available capabilities: " + "; ".join(work.request.capabilities))
+    return Turn(Role.User, "\n".join(lines))
 
 
-def complete(context: RoleContext, work: CycleWork, messages: Sequence[TurnInput], schema: type[Result], *,
-             grounded: bool = False, emotion: bool = True, grounding_at: int = 1, capabilities: bool = False,
-             validation_context: dict[str, object] | None = None) -> Result:
+def complete(context: RoleContext, messages: Sequence[TurnInput], schema: type[Result], *,
+             validation_context: BaseModel | None = None) -> Result:
     """Call the model for one phase and return the validated answer.
 
     ``grounded`` inserts the private grounding turn at index ``grounding_at``
     of each attempt. A story-framed phase passes the length of the shared
     prefix, so the prefix bytes stay equal and the provider can reuse the
     cache. ``emotion`` and ``capabilities`` are passed to :func:`grounding_turn`.
-    ``validation_context`` is passed to the schema validation. Invalid output
-    gets repair turns (see ``complete_json``). Exhausted repairs raise
-    ``ModelFormatError``. Transport errors and cancellation propagate.
+    ``validation_context`` is passed to the schema validation, so a rule that
+    needs caller data, such as the ids a phase actually offered, can reject an
+    answer inside the repair loop. Invalid output gets repair turns (see
+    ``complete_json``). The model configuration supplies the validation attempt limit.
+    Each rejected sample is logged with its attempt number.
+    ``cancel`` comes from the model session, so stopping the run ends the loop
+    between attempts. ``AnswerAttemptsExhausted`` retains the final rejected sample. Transport errors and cancellation propagate.
     """
-    turn = grounding_turn(work, emotion=emotion, capabilities=capabilities) if grounded else None
+    turns = normalize_turns(messages)
+    session = role_model(context.runtime)
+    return complete_json(session, turns, schema, validation_context=validation_context, cancel=session.cancel,
+                         settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
 
-    def insert(turns: list[Turn]) -> list[Turn]:
-        if turn is not None:
-            turns.insert(grounding_at, turn)
-        return turns
-
-    return complete_json(context, messages, schema, transform=insert, validation_context=validation_context,
-                         temperature=Sampler.TempInstruct, enable_thinking=False)
 
 
 def complete_prose(context: RoleContext, messages: Sequence[TurnInput]) -> str:
     """Call the model for prose and return the non-empty answer.
 
-    The settings match :func:`complete`. Codelet calls get no grounding turn,
-    so all codelet calls of one cycle share their prefix byte for byte. See
-    ``complete_text`` for retries and errors.
+    The codelet frame supplies the rendered story and view. Check their
+    combined token budget before asking the model for a recommendation.
     """
-    return complete_text(context, messages, attempts=CODELET_TEXT_ATTEMPTS,
-                         temperature=Sampler.TempInstruct, enable_thinking=False)
+    assert context.runtime is not None
+    session = role_model(context.runtime)
+    turns = tuple(normalize_turns(messages))
+    require_rendered_prompt("main cognition prose", turns, session.render_settings())
+    for attempt in range(1, session.validation_attempts + 1):
+        session.check_cancelled()
+        raw = session.complete(turns, settings=GenerationSettings(temperature=Sampler.TempInstruct,
+            enable_thinking=False, fresh_sample=attempt > 1))
+        if raw.strip():
+            return raw.strip()
+        context.runtime.environment.write_text(f"scratch/model-output-empty-{attempt:02}.txt", raw)
+        logging.getLogger(__name__).warning("Empty cognition prose, resampling attempt=%s", attempt)
+    raise AnswerAttemptsExhausted("", "Cognition prose stayed empty throughout the validation budget.")
+
 
 
 __all__ = ["PROMPTS_DIR", "complete", "complete_prose", "grounding_turn", "phase_prompts"]

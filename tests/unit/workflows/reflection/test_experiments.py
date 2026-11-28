@@ -1,6 +1,6 @@
 """Exercise real checkpoint commits, stale owners, and experiment recovery."""
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
 import json
@@ -274,7 +274,7 @@ class ExperimentTests(unittest.TestCase):
         observed = self.observation(applied, "The correction did not help.")
         self.step("evaluate", experiment_identity(applied), result="contradicted", observation_ids=[observed.id])
         restored = self.step("reverse", experiment_identity(applied))
-        corrected = pickle_copy(self.plan)
+        corrected = deepcopy(self.plan)
         corrected.hypotheses[0].explanation = "The proposal needs a different focus."
         corrected.hypotheses[0].supporting_ids.append(observed.id)
         corrected.intervention.expected_record_id = restored.metadata["reversal_record_id"]

@@ -14,6 +14,10 @@ The message layout is a contract:
   ...          - alternating dialogue and artifact blocks in world-time order
   last user    - GWT state + feelings + action + continue directive
 
+Runtime GWT guidance instead enters as a dated artifact at its original
+snapshot frontier. Subsequent speech stays after it, including on fast-path
+rebuilds. No renewed action instruction follows the latest partner line.
+
 Dialogue lines (both speakers) always land in assistant turns. Derived
 artifacts (memories, summaries, feelings) always land in user turns. The
 voice is anchored only by real dialogue in assistant turns; summary wording
@@ -21,10 +25,8 @@ in user turns cannot leak into it. There is no assistant prefill.
 
 The review (``speech_review.yaml``):
 
-- Empty output permits one recovery with the full original context.
-- Each valid companion line receives one review.
-- A false task result receives correction feedback until a reply passes.
-- After ten follow-ups, generation starts again from the original context.
+- Empty output, classifier-only output, and blocked speech share one configured draft budget.
+- Each valid companion line receives a review. A false task result receives correction feedback.
 - Each review returns a judgment, a reason, and advisory findings.
 - Only ``false_task_result`` blocks the reply. A finding such as an invented
   ability or an invented event stays in the receipt for review.
@@ -39,31 +41,43 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Callable
-from typing import Literal, TypedDict, Unpack, cast
+from typing import Literal, TypedDict
 
 from pydantic import TypeAdapter
 
 from pm_workflows.python_role import RoleContext
-from pm.context_render.turns import Role, Turn
-from pm.llm.completion import AsyncTextCompletion
+from pm.context_render.turns import Turn
+from pm import vclock
+from pm.llm.session import ModelSession
+from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.generation import GenerationSettings
+from pm.llm.role_model import role_model
+from pm_workflows.working_target import WorkingEnvironment
 from pm.llm.http_client import EmptyCompletionError
 from pm.host.durable_files import atomic_json
 
 from pm.utils import yaml_util
 from pm.memory.retrieval import utc_time
+from pm.memory.reconsolidation.assessment import StoryHistoryObservation
+from pm.records.enums import FeatureType
 from workflows.public_speech.public_context import (
-    ability_lines, memory_lines, memory_sections, plain_memory_text, task_lines, time_lines,
+    ability_lines, memory_sections, plain_memory_text, task_lines, time_lines,
 )
-from workflows.public_speech.public_context import Presentation, PublicContext
+from workflows.public_speech.public_context import Presentation, PublicContext, PromptNames
+from workflows.public_speech.situational_guidance import render_situational_guidance
 from workflows.public_speech.story_rendering import (
     ArtifactLine, DialogueLine, dialogue_lines, render_interleaved_story,
 )
-from workflows.public_speech.speech_text import SpeechOutputError, strip_narrator_setup
+from workflows.dialogue_story.history_rendering import history_review_context
+from workflows.minecraft_body.capabilities import CapabilitySnapshot
+from workflows.public_speech.speech_text import (
+    CLASSIFIER_OUTPUT_ERROR, contains_tool_protocol, strip_classifier_report, strip_narrator_setup,
+)
 from workflows.public_speech.speech_review import (
-    block_reason, build_review_messages, finding_summary, is_blocked, load_prompts as load_review_prompts, review_speech,
+    block_reason, finding_summary, is_blocked, load_prompts as load_review_prompts, review_speech,
     select_spoken_text, ReviewPrompts,
 )
 
@@ -78,15 +92,13 @@ from workflows.dialogue_story.schemas import (
 
 WORKFLOW_DIR = Path(__file__).resolve().parent
 
-
-
 def load_prompts(path: Path | None = None) -> StoryPrompts:
     """Validate the existing YAML fields before any rendering or model call."""
     data = yaml_util.safe_load((path or WORKFLOW_DIR / "prompts.yaml").read_text(encoding="utf-8"))
     return TypeAdapter(StoryPrompts).validate_python(data)
 
 
-def render_prior_dialogue(turns: list[DialogueTurn], prompts: dict | None = None) -> str:
+def render_prior_dialogue(turns: list[DialogueTurn], prompts: StoryPrompts | None = None) -> str:
     """Render prior turns verbatim as one story transcript, both speakers included.
 
     Speech renders as ``says: "..."`` and the companion's earlier private
@@ -94,11 +106,11 @@ def render_prior_dialogue(turns: list[DialogueTurn], prompts: dict | None = None
     marker such as ``*(30 May 2026)*`` precedes the first turn of each day, so
     a window that spans several days does not read as one evening.
     """
-    prompts = prompts or {}
-    speech = prompts.get("speaker_line", '{speaker} says: "{text}"')
-    thought = prompts.get("thought_line", "{speaker} thinks: *{text}*")
-    marker = prompts.get("day_marker", "*({date})*")
-    lines, day = [], None
+    speech = prompts.get("speaker_line", '{speaker} says: "{text}"') if prompts is not None else '{speaker} says: "{text}"'
+    thought = prompts.get("thought_line", "{speaker} thinks: *{text}*") if prompts is not None else "{speaker} thinks: *{text}*"
+    marker = prompts.get("day_marker", "*({date})*") if prompts is not None else "*({date})*"
+    lines: list[str] = []
+    day = None
     for turn in turns:
         if turn.timestamp:
             moment = utc_time(turn.timestamp)
@@ -114,21 +126,21 @@ def _section(title: str, lines: list[str]) -> str:
     return f"{title}\n{body}" if body else ""
 
 
-def _inner_lines(request: StoryRequest, prompts: StoryPrompts, names: dict[str, str]) -> list[str]:
+def _inner_lines(request: StoryRequest, prompts: StoryPrompts, names: PromptNames) -> list[str]:
     """Render the required private state and disclosure choice for generation."""
     lines: list[str] = []
     if request.feelings:
-        lines.append(prompts["inner_feelings"].format(feelings=request.feelings, **names))
+        lines.append(prompts["inner_feelings"].format(feelings=request.feelings, companion_name=names.companion_name, partner_name=names.partner_name))
     if request.regulation in prompts["inner_regulation"]:
-        lines.append(prompts["inner_regulation"][request.regulation].format(**names))
+        lines.append(prompts["inner_regulation"][request.regulation].format(companion_name=names.companion_name, partner_name=names.partner_name))
     if request.workspace.strip():
-        lines.append(prompts["inner_mind"].format(workspace=request.workspace.strip(), **names))
+        lines.append(prompts["inner_mind"].format(workspace=request.workspace.strip(), companion_name=names.companion_name, partner_name=names.partner_name))
     if request.selected_action.strip():
-        lines.append(prompts["inner_intent"].format(intent=request.selected_action.strip(), **names))
+        lines.append(prompts["inner_intent"].format(intent=request.selected_action.strip(), companion_name=names.companion_name, partner_name=names.partner_name))
     presentation = request.public_context.presentation if request.public_context else Presentation()
     lines.append(prompts["presentation"][presentation.mode].format(
         summary=presentation.shareable_summary or "nothing",
-        purpose=presentation.purpose or "unstated", **names))
+        purpose=presentation.purpose or "unstated", companion_name=names.companion_name, partner_name=names.partner_name))
     return lines
 
 
@@ -143,12 +155,12 @@ def build_context_message(request: StoryRequest, prompts: StoryPrompts, *, avoid
     public context). A standalone situation has no shards and shows its
     planned memory lanes instead.
     """
-    names = {"companion_name": request.companion_name, "partner_name": request.partner_name}
+    names = PromptNames(request.companion_name, request.partner_name)
     context = request.public_context
     shown = {turn.knoxel_id for turn in request.prior_dialogue if turn.knoxel_id is not None}
     if request.current_message_id is not None:
         shown.add(request.current_message_id)
-    fallback_title = prompts["memory_lanes"][-1]["title"].format(**names)
+    fallback_title = prompts["memory_lanes"][-1]["title"].format(companion_name=names.companion_name, partner_name=names.partner_name)
     shard_story = context.shard_story.strip() if context is not None else ""
     if context is not None:
         abilities = ability_lines(context)
@@ -179,20 +191,22 @@ def build_context_message(request: StoryRequest, prompts: StoryPrompts, *, avoid
     if memory_blocks:
         memory_blocks.insert(0, prompts["memories_note"].strip())
     parts = [
-        prompts["context_start"].format(**names).strip(),
+        prompts["context_start"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip(),
         _section(prompts["character_title"], [request.character_card_story.strip()]),
-        _section(prompts["architecture_title"].format(**names), [prompts["architecture_text"].format(**names).strip()]),
-        _section(prompts["abilities_title"].format(**names), abilities),
-        _section(prompts["ontology_title"].format(**names), ontology_terms),
+        _section(prompts["architecture_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), [prompts["architecture_text"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip()]),
+        _section(prompts["abilities_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), abilities),
+        _section(prompts["ontology_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), ontology_terms),
         _section(prompts["time_title"], time_lines(request.now, request.prior_dialogue, prompts, names)),
-        _section(prompts["shards_title"].format(**names),
-                 [prompts["shards_note"].format(**names).strip(), shard_story]) if shard_story else "",
+        render_situational_guidance(context.situational_guidance)
+            if context is not None and context.situational_guidance is not None else "",
+        _section(prompts["shards_title"].format(companion_name=names.companion_name, partner_name=names.partner_name),
+                 [prompts["shards_note"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip(), shard_story]) if shard_story else "",
         *memory_blocks,
-        _section(prompts["goals_title"].format(**names), [f"- {goal}" for goal in request.goals]),
+        _section(prompts["goals_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), [f"- {goal}" for goal in request.goals]),
         _section(prompts["tasks_title"], tasks),
-        _section(prompts["inner_title"].format(**names), _inner_lines(request, prompts, names)),
+        _section(prompts["inner_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), _inner_lines(request, prompts, names)),
         _section(prompts["regeneration_title"], [avoid]) if avoid else "",
-        prompts["context_end"].format(**names).strip(),
+        prompts["context_end"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip(),
     ]
     return "\n\n".join(part for part in parts if part)
 
@@ -200,22 +214,42 @@ def build_context_message(request: StoryRequest, prompts: StoryPrompts, *, avoid
 def build_story_messages(request: StoryRequest, prompts: StoryPrompts, *, avoid: str = "") -> list[Turn]:
     """Return the interleaved Story turns: system, opening, alternating blocks, directive."""
     dialogue = _split_dialogue(request, prompts)
-    artifacts = _artifact_lines(request, prompts) + _thought_lines(dialogue.private_thoughts, prompts)
+    artifacts = story_artifact_lines(request, prompts) + _thought_lines(dialogue.private_thoughts, prompts)
+    if request.guidance is not None:
+        artifacts.append(_guidance_line(request, prompts))
     return render_interleaved_story(
         system_text=build_system_text(request, prompts),
         opening_text=build_opening_text(request, prompts),
         dialogue=dialogue.speech,
         artifacts=artifacts,
-        directive_text=build_directive_text(request, prompts, avoid=avoid),
+        directive_text=build_directive_text(request, prompts, avoid=avoid) or None,
+        guidance_frontier=request.guidance.through_record_id if request.guidance is not None else None,
     )
+
+
+def _guidance_line(request: StoryRequest, prompts: StoryPrompts) -> ArtifactLine:
+    """Keep the accepted frame before every later delivered or incoming line."""
+    guidance = request.guidance
+    assert guidance is not None
+    names = PromptNames(request.companion_name, request.partner_name)
+    parts = [f"Private context when {request.companion_name} took stock here:",
+             guidance.shard_story,
+             _section(prompts["goals_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), [f"- {goal}" for goal in guidance.goals]),
+             prompts["inner_feelings"].format(feelings=guidance.feelings, companion_name=names.companion_name, partner_name=names.partner_name),
+             prompts["inner_regulation"][guidance.regulation].format(companion_name=names.companion_name, partner_name=names.partner_name),
+             prompts["inner_mind"].format(workspace=guidance.workspace, companion_name=names.companion_name, partner_name=names.partner_name)]
+    if guidance.selected_action:
+        parts.append(f"The immediate move chosen here: {guidance.selected_action}")
+    return ArtifactLine(timestamp=guidance.observed_at_utc, record_id=guidance.through_record_id,
+                        lane="main_guidance", text="\n\n".join(part for part in parts if part))
 
 
 def build_system_text(request: StoryRequest, prompts: StoryPrompts) -> str:
     """System turn: story-writer instruction + architecture + abilities + ontology."""
-    names = {"companion_name": request.companion_name, "partner_name": request.partner_name}
+    names = PromptNames(request.companion_name, request.partner_name)
     parts = [prompts["system_prompt"].strip()]
-    parts.append(_section(prompts["architecture_title"].format(**names),
-                          [prompts["architecture_text"].format(**names).strip()]))
+    parts.append(_section(prompts["architecture_title"].format(companion_name=names.companion_name, partner_name=names.partner_name),
+                          [prompts["architecture_text"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip()]))
     context = request.public_context
     if context is not None:
         abilities = ability_lines(context)
@@ -226,16 +260,25 @@ def build_system_text(request: StoryRequest, prompts: StoryPrompts) -> str:
         abilities += [f"- Cannot: {item}" for item in request.unsupported_capabilities]
         abilities += [f"- Note: {item}" for item in request.capability_notes]
         ontology_terms = []
-    parts.append(_section(prompts["abilities_title"].format(**names), abilities))
-    parts.append(_section(prompts["ontology_title"].format(**names), ontology_terms))
+    parts.append(_section(prompts["abilities_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), abilities))
+    parts.append(_section(prompts["ontology_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), ontology_terms))
+    if request.guidance is not None:
+        # Actual capability, disclosure, and task boundaries still apply now;
+        # old emotional guidance is carried only by its dated story artifact.
+        if context is not None:
+            parts.append(_section(prompts["tasks_title"], task_lines(context)))
+        presentation = context.presentation if context is not None else Presentation()
+        parts.append(prompts["presentation"][presentation.mode].format(
+            summary=presentation.shareable_summary or "nothing",
+            purpose=presentation.purpose or "unstated", companion_name=names.companion_name, partner_name=names.partner_name))
     return "\n\n".join(part for part in parts if part)
 
 
 def build_opening_text(request: StoryRequest, prompts: StoryPrompts) -> str:
     """Opening user turn: story instruction + character card + time."""
-    names = {"companion_name": request.companion_name, "partner_name": request.partner_name}
+    names = PromptNames(request.companion_name, request.partner_name)
     parts = [
-        prompts["story_instruction"].format(**names).strip(),
+        prompts["story_instruction"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip(),
         _section(prompts["character_title"], [request.character_card_story.strip()]),
         _section(prompts["time_title"], time_lines(request.now, request.prior_dialogue, prompts, names)),
     ]
@@ -244,23 +287,27 @@ def build_opening_text(request: StoryRequest, prompts: StoryPrompts) -> str:
 
 def build_directive_text(request: StoryRequest, prompts: StoryPrompts, *, avoid: str = "") -> str:
     """Final user turn: shards + goals + tasks + inner state + continue directive."""
-    names = {"companion_name": request.companion_name, "partner_name": request.partner_name}
+    names = PromptNames(request.companion_name, request.partner_name)
+    if request.guidance is not None:
+        return _section(prompts["regeneration_title"], [avoid]) if avoid else ""
     context = request.public_context
     shard_story = context.shard_story.strip() if context is not None else ""
-    parts = []
+    parts: list[str] = []
     if shard_story:
-        parts.append(_section(prompts["shards_title"].format(**names),
-                              [prompts["shards_note"].format(**names).strip(), shard_story]))
+        parts.append(_section(prompts["shards_title"].format(companion_name=names.companion_name, partner_name=names.partner_name),
+                              [prompts["shards_note"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip(), shard_story]))
     if context is not None:
         tasks = task_lines(context)
+        if context.situational_guidance is not None:
+            parts.append(render_situational_guidance(context.situational_guidance))
     else:
         tasks = []
-    parts.append(_section(prompts["goals_title"].format(**names), [f"- {goal}" for goal in request.goals]))
+    parts.append(_section(prompts["goals_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), [f"- {goal}" for goal in request.goals]))
     parts.append(_section(prompts["tasks_title"], tasks))
-    parts.append(_section(prompts["inner_title"].format(**names), _inner_lines(request, prompts, names)))
+    parts.append(_section(prompts["inner_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), _inner_lines(request, prompts, names)))
     if avoid:
         parts.append(_section(prompts["regeneration_title"], [avoid]))
-    parts.append(prompts["continue_directive"].format(**names).strip())
+    parts.append(prompts["continue_directive"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip())
     return "\n\n".join(part for part in parts if part)
 
 
@@ -281,8 +328,14 @@ def _split_dialogue(request: StoryRequest, prompts: StoryPrompts) -> StoryDialog
     """
     turns = list(request.prior_dialogue)
     if request.current_user_message:
+        timestamp: str | None = None
+        if request.public_context is not None:
+            current = next((item for item in request.public_context.evidence
+                            if item.knoxel_id == request.current_message_id), None)
+            if current is not None:
+                timestamp = current.timestamp
         turns.append(DialogueTurn(speaker=request.partner_name, text=request.current_user_message,
-                                  knoxel_id=request.current_message_id))
+                                  knoxel_id=request.current_message_id, timestamp=timestamp))
     speech_turns = [t for t in turns if t.kind != "thought"]
     thought_turns = [t for t in turns if t.kind == "thought"]
     return StoryDialogueParts(dialogue_lines(speech_turns, prompts), thought_turns)
@@ -304,7 +357,7 @@ def _thought_lines(thought_turns: list[DialogueTurn], prompts: StoryPrompts) -> 
     return lines
 
 
-def _artifact_lines(request: StoryRequest, prompts: StoryPrompts) -> list[ArtifactLine]:
+def story_artifact_lines(request: StoryRequest, prompts: StoryPrompts) -> list[ArtifactLine]:
     """Evidence records as ArtifactLine items, excluding verbatim transcript lines."""
     context = request.public_context
     if context is None:
@@ -334,31 +387,39 @@ def _artifact_lines(request: StoryRequest, prompts: StoryPrompts) -> list[Artifa
 
 def _line_start(text: str, marker: str) -> int | None:
     """Return the index where marker opens a line, or None. An inline match is not a turn boundary."""
-    index = text.find(marker)
-    while index != -1:
-        if index == 0 or text[index - 1] == "\n":
-            return index
-        index = text.find(marker, index + 1)
-    return None
+    match = re.search(rf"^[ \t]*{re.escape(marker)}", text, flags=re.MULTILINE | re.IGNORECASE)
+    return match.start() if match else None
 
 
-def clean_reply(raw: str, companion_name: str, partner_name: str, *, prefill: str = "") -> str:
+def clean_reply(raw: str, companion_name: str, partner_name: str, *, prefill: str = "",
+                other_speakers: Collection[str] = ()) -> str:
     """Keep only the companion's continuation.
 
     ``prefill`` is the exact transcript sent in the final assistant turn.
     Remove its full echo before speaker and day-marker checks.
-    Then cut the text at the first marker of any other
-    speaker or the start of a non-public state line. This prevents a
+    The partner, the home user and named speakers from the supplied history
+    can be different people. Cut at their first turn or a non-public state line. This prevents a
     model-invented next user turn from becoming stored dialogue.
 
     A marker only ends the reply when it opens a line, so no punctuation and no
-    inline mention of another speaker can truncate a spoken utterance. Every
+    inline mention of another speaker can truncate a spoken utterance. One leading
+    day header such as ``*(3 June 2026)*`` is removed before these checks, because a
+    completion may copy the transcript's own day marker. Every
     companion bubble before that boundary is kept, in order, one per line.
     """
     reply = (raw or "").lstrip()
     if prefill and reply.startswith(prefill):
         reply = reply[len(prefill):]
-    reply = reply.strip()
+    # A provider report can quote either speaker. Check before parsing its lines as turns.
+    reply = strip_classifier_report(reply.strip())
+    # The transcript opens every day with "*(3 June 2026)*", so a completion can copy that
+    # header in front of its own bubble. Drop one leading header here so the speech after
+    # it is still speech. A completion that is only a header, or narration from a marker
+    # line, has nothing left and is rejected by the same checks below.
+    if reply.startswith("*("):
+        header_end = reply.find(")*")
+        if header_end != -1:
+            reply = reply[header_end + 2:].lstrip()
     leading_marker = False
     for prefix in (f"{companion_name} says:", f"{companion_name}:"):
         if reply.lower().startswith(prefix.lower()):
@@ -377,8 +438,7 @@ def clean_reply(raw: str, companion_name: str, partner_name: str, *, prefill: st
     # later reopens the companion line. Each marker counts only at a line start:
     # the companion quoting someone inside its own sentence is speech, and
     # cutting there would deliver half an utterance.
-    other_markers = [
-        f"{partner_name} says:", f"{partner_name}:",
+    nonpublic_markers = [
         "StateUpdate:", "Narrative:", "Fact:",
         # The transcript shows earlier private thoughts. A continuation that
         # starts a new thought line is not speech.
@@ -386,12 +446,26 @@ def clean_reply(raw: str, companion_name: str, partner_name: str, *, prefill: st
         # A new day marker is narration, not speech.
         "*(",
     ]
-    cut = len(reply)
-    for marker in other_markers:
+    foreign_cut = len(reply)
+    for name in {partner_name, *other_speakers}:
+        if name and name.casefold() != companion_name.casefold():
+            # A complete turn can also be enclosed in angle brackets by the writer.
+            label = rf"{re.escape(name)}(?: says| thinks)?:"
+            boundary = re.search(rf"^[ \t]*(?:{label}|<{label}[^\n]*>[ \t]*\r?$)",
+                                 reply, flags=re.MULTILINE | re.IGNORECASE)
+            if boundary is not None:
+                foreign_cut = min(foreign_cut, boundary.start())
+    cut = foreign_cut
+    for marker in nonpublic_markers:
         index = _line_start(reply, marker)
         if index is not None:
             cut = min(cut, index)
-    reply = reply[:cut].strip()
+    if cut < len(reply):
+        reply = reply[:cut].strip()
+        # A heading or a transcript omission before somebody else's turn is not a spoken bubble.
+        if cut == foreign_cut and not leading_marker and not prefill:
+            if reply in {"[...]", "[…]"} or re.fullmatch(r"#{1,6}[ \t]+Continuing the Story", reply, re.IGNORECASE):
+                return ""
 
     # Keep every own bubble up to that boundary, in order. Keeping only the text
     # after the last own marker delivered the fourth line of a multi-line
@@ -399,13 +473,13 @@ def clean_reply(raw: str, companion_name: str, partner_name: str, *, prefill: st
     # the user (run bz_p_e2e_live_7530, call 502).
     own_bubbles = re.split(rf"^{re.escape(companion_name)}(?: says)?[ \t]*:", reply, flags=re.MULTILINE)
     lead, segments = own_bubbles[0], own_bubbles[1:]
-    bubbles = []
+    bubbles: list[str] = []
     # The marker strip above already removed a leading own marker, so that lead
     # is spoken text. A lead before an unstripped marker is model preamble.
     if lead.strip() and (prefill or leading_marker or not segments):
         bubbles.append(lead)
     bubbles.extend(segments)
-    cleaned = []
+    cleaned: list[str] = []
     for bubble in bubbles:
         bubble = bubble.strip()
         if bubble.startswith('"') and bubble.endswith('"') and len(bubble) > 1:
@@ -417,7 +491,8 @@ def clean_reply(raw: str, companion_name: str, partner_name: str, *, prefill: st
         if bubble:
             cleaned.append(bubble)
     reply = "\n".join(cleaned)
-    return strip_narrator_setup(reply, partner_name)
+    speech = strip_narrator_setup(reply, partner_name)
+    return strip_classifier_report(speech)
 
 
 def review_context(request: StoryRequest) -> PublicContext:
@@ -426,12 +501,11 @@ def review_context(request: StoryRequest) -> PublicContext:
     The standalone path has abilities and memories but no task receipt or
     durable ontology. The review still returns one judgment and one reason.
     """
-    abilities = [*request.supported_capabilities, *[f"Cannot: {item}" for item in request.unsupported_capabilities],
-                 *[f"Note: {item}" for item in request.capability_notes]]
     return PublicContext(
         companion_name=request.companion_name, user_name=request.partner_name,
         partner_name=request.partner_name, character=request.character_card_story, feelings=request.feelings,
-        capabilities={"configured": abilities, "unavailable": [], "notes": [], "human_body": False},
+        capabilities=CapabilitySnapshot(configured=tuple(request.supported_capabilities),
+            unavailable=tuple(request.unsupported_capabilities), notes=tuple(request.capability_notes)),
         memories=list(request.memories),
     )
 
@@ -443,112 +517,135 @@ def review_conversation(request: StoryRequest) -> list[DialogueTurn]:
                       if request.current_user_message else [])]
 
 
-class StoryReviewDependencies(TypedDict, total=False):
+@dataclass(frozen=True, slots=True)
+class StoryAttemptRecorder:
+    environment: WorkingEnvironment
+    kernel_data: Path
+    phase: str
+    attempt_number: int
+
+    def record(self, number: int, attempt: StoryAttempt) -> None:
+        self.environment.write_text(f"scratch/story-attempt-{number:02}.json", attempt.model_dump_json(indent=2))
+        path = self.kernel_data / "story-attempts" / f"{self.phase}-{self.attempt_number}-{number:02}.json"
+        atomic_json(path, attempt.model_dump(mode="json"))
+
+
+@dataclass(frozen=True, slots=True)
+class StoryReviewDependencies:
     """Explicit review inputs supplied by standalone generation and runtime capture."""
 
-    context: PublicContext
-    review_prompts: ReviewPrompts
-    conversation: list[DialogueTurn]
-    on_attempt: Callable[[int, StoryAttempt], None]
+    context: PublicContext | None = None
+    review_prompts: ReviewPrompts | None = None
+    conversation: tuple[DialogueTurn, ...] = ()
+    recorder: StoryAttemptRecorder | None = None
 
 
-def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: AsyncTextCompletion,
-                      review_complete: AsyncTextCompletion,
-                      **review_deps: Unpack[StoryReviewDependencies]) -> tuple[list[StoryAttempt], StoryAttempt]:
+def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: ModelSession,
+                      review_complete: ModelSession,
+                      review_deps: StoryReviewDependencies = StoryReviewDependencies()) -> tuple[list[StoryAttempt], StoryAttempt]:
     """Revise rejected speech until the review accepts a draft.
 
     Each rejection adds the draft and review reason to the generation context.
-    After ten follow-ups, discard repair turns and start from the original context.
+    Empty and blocked drafts share the configured generation attempt budget.
     Retries print their progress to stdout. No tool actions or memory commits occur.
-    Each draft permits one empty-output recovery. Exhaustion raises SpeechOutputError.
     Transport, cancellation, recording, and programming errors propagate.
     ``on_attempt`` records each attempt before review and after its result.
     Runtime prompts select optional evidence against their full rendered layout.
     Generation includes required repair turns. Review includes the complete
     candidate. Their separate selection receipts remain on ``StoryAttempt``.
     """
-    context = review_deps.get("context") or request.public_context or review_context(request)
-    review_prompts = review_deps.get("review_prompts") or load_review_prompts()
-    conversation = review_deps.get("conversation") or review_conversation(request)
-    original_messages = build_story_messages(request, prompts)
-    messages = original_messages
-    repair_turns: list[Turn] = []
+    context = review_deps.context or request.public_context or review_context(request)
+    review_prompts = review_deps.review_prompts or load_review_prompts()
+    conversation = review_deps.conversation or review_conversation(request)
+    problem = ""
+    rejected_answer = ""
     prefill = ""  # The interleaved layout has no assistant prefill.
-    on_attempt = review_deps.get("on_attempt")
+    recorder = review_deps.recorder
     attempts: list[StoryAttempt] = []
-    followups = 0
     while True:
-        for index in range(2):
+        while True:
+            generate.check_cancelled()
             selection = None
-            generation_context = context
-            generation_request = request
-            if request.input_budget_tokens is not None:
-                from workflows.dialogue_story.context import select_story_prompt
-                budgeted = select_story_prompt(request, prompts, repair_turns)
-                messages = list(budgeted.selection.turns)
-                selection = budgeted.selection.receipt()
-                generation_request = budgeted.request
-                generation_context = budgeted.request.public_context or context
-            else:
-                messages = [*original_messages, *repair_turns]
+            from workflows.dialogue_story.context import StoryRenderInput, render_story
+            from pm.context_render.budget import SelectionReceipt
+            render_input = StoryRenderInput(request, prompts, problem, rejected_answer)
+            rendered = render_story(render_input, generate.settings)
+            messages = list(rendered.turns)
+            selection = SelectionReceipt(
+                included=tuple(dict.fromkeys((*rendered.selected_groups,
+                    *(f"memory:{item.record_id}" for item in rendered.evidence if item.included)))),
+                omitted=tuple(f"memory:{item.record_id}" for item in rendered.evidence if not item.included),
+                estimated_tokens=rendered.estimated_tokens,
+                source_ids=rendered.visible_source_ids, episode_ids=())
             error = ""
             try:
-                raw = asyncio.run(generate(messages, **prompts.get("generation", {})))
+                generation = prompts.get("generation", GenerationSettings()).for_request(fresh_sample=bool(attempts))
+                raw = asyncio.run(generate.complete_async(messages, settings=generation))
             except EmptyCompletionError as failure:
                 raw, error = "", str(failure)
-            candidate = clean_reply(raw, request.companion_name, request.partner_name, prefill=prefill)
-            attempt = StoryAttempt(raw_completion=raw, candidate=candidate,
+            other_speakers = {context.user_name}
+            other_speakers.update(turn.speaker for turn in request.prior_dialogue)
+            if rendered.temporal_history is not None:
+                other_speakers.update(item.source for item in rendered.temporal_history.items
+                                      if item.kind == "feature" and item.feature_type == FeatureType.Dialogue)
+            candidate = clean_reply(raw, request.companion_name, request.partner_name, prefill=prefill,
+                                    other_speakers=other_speakers)
+            classifier_only = not candidate and bool(raw.strip()) and not strip_classifier_report(raw)
+            if classifier_only:
+                error = CLASSIFIER_OUTPUT_ERROR
+            if contains_tool_protocol(candidate):
+                error = "The completion contains serialized tool calls instead of speech."
+                candidate = ""
+            coverage = rendered.temporal_history
+            measurement = rendered.temporal_history_measurement
+            observation = None
+            if coverage is not None and measurement is not None:
+                observation = StoryHistoryObservation(observed_at=vclock.utcnow(),
+                    current_message_id=request.current_message_id, covered_features=len(coverage.covered_feature_ids),
+                    omitted_features=len(coverage.omitted_feature_ids),
+                    minimum_cover_prompt_tokens=measurement.minimum_cover_prompt_tokens,
+                    selected_prompt_tokens=rendered.estimated_tokens, available_history_tokens=measurement.available_history_tokens)
+            attempt = StoryAttempt(raw_completion=raw, candidate=candidate, history_observation=observation,
                 message_roles=[message.role.value for message in messages],
                 context_selection=selection,
                 generation_error=error or ("" if candidate else "The completion contains no new public speech."))
             attempts.append(attempt)
-            if on_attempt is not None:
-                on_attempt(len(attempts), attempt)
+            if recorder is not None:
+                recorder.record(len(attempts), attempt)
             if candidate:
                 break
-            if index == 0:
-                # Keep the full context and request only new speech after empty output.
-                repair_turns.append(Turn(Role.User, prompts["empty_completion_recovery"].format(
-                    companion_name=request.companion_name, partner_name=request.partner_name)))
-        else:
-            raise SpeechOutputError("The Story completion returned no new speech after two generation attempts.")
-        review_messages = None
-        if request.input_budget_tokens is not None:
-            from workflows.dialogue_story.context import select_story_prompt
-
-            def render_review(selected: StoryRequest) -> list[Turn]:
-                return build_review_messages(candidate, selected.public_context or context,
-                                             review_prompts, conversation=conversation)
-
-            reviewed = select_story_prompt(generation_request, prompts, render=render_review)
-            generation_context = reviewed.request.public_context or context
-            attempt.review_context_selection = reviewed.selection.receipt()
-            review_messages = reviewed.selection.turns
-            if on_attempt is not None:
-                on_attempt(len(attempts), attempt)
-        review = asyncio.run(review_speech(review_complete, candidate, generation_context, conversation=conversation,
-                                           prompts=review_prompts, prepared_messages=review_messages))
+            if len(attempts) >= generate.validation_attempts:
+                raise AnswerAttemptsExhausted(raw, attempt.generation_error)
+            print(f"[dialogue_story] Attempt {len(attempts)} returned no speech; asking again.", flush=True)
+            problem = prompts["empty_completion_recovery"].format(
+                companion_name=request.companion_name, partner_name=request.partner_name)
+            rejected_answer = "" if classifier_only else raw
+        review_grounding = context.model_copy()
+        visible_sources = frozenset(rendered.visible_source_ids)
+        review_grounding.evidence = [item for item in context.evidence if item.knoxel_id in visible_sources]
+        review_grounding.memories = []
+        review_dialogue = [turn for turn in conversation if turn.knoxel_id is None or turn.knoxel_id in visible_sources]
+        if rendered.temporal_history is not None:
+            review_grounding = history_review_context(review_grounding, tuple(
+                item for item in rendered.temporal_history.items if item.record_id in visible_sources))
+        review = asyncio.run(review_speech(review_complete, candidate, review_grounding, conversation=review_dialogue,
+                                           prompts=review_prompts, images=request.images))
         candidate = select_spoken_text(candidate, review)
         attempt.candidate = candidate
         attempt.review = review
         attempt.blocked = is_blocked(review)
-        if on_attempt is not None:
-            on_attempt(len(attempts), attempt)
+        if recorder is not None:
+            recorder.record(len(attempts), attempt)
         if not attempt.blocked:
             if len(attempts) > 1:
                 print(f"[dialogue_story] Reply accepted after {len(attempts)} attempts.", flush=True)
             return attempts, attempt
         reason = block_reason(review)
         print(f"[dialogue_story] Reply rejected (attempt {len(attempts)}): {reason}", flush=True)
-        if followups >= 10:
-            print("[dialogue_story] Ten follow-ups failed. Restarting from the original context.", flush=True)
-            repair_turns = []
-            followups = 0
-        else:
-            print(f"[dialogue_story] Requesting correction {followups + 1}/10.", flush=True)
-            repair_turns.extend([Turn(Role.Assistant, raw),
-                                 Turn(Role.User, prompts["rejected_reply_recovery"].format(reason=reason))])
-            followups += 1
+        if len(attempts) >= generate.validation_attempts:
+            raise AnswerAttemptsExhausted(raw, reason)
+        problem = prompts["rejected_reply_recovery"].format(reason=reason)
+        rejected_answer = raw
 
 
 class StoryRoleResult(TypedDict):
@@ -568,26 +665,19 @@ def run(context: RoleContext) -> StoryRoleResult:
     )
     prompts = load_prompts()
     atomic_json(context.kernel_data / "story-request.json", request.model_dump(mode="json"))
-    tools = runtime.tools
-    # The foreign kernel registry erases callable signatures. The host tool
-    # factory supplies these concrete asynchronous completion contracts.
-    generate = cast(AsyncTextCompletion, tools["story_complete"])
-    review_complete = cast(AsyncTextCompletion, tools.get("public_complete") or tools["story_complete"])
-
-    def record_attempt(number: int, attempt: StoryAttempt) -> None:
-        environment.write_text(f"scratch/story-attempt-{number:02}.json", attempt.model_dump_json(indent=2))
-        # The working target is virtual. Retain the selection and draft in the
-        # kernel's physical evidence folder before the next model operation.
-        path = context.kernel_data / "story-attempts" / f"{context.phase}-{context.attempt}-{number:02}.json"
-        atomic_json(path, attempt.model_dump(mode="json"))
-
-    attempts, chosen = generate_reviewed(request, prompts, generate, review_complete,
-                                        on_attempt=record_attempt)
+    session = role_model(runtime)
+    settings = session.render_settings()
+    request = request.model_copy(deep=True)
+    request.input_budget_tokens = settings.input_ceiling
+    request.current_user_message = session.summarize_long_source(request.current_user_message,
+        f"current message {request.current_message_id}", settings.input_ceiling // 3)
+    recorder = StoryAttemptRecorder(environment, context.kernel_data, context.phase, context.attempt)
+    attempts, chosen = generate_reviewed(request, prompts, session, session, StoryReviewDependencies(recorder=recorder))
     accepted = bool(chosen.candidate) and not chosen.blocked
     review = chosen.review
     verdict = OntologyVerdict(
         version="speech-review-v2", accepted=accepted,
-        facts_checked=len(request.public_context.evidence) if request.public_context else len(request.memories),
+        facts_checked=len(review.reviewed_evidence_ids) if review is not None else 0,
         fact_conflicts=[finding_summary(review)] if review is not None and review.findings else [],
     )
     report = StoryReport(

@@ -1,25 +1,46 @@
 """Validate task graphs and retain revisions, attempts, and acceptance receipts."""
 from __future__ import annotations
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 
 from graphlib import TopologicalSorter, CycleError
 import hashlib
 import json
 from pathlib import Path
 import time
+from pydantic import BaseModel
 
-from workflows.minecraft_project.schemas import Node, TaskTree
+from workflows.minecraft_project.schemas import Condition, Node, TaskTree
 
 
 def digest(value: object) -> str:
     """Hash canonical JSON so unchanged specifications retain their identity."""
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    wire = value.model_dump(mode="json", by_alias=True) if isinstance(value, BaseModel) else value
+    return hashlib.sha256(json.dumps(wire, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 def node_digest(node: Node) -> str:
     """Exclude the revision counter when comparing specification content."""
     return digest(node.model_dump(exclude={"revision"}))
+
+
+def check_block_assumptions(node: Node) -> None:
+    """Reject a proposed persistent assumption that its own completion criterion would invalidate."""
+    block_criteria: list[Condition] = [condition for condition in node.criteria if condition.kind == "block"]
+    for assumption in node.assumptions:
+        if assumption.kind != "block":
+            continue
+        assumed_cells = [assumption.position] if assumption.position is not None else assumption.positions
+        for criterion in block_criteria:
+            if assumption.dimension != criterion.dimension or not set(assumption.names).isdisjoint(criterion.names):
+                continue
+            final_cells = [criterion.position] if criterion.position is not None else criterion.positions
+            for cell in assumed_cells:
+                if cell in final_cells:
+                    raise ValueError(f"Node {node.id} requires incompatible blocks at ({cell.x}, {cell.y}, {cell.z}) "
+                        f"in {assumption.dimension}. Assumption {assumption.id} requires {assumption.names} "
+                        f"while criterion {criterion.id} requires {criterion.names}. Put the starting block "
+                        "in the actor's baseline and keep the requested final criterion.")
 
 
 def validate_tree(tree: TaskTree) -> dict[str, set[str]]:
@@ -178,7 +199,7 @@ class TreeStore:
         """
         path = self.path_for(relative)
         temporary = path.with_suffix(path.suffix + ".tmp")
-        contents = json.dumps(value, indent=2, ensure_ascii=False)
+        contents = value.model_dump_json(indent=2) if isinstance(value, BaseModel) else json.dumps(value, indent=2, ensure_ascii=False)
         for attempt in range(5):
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -215,6 +236,9 @@ class TreeStore:
         validate_tree(proposed)
         old = {node.id: node for node in self.load().nodes} if self.state["revision"] else {}
         new = {node.id: node for node in proposed.nodes}
+        for node in proposed.nodes:
+            if old.get(node.id) != node:
+                check_block_assumptions(node)
         # Adding a name permits that material at every cell. Keep a retained
         # single-material requirement strict and assign exceptions separately.
         # Existing terrain alternatives and historical certificates stay valid.
@@ -267,7 +291,7 @@ class TreeStore:
         Runtime code assigns revision counters. Complete validation precedes
         archive writes, so a rejected candidate cannot change retained state.
         """
-        proposed = pickle_copy(proposed)
+        proposed = deepcopy(proposed)
         self.check_revision(proposed, target=target)
         old = {node.id: node for node in self.load().nodes} if self.state["revision"] else {}
         new = {node.id: node for node in proposed.nodes}
@@ -372,7 +396,7 @@ class TreeStore:
         if missing:
             raise ValueError("No retained restoration candidate exists for: " + ", ".join(sorted(missing)))
         restored = {key: Node.model_validate(candidates[key]["specification"]) for key in keys}
-        proposed = pickle_copy(proposed)
+        proposed = deepcopy(proposed)
         proposed.nodes = [restored.get(node.id, node) for node in proposed.nodes]
         validate_tree(proposed)
         records = {**self.state["acceptances"], **{key: candidates[key]["certificate"] for key in keys}}

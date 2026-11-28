@@ -2,16 +2,18 @@
 
 ## Summary
 
+These historical ideas are not the accepted beta scope.
+On 2026-11-09, the owner named [continuous character cognition](../../continuous-character-milestone.md) as beta.
+The notes below remain candidates for later work unless that specification includes them.
+
 These pages hold directions for the beta after the alpha revises.
 They are rough notes, not plans and not work items.
 A note records what the user and the agent discussed.
 It also records what the next step might be.
 After A20, promote the useful notes into proper beta work items.
 Each note states its dependency, its rough scope, and its open questions.
-Bounded container-agent access now belongs to [alpha A19D](../alpha-plan/work-items/a19d.md).
 The broader host-access note retains the remaining beta scope.
 
-Parent: [alpha plan](../alpha-plan/index.md).
 Process: [work-item development](../process.md).
 
 ## Reading order

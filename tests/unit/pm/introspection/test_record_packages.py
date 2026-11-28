@@ -1,6 +1,6 @@
 """Check record exports against real committed memory and frozen GWT turns."""
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -92,10 +92,11 @@ class CyclePackageTests(unittest.TestCase):
         self.assertEqual(package["cycle"]["decisions"][0]["text"], "Call him a coward.")
         self.assertEqual(package["cycle"]["csm"]["items"][str(stimulus.id)]["endorsers"], ["retrieval"])
         self.assertEqual(package["gwt"]["stimulus_ids"], [stimulus.id])
-        self.assertNotIn("embedding", json.dumps(package))
+        # The vector is excluded; ``embedding_model`` is metadata and stays.
+        self.assertNotIn('"embedding":', json.dumps(package))
         self.assertEqual(SELF_SHARD.kind, package["cycle"]["workspace"]["self_shard"]["key"]["kind"])
         self.assertIsNone(package["mental_state_before"])
-        before = pickle_copy(ghost.states[-1])
+        before = deepcopy(ghost.states[-1])
         before.mental_state.state_emotions.joy = 0.25
         package = capture_cycle(ghost.snapshot(), ghost.states[-1], previous=before)
         self.assertEqual(package["mental_state_before"]["state_emotions"]["joy"], 0.25)

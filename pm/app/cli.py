@@ -8,7 +8,7 @@ Three ways to start:
 - ``--seed`` / ``--checkpoint`` / ``--ephemeral``: the terminal session as
   before. The runtime root defaults to ``./.runtime``.
 - ``--home DIR``: the character home folder. Memory loads from and saves to
-  ``DIR/ghost.pickle``, which must exist. The runtime root is ``DIR/runtime``.
+  ``DIR/ghost.db``, which must exist. The runtime root is ``DIR/runtime``.
   The persona comes from the home files. The web chat starts by default.
 - ``--inspector`` with ``--home`` or ``--checkpoint``: no session at all. The
   memory store is read and served in a browser by
@@ -27,7 +27,6 @@ from pm.utils.operating_system import OperatingSystem
 import argparse
 import sys
 import threading
-import time
 import logging
 from pathlib import Path
 from types import FrameType
@@ -37,7 +36,7 @@ from typing import Protocol
 from pydantic import BaseModel
 
 from pm.constants import INSPECTOR_PORT, WEB_CHAT_PORT
-from pm.host.application import Application
+from pm.app.control import OperatorApplication
 from pm.memory.store import MemoryStore
 
 
@@ -65,7 +64,7 @@ class TerminalAssembly(Protocol):
         emit_reply: Callable[[str], None], ghost: MemoryStore | None = None,
         checkpoint_path: str | Path | None = None, cognition: str = "dummy",
         config_path: str | None = None,
-    ) -> Application:
+    ) -> OperatorApplication:
         """Construct the real application without starting its services."""
         ...
 
@@ -77,7 +76,7 @@ class LaunchPlan(BaseModel):
     ``seed`` is the seed file of the terminal mode; it is None with a home.
     ``checkpoint`` is the accepted Ghost checkpoint; None means an explicit
     in-memory session without persistence (``--ephemeral``). With a home,
-    the checkpoint is ``home/ghost.pickle``. ``inspector`` serves that
+    the checkpoint is ``home/ghost.db``. ``inspector`` serves that
     checkpoint read-only instead of running a session, so ``cognition``,
     ``config``, and ``web`` carry no meaning in that mode. ``embed`` instead
     recomputes every stored vector of that checkpoint and saves it.
@@ -108,10 +107,10 @@ def build_parser(default_seed: Path) -> argparse.ArgumentParser:
     parser.add_argument("--runtime-root", default=None, help="Runtime root. Default: ./.runtime, or <home>/runtime")
     parser.add_argument("--cognition", choices=["real", "dummy"], default="real",
                         help="Real model-backed cognition, or the labeled dummy fixture.")
-    parser.add_argument("--config", default=None, help="Model config path. Default: PM_MODEL_CONFIG or config.local.yaml")
+    parser.add_argument("--config", default=None, help="Model YAML. Default: config.local.yaml, config.yaml, or config.example.yaml")
     persistence = parser.add_mutually_exclusive_group()
-    persistence.add_argument("--home", type=Path, help="Character home folder. Loads and saves <home>/ghost.pickle.")
-    persistence.add_argument("--checkpoint", type=Path, help="Accepted Ghost checkpoint. Default: <runtime-root>/ghost.pickle")
+    persistence.add_argument("--home", type=Path, help="Character home folder. Loads and saves <home>/ghost.db.")
+    persistence.add_argument("--checkpoint", type=Path, help="Accepted Ghost checkpoint. Default: <runtime-root>/ghost.db")
     persistence.add_argument("--ephemeral", action="store_true", help="Run without Ghost persistence")
     parser.add_argument("--web", action="store_true", help="Start the web chat. Always on with --home.")
     parser.add_argument("--web-port", type=int, default=WEB_CHAT_PORT, help=f"Web chat port. Default: {WEB_CHAT_PORT}")
@@ -149,11 +148,11 @@ def launch_plan(argv: Sequence[str] | None, default_seed: Path) -> LaunchPlan:
         if args.runtime_root is not None:
             parser.error("--home excludes --runtime-root: the runtime root is <home>/runtime.")
         home = args.home.resolve()
-        return LaunchPlan(home=home, seed=None, runtime_root=home / "runtime", checkpoint=home / "ghost.pickle",
+        return LaunchPlan(home=home, seed=None, runtime_root=home / "runtime", checkpoint=home / "ghost.db",
                           cognition=args.cognition, config=args.config, web=True, web_port=args.web_port,
                           inspector=args.inspector, inspector_port=args.inspector_port, embed=args.embed, clean=args.clean)
     runtime_root = Path(args.runtime_root) if args.runtime_root is not None else Path.cwd() / ".runtime"
-    checkpoint = None if args.ephemeral else (args.checkpoint or runtime_root / "ghost.pickle")
+    checkpoint = None if args.ephemeral else (args.checkpoint or runtime_root / "ghost.db")
     if args.embed and checkpoint is None:
         parser.error("--embed needs --home or --checkpoint: it rewrites the vectors stored in one checkpoint file.")
     return LaunchPlan(
@@ -165,12 +164,12 @@ def launch_plan(argv: Sequence[str] | None, default_seed: Path) -> LaunchPlan:
     )
 
 
-def build_from_plan(plan: LaunchPlan, *, assembly: TerminalAssembly) -> Application:
+def build_from_plan(plan: LaunchPlan, *, assembly: TerminalAssembly) -> OperatorApplication:
     """Build the application of ``plan`` without starting it.
 
     With a home, the character home opens the store; it raises
-    ``FileNotFoundError`` when ``ghost.pickle`` is missing. Every accepted
-    commit of that store saves ``ghost.pickle``.
+    ``FileNotFoundError`` when ``ghost.db`` is missing. Every accepted
+    commit of that store saves ``ghost.db``.
     """
     if plan.home is not None:
         from pm.app.character_home import CharacterHome
@@ -209,13 +208,14 @@ def main(argv: Sequence[str] | None = None, *, assembly: TerminalAssembly) -> in
 
         return run_embedding_rebuild(plan)
     configure_logging(plan.home or plan.runtime_root)
+    stall_watch = OperatingSystem.environment.get("PM_STALL_WATCH_SECONDS")
+    if stall_watch is not None:
+        from pm.host.diagnostics import start_stall_watchdog
+        start_stall_watchdog(float(stall_watch))
     from pm.llm.prompt_log import configure_root
     configure_root((plan.home or plan.runtime_root) / "logs" / "prompts")
     OperatingSystem.install_child_cleanup()
     try:
-        from pm.llm.prompt_log import backfill_cache_logs
-        if plan.home is None:
-            backfill_cache_logs()
         return _run_session(plan, assembly=assembly)
     except BaseException:
         logging.getLogger(__name__).exception("Terminal session stopped with an error")
@@ -229,9 +229,12 @@ def _run_session(plan: LaunchPlan, *, assembly: TerminalAssembly) -> int:
 
     Shutdown signals modules and workers, closes the web chat, and joins work.
     A clean stop records a shutdown event.
-    Every accepted commit already saved the checkpoint, so Ctrl+C loses no
-    accepted state. A cycle that has not committed is not accepted state.
+    A normal stop checkpoints active state before a long drain. It saves
+    again after draining. Individual commits usually stay in memory until
+    a checkpoint boundary.
     """
+    from pm.app.control import IntakeClosed
+
     app = build_from_plan(plan, assembly=assembly)
     print(assembly.BANNER if plan.cognition == "dummy" else assembly.REAL_BANNER, flush=True)
     if plan.home is not None:
@@ -243,8 +246,8 @@ def _run_session(plan: LaunchPlan, *, assembly: TerminalAssembly) -> int:
             for line in sys.stdin:
                 text = line.rstrip("\n")
                 if text.strip():
-                    app.user_input.submit(text)
-        except (EOFError, ValueError):
+                    app.runtime_control.intake.submit(text)
+        except (EOFError, ValueError, IntakeClosed):
             pass
         finally:
             # Without the web chat, the end of stdin ends the session. With
@@ -257,23 +260,24 @@ def _run_session(plan: LaunchPlan, *, assembly: TerminalAssembly) -> int:
     # Windows ends the process about 5 seconds after
     # a console window closes, so a long model call can still cut the stop.
     stop_signals = 0
+    stop_requested = False
 
     def stop_on_signal(signum: int, frame: FrameType | None) -> None:
-        nonlocal stop_signals
+        nonlocal stop_signals, stop_requested
         stop_signals += 1
         if stop_signals > 1:
             from pm.host.diagnostics import exit_after_repeated_signal
             exit_after_repeated_signal()
-        app.request_shutdown()
+        stop_requested = True
 
     previous = OperatingSystem.register_stop_signals(stop_on_signal, console_break=True)
 
     try:
         if plan.web:
             from pm.app.web_chat import WebChatServer
-            from pm.app.control import RuntimeControl
-            web = WebChatServer(app.ghost, app.user_input.submit, port=plan.web_port, on_error=app.on_error,
-                                control=RuntimeControl(app))
+            operator = app.runtime_control
+            web = WebChatServer(operator.ghost, operator.intake.submit, port=plan.web_port, on_error=app.on_error,
+                                control=operator, shutdown_application=app)
         app.run()
         if web is not None:
             web.start()
@@ -281,11 +285,14 @@ def _run_session(plan: LaunchPlan, *, assembly: TerminalAssembly) -> int:
         reader = threading.Thread(target=read_stdin, name="stdin", daemon=True)
         reader.start()
         while not app.shutdown_event.is_set():
-            time.sleep(0.1)
+            if stop_requested:
+                app.request_shutdown()
+            app.shutdown_event.wait(0.1)
     except KeyboardInterrupt:
         pass
     finally:
-        app.shutdown()
+        if not app.drained.is_set():
+            app.shutdown()
         try:
             if web is not None:
                 web.stop()

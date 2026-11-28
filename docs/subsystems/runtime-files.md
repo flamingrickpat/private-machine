@@ -2,7 +2,7 @@
 
 ## Summary
 
-The shared cache holds model responses. Each owning home holds its inference transcripts.
+The character database holds PM model requests and their completions.
 Each agent home holds raw memory history, unlimited backups, process logs, and runtime artifacts.
 Normal shutdown drains running work and saves parked workflows. A forced interruption remains separate.
 Windows also removes child processes when their owning runtime exits.
@@ -14,43 +14,13 @@ Related: [model connections](../models.md), [character home](character-import.md
 
 | Path | Content |
 | --- | --- |
-| `~/.pm/private-machine/cache/<model>/` | Completion JSON, readable transcripts, and inference receipts. |
-| `<home>/ghost.pickle` | Full raw history. Normal loading opens its accepted causal view. |
-| `<home>/ghost_<tick>_<UTC datetime>_<suffix>.pickle` | Stable memory after a successful main cognition commit. |
-| `<home>/logs/prompts/` | Exact direct requests, responses, usage receipts, and native agent sessions. |
+| `<home>/ghost.db` | Knoxels, FP16 embeddings, image bytes, causal receipts, and PM's prompt cache. Normal startup reads the accepted causal history. |
+| `<home>/ghost_<tick>_<UTC datetime>_<suffix>.db` | Independent database backup after a successful main cognition commit. |
+| `<home>/logs/prompts/` | Native pm-coder session files. |
 | `<home>/logs/runtime_<UTC datetime>_<pid>.log` | Process diagnostics and native crash traces. |
 | `<home>/runtime/` | Kernel journals, managed tasks, and workflow artifacts. |
 
-`--home` selects the agent home. No additional folder configuration is necessary.
-Without `--home`, the terminal uses its selected runtime root for diagnostics and checkpoints.
-Console workers use their instance root as the home.
-`PM_CACHE_DIR` changes the single shared cache root for tests or another deployment.
-A configured persona log directory takes precedence over `PM_PROMPT_LOG_DIR`.
-Standalone tools can use that environment variable when they have no owning home.
-`PM_PROMPT_LOG=0` disables inference transcripts. It does not disable process diagnostics.
-
-Embeddings live on the knoxels inside `ghost.pickle`. There is no embedding cache.
-The application accepts legacy JSON checkpoints and YAML seeds. It saves subsequent state with pickle.
-A launcher without a home can add missing Markdown transcripts to existing completion response entries.
-
-## Read an inference
-
-[`pm.llm.http_client.JsonClient`][] writes the request before external I/O.
-Its transcript shows each system, user, assistant, and tool turn under a Markdown heading.
-Existing line breaks remain. Added line breaks limit each line to 120 characters.
-Complete JSON content uses two-space indentation. Long JSON strings wrap for display only.
-The JSON cache retains its original bytes.
-
-The completed transcript includes provider token counts, finish reason, elapsed seconds, speed, and cache-hit status.
-Provider usage details and timing fields stay in the receipt.
-Speed means output tokens divided by total request seconds, including queue and prompt processing inside the provider.
-This is an average rate. It does not measure decoding speed alone.
-The current transport uses non-streaming responses, so client TTFT remains unknown.
-Missing provider statistics remain unknown. Cache replays do not represent fresh inference performance.
-
-A failed or cancelled request retains its attempt transcript and error receipt.
-A later retry uses a fresh attempt ID. Its cache transcript shows the latest attempt.
-Old cache files can lack the original request or timing data. Backfilled transcripts mark those fields as unknown.
+With a stopped character, copying `ghost.db` gives you an independent character history. While PM runs, its backup operation uses SQLite to produce a consistent copy. Open the database in the [memory inspector](prompt-log.md) to read a PM request and its latest response.
 
 ## Restore accepted memory
 
@@ -65,8 +35,8 @@ A backup I/O error propagates after memory acceptance and prevents event publica
 An explicitly ephemeral store writes no backup.
 
 1. Stop the agent and wait for its workers to exit.
-2. Preserve the current `ghost.pickle` under another filename.
-3. Copy the selected backup over `ghost.pickle`.
+2. Preserve the current `ghost.db` under another filename.
+3. Copy the selected backup over `ghost.db`.
 4. Start the agent with the same home.
 
 A memory rollback does not reverse external actions or task artifacts.
@@ -125,7 +95,7 @@ An explicit raw load supports debugging.
 A clean export writes a new file and preserves the source history:
 
 ```powershell
-uv run --locked python main.py --home YOUR-HOME --clean .runtime/clean-ghost.pickle
+uv run --locked python main.py --home YOUR-HOME --clean .runtime/clean-ghost.db
 ```
 
 The destination must not exist.

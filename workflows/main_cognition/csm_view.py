@@ -4,7 +4,7 @@ The CSM holds record ids. The phases render those records as story lines
 and embed them through the ``embed_texts`` tool of the run. The host grants
 that tool. The story line itself comes from
 :mod:`pm.context_render.story`, which the memory inspector shares.
- Loaded record views carry the vectors of their central knoxels.
+Record views read stored vectors when a phase compares them.
 Prompts never show embeddings.
 
 The retrieve phase calls :func:`enter_retrieval`. It adds the current
@@ -15,7 +15,10 @@ enters the CSM"). Prune keeps the items that the CSM requirements of
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+import asyncio
+from pm.llm.role_model import role_embeddings, role_vector_index
+
+from collections.abc import Iterable
 from pathlib import Path
 
 from pm.constants import (
@@ -34,7 +37,7 @@ from pm_workflows.python_role import RoleContext
 from pm.context_render.story import (
     RecordView, record_tokens, record_view, render_story, story_line, story_tokens,
 )
-from pm.records.situational_model import SituationalItem
+from pm.records.situational_model import SituationalItem, SituationalModel
 from pm.records.workspace import WorkspaceRequirementConfig, load_workspace_requirements
 
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
@@ -56,33 +59,70 @@ class Embedder:
     typed record views of the cycle. The embedder reads it at each call, so views that the phase adds
     later are found too. A record id without a view raises KeyError: that is
     a bug in the phase that added the id.
+
+    A view of a memory that was read from the character database carries no vector,
+    because the store keeps that vector on disk. This class reads such a vector from
+    the store's vector index, in one query per group. Without that read it would
+    re-embed the text of every older record it compares, which costs an embedding
+    request per record and gives a different vector than the one its neighbours were
+    encoded with.
     """
 
     def __init__(self, context: RoleContext, records: dict[int, RecordView]) -> None:
-        self._tool: Callable[[list[str]], list[list[float]]] = context.runtime.tools["embed_texts"]
+        self.service = role_embeddings(context.runtime)
+        self.cancel = context.runtime.stop_event if context.runtime is not None else None
+        self.index = role_vector_index(context.runtime)
         self._records = records
+
+    def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        return asyncio.run(self.embed_texts_async(texts))
+
+    async def embed_texts_async(self, texts: list[str]) -> list[list[float]]:
+        results: list[list[float]] = []
+        for start in range(0, len(texts), 32):
+            results.extend(await self.service.embed_many(texts[start:start + 32], cancel=self.cancel))
+        return results
 
     def prefetch(self, texts: Iterable[str]) -> dict[str, list[float]]:
         """Return vectors for a group of query texts. The caller owns the results."""
         texts = list(dict.fromkeys(texts))
-        return dict(zip(texts, self._tool(texts), strict=True)) if texts else {}
+        return dict(zip(texts, self.embed_texts(texts), strict=True)) if texts else {}
 
     def text(self, text: str) -> list[float]:
         """Return the embedding of ``text``."""
-        return self._tool([text])[0]
+        return self.embed_texts([text])[0]
 
     def record(self, record_id: int) -> list[float]:
-        """Return the stored vector of one record. Embed its content only when missing."""
+        """Return the vector of one record: its own, then memory's, then a new one."""
         record = self._records[record_id]
         if not record.embedding:
-            record.embedding = self.text(record.content)
+            self.prefetch_records((record_id,))
         return record.embedding
 
+    def comparison_vectors(self, csm: SituationalModel, record_id: int) -> dict[int, list[float]]:
+        for existing in csm.items.values():
+            if existing.record_id == record_id or record_id in existing.merged_ids:
+                return {}
+        record_ids = [*csm.items, record_id]
+        self.prefetch_records(record_ids)
+        return {key: self._records[key].embedding for key in record_ids}
+
     def prefetch_records(self, record_ids: Iterable[int]) -> None:
-        """Fill missing vectors on record views in one tool call."""
-        records = [self._records[key] for key in dict.fromkeys(record_ids) if not self._records[key].embedding]
+        """Fill missing vectors from memory, then embed the rest in one tool call."""
+        lacking = [key for key in dict.fromkeys(record_ids) if not self._records[key].embedding]
+        if self.index is not None and lacking:
+            stored = self.index.vectors(lacking)
+            still_lacking: list[int] = []
+            for key in lacking:
+                vector = stored.get(key)
+                if vector:
+                    self._records[key].embedding = vector
+                else:
+                    still_lacking.append(key)
+            lacking = still_lacking
+        records = [self._records[key] for key in lacking]
         if records:
-            for record, vector in zip(records, self._tool([record.content for record in records]), strict=True):
+            for record, vector in zip(records, self.embed_texts([record.content for record in records]), strict=True):
                 record.embedding = vector
 
 
@@ -157,9 +197,9 @@ def enter_retrieval(work: CycleWork, embedder: Embedder, expectation_ids: Iterab
                                 activation=CSM_EXPECTATION_ACTIVATION) for record_id in expectation_ids]
     embedder.prefetch_records([*csm.items, *(entry.record_id for entry in [*entries, *expected])])
     for entry in entries:
-        csm.add_or_boost(entry, RETRIEVAL, embedder.record)
+        csm.add_or_boost(entry, RETRIEVAL, embedder.comparison_vectors(csm, entry.record_id))
     for entry in expected:
-        csm.add_or_boost(entry, EXPECTATION, embedder.record)
+        csm.add_or_boost(entry, EXPECTATION, embedder.comparison_vectors(csm, entry.record_id))
     return csm.prune(csm_protected(work))
 
 

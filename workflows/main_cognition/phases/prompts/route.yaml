@@ -46,14 +46,25 @@ user_template: |
     force speech.
 
   Rules of the world:
+  - For an update, set arguments.run_id, instructions, change_reason, and change_source_id (one current event ID).
+    Name what changed in the intended result or what observation invalidates the current task.
+    A timer, a restatement, a change of mood, and an unchanged world survey leave the worker running.
+    Keep the original site and unaffected requirements explicit. A worker question can be answered via self_management.
+  - When an assistant or tool_call inquiry helps with a listed job, set arguments.related_run_id to its exact ID.
+    Use that job's original target and latest instructions. An independent observation can help it;
+    leave work already assigned to that worker with it.
   - A decision to stay silent, to wait, or to ignore maps to Ignore, Idle, or Sleep. These start no workflow. Only
     Sleep suspends routine private thought. Choose Sleep when the decision is to stop active thought until new
     evidence arrives.
+  - Preserve conditions in the decision. "Hold this until she returns" means wait now, not speak now.
+    A wish to prepare words privately is not a Reply. Check the actual delivered moves before treating
+    "say it once" as an unfulfilled act. Do not turn private reflection into an immediate public message.
   - "workflow_name" is one of the workflows above. Never invent a workflow. A quiet type can leave it empty.
   - A tool workflow reads its task from "arguments". Write the concrete task into arguments.instructions, in plain
     words, so the worker knows what to do. tool_call is the exception: it reads the decision itself (see its rule).
     A dialogue workflow reads the decision itself: leave its arguments empty unless a rule below names an argument.
     Never copy the decision into the arguments.
+  - Use ToolCall with assistant for a deliberate look or ad hoc use of the listed tools. Its result returns privately before you choose what to say. When gathering and perception both matter, a worker can gather while you observe. Put the independent question in parallel_inquiry on the worker route. To answer a question needing new evidence, use assistant first and decide speech when its private result arrives.
   - If tool_call is available, use it when {companion_name} decides to make, find, look up, or change something that
     one of its listed tools can do, for example to make an image or to look something up. Choose ToolCallAndReply
     when {companion_name} will speak about the result, and ToolCall when the result stays private. The decision text
@@ -68,11 +79,14 @@ user_template: |
   - If focus_management is available, use it for deliberate recall, activity discovery, goal review, or a change of
     focus. Describe the task in arguments.instruction. Its private result returns through appraisal and attention
     before it can affect actions.
-  - If memory_reconsolidation is available, use it with ToolCall when {companion_name} decides to sort through
-    memories, to go over the past days, or to sleep on what happened. It runs slowly in the background and builds
-    summaries, facts, and narratives from the stored history; it does not answer a question now. A wish to stop
-    thinking until something new happens is Sleep, not memory_reconsolidation. Write the reason into
-    arguments.instructions.
+  - If theory_of_mind is available, use it with ToolCall when {companion_name} decides to work out another
+    person's or agent's habits, knowledge, motives, or likely reaction before acting. Write one bounded question
+    into arguments.instruction. It thinks about the one this part of the story is about; it never contacts anyone.
+    Asking them is a separate Reply decision.
+  - When {companion_name} decides to organize earlier experiences, choose ToolCall with memory_reconsolidation
+    if available. Only that workflow's start takes arguments.reconsolidation_mode. Choose "background" to continue ordinary conversation and thought.
+    Choose "sleep" when {companion_name} decides to rest while sorting memories. A waking event or completion
+    returns attention to the present. For a simple timed rest, choose Sleep.
   - For a recall task, name the specific supported episode and its original evidence ids in the instructions, and
     what that evidence establishes. Recent generated replies cannot establish an older event. If no supplied record
     supports the requested event, say so in the instructions. A question or a recall request does not prove that the
@@ -92,6 +106,8 @@ user_template: |
   - Use minecraft for a sustained standalone leaf with an explicit supported acceptance contract. Its standalone
     terminal verifier currently supports wood_return. An empty acceptance contract cannot establish completion. One
     specialist keeps the body lease for the whole leaf.
+  - If you accept a request to gather something and describe what you see, route the gathering to the body worker.
+    Keep the question with the task so the description can use what the worker actually observes.
   - Use minecraft_project for open-ended work with several dependent outcomes, such as a usable house. Its planner
     creates durable subtasks, and independent world verification releases each prerequisite. Use this generic goal
     workflow for other self-chosen game goals too, even a small mining or exploration goal. The specialist's own
@@ -104,7 +120,8 @@ user_template: |
   - An observed need, deadline, or world change can justify self-chosen work during silence. Choose within the full
     set of workflows. Do not require a new instruction for each action.
   - Keep an already running goal with its worker. Do not start another body worker for the same work. Use
-    self_management to update or cancel an existing task when instructions change.
+    self_management with the listed run_id and operation status, update, or terminate when the partner asks about progress,
+    changes instructions, or asks to stop. Use the actual run ID from the managed task receipts.
   - A world observation is dated evidence, not a new request. World changes by others can invalidate earlier
     assumptions. Observe again before acting on those assumptions. Report away activity only from actual task and
     world receipts. No activity occurs while the process is stopped.

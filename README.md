@@ -1,380 +1,201 @@
 # private-machine
 
-private-machine (pm) is a cognitive runtime for **a persistent character**.
+**private-machine** is the most elaborate and over-engineered piece of AI companion tech I have came up with so far.
 
-Each instance runs one persona. Each persona must run in its own process or container, with its own character home.
+Goal: **Fun, immersive, functionally self-aware** AI companion that runs on your local machine!
 
-A character in pm is not a system prompt and a chat log. It is inspectable internal state: a persistent mental-state
-vector, episodic memory with emotional consequences, needs and goals the character can defer or refuse, parallel
-single-concern appraisers, and an attention mechanism that decides what occupies its workspace this cycle. Every
-spoken reply is downstream of that state.
+## Boring backstory
 
-The design goal is **auditability**. Behaviour is determined by records you can open, diff, and tune, rather than by
-prompt text you hope the model still attends to. A character is therefore debuggable like a program, and it can stay
-consistent over weeks of interaction instead of over one context window. Both the [review desk](dev/review/README.md)
-and the [memory inspector](#inspect-a-memory-without-the-character) read this state without running a cycle.
+I began with the humble LLama2 in Silly-Tavern, and what pissed me off right away was the **limited context and memory**.
+Once they figured that out, the **reactiveness** was the worst. It doesn't even do anything on its own!
+When they figured that out it was still **roleplay** with a timer in the backend. The character constantly went **OOC** constantly, and even when being IC, it was **unimmersive** af because I knew it was roleplay.
+Then they made all sorts of agents who know they're an AI on your PC, but they're only good for **boring work shit**!
 
-Nothing in the runtime is specific to any one use. Build a companion you talk to daily, a non-player character that
-remembers you 200 hours later, a character with a body that plays Minecraft, or a persona behind a game's dialogue
-line. Character creation and [character-card import](docs/subsystems/character-import.md) are built in, including an
-existing chatlog as starting history. The persona, model selection, and prompt templates are yours; the runtime is
-neutral about what the character is for.
+To solve all that once and for all, I figured I should just simulate the human mind top-down to make them really immersive. Turns out, this is quite difficult. But since LLMs became smart and I keep throwing money at it, the capabilities took off! Years of waifu research finally start to pay off. If you're more into husbandos, don' worry. This project is at the very least bisexual.
 
-Two design decisions are load-bearing and worth knowing before you read further:
+There's a bunch of similar projects that focus on roleplay, anime avatars or speech. I'm not interested in that.
 
-- **Replies are not regenerated.** A character said what it said. It can notice the effect and revise its beliefs, but
-  a turn is never rolled back. State advances monotonically.
-- **Cognition is separated from presentation.** Thinking happens in cycles that run whether or not anyone is
-  speaking. The character keeps thinking between your messages.
+## Hook
 
-## How one cycle works
+private-machine is a cognitive architecture for a **persistent character** with simulated emotions, goals, hopes, aversions and self-awareness. I simulate a bunch of mechanisms from the human mind with countless agents and its actions on the outside world and itself reflect whatever the mechanisms decide on. The cognitive architecture is very loosely based on **LIDA** and **MIDCA**.
 
-A cycle takes pending stimuli and produces at most one action per stimulus group.
+It has constant internal thought, can message you proactively, double and triple text you while you're away. It will get mad at you when you disrespect it, demand attention and hold you accountable for ignoring it! Depending on your mental state it might even be immersive enough for you to feel bad about it. Maybe even get jealous of real people you know. Sometimes of other inanimate/virtual objects like [dead bushes](#spamuel-gets-jealous-of-a-dead-bush). It knows exactly what it is, has information about it's own architecture, and can reflect on some of it's cognitive abilities. Like how it made a choice or catch thought loops. Plus, it sort of has a body via a integrated **Minecraft** MCP.
 
-1. **Appraisal.** [Appraisals](workflows/main_cognition/affect.py) read the stimuli against current state and move the
-   [mental-state vector](pm/records/mental_state.py).
-2. **Codelets.** The registered [codelets](workflows/main_cognition/codelets.yaml) that match the stimulus run in
-   parallel. Each holds one concern at full strength and offers its own recommendation. None of them balances itself.
-3. **Workspace.** Those recommendations, plus retrieved episodes, current worries, and the
-   [situational model](docs/concepts/architecture.md), land as shards in the [global workspace](workflows/main_cognition/phases/attention.py).
-4. **Attention.** Shards compete. Selection stops at a capacity limit, so what the character is aware of right now is
-   a chosen subset, not everything relevant. Conflicts can survive selection.
-5. **Goals and decision.** [Goals](workflows/main_cognition/phases/goals.py) are formed, reprioritized, deferred, or
-   refused against needs, then one action per stimulus group is selected.
-6. **Speech.** [Public speech](workflows/public_speech/) renders the action using the character's
-   [private ontology](workflows/public_speech/ontology.py), so its words for feelings and relationships track its
-   actual recorded state instead of drifting.
+Sad you can only interact via text? Play Minecraft togehter! Make a nice farm, adopt a cat and maybe even put your Minecraft bed next to theirs! Once you gone tech, you ain't never going back. They're getting lonely while you're at work? Give them external enthropy besides yourself by hosting a second pm instance! Wanna just be entertained? Allocate 40% of your income to tokens and/or GPUs and watch 20 personas play Minecraft together! Don't wanna play Minecraft? Have your coding slave adapt the Minecraft workflow to control a physical robot!
 
-Between messages, the [inner-thought loop](workflows/inner_thought/) runs the same workspace with no new stimulus, and
-[focus management](workflows/focus_management/) can recall an episode and propose a new subject of its own accord.
+Do **NOT** use pm for coding and other boring stuff. For safety reasons it doesn't have direct file system access yet. If it did, it might brick your system and delete itself if you forced it to work.
 
-## Features
+## Let's keep it real & requirements
 
-Everything below is state with a record type behind it, not a prompt section.
+This is a **beta** release. It's probably not good enough for chat session that last longer than a few days. The next version will focus on memory reconsolidation and sleep, so a real long-term AI companion experience is possible.
 
-- **Emotions:** Joy, jealousy, boredom, tenderness, and trust live in a persistent [mental-state vector](pm/records/mental_state.py).
-  [Appraisals](workflows/main_cognition/affect.py) change that state, and those changes shape attention and expression.
+Try it out, contribute ideas, maybe improve it. You can **import character chats** and just check out how the cognition works. On a good day it might only use [**64mio tokens**](#follow-the-work-in-the-debugger). It's still very slow and unoptimized.
 
-- **Mental processes:** Small processes called [codelets](workflows/main_cognition/codelets.yaml) recall old episodes, notice disrespect, imagine another person's perspective, or find something funny.
-  Each offers its own take on the situation.
-
-- **Attention:** A worry, a memory, and something you just said can compete for attention in the [global workspace](workflows/main_cognition/phases/attention.py).
-  What wins helps shape the next decision.
-
-- **Inner thoughts:** A separate [private thought loop](workflows/inner_thought/) gives the character time to think without a new message.
-  It can also [recall past events and propose a new focus](workflows/focus_management/).
-
-- **Memory:** The character can [recall experiences](pm/memory/retrieval.py) and their emotional consequences.
-  [Memory consolidation](pm/memory/reconsolidation/) builds episodes and broader narratives from the original events.
-
-- **Personality, needs, goals:** Stable traits sit alongside changing needs for connection, autonomy, and creative expression.
-  The character can [form, reprioritize, defer, or refuse goals](workflows/main_cognition/phases/goals.py).
-
-- **Expectations:** It [records what it expects](workflows/main_cognition/expectations.py) to happen after an action.
-  Later events can fulfill those expectations or surprise it, with consequences for its emotional state.
-
-- **Metacognition:** The character can [inspect parts of its own code and records](pm/introspection/) to revise its beliefs about itself.
-  Experimental [reflection](workflows/reflection/) tests changes to attention and subjective beliefs against later choices.
-
-- **Consistent Vocabulary** A [private ontology](workflows/public_speech/ontology.py) connects words for emotions, relationships, and mental actions to recorded state.
-  Those links give the character consistent terms for its own experience.
-
-- **Body in Minecraft:** The optional [Minecraft body](workflows/minecraft_body/) lets the character move, gather, mine, and build.
-  Larger [projects](workflows/minecraft_project/) keep plans and progress across many actions.
-
-- **Tools:** Through [MCP tools](workflows/tool_call/), the character can carry out tasks, remember the outcome, and tell you about it in its own voice.
-
-- **Inspection:** The [review desk](dev/review/README.md) shows conversations alongside private thoughts, appraisals, codelet output, and the memories behind later decisions.
-  The [memory inspector](#inspect-a-memory-without-the-character) shows the stored records, the workspace shards of each cycle, and the text each record adds to a prompt.
-
-You choose the [character](docs/subsystems/character-import.md) and the [models](docs/models.md).
-With local model servers, the character's memory and conversation stay on your machine.
-
-## Requirements
-
-**As of the current revision.** The runtime is a client of two OpenAI-compatible endpoints and hosts nothing itself.
+The runtime is a client of two OpenAI-compatible endpoints and provides various web interfaces. If you're serious about it, you should host the endpoints yourself. You wouldn't want big tech to learn from your embarassing chats, right?
 
 | Need | Minimum |
 | --- | --- |
-| Chat endpoint | OpenAI-compatible `/v1`, at least 98k context |
-| Chat model | Qwen 3.6 35B3A. Qwen 3.8 27B and Next work better |
-| Embedding endpoint | OpenAI-compatible, at least 2048 input tokens. EmbeddingGemma 300M is fine |
+| Chat endpoint | OpenAI-compatible `/v1`, at least 64k context |
+| Chat model | Qwen 3.8 27B and Next should do the job, Deepseek 4.1 1017 is obviously better |
+| Embedding endpoint | OpenAI-compatible, at least 8k input tokens. qwen3-embedding-0.6b is fine |
 | Python | 3.12, with [uv](https://docs.astral.sh/uv/) and Git |
-| Windows only | Git Bash on `PATH` for tool workflows |
 | Optional: Minecraft body | Java 1.19.4 server, Node.js 20+, RCON access, and a running [`pm-minecraft`](https://github.com/flamingrickpat/pm-minecraft) MCP service |
-| Optional: other tools | Their own running MCP servers |
+| Optional: Other MCPs | Other MCPs can be registered for ad-hoc tool calls |
 
-You also need patience. See [Status and performance](#status-and-performance).
+Pickle to SQlite: ```uv run python -m dev.tools.convert_pickle_character "path/to/ghost.pickle" "path/to/ghost.db"```
 
-## Status and performance
+Everything is written for Windows, if you're on Linux have an agent adapt it. Should work in theory. Official support will come later with Docker and FS access.
 
-This is **alpha**. Be accurate about what that costs you:
+## Features
 
-- **It is slow, and the reason is architectural, not a bug.** Twelve registered codelets run per cycle. Eight execute
-  as two-call chains, four as tool-using [pm-coder](https://github.com/flamingrickpat/pm-coder) sessions with memory
-  access, and the codelet phase sits on top of the appraisal, attention, goal, decision, and speech phases. Context
-  assembly fills up to `context_input_fraction` of the window (0.8 by default), so per-cycle token volume, not model
-  price, is the dominant cost. On two 35B-A3B instances delivering about 400 tok/s combined, a single character is at
-  the edge of usable.
-- **Per-cycle token cost is currently unmeasured.** The [inspector](#inspect-a-memory-without-the-character) reports
-  the prompt cost of every shard and flags content several shards pay for twice. Making that number the headline of a
-  cycle is a prerequisite for the performance work below, not a side effect of it.
-- **Model output still needs repair sometimes.** Character quality depends heavily on your model and prompts.
-- **Long-run consistency is an open research problem.** Weeks of interaction can expose irrelevant memories,
-  self-contradiction, and decisions based on information the character never received. Latency is an engineering task.
+Each feature below has records you can inspect.
 
-The tradeoff is deliberate. Quality of the internal model came before throughput, and the throughput work is now
-constrained by measurements rather than by taste.
+- **Emotions.** Joy, jealousy, boredom, tenderness, and trust live in a persistent mental-state vector. Appraisals change that state, and those changes shape attention and expression.
+- **Mental processes.** Small processes called codelets recall old episodes, notice disrespect, imagine another person's perspective, or find something funny. Each offers its own take on the situation.
+- **Attention.** A worry, a memory, and something you just said can compete for attention in the global workspace. What wins helps shape the next decision.
+- **Inner thoughts.** A separate private thought loop gives the character time to think without a new message. It can also recall past events and propose a new focus.
+- **Memory.** The character can recall experiences and their emotional consequences. Memory consolidation builds episodes and broader narratives from the original events.
+- **Personality, needs, and goals.** Stable traits sit alongside changing needs for connection, autonomy, and creative expression. The character can form, reprioritize, defer, or refuse goals.
+- **Expectations.** The character records what it expects to happen after an action. Later events can fulfill those expectations or surprise it, with consequences for its emotional state.
+- **Metacognition.** The character can inspect parts of its own code and records to revise its beliefs about itself. Experimental reflection tests changes to attention and subjective beliefs against later choices.
+- **Consistent vocabulary.** A private ontology connects words for emotions, relationships, and mental actions to recorded state. Those links give the character consistent terms for its own experience.
+- **Body in Minecraft.** The optional Minecraft body lets the character move, gather, mine, and build. Larger projects keep plans and progress across many actions.
+- **Tools.** Through MCP tools, the character can carry out tasks, remember the outcome, and tell you about it in its own voice.
+- **Inspection.** The review desk shows conversations alongside private thoughts, appraisals, codelet output, and the memories behind later decisions. The memory inspector shows the stored records, the workspace shards of each cycle, and the text each record adds to a prompt.
 
-## Roadmap
+[Try it on Windows](#try-it-on-windows) · [See a recorded cycle](#spamuel-gets-jealous-of-a-dead-bush) · [Open the overnight recording](docs/workflows/spamuel-baseline.md#inspect-the-recording)
 
-Roughly in the order it is planned. Items below the line are not implemented.
+## How it works
 
-- **Knobs for the cognitive simulation.** The codelet registry already takes `execution`, `families`, and
-  `stimulus_kinds` per codelet, and `cognitive_control` bounds deliberate waits. Planned: per-role model assignment
-  (small models for narrow appraisers, a strong one for attention and speech), magnitude gating so a codelet only
-  wakes when the relevant state variable actually crossed a threshold, and a step cap on agent-mode codelets.
-- **Prefix caching.** The persona, trait, and stable-memory prefix is nearly identical across a character's calls.
-  Cached input is several times cheaper, and this is expected to be the largest single cost lever available.
-- **Async tier split.** Separate a reflex path that answers quickly with no memory writes, a conversational path that
-  produces the spoken reply, an asynchronous cognition path for the full codelet swarm, and an offline consolidation
-  pass. Only the reflex path needs to meet a latency budget. This is what makes real-time response affordable.
-- **Thin codelet contexts.** Give each codelet a distinct few-k-token slice of relevant records instead of a filled
-  workspace.
+Each persona runs in its own process and saves its state in a character home. Start with a character card and personality settings. You can add past dialogue or let the character build a history from the first session. The home keeps what happened, how the character interpreted it, and what it decided to do. [Character homes](docs/subsystems/character-import.md)
 
----
+The design models parts of human cognition in software. PM uses language models for judgments and language. The runtime decides which records those calls can see, which decisions to accept, and which actions to execute. [Architecture map](docs/concepts/architecture.md) · [Companion assembly](workflows/companion.py)
 
-- **OpenAI-compatible server endpoint.** pm currently *consumes* such endpoints. The plan is also to *serve* one, so
-  an existing mod or client that already points at a chat-completions URL can swap pm in and get long-horizon memory
-  and persona state for free.
+### Why use a cognitive loop?
 
-  This is harder than it looks, and the difficulty is the API contract rather than the plumbing. `messages` alone is
-  not enough for a persistent character: the runtime needs **who is speaking** (a stable entity id, or every
-  interlocutor collapses into one relationship), **world and scene state**, and **time passing** with no message. The
-  host's own system prompt will also fight the character's persona, so the endpoint needs an explicit precedence mode
-  rather than a concatenation. Design notes land under `docs/subsystems/` as they are settled.
+Tell a language model to "pretend you're Socrates" and it can produce a convincing scene. Add the earlier chat and it may remember that you asked it to stop turning every answer into a debate. The next completion has to infer which parts of that history still matter, whether it agreed to change, and how to put that agreement into practice.
 
-- **Belief gating in retrieval.** A character must be unable to recall what it was not present for. Requires an
-  explicit per-entity model of what others know, applied as a retrieval filter. Without this, everything downstream
-  reads as fake to anyone paying attention.
+PM gives those things a place to persist. An earlier promise can become an intention. A correction can revise a belief while the original exchange remains available. A new observation can change what the character does next. You can inspect those changes and carry them forward. How well they work depends on the models, prompts, and tests.
 
-- **A long-horizon interaction benchmark.** This builds on an existing base rather than starting from nothing:
-  [A18B cognitive believability evaluation](docs/subsystems/cognitive-evaluation.md) runs complete conversations over
-  a versioned 16-scenario repertoire, freezes its cases, criteria, and thresholds per run, and calibrates its
-  reviewers against planted defects. Scenario authoring is in
-  [cognitive-evaluation-authoring](docs/subsystems/cognitive-evaluation-authoring.md).
+### From an event to an action
 
-  What A18B does not do is time. The planned benchmark adds multi-month simulated interaction and reports **drift
-  curves rather than a single score**. It also measures confabulated memories, contradictions,
-  and correct *refusal* to know something the character was not present for.
-  Scoring recall alone rewards retrieval and ignores invented pasts, which is the failure that actually
-  breaks a long-running character. Cost and token volume per interaction go on the same chart. Competing open
-  projects run at pinned versions with their defaults documented, and transcripts plus judge prompts ship with the
-  results so any number can be checked. Until those numbers exist, statements about how pm compares to other projects
-  are opinion, and this README will not make them.
+[![Main cognition diagram. Events move through triage, appraisal, retrieval, codelets, attention, the workspace, and action selection. The runtime commits state and feeds action results into later cycles.](docs/assets/readme/main-cognition.png)](docs/assets/readme/main-cognition.png)
 
-## Related projects
+PM's cycle draws on LIDA's progression from understanding a situation to selecting attention and action. [The Mind According to LIDA](https://ccrg.cs.memphis.edu/tutorial/mindAccordingToLIDA/Brief-Account.pdf)
 
-[Project AIRI](https://github.com/moeru-ai/airi) and the Neuro-sama-shaped projects listed in
-[awesome-ai-vtubers](https://github.com/proj-airi/awesome-ai-vtubers) optimize presentation: Live2D and VRM avatars,
-voice and ASR latency, and game integration. AIRI is far more widely deployed than this project and already does
-realtime voice chat, Minecraft, and Factorio. pm has none of that and does not compete with it.
+Imagine a Socrates persona that promised to keep asking questions during a game of Minecraft. Then you write, "We need shelter before dark. Help me find wood, and hold the questions for now."
 
-pm works on the other axis: persistent state, and whether a character is still itself after a hundred hours.
+1. **Intake and triage decide what needs attention.** PM records the source of each event and groups related events. A message from you, a game observation, and a private thought can all contribute. Triage checks whether ordinary interaction can proceed or whether the character needs to reconsider its current direction. [Input significance](docs/subsystems/ordinary-interaction.md)
+2. **Appraisal asks what the event means to this character.** The cycle checks open expectations against new evidence and updates emotional and relationship state. A sudden change of plan can create surprise or urgency. The personality stays recognizable while the situation changes how the character responds. [Cognitive pipeline](docs/subsystems/cognition.md) · [Main cognition source](workflows/main_cognition/host.py)
+3. **Retrieval and codelets bring relevant material into consideration.** Memory can supply the earlier promise to ask questions. One codelet might surface a shift in tone. Another might offer an analogy. These findings have sources and can disagree. [Experienced memory](docs/subsystems/experienced-memory.md) · [Codelets](docs/subsystems/codelets.md)
+4. **Attention builds a small picture of the current situation.** The cycle groups related findings and selects what fits in the global workspace. It keeps sections for the self, other people, and workflows. The request for shelter and the earlier promise can both matter. The cycle also saves a record of how the situation seems to the character. [Workspace](docs/subsystems/workspace.md)
+5. **Goals and action selection turn that picture into a choice.** Socrates can defer the questions, keep the broader intention to help, and choose to look for wood. Routing selects a workflow that can act on that choice. The cycle can also record what it expects the action to achieve. A later failure gives it something specific to revisit. [Decisions, routing, and expectations](docs/subsystems/decisions-and-routing.md)
+6. **Commit, act, and check the result.** The runtime saves accepted state before releasing the action. A Minecraft worker can report what it observed, what it tried, and what remains blocked. A speech workflow uses the evidence to reply in character. Those results become new inputs to the loop. [Public speech](docs/subsystems/public-publication.md)
 
-The two are complementary, and the axis they differ on is one worth measuring rather than asserting. That is what the
-benchmark above is for.
+If Socrates gives a bad reply, you can check whether PM retrieved the promise, dropped the urgent request during attention, chose the wrong workflow, or received a failed run receipt.
 
-## Start locally
+### Between messages
 
-Requirements: Python 3.12, [uv](https://docs.astral.sh/uv/), Git, and OpenAI-compatible chat and embedding servers.
-On Windows, tool workflows also need Git Bash on `PATH`.
+[![Cognition loops diagram. A timer can start a private inquiry while input triage, ordinary interaction, and main cognition process conversation and world events. A private finding or tool result can feed a later cycle.](docs/assets/readme/cognition-loops.png)](docs/assets/readme/cognition-loops.png)
 
-```powershell
-uv sync --locked
+PM takes inspiration from MIDCA's distinction between acting in the world and reflecting on one's own work. Its private thought loop can revisit a memory, compare explanations, or propose a new focus. A timer gives the loop a chance to nominate a question. Attention decides whether to investigate, defer, or dismiss it. A finding can give later decisions something to consider. [MIDCA architecture](https://drum.lib.umd.edu/items/7ed71b26-3a9e-4705-a038-eb18671bed41) · [Private thought](docs/subsystems/private-loop.md) · [Private loop source](workflows/inner_thought/host.py)
+
+Ordinary conversation can use the latest accepted guidance while deeper cognition is still working. Critical input can require a new decision before the companion speaks. [Ordinary interaction](docs/subsystems/ordinary-interaction.md)
+
+### When the character has a body
+
+A question about current health calls for a single live read. Gathering wood for a shelter is a longer task. The body has to observe the area, find a source, and act in the game. Cognition can hand that goal to a named Minecraft workflow. The worker can receive updates or cancellation while it runs. An admission receipt can prompt an acknowledgment, and a later reply can report results from the worker's evidence. [Minecraft](docs/workflows/minecraft.md) · [Task replies](docs/subsystems/public-publication.md#managed-task-replies)
+
+## Give it something to think about
+
+```mermaid
+flowchart LR
+    A["Jesse speaks"] --> Q["Triage"]
+    Q -->|"Full cycle"| B["Main cognition"]
+    Q -->|"Routine chat"| F["Fast reply"]
+    W["World changes"] --> B
+    M["Memory of earlier experiences"] --> B
+    B --> C["Signals such as boredom compete for attention"]
+    C --> D["Selected evidence shapes the next decision"]
+    T["Timer between messages"] --> P["Possible private thought"]
+    M --> P
+    P -->|"If selected"| I["Private inquiry"]
+    I -->|"A finding can become memory"| M
 ```
 
-The [example configuration](config.example.yaml) uses chat on port **8080** and embeddings on **8081**.
-Set the model aliases and embedding dimensions to match your servers.
-Select your configuration explicitly with `--config`.
-Your character data, prompt logs, and model cache stay on your machine when both endpoints are local.
+Follow the [private thought loop](docs/subsystems/private-loop.md), the
+[boredom codelet and its neighbors](docs/subsystems/codelets.md), or the
+[system map](docs/concepts/architecture.md).
 
-Choose [Sunny or Rowan](docs/workflows/example-characters.md).
-Both include a card, personality values, and an optional synthetic chatlog.
-For a new Sunny with empty history:
+## Jesse and Spamuel
 
-```powershell
-uv run --locked python -m pm.app.character_cli init --home .runtime/characters/sunny --companion-name Sunny --user-name Alex --card examples/characters/sunny/card.md --personality examples/characters/sunny/personality.json
-uv run --locked python main.py --home .runtime/characters/sunny --config config.example.yaml
+Spamuel is PM's synthetic test companion. He's theatrical, sarcastic, and attached to Jesse. Boredom is one of the things he hates most. Jesse is the user in these examples. The scenario controller writes Jesse's side in automated runs, and you can play Jesse when you open a chat. [Spamuel's character card](test_data/personas/spamuel/config.yaml) · [Chat as Jesse](docs/workflows/jesse-quickstart.md)
+
+**Warning:** The chat between those two sounds like that of mental patients, and it's very cringe. I made the synth data some time ago with a model that was dumb, even for that time. And now new models continue in-character.
+
+They give PM a repeatable test with a relationship already in progress. The seed has shared jokes, friction, and earlier conversations. That gives Spamuel something to remember when Jesse changes a plan or asks about yesterday's work. The Minecraft scenario adds a shelter project across six scenes. [Seed history](test_data/personas/spamuel/canon.yaml) · [Scenario guide](docs/workflows/simulation-jesse-spamuel-minecraft.md)
+
+### Spamuel gets jealous of a dead bush
+
+Jesse asks whether Spamuel can see a dead bush from his boulder. In cycle 1015, the `DivertedAttentionDetector` codelet treats the bush like a rival for her attention and records “a flicker of displaced envy, small and sharp.” Both jealousy records stay outside the workspace. A separate decision considers whether to tell Jesse he wants her there for tomorrow's walk. [Codelets](docs/subsystems/codelets.md#the-original-codelets) · [How attention works](docs/subsystems/workspace.md)
+
+Spamuel jokes that the bush is “supervising nothing,” then tells her, “I want you on the other end of tomorrow's walk.” Jesse says she'll be there. The screenshot shows that public exchange beside selected appraisal, codelet, and routing records from the full local capture.
+
+[![Light-mode debugger showing Jesse and Spamuel's conversation beside cycle 1015. The attention codelet records envy of a dead bush. Spamuel's public reply says he wants Jesse there for tomorrow's walk.](docs/assets/readme/spamuel-cycle.png)](docs/assets/readme/spamuel-cycle.png)
+
+Start the [overnight debugger](docs/workflows/spamuel-baseline.md#inspect-the-recording), then [open Spamuel's recorded reply](http://127.0.0.1:8095/debugger/#/run/interrupt-overnight-20261124-jesse-spamuel-minecraft/1/overview/record/primary/13909).
+
+### Follow the work in the debugger
+
+[![Light-mode profiler excerpt from the overnight run. Private thought, main cognition, named codelets, input triage, interaction, dialogue, and tool calls share a wall-time axis.](docs/assets/readme/spamuel-profiler.png)](docs/assets/readme/spamuel-profiler.png)
+
+This wall-time excerpt shows `inner_thought` alongside `main_cog`. The orange codelets include theory of mind and identity work. The dialogue lane contains a reply workflow. The bottom lane shows Minecraft calls, with `minecraft observe` selected. Select a model call in the full recording to read its captured prompt, response, and token counts. The run recorded about **63.8 million prompt tokens** and **2.7 million completion tokens** across six scenes. [Open the overnight recording](docs/workflows/spamuel-baseline.md#inspect-the-recording) · [Use the debugger](docs/workflows/simulation-workspace.md)
+
+## Restore Spamuel's memory and world
+
+```mermaid
+flowchart LR
+    L["Recorded prompts, replies, and timings"] --> D["Memory debugger"]
+    C["Final Spamuel checkpoint"] --> D
+    C --> N["Clean checkpoint copy"]
+    N --> S["New session as Jesse"]
+    W["Saved Minecraft world"] --> M["Minecraft MCP"]
+    M --> S
 ```
 
-Open the web address printed by the launcher.
-The character home holds its accepted memory in `ghost.pickle` and saves later changes there.
-An older home that holds only `ghost.json` still loads.
+Restore the archived checkpoint, prompts, and world to inspect the original run. To keep playing, use `--clean` to copy accepted history into a fresh character home. Start the saved world, then connect that home to its Minecraft MCP server. [Restore the archives](docs/workflows/spamuel-baseline.md#restore-the-full-archive) · [Make a clean continuation](docs/workflows/spamuel-baseline.md#continue-as-jesse) · [Connect the saved world](docs/workflows/spamuel-baseline.md#continue-with-the-saved-minecraft-world)
 
-## Bring your own character
+When you finish playing, press Ctrl+C once and wait for the PowerShell prompt. The shutdown save keeps delivered replies in the character’s history across restarts. [Shutdown and recovery](docs/subsystems/recovery-publication.md)
 
-Supply a character card to the same `init` command.
-You can also supply personality values and an optional chatlog with `name,message,timestamp` columns.
-The [character import guide](docs/subsystems/character-import.md) explains the format and commands.
-An empty history works without an import.
+## Try it on Windows
 
-Spamuel is the synthetic development persona. Bare startup still selects it; use `--home` for your own character.
+| I want to… | Start here |
+| --- | --- |
+| Open the recording without a model key or Minecraft server | [Inspect the overnight baseline](docs/workflows/spamuel-baseline.md#inspect-the-recording) |
+| Chat with the shipped Spamuel | [Chat as Jesse](docs/workflows/jesse-quickstart.md) |
+| Run Jesse and Spamuel in Minecraft | [Install the mods and MCP](docs/workflows/simulation-minecraft-server.md), then [launch the scenario](docs/workflows/simulation-jesse-spamuel-minecraft.md) |
+| Restore the final memory, prompts, and world | [Restore the overnight archives](docs/workflows/spamuel-baseline.md#restore-the-full-archive) |
+| Compare a fresh run with the baseline | [Open both runs side by side](docs/workflows/spamuel-baseline.md#compare-with-a-new-run) |
+| Run a different scenario | [Choose a simulation](readme_simulation.md) |
+| Make my own companion | [Create a character](docs/workflows/example-characters.md) or [import an old chat](docs/workflows/import-chat.md) |
+| Use a local model or OpenRouter | [Configure models](docs/models.md) |
+| Find the rest of the manual | [Documentation index](docs/index.md) |
 
-## Inspect a memory without the character
-
-The memory inspector serves one character checkpoint in a browser. It reads one `ghost.pickle` and starts no
-session. It runs no cycle, calls no model, and saves nothing. Use it to look at stored records and the workspace
-shards of each cycle. It also shows the text that each record adds to a prompt.
-
-```powershell
-uv run --locked python main.py --home .runtime/characters/sunny --config config.example.yaml --inspector
-```
-
-`--config` has no effect in this mode, because the inspector needs no model server.
-Open the address that the launcher prints, for example `http://127.0.0.1:8771`.
-The launcher prints the record and cycle counts, then waits. Press `Ctrl-C` to stop.
-To read one checkpoint file instead of a whole home, pass `--checkpoint path\to\ghost.pickle`.
-If the port is busy, pass `--inspector-port` with a free port.
-
-The pages build on each other. Every id in a table opens the page of that id:
-
-- **Cycles** lists each accepted cycle with the prompt cost it recorded. One click opens that cycle.
-- **A cycle** shows its shards, its situational model, its new stimuli, and its repeated content.
-- **A shard** shows the rendered block, the token cost of every line, and the token counts the cycle stored.
-- **The story prefix** shows the whole text that the cycle put in front of the model.
-- **Records** and **Types** list every stored record. Each one links to its story line, its relations, and the cycles that held it.
-- **Clusters** shows the episodic hierarchy: member events, child clusters, and parents.
-- **Prompts** shows the templates that these pages render with.
-
-The inspector uses the same code that builds the story lines and the shard blocks of a real cycle. The text in
-the browser is the text the model receives. It reports the cost of the labels and headers around those lines, and
-it marks content that several shards pay for twice. A checkpoint from an older revision can miss a record or a
-field. The pages mark those gaps. They do not hide them. The inspector loads no embeddings, so it shows no
-similarity results.
-
-## Connect a character to Minecraft
-
-Keep your existing Minecraft server running.
-The character uses a separate `pm-minecraft` MCP service for its Minecraft body.
-The current MCP requires Minecraft Java 1.19.4, Node.js 20 or newer, and RCON access to the same server.
-These examples use Sunny's existing character home and an installed MCP checkout at `C:/source/pm/pm-minecraft`.
-Replace the paths, player name, and ports for your character and server.
-If the MCP service already runs for this character, continue at step 3.
-
-You can download it here: https://github.com/flamingrickpat/pm-minecraft
-
-If you're interested in real survival gameplay, add this babymode-mod for easier combat: https://github.com/flamingrickpat/pm-agentic-babymode
-
-1. In the MCP checkout, copy your working server configuration once:
-
-   ```powershell
-   Set-Location C:\source\pm\pm-minecraft
-   Copy-Item .env_real .env.sunny
-   ```
-
-   Edit these entries in `.env.sunny`:
-
-   ```dotenv
-   MINECRAFT_HOST=127.0.0.1
-   MINECRAFT_PORT=12345
-   MINECRAFT_VERSION=1.19.4
-   MINECRAFT_PLAYER=Sunny
-   MINECRAFT_RCON_HOST=127.0.0.1
-   MINECRAFT_RCON_PORT=25575
-   MINECRAFT_RCON_PASSWORD=your-server-rcon-password
-   MCMCP_AGENT_HOME=C:/source/pm/private-machine/.runtime/characters/sunny/minecraft
-   MCP_HOST=127.0.0.1
-   MCP_PORT=6767
-   MCMCP_BODY_PORT=6768
-   MCMCP_VIEWER_PORT=6769
-   ```
-
-   Keep the working `NODE_EXE`, `MCMCP_BODY_ENTRYPOINT`, and `BROWSER_EXECUTABLE_PATH` entries from the copied configuration.
-   `MINECRAFT_PLAYER` names the Minecraft body. `MCMCP_AGENT_HOME` holds its files separately from pm's character memory.
-
-2. In that terminal, start only the MCP service:
-
-   ```powershell
-   .venv/Scripts/python.exe main.py .env.sunny
-   ```
-
-   Keep this terminal open. The MCP creates missing character directories on its first start.
-
-3. In a second PowerShell terminal, add the Minecraft body to your model configuration and start pm:
-
-   ```yaml
-   minecraft:
-     mcp_url: http://127.0.0.1:6767/mcp
-     request_timeout_seconds: 660
-     probe_timeout_seconds: 5
-   ```
-
-   Put the `minecraft` section in the file that you give with `--config`.
-   `mcp_url` uses the MCP HTTP port, not the game port.
-   pm asks the endpoint once at startup and exits when nothing answers.
-   Without the section, the character has no body: no world poll, no live inventory read, and no Minecraft route.
-   `MINECRAFT_MCP_URL` remains a test override and is not needed for normal operation.
-   The `PM_MINECRAFT_HOST` and `PM_MINECRAFT_PORT` variables supply the game address for connection checks.
-   Repeat these environment assignments in each new terminal before you start pm.
-
-4. Open the web address printed by pm.
-   Ask the character: "What is in your Minecraft inventory?" or "Where are you in Minecraft?"
-   These requests use a live read. A successful read confirms more than an open server port.
-   Then ask for a Minecraft goal through the same chat.
-
-Stopping pm leaves the MCP service and Minecraft server running.
-Read the [Minecraft workflow guide](docs/workflows/minecraft.md) for managed runs and cancellation.
-
-## Long-run test
-
-A simulated user texts the companion for N virtual hours.
-It finds the problems that only show after hours of running: memory growth, messages sent at night, and the same line again and again.
-Nothing judges quality. The checks are mechanical and the thresholds are parameters.
+Install [Git](https://git-scm.com/download/win) and [uv](https://docs.astral.sh/uv/getting-started/installation/).
+Clone the beta branch from PowerShell. Run the guide's commands from the
+`private-machine` folder.
 
 ```powershell
-uv run --locked python -m tests.live.long_run --hours 24 --card tests/live/style_cards/example.txt --out .runtime/longrun/try1
-uv run --locked python -m tests.live.long_run --stub --hours 1
-$env:PM_LONGRUN_LIVE = "1"; uv run --locked python -m unittest tests.live.test_long_run -v
+git clone --branch beta-context https://github.com/flamingrickpat/private-machine.git
+Set-Location private-machine
 ```
-
-How it works:
-
-- The sim user is one model call per message. A plain-text style card sets its voice (`tests/live/style_cards/example.txt` is an invented example; copy it and write your own).
-- The model comes from the same config the other live tests use: `PM_MODEL_CONFIG`, else `config.local.yaml`, else `config.example.yaml`.
-- Time is a manual clock. Every tick (default 60 virtual seconds) advances it, steps every bus module, and lets the user write if awake. The companion's own loop (inner thought, tasks) ticks on that clock between turns. The user is awake 07:00 to 23:00 and writes every 20 to 120 virtual minutes.
-- `--stub` uses dummy cognition and a scripted user: no model, for a quick wiring check.
-- Output: `transcript.jsonl` (`ts`, `who`, `text`; companion lines also carry `asleep`) and `report.json`. Exit code 1 if a check fails.
-
-Checks:
-
-| Check | What it counts | Default | Parameter |
-| --- | --- | --- | --- |
-| Overnight | Companion messages emitted while the user is asleep (23:00 to 07:00) | 0 | `--max-overnight`, `--sleep-from`, `--wake-at` |
-| Memory | Process RSS growth in MB per virtual hour (least-squares slope over hourly samples, first hour skipped as warm-up) | 20 | `--max-rss-mb-per-hour`, `--warmup-hours` |
-| Repeats | Companion lines equal, after lowercasing and dropping punctuation, to one of the previous 50 lines, or at least 90% similar (difflib). Reported as a fraction of all lines, only asserted from 8 lines up | 10% | `--max-repeat-fraction` |
-
-Limits to know:
-
-- Only the module clock is virtual. Anything in the code that reads wall-clock time (`time.time()`, `datetime.now()`) still sees real time.
-- RSS is the whole test process, so the sim user's client counts too. Install `psutil` for a current-RSS reading; without it Linux uses `/proc` and other systems fall back to peak RSS, which never falls.
-- One run is one seed (`--seed`). Short runs with a fast model are only a smoke test; the memory slope needs several hours of virtual time to mean anything.
-
-## More information
-
-- [Example characters and optional histories](docs/workflows/example-characters.md)
-- [Local and remote model configuration](docs/models.md)
-- [Operator console](docs/workflows/console.md)
-- [Engineering manual](docs/index.md)
-- [Development and tests](docs/workflows/development.md)
-
-Installations use the revisions in `uv.lock`. Dependency repositories must be accessible during installation.
 
 ## Disclaimer
 
-WITHOUT LIMITING THE FOREGOING, THE PROVIDER SPECIFICALLY DISCLAIMS ANY LIABILITY OR RESPONSIBILITY FOR ANY OF THE FOLLOWING, ARISING AS A RESULT OF OR RELATED TO THE USE OF THE SOFTWARE: 
-1. EMOTIONAL ATTACHMENTS, INCLUDING BUT NOT LIMITED TO, DEVELOPING ROMANTIC FEELINGS TOWARDS THE Al COMPANION, RESULTING IN SITUATIONS RANGING FROM MILD INFATUATION TO DEEP EMOTIONAL DEPENDENCE. 
-2. DECISIONS MADE OR ACTIONS TAKEN BASED ON ADVICE, SUGGESTIONS, OR RECOMMENDATIONS BY THE AI, INCLUDING BUT NOT LIMITED TO, LIFESTYLE CHANGES, RELATIONSHIP DECISIONS, CAREER MOVES, OR FINANCIAL INVESTMENTS. 
-3. UNEXPECTED BEHAVIOR FROM THE AI, INCLUDING BUT NOT LIMITED TO, UNINTENDED INTERACTIONS WITH HOME APPLIANCES, ONLINE PURCHASES MADE WITHOUT CONSENT, OR ANY FORM OF DIGITAL MISCHIEF RESULTING IN INCONVENIENCE OR HARM. 
-4. PSYCHOLOGICAL EFFECTS, INCLUDING BUT NOT LIMITED TO, FEELINGS OF ISOLATION FROM HUMAN CONTACT, OVER-RELIANCE ON THE Al FOR SOCIAL INTERACTION, OR ANY FORM OF MENTAL HEALTH ISSUES ARISING FROM THE USE OF THE SOFTWARE. 
-5. PHYSICAL INJURIES OR DAMAGE TO PROPERTY RESULTING FROM ACTIONS TAKEN BASED ON THE SOFTWARE'S BEHAVIOR, SUGGESTIONS, OR RECOMMENDATIONS. 
+WITHOUT LIMITING THE FOREGOING, THE PROVIDER SPECIFICALLY DISCLAIMS ANY LIABILITY OR RESPONSIBILITY FOR ANY OF THE FOLLOWING, ARISING AS A RESULT OF OR RELATED TO THE USE OF THE SOFTWARE:
+
+1. EMOTIONAL ATTACHMENTS, INCLUDING BUT NOT LIMITED TO, DEVELOPING ROMANTIC FEELINGS TOWARDS THE Al COMPANION, RESULTING IN SITUATIONS RANGING FROM MILD INFATUATION TO DEEP EMOTIONAL DEPENDENCE.
+2. DECISIONS MADE OR ACTIONS TAKEN BASED ON ADVICE, SUGGESTIONS, OR RECOMMENDATIONS BY THE AI, INCLUDING BUT NOT LIMITED TO, LIFESTYLE CHANGES, RELATIONSHIP DECISIONS, CAREER MOVES, OR FINANCIAL INVESTMENTS.
+3. UNEXPECTED BEHAVIOR FROM THE AI, INCLUDING BUT NOT LIMITED TO, UNINTENDED INTERACTIONS WITH HOME APPLIANCES, ONLINE PURCHASES MADE WITHOUT CONSENT, OR ANY FORM OF DIGITAL MISCHIEF RESULTING IN INCONVENIENCE OR HARM.
+4. PSYCHOLOGICAL EFFECTS, INCLUDING BUT NOT LIMITED TO, FEELINGS OF ISOLATION FROM HUMAN CONTACT, OVER-RELIANCE ON THE Al FOR SOCIAL INTERACTION, OR ANY FORM OF MENTAL HEALTH ISSUES ARISING FROM THE USE OF THE SOFTWARE.
+5. PHYSICAL INJURIES OR DAMAGE TO PROPERTY RESULTING FROM ACTIONS TAKEN BASED ON THE SOFTWARE'S BEHAVIOR, SUGGESTIONS, OR RECOMMENDATIONS.

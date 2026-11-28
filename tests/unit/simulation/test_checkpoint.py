@@ -14,7 +14,7 @@ from pm.records.global_workspace import GwtTurnRecord
 from pm.records.memory_records import Feature
 from pm.vclock import VirtualClock
 from pm import vclock
-from simulation.engine import RunEngine
+from simulation.engine import ParticipantSelection, RunEngine
 from simulation.personas import write_home
 from simulation.plans import ScenarioPlan
 
@@ -24,6 +24,7 @@ def admit(store: MemoryStore, text: str) -> int:
     record = batch.create(Feature(content=text, feature_type=FeatureType.Thought))
     batch.set_gwt(GwtTurnRecord(tick_id=batch.tick_id, knoxel_ids=[record.id]))
     store.commit(batch)
+    store.save()
     return record.id
 
 
@@ -51,17 +52,17 @@ class CoordinatedCheckpointTests(unittest.TestCase):
             original_clock = VirtualClock(datetime.fromisoformat("2026-10-28T20:00:00+01:00"))
             original_clock.set(plan.start_time)
             atomic_json(home.root / "runtime/clock.json", {"clock": original_clock.state(), "timers": {"inner_thought": 3630}})
-            engine = RunEngine.create(root / "run", plan, [{"id": "primary", "home": str(home.root)},
-                {"id": "other", "home": str(home.root)}], [], "config.alpha.example.yaml")
+            engine = RunEngine.create(root / "run", plan, [ParticipantSelection(id="primary", home=str(home.root)),
+                ParticipantSelection(id="other", home=str(home.root))], [], "config.alpha.example.yaml")
             engine.state["attempt"] = 1
             engine.state["transit"] = [{"delivery_id": "waiting-at-barrier", "status": "pending"}]
             engine.save()
             snapshots = {}
             for item in engine.state["participants"]:
                 participant = Path(item["home"])
-                store = MemoryStore.from_checkpoint(participant / "ghost.pickle")
-                snapshot = participant / "runtime/snapshots/barrier.pickle"
-                write_checkpoint(snapshot, store.checkpoint_data(), lambda: None)
+                store = MemoryStore.from_checkpoint(participant / "ghost.db")
+                snapshot = participant / "runtime/snapshots/barrier.db"
+                write_checkpoint(snapshot, store.checkpoint_data())
                 atomic_json(snapshot.with_suffix(".json"), {"clock": VirtualClock(plan.start_time).state(), "timers": {"inner_thought": 30}})
                 snapshots[item["id"]] = {"path": str(snapshot)}
                 admit(store, "After the barrier")
@@ -75,10 +76,10 @@ class CoordinatedCheckpointTests(unittest.TestCase):
             self.assertEqual(engine.state["transit"][0]["delivery_id"], "waiting-at-barrier")
             for item in engine.state["participants"]:
                 participant = Path(item["home"])
-                restored = MemoryStore.from_checkpoint(participant / "ghost.pickle")
+                restored = MemoryStore.from_checkpoint(participant / "ghost.db")
                 self.assertEqual(restored.get_knoxel_by_id(first).content, "Before the barrier")
                 self.assertFalse(any(r.content == "After the barrier" for r in restored.all_knoxels.values()))
-                archive = next(participant.glob("ghost.before-restore-*.pickle"))
+                archive = next(participant.glob("ghost.before-restore-*.db"))
                 later = MemoryStore.from_checkpoint(archive)
                 self.assertTrue(any(r.content == "After the barrier" for r in later.all_knoxels.values()))
                 clock = json.loads((participant / "runtime/clock.json").read_text())
@@ -88,10 +89,10 @@ class CoordinatedCheckpointTests(unittest.TestCase):
             atomic_json(engine.root / "restore.json", intent)
             import shutil
             participant = Path(engine.state["participants"][0]["home"])
-            shutil.copyfile(next(participant.glob("ghost.before-restore-*.pickle")), participant / "ghost.pickle")
+            shutil.copyfile(next(participant.glob("ghost.before-restore-*.db")), participant / "ghost.db")
             interrupted = RunEngine(engine.root)
             interrupted._finish_restore()
-            restored = MemoryStore.from_checkpoint(participant / "ghost.pickle")
+            restored = MemoryStore.from_checkpoint(participant / "ghost.db")
             self.assertFalse(any(r.content == "After the barrier" for r in restored.all_knoxels.values()))
             interrupted.restore(0)
             self.assertEqual(interrupted.state["transit"], [])

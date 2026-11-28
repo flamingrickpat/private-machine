@@ -11,12 +11,12 @@ latest dialogue in the shared story prefix.
 """
 from __future__ import annotations
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 
 from pm.constants import WORKSPACE_TAIL_TOKENS
 from pm.records.cycle_records import StimulusGroup
 from pm.records.cycle_state import CycleState
-from pm.records.workspace import SELF_SHARD, ShardKey
+from pm.records.workspace import SELF_SHARD, GlobalWorkspace, ShardKey
 
 from workflows.main_cognition.codelet_registry import decay_registry
 from workflows.main_cognition.csm_view import record_tokens
@@ -53,14 +53,16 @@ def group_key(stimulus: Stimulus, request: CycleRequest) -> ShardKey:
 def group_stimuli(request: CycleRequest) -> list[StimulusGroup]:
     """Put every stimulus into exactly one group, in order of first arrival.
 
-    The correlation of a group is the correlation of its newest stimulus.
+    The correlation follows the newest stimulus with an exchange identity.
+    An internal event without an exchange cannot erase that causal link.
     """
     groups: dict[ShardKey, StimulusGroup] = {}
     for stimulus in request.stimuli:
         key = group_key(stimulus, request)
         group = groups.setdefault(key, StimulusGroup(key=key))
         group.stimulus_ids.append(stimulus.knoxel_id)
-        group.correlation_id = stimulus.correlation_id
+        if stimulus.correlation_id:
+            group.correlation_id = stimulus.correlation_id
     return list(groups.values())
 
 
@@ -74,7 +76,7 @@ def start(request: CycleRequest) -> CycleWork:
     """
     # Copy, so the request keeps the previous state for the appraise phase.
     previous = request.previous_state
-    state = pickle_copy(previous) if previous is not None else CycleState(tick_id=0)
+    state = deepcopy(previous) if previous is not None else CycleState(tick_id=0)
     state.csm.decay_step()
     decay_registry(state.codelets)
     state.stimulus_groups = group_stimuli(request)
@@ -98,11 +100,16 @@ def set_tails(work: CycleWork) -> None:
     because the prompt shows them as new. A stream for a shard that does not
     exist yet creates the shard.
     """
-    exclude = {item.knoxel_id for item in work.request.stimuli}
-    for stream in work.request.streams:
-        shard = work.state.workspace.ensure_shard(stream.key)
-        shard.tail_ids = select_tail(stream.record_ids, lambda record_id: record_tokens(work.records, record_id),
-                                     WORKSPACE_TAIL_TOKENS, exclude)
+    refresh_workspace_tails(work.state.workspace, work.request)
+
+
+def refresh_workspace_tails(workspace: GlobalWorkspace, request: CycleRequest) -> None:
+    """Update the named workspace from this selection's frozen streams."""
+    exclude = {item.knoxel_id for item in request.stimuli}
+    for stream in request.streams:
+        shard = workspace.ensure_shard(stream.key)
+        token_costs = {record_id: record_tokens(request.records, record_id) for record_id in stream.record_ids}
+        shard.tail_ids = select_tail(stream.record_ids, token_costs, WORKSPACE_TAIL_TOKENS, exclude)
 
 
 __all__ = ["group_key", "group_stimuli", "set_tails", "start"]

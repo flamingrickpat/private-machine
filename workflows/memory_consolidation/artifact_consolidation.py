@@ -19,6 +19,8 @@ files (path, digest, image id), without base64. Base64 never enters
 """
 from __future__ import annotations
 
+from pm import vclock
+
 import base64
 import hashlib
 import mimetypes
@@ -26,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from pm.runs.run_receipt import ManagedRunReceipt
 from pm.constants import BODY_EPISODE_TAGGED_IMAGES, MINECRAFT_MCP_SERVER
 from pm.records.media import MediaProvenance, RecordImage, attach_images, image_from_bytes, with_tags
 from pm.utils import yaml_util
@@ -81,12 +84,18 @@ class ConsolidationReceipt:
 class Consolidator:
     """One consolidator bound to one MemoryStore."""
 
-    def __init__(self, ghost: MemoryStore, *, clock: Callable[[], float]) -> None:
+    def __init__(self, ghost: MemoryStore, *, clock: vclock.SystemClock | None = None, unix_timestamps: bool = False) -> None:
         """Retain the store whose records the consolidation commits into."""
         self.ghost = ghost
-        self.clock = clock
+        self.clock = clock if clock is not None else vclock.current_clock()
+        self.unix_timestamps = unix_timestamps
 
     # --------------------------------------------------------- inventory
+
+    def timestamp(self) -> float:
+        if self.unix_timestamps:
+            return self.clock.utc().timestamp()
+        return self.clock.monotonic()
 
     def inventory(self, artifact_path: str | Path) -> list[dict]:
         """Return the real text artifacts with their content hashes."""
@@ -141,7 +150,7 @@ class Consolidator:
                     "media_type": media_type,
                     "sha256": hashlib.sha256(raw).hexdigest(),
                     "size": len(raw),
-                    "observed_at": self.clock(),
+                    "observed_at": self.timestamp(),
                     "base64": base64.b64encode(raw).decode("ascii"),
                 })
         return items
@@ -374,6 +383,15 @@ class Consolidator:
 
         batch = self.ghost.begin_batch(f"consolidation:{key}", new_tick=True)
         batch.guard_consolidation_run(run_id)
+        # Artifact memories inherit the action that authorized the managed run.
+        with self.ghost.lock:
+            run_row = self.ghost.managed_runs.get(run_id)
+            if run_row is not None:
+                run = ManagedRunReceipt.from_dict(run_row)
+                if run.authority_record_id is not None:
+                    batch.depend_on(source_event_ids or [], authority=run.authority_record_id,
+                                    manifest={"operation": "consolidate_artifacts", "run_id": run_id})
+                    batch.depend_on_commits([run.causal_commit_id])
         existing_keys = {memory_key for receipt in batch._initial_consolidations.values()
                          if receipt.get("run_id") == run_id for memory_key in receipt.get("memory_keys", [])}
         proposals = self.proposals(run_id, inventory, images, root=Path(artifact_path))
@@ -421,7 +439,7 @@ class Consolidator:
             source_event_ids=list(source_event_ids or []),
             memory_ids=memory_ids,
             state="consolidated",
-            created_at=self.clock(),
+            created_at=self.timestamp(),
             memory_keys=memory_keys,
         )
         batch.set_consolidation_receipt(key, receipt.to_dict())

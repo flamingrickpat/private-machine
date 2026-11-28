@@ -1,22 +1,22 @@
 """Resolve model config without network calls or process changes.
 
-Invalid external config raises ValueError with redacted input. Code errors
-keep their tracebacks. Resolving a credential reads its environment reference
-once, then the git-ignored repository ``.env`` (``pm.llm.env_file``). Resolved connections never select a backend through global environment.
+Invalid configuration raises ValueError with redacted input. The selected YAML
+owns endpoint, credential, cache, and prompt logging settings.
 """
 from __future__ import annotations
 
-import os
 from enum import StrEnum
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import yaml
 
+from pm.constants import DEFAULT_VALIDATION_ATTEMPTS
 from pm.utils import yaml_util
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictInt, field_validator, model_validator
 
 from pm.llm.mcp_config import MinecraftConfig, ToolCallConfig
+from pm.context_render.prompt import RendererCaptureOptions
 
 
 class LlmPreset(StrEnum):
@@ -24,6 +24,20 @@ class LlmPreset(StrEnum):
 
     Default = "Default"
     UnitTestEvaluator = "UnitTestEvaluator"
+
+
+class InferenceIO(BaseModel):
+    """Local completion replay and prompt evidence settings for a model request."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    validation_attempts: StrictInt = Field(default=DEFAULT_VALIDATION_ATTEMPTS, ge=1,
+        description="Maximum samples for one output validation, including the initial answer.")
+    completion_cache: bool = Field(default=True, description="Replay matching completions from disk.")
+    cache_directory: Path = Field(default=Path("~/.pm/private-machine/cache"))
+    prompt_log: bool = Field(default=True, description="Write request and response evidence.")
+    prompt_log_directory: Path | None = Field(default=None,
+        description="Override the persona prompt directory. Paths are relative to this YAML.")
 
 
 class Connection(BaseModel):
@@ -39,8 +53,13 @@ class Connection(BaseModel):
 
     base_url: str
     model: str = Field(min_length=1)
+    disable_threading: bool = Field(default=False, strict=True)
+    provider: str | None = Field(default=None, min_length=1)
+    require_reasoning: bool = Field(default=False, strict=True,
+        description="Force reasoning on for endpoints that reject requests with reasoning disabled.")
     api_key: SecretStr = SecretStr("")
     startup_script: Path | None = None
+    io: InferenceIO = Field(default_factory=InferenceIO, exclude=True)
     # Remote services can omit serving limits. This optional bound applies
     # to workflow classification, native agents, and direct project decisions.
     context_window: StrictInt | None = Field(default=None, gt=0)
@@ -48,6 +67,18 @@ class Connection(BaseModel):
     context_input_fraction: float = Field(default=0.8, gt=0, lt=1, strict=True)
     # Cap the resolved serving context without increasing the model's limit.
     override_context: StrictInt | None = Field(default=None, gt=0)
+    # Bound one ordinary visible completion. Without this, a completion may run
+    # to the provider's whole output ceiling: a degenerate repetition sample then
+    # costs minutes of wall clock and holds an admission slot the whole time.
+    # ``None`` disables the cap. Hidden reasoning has its own smaller budget.
+    completion_token_limit: StrictInt | None = Field(default=8192, gt=0)
+    retry_completion_token_limit: StrictInt | None = Field(default=None, gt=0,
+        description="Largest completion to request after repeated output truncation, subject to serving headroom.")
+
+    max_concurrent_requests: StrictInt = Field(default=8,
+        description="Shared endpoint request slots. Values <=0 or >=9999 mean unlimited.")
+    request_timeout_seconds: float | None = Field(default=None, gt=0,
+        description="HTTP read/write/pool timeout in seconds, including time queued at the server; null means unlimited.")
 
     @field_validator("base_url")
     @classmethod
@@ -67,38 +98,25 @@ class Connection(BaseModel):
 
 
 class ConnectionConfig(Connection):
-    """One configured chat connection whose credential may be unresolved.
-
-    ``api_key`` holds a literal secret; ``api_key_env`` names the environment
-    variable to read at resolution time. Setting both is an error.
-    """
+    """An endpoint as written in YAML."""
 
     api_key: SecretStr | None = None
-    api_key_env: str | None = None
-
-    @model_validator(mode="after")
-    def one_credential_source(self) -> "ConnectionConfig":
-        if self.api_key is not None and self.api_key_env is not None:
-            raise ValueError("Specify api_key or api_key_env, not both.")
-        return self
+    api_key_env: str | None = Field(default=None, exclude=True)
 
     def resolve(self) -> Connection:
-        """Return the connection with its credential resolved.
-
-        Raises ValueError when the named variable has no value; no anonymous
-        request replaces the missing credential.
-        """
-        key = self.api_key or SecretStr("")
+        """Resolve one configured endpoint to a complete request connection."""
         if self.api_key_env is not None:
-            # The process environment wins; the git-ignored .env is the fallback.
-            from pm.llm.env_file import credential
-            value = credential(self.api_key_env)
-            if not value:
-                raise ValueError(f"Set the credential environment variable {self.api_key_env} or add it to .env.")
-            key = SecretStr(value)
-        return Connection(base_url=self.base_url, model=self.model, api_key=key, startup_script=self.startup_script,
+            raise ValueError(f"Move {self.api_key_env} into api_key in your local model YAML.")
+        key = self.api_key or SecretStr("")
+        return Connection(base_url=self.base_url, model=self.model, api_key=key, startup_script=self.startup_script, io=self.io,
+                          disable_threading=self.disable_threading, provider=self.provider,
+                          require_reasoning=self.require_reasoning,
                           context_window=self.context_window, context_input_fraction=self.context_input_fraction,
-                          override_context=self.override_context)
+                          override_context=self.override_context,
+                          completion_token_limit=self.completion_token_limit,
+                          retry_completion_token_limit=self.retry_completion_token_limit,
+                          max_concurrent_requests=self.max_concurrent_requests,
+                          request_timeout_seconds=self.request_timeout_seconds)
 
 
 class EmbeddingConfig(ConnectionConfig):
@@ -142,10 +160,17 @@ class ModelConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
+    inference_io: InferenceIO = Field(default_factory=InferenceIO)
     chat: dict[LlmPreset, ConnectionConfig]
     embedding: EmbeddingConfig
     tool_call: ToolCallConfig = Field(default_factory=ToolCallConfig)
     minecraft: MinecraftConfig | None = None
+    ghost_backups: bool = Field(default=False, strict=True,
+        description="Write an extra ghost copy after each accepted cognition cycle. The current checkpoint is always saved.")
+    profile_cognition: bool = Field(default=False, strict=True, description="Write workflow spans beside the runtime for the cognition debugger.")
+    renderer_capture: RendererCaptureOptions = Field(default_factory=RendererCaptureOptions)
+    thought_delay: float = Field(default=0.0, ge=0, allow_inf_nan=False,
+        description="Wall-clock seconds to wait between accepted private graph operations; zero disables the delay.")
     cognitive_control: dict = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -174,10 +199,22 @@ def load_config(path: str | Path) -> ModelConfig:
     except yaml.YAMLError:
         raise ValueError("The model config contains invalid YAML. Check the local file.") from None
     config = ModelConfig.model_validate(data)
+    cache_directory = (path.parent / config.inference_io.cache_directory.expanduser()).resolve()
+    prompt_directory = config.inference_io.prompt_log_directory
+    if prompt_directory is not None:
+        prompt_directory = (path.parent / prompt_directory.expanduser()).resolve()
+    config.inference_io = config.inference_io.model_copy(update={
+        "cache_directory": cache_directory, "prompt_log_directory": prompt_directory,
+    })
     for preset, connection in config.chat.items():
-        if connection.startup_script is not None:
-            script = connection.startup_script.expanduser()
-            config.chat[preset] = connection.model_copy(update={"startup_script": (path.parent / script).resolve()})
+        script = connection.startup_script
+        if script is not None:
+            script = (path.parent / script.expanduser()).resolve()
+        config.chat[preset] = connection.model_copy(update={"startup_script": script, "io": config.inference_io})
+    config.embedding = config.embedding.model_copy(update={"io": config.inference_io})
+    if config.minecraft is not None and config.minecraft.lease_directory is not None:
+        lease_directory = (path.parent / config.minecraft.lease_directory.expanduser()).resolve()
+        config.minecraft = config.minecraft.model_copy(update={"lease_directory": lease_directory})
     return config
 
 

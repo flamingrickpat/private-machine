@@ -2,128 +2,162 @@
 
 Callbacks must use the supplied cancellation signal for external I/O. The
 first failure cancels siblings. All owned workers join before it propagates.
+The endpoint admission gate shares role-aware scheduling across their event
+loops. See :mod:`pm.llm` for the inference subsystem overview.
 """
 from __future__ import annotations
 
 from asyncio import CancelledError
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator
-from concurrent.futures import ThreadPoolExecutor, wait
-from contextvars import ContextVar, copy_context
+from collections.abc import AsyncGenerator, Generator
+from concurrent.futures import Future, FIRST_EXCEPTION, wait
+from contextvars import ContextVar
+from dataclasses import dataclass
+from enum import StrEnum
+import logging
+from time import monotonic
 from threading import Event, Lock
 from typing import TypeVar
 from contextlib import asynccontextmanager, contextmanager
 import asyncio
 
-_BACKGROUND = ContextVar("background_inference", default=False)
+class InferenceRole(StrEnum):
+    """Identify a call's scheduling purpose without granting memory authority."""
+
+    Triage = "triage"
+    Critical = "critical"
+    Interaction = "interaction"
+    Cognition = "cognition"
+    Private = "private"
+    Reconsolidation = "reconsolidation"
+
+
+_ROLE: ContextVar[InferenceRole] = ContextVar("inference_role", default=InferenceRole.Cognition)
 _ADMISSIONS: dict[str, "InferenceAdmission"] = {}
 _ADMISSIONS_LOCK = Lock()
+_LOGGER = logging.getLogger(__name__)
 
 
 @contextmanager
-def background_inference() -> Iterator[None]:
-    """Mark private-loop inference on this execution context as background work."""
-    token = _BACKGROUND.set(True)
+def inference_role(role: InferenceRole) -> Generator[None, None, None]:
+    """Scope a role to this context; copied worker contexts retain its value."""
+    token = _ROLE.set(role)
     try:
         yield
     finally:
-        _BACKGROUND.reset(token)
+        _ROLE.reset(token)
+
+
+@contextmanager
+def background_inference() -> Generator[None, None, None]:
+    """Mark private-loop inference through the shared role context."""
+    with inference_role(InferenceRole.Private):
+        yield
+
+
+@dataclass(eq=False, frozen=True, slots=True)
+class AdmissionTicket:
+    """One request's queue identity and immutable scheduling role."""
+
+    role: InferenceRole
 
 
 class InferenceAdmission:
-    """Admit one HTTP completion at a time across module threads.
+    """Fill configured endpoint slots in queued role priority order.
 
-    Queued main and dialogue events hold foreground reservations across calls.
-    Background work yields between completions. No active call is interrupted.
+    Triage, critical, interaction, then ordinary work receive the next free
+    slot before memory reconsolidation. In-flight requests keep their slots
+    until they finish or cancel. Capacity is process-local.
     """
 
-    def __init__(self) -> None:
-        self._lock = Lock()
-        # Each waiting request holds a unique ticket and its background flag.
-        self._waiting: list[tuple[object, bool]] = []
-        self._active = False
-        self._active_background = False
-        self._foreground: set[str] = set()
+    def __init__(self, max_concurrent_requests: int = 8) -> None:
+        self._lock: Lock = Lock()
+        self._waiting: list[AdmissionTicket] = []
+        self._active: set[AdmissionTicket] = set()
+        self.max_concurrent_requests: int = max_concurrent_requests
 
     @property
     def background_active(self) -> bool:
-        """Return whether a private completion currently owns the HTTP slot."""
+        """Return whether any private call is currently in flight."""
         with self._lock:
-            return self._active and self._active_background
+            return any(ticket.role == InferenceRole.Private for ticket in self._active)
 
-    def reserve(self, event_id: str) -> None:
-        """Hold foreground priority until the event's workflow finishes."""
-        with self._lock:
-            self._foreground.add(event_id)
-
-    def release(self, event_id: str) -> None:
-        """Release a queued or completed event's foreground reservation."""
-        with self._lock:
-            self._foreground.discard(event_id)
+    def _next_ticket(self) -> AdmissionTicket | None:
+        """Choose FIFO within each role, with triage first."""
+        for role in (InferenceRole.Triage, InferenceRole.Critical, InferenceRole.Interaction):
+            for ticket in self._waiting:
+                if ticket.role == role:
+                    return ticket
+        for ticket in self._waiting:
+            if ticket.role != InferenceRole.Reconsolidation:
+                return ticket
+        return self._waiting[0] if self._waiting else None
 
     @asynccontextmanager
-    async def slot(self, cancel: Event | None = None) -> AsyncIterator[None]:
-        """Wait in priority order. Cancellation removes the waiting request."""
-        ticket = (object(), _BACKGROUND.get())
+    async def slot(self, cancel: Event | None = None) -> AsyncGenerator[None, None]:
+        """Own one slot until HTTP finishes; cancellation removes its ticket."""
+        queued_at = monotonic()
+        admitted_at: float | None = None
+        ticket = AdmissionTicket(role=_ROLE.get())
         with self._lock:
             self._waiting.append(ticket)
-        acquired = False
         try:
-            while not acquired:
+            while admitted_at is None:
                 if cancel is not None and cancel.is_set():
                     raise asyncio.CancelledError
                 with self._lock:
-                    eligible = [row for row in self._waiting if not row[1]]
-                    if not eligible and not self._foreground:
-                        eligible = self._waiting
-                    if not self._active and eligible and eligible[0] == ticket:
+                    limit = self.max_concurrent_requests
+                    unlimited = limit <= 0 or limit >= 9999
+                    if unlimited or (len(self._active) < limit and self._next_ticket() is ticket):
                         self._waiting.remove(ticket)
-                        self._active = acquired = True
-                        self._active_background = ticket[1]
-                if not acquired:
+                        self._active.add(ticket)
+                        admitted_at = monotonic()
+                if admitted_at is None:
                     await asyncio.sleep(0.01)
+            _LOGGER.info("Inference admitted role=%s queue_seconds=%.3f limit=%s",
+                         ticket.role.value, admitted_at - queued_at, self.max_concurrent_requests)
             yield
         finally:
             with self._lock:
-                if acquired:
-                    self._active = False
-                    self._active_background = False
-                else:
+                if admitted_at is None:
                     self._waiting.remove(ticket)
+                else:
+                    self._active.remove(ticket)
+            if admitted_at is not None:
+                _LOGGER.info("Inference released role=%s active_seconds=%.3f",
+                             ticket.role.value, monotonic() - admitted_at)
 
 
-def inference_admission(endpoint: str) -> InferenceAdmission:
-    """Share one admission gate for each endpoint in this process."""
+def inference_admission(endpoint: str, *, max_concurrent_requests: int = 8) -> InferenceAdmission:
+    """Share configured capacity across clients using the same endpoint."""
     with _ADMISSIONS_LOCK:
-        return _ADMISSIONS.setdefault(endpoint, InferenceAdmission())
+        if endpoint not in _ADMISSIONS:
+            _ADMISSIONS[endpoint] = InferenceAdmission(max_concurrent_requests)
+        admission = _ADMISSIONS[endpoint]
+        admission.max_concurrent_requests = max_concurrent_requests
+        return admission
+
 
 T = TypeVar("T")
 R = TypeVar("R")
 
-
-def ordered_parallel_map(operation: Callable[[T], R], items: Iterable[T], *, workers: int, cancel: Event) -> list[R]:
-    """Return ordered results with the caller's memory and logging scopes.
-
-    Each worker enters its own context copy. Failure signals cancellation and
-    joins every worker before returning control to the publishing thread.
-    """
-    errors: list[BaseException] = []
-    lock = Lock()
-
-    def call(item: T) -> R:
-        try:
-            if cancel.is_set():
+def wait_model_futures(futures: list[Future[T]], cancel: Event | None = None) -> list[T]:
+    pending = set(futures)
+    while pending:
+        done, pending = wait(pending, timeout=0.1, return_when=FIRST_EXCEPTION)
+        for future in done:
+            if future.cancelled():
+                if cancel is not None:
+                    cancel.set()
                 raise CancelledError
-            return operation(item)
-        except BaseException as error:
-            with lock:
-                if not errors:
-                    errors.append(error)
-            cancel.set()
-            raise
-
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="inference") as pool:
-        futures = [pool.submit(copy_context().run, call, item) for item in items]
-        wait(futures)
-    if errors:
-        raise errors[0]
+            error = future.exception()
+            if error is not None:
+                if cancel is not None:
+                    cancel.set()
+                for sibling in pending:
+                    sibling.cancel()
+                raise error
+        if cancel is not None and cancel.is_set():
+            for future in pending:
+                future.cancel()
+            raise CancelledError
     return [future.result() for future in futures]

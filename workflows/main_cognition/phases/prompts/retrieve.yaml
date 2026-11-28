@@ -9,8 +9,10 @@ user_template: |
   {companion_name}'s state of mind: {state_summary}
   How {companion_name} judged the new events: {appraisal_summary}
 
-  Memories that could come back to {companion_name} now. Each line starts with its id, its kind, and its role as
-  evidence:
+  Memories that could come back to {companion_name} now. Each memory opens with one marker line that states its
+  selectable id, its kind, and its role as evidence:
+  candidate_id=<integer> | revision | kind | evidence role | historical or current
+  The text after that marker is the memory itself.
   {memory_candidates}
 
   What {companion_name} is after right now:
@@ -21,8 +23,10 @@ user_template: |
   only by their ids.
 
   Rules that keep memories true to their sources:
-  - "candidate_ids" holds the ids of the chosen memories. Every id comes from the list above. Write each id once, as a
-    complete integer. Never abbreviate a list.
+  - "candidate_ids" holds the ids of the chosen memories. Copy each id from a "candidate_id=" marker above. Any other
+    number in this prompt, inside a memory's own text or in the story, is a record reference or an evidence source. It
+    is not a memory you may choose. The one exception is a belief update's "source_id", which names the new event the
+    belief comes from. Write each id once, as a complete integer. Never abbreviate a list.
   - Leave "memories" empty. The mind fills it with the exact source text.
   - "active_goals" holds the goals from the list above that matter now.
   - If nothing fits, return empty lists.
@@ -41,7 +45,12 @@ user_template: |
   stable "belief_key" for the topic, and reuse a given belief key for a correction. Set "correction" to true only when
   the speaker explicitly replaces an earlier claim. A one-time request is not a lasting preference. Never take
   factual beliefs from {companion_name}'s own speech, from imagined events, or from background canon.
+  Supply at most four belief updates. Entity reports use subject_entity_id from the supplied identity anchors;
+  use null when unknown. Choose entity_layer from background, relationship, pattern, situation, perspective, or open_question.
+  For a correction of a current accepted entity claim, copy its exact supplied claim ID into correction_target_ids.
+  Do not invent IDs or replace every claim about a topic. Old narrative text remains a prior, not current authority.
 
   Answer with only this JSON object and nothing else:
   {{"memories": [], "active_goals": [], "candidate_ids": [0],
-  "belief_updates": [{{"source_id": 0, "quote": "...", "belief_key": "...", "correction": false}}]}}
+  "belief_updates": [{{"source_id": 0, "quote": "...", "belief_key": "...", "correction": false,
+  "subject_entity_id": null, "entity_layer": "background", "correction_target_ids": []}}]}}

@@ -108,7 +108,7 @@ CODELET_MAX_ACTIVATION = 1.0  # Upper bound of the stored activation.
 CODELET_BASE_LEARN_RATE = 0.1  # Part of the distance to 1.0 that a workspace entry adds to base-level activation.
 CODELET_BASE_FORGET = 0.995  # Factor for each cycle that slowly lowers base-level activation.
 CODELET_SELECTOR_WEIGHT = 0.5  # Stored activation that a selector rating of 1.0 adds.
-CODELET_SELECTOR_CANDIDATES = 12  # Number of top-scored codelets that the LLM selector rates.
+CODELET_SELECTOR_CANDIDATES = 62  # Let one selector call rate the full companion catalog. Triage limits execution separately.
 CODELET_ECHO_SIMILARITY = 0.5  # Embedding cosine at which an earlier line of the same speaker echoes the newest line. story_continuation replay: the four deferrals scored 0.51-0.59, most unrelated lines 0.36-0.40, one unrelated line 0.51. The selector reads the lines and judges them, so a false echo costs little.
 CODELET_BUDGET_DEFAULT = 4  # Codelet runs of a cycle when triage sets no budget.
 CODELET_BUDGET_MAX = 12  # Most codelet runs that triage can grant to one cycle.
@@ -116,8 +116,6 @@ CODELET_WAVES = 2  # Waves of one cycle. A later wave sees the CSM after the ear
 CODELET_VIEW_TOKENS = 1500  # Token budget of one codelet's view of the CSM.
 CODELET_PERCEPT_TYPES = 3  # Percept types that one percept conversion call offers.
 CODELET_PERCEPT_TEMPERATURE = 0.2  # Randomness of the percept type sample: 0 is the top types, 1 is weighted random.
-CODELET_TEXT_ATTEMPTS = 10  # Attempts for one prose call that returns empty text.
-CODELET_AGENT_ATTEMPTS = 3  # Sessions for one agent codelet whose answer fails validation.
 CODELET_AGENT_TIMEOUT_SECONDS = 600  # Deadline of one agent codelet session.
 
 # What the retrieve phase puts into the CSM, with the endorser "retrieval".
@@ -158,8 +156,9 @@ FOCUS_MAX_SHARE = 0.3  # Maximum part of a shard budget that deliberate focus ca
 # Affect: the EMA mental state over feature deltas (D27).
 # See pm.records.mental_state.compute_mental_state for the formula.
 MENTAL_STATE_REFERENCE_MINUTES = 24 * 60  # EMA half-life of the mental state. Ego-strength scaling is disabled for now.
-MENTAL_STATE_SIGMA_FLOOR = 0.35  # Smallest deviation scale of one axis. A small floor lets one small delta pin the readout at a bound. ALPHA RUN: raised from 0.25 to soften the readout (see the alpha block below). Tune with replays.
-MENTAL_STATE_TANH_GAIN = 1.0  # Soft clip gain. A deviation of two scales reads as tanh(1.0), about 0.76 of the axis range. Tune with replays.
+MENTAL_STATE_SIGMA_FLOOR = 0.5  # Minimum deviation scale; increased after the eventful-month run saturated several axes during sparse interaction.
+MENTAL_STATE_TANH_GAIN = 0.5  # Softer readout: a deviation of two scales reads as tanh(0.5), about 0.46 of the axis range. Requires live calibration.
+AFFECT_DIRECT_DELTA_GAIN = 0.5  # Contribution of explicit emotion/need adjustments; repeated private appraisals previously accumulated too quickly.
 EXPECTATION_VALENCE_GAIN = 0.55  # Core valence change for an expectation error of 1.
 EXPECTATION_EMOTION_GAIN = 0.35  # Joy (better) or sadness (worse) change for an expectation error of magnitude 1.
 
@@ -233,6 +232,7 @@ IMPORT_SESSION_SPLIT_SECONDS = 2 * 3600  # A silence of at least this long betwe
 IMPORT_SOURCE_PREFIX = "chat_import"  # Prefix of the provenance source_ref of an imported record.
 TRANSFER_EVENT_SOURCE = "memory_transfer"  # override_source of the synthetic transfer event.
 
+
 # Memory reconsolidation (pm.memory.reconsolidation). Port of DynamicMemoryConsolidator
 # in private-machine-head/pm/memory_consolidation.py; the old values are marked.
 RECONSOLIDATION_TRIGGER_EVENTS = 60  # Unclustered events that trigger an automatic run (old min_event_memory_consolidation_threshold).
@@ -250,6 +250,9 @@ RECONSOLIDATION_WORKERS = 4  # Parallel model calls in one stage.
 RECONSOLIDATION_EMBED_WORKERS = 8  # Parallel embedding requests.
 RECONSOLIDATION_PROVIDER_RETRIES = 3  # Repeats of a call that the provider failed (ModelError). Transport errors retry inside JsonClient.
 RECONSOLIDATION_TEMPERATURE = 0.4  # Sampling temperature of the reconsolidation calls.
+# Measured 2026-11-22: one fact classification was repaired 164 times in 108 minutes because the correction text
+# named neither the rejected value nor the allowed values. With both named (pm.llm.structured._enum_detail), a call
+# that still has not produced a valid answer after this many answers is a prompt or model defect, not bad luck.
 RECONSOLIDATION_SESSION_GAP_MINUTES = 120  # Contextual embeddings do not blend events across a silence this long. New in the port.
 RECONSOLIDATION_COMMIT_GROUP = 16  # Clusters or ranges that one commit holds, so a long run keeps finished work.
 # Synthetic transfer records of a character import. {companion_name}, {user_name}, and {date} are filled at import.
@@ -286,7 +289,7 @@ MEDIA_MAX_IMAGE_BYTES = 8 * 1024 * 1024  # Largest decoded image that a record a
 PROMPT_MAX_IMAGES = 8  # Only the last this-many image tags of one prompt become real image parts; earlier tags become alt text.
 PROMPT_IMAGE_TOKENS = 100  # Token estimate for one image part in context measurement. The vision model encodes each image tile as roughly 100 tokens.
 ALT_TEXT_MAX_CHARS = 400  # Longest accepted alt text. A longer answer counts as invalid output and is retried.
-ALT_TEXT_ATTEMPTS = 4  # Model calls for one alt text before the error propagates (provider errors and invalid output).
+DEFAULT_VALIDATION_ATTEMPTS = 10  # Total samples for one model-output validation, including the first.
 ALT_TEXT_TEMPERATURE = 0.2  # Sampling temperature of the alt-text call.
 WEB_CHAT_MAX_IMAGES = 6  # Most images in one web chat message.
 WEB_CHAT_MAX_IMAGE_BYTES = 5 * 1024 * 1024  # Largest decoded image in one web chat upload, in bytes.

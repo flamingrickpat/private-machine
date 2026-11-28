@@ -9,25 +9,23 @@ Pydantic model back.
 The layers, in the order one call passes through them:
 
 1. :mod:`pm.llm.config` resolves the configured chat and embedding connections
-   without a network call. A credential is read from the process environment or
-   the git-ignored ``.env`` (:mod:`pm.llm.env_file`).
+   without a network call. Credentials come from the selected local YAML file.
 2. :class:`pm.llm.activation.ModelActivation` owns which model this process
    admits calls for. Activation runs a finite startup script, waits until the
    endpoint serves the configured alias, and records the discovery metadata
    that reasoning budgets read.
 3. :class:`pm.llm.stage_model.LazyStageModel` is the object workflows actually
    hold. It activates on first use, measures the rendered prompt against the
-   serving context (:mod:`pm.llm.context_window`), and admits one request at a
-   time per endpoint (:mod:`pm.llm.concurrency`).
+   serving context (:mod:`pm.llm.context_window`), and shares configured priority
+   request slots per endpoint (:mod:`pm.llm.concurrency`).
 4. :mod:`pm.llm.multimodal` resolves ``[image:<id>]`` tags in prompt text into
    provider image parts; :mod:`pm.llm.prompt_encoding` is the only place where
    typed turns and attachment bytes become provider JSON.
 5. :mod:`pm.llm.http_client` owns transport. Transient failures wait and repeat
    the same request; permanent HTTP errors, provider failures, and invalid JSON
-   fail immediately (:mod:`pm.llm.cache` replays a matching cached response).
+   fail immediately. The HTTP client stores requests and completions in SQLite.
 6. :mod:`pm.llm.structured` repairs model JSON against a Pydantic schema before
-   a workflow accepts it. :mod:`pm.llm.prompt_log` writes the readable prompt,
-   response, and usage receipt beside the completion cache.
+   a workflow accepts it. Repeating a request immediately regenerates the answer.
 
 Invariants shared by every module here:
 

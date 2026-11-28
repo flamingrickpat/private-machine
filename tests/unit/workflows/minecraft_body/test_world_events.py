@@ -1,6 +1,8 @@
 """Check world-event commit and cancellation with a retained real observation."""
 
-from pm.records.copying import pickle_copy
+from pm.host.application import Application
+
+from copy import deepcopy
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,8 +25,8 @@ class WorldEventTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.clock, self.bus, self.ghost = ManualClock(), BusSystem(), small_ghost()
         self.events = Recorder(self.bus, "minecraft.world")
-        self.module = WorldEvents("world_events", self.bus, self.fail, self.clock, 10,
-                                  ghost=self.ghost, observe=lambda: {"ok": True, "result": pickle_copy(self.observation)},
+        self.module = WorldEvents("world_events", Application(self.bus, [], clock=self.clock), 10,
+                                  ghost=self.ghost, observe=lambda: {"ok": True, "result": deepcopy(self.observation)},
                                   journal=Path(self.tmp.name) / "events.jsonl", quiet_seconds=20)
 
     def test_silence_commits_observation_before_event_and_coalesces_backlog(self):
@@ -62,7 +64,7 @@ class WorldEventTests(unittest.TestCase):
         self.assertEqual(len(self.events.events), 2)
         latest = self.ghost.get_knoxel_by_id(self.module.pending_id)
         original = json.loads(Path("test_data/captures/alpha/minecraft-world-observation.json").read_text(encoding="utf-8"))["observation"]
-        self.assertEqual(latest.metadata["previous_conditions"], world_conditions(original))
+        self.assertEqual(latest.metadata["previous_conditions"], world_conditions(original).model_dump(mode="json"))
 
     def test_shutdown_discards_late_observation(self):
         def observed_after_stop():
@@ -119,7 +121,7 @@ class WorldEventTests(unittest.TestCase):
         self.assertIn("during active game work", record.content)
 
     def test_world_time_and_camera_rotation_do_not_create_per_tick_events(self):
-        changed = pickle_copy(self.observation)
+        changed = deepcopy(self.observation)
         changed["camera"]["yaw"] += 90
         changed["player"]["time_of_day"] += 1
         self.assertEqual(world_conditions(changed), world_conditions(self.observation))

@@ -17,7 +17,34 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+class ActorPacing(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    delayed_probability: float = Field(default=1.0, ge=0, le=1)
+    ignored_probability: float = Field(default=0.0, ge=0, le=1)
+    delay_min_seconds: float = Field(default=30.0, ge=0, allow_inf_nan=False)
+    delay_max_seconds: float = Field(default=3600.0, ge=0, allow_inf_nan=False)
+    ignored_seconds: float = Field(default=1800.0, ge=0, allow_inf_nan=False)
+    unanswered_wait_seconds: float = Field(default=1800.0, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def validate_pacing(self) -> Self:
+        if self.delayed_probability + self.ignored_probability > 1:
+            raise ValueError("Delayed and ignored probabilities must sum to at most one.")
+        if self.delay_max_seconds < self.delay_min_seconds:
+            raise ValueError("Actor maximum delay must be at least the minimum delay.")
+        return self
+
+
+class SimulationTiming(BaseModel):
+    """Clock speed: simulated seconds per wall-clock second."""
+
+    time_multiplier: float = Field(default=1.0, gt=0, allow_inf_nan=False,
+        description="2 means twice real time; 0.5 means half real time. Actor delays use simulated seconds.")
+    actor_pacing: ActorPacing = Field(default_factory=ActorPacing)
 
 
 class FactKind(StrEnum):
@@ -25,6 +52,29 @@ class FactKind(StrEnum):
 
     Event = "event"
     Commitment = "commitment"
+
+
+class DirectorSettings(BaseModel):
+    """Owner guidance for daily planning and natural actor behavior."""
+
+    model_config = ConfigDict(extra="forbid")
+    duration_days: int = Field(default=1, ge=1, le=366)
+    scenes_per_day: int = Field(default=3, ge=1, le=24)
+    minimum_turns_per_scene: int = Field(default=2, ge=1)
+    first_hour: int = Field(default=8, ge=0, le=23)
+    last_hour: int = Field(default=22, ge=0, le=23)
+    daily_rhythm: str = "Ordinary work, meals, sleep, and time away from the phone."
+    story_threads: str = ""
+    scheduled_events: str = ""
+    guidance: str = "Let conversations breathe. Mix ordinary chat with consequential events."
+    actor_guidance: str = "Respond naturally and preserve the user's established voice."
+
+    @model_validator(mode="after")
+    def ordered_hours(self) -> Self:
+        """Reject an ambiguous daily interval."""
+        if self.last_hour < self.first_hour:
+            raise ValueError("The last conversation hour must follow the first hour.")
+        return self
 
 
 class Fact(BaseModel):
@@ -47,6 +97,8 @@ class Step(BaseModel):
     completion: str = Field(min_length=1)
     target: str = "primary"
     speaker: str = "Jesse"
+    review_body_stop: bool = False
+    minimum_turns: int = Field(default=1, ge=1, description="Minimum actor turns before the director can finish this scene.")
 
 
 class ScenarioPlan(BaseModel):
@@ -57,6 +109,7 @@ class ScenarioPlan(BaseModel):
     start_time: datetime
     facts: list[Fact] = Field(min_length=1)
     steps: list[Step] = Field(min_length=1)
+    director: DirectorSettings = Field(default_factory=DirectorSettings)
 
     @model_validator(mode="after")
     def complete_chronology(self) -> Self:
@@ -112,6 +165,14 @@ class ExtractedFacts(BaseModel):
 class ActorTurn(BaseModel):
     """One simulated participant message. It cannot control PM behavior."""
     content: str = Field(min_length=1)
+
+    @field_validator("content")
+    @classmethod
+    def not_blank(cls, value: str) -> str:
+        """Reject a message of only whitespace, so the actor is asked again instead of ending the run."""
+        if not value.strip():
+            raise ValueError("The message is empty. Write the user's next message.")
+        return value
 
 
 class ActorDraftReview(BaseModel):

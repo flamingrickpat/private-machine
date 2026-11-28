@@ -30,7 +30,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from pm.bus.envelopes import Envelope
-from pm.console.assembly import DEFAULT_ASSEMBLY, DEFAULT_OPERATOR_HOOKS, load
+from pm.console.assembly import DEFAULT_ASSEMBLY, load
 from pm.host.application import BusModule
 from pm.memory.yaml_codec import RecordPayload
 from pm.runs.workflow_runner import WorkflowRequest, WorkflowResult, WorkflowRunner
@@ -54,8 +54,6 @@ def run(settings: InstanceSettings, root: Path) -> None:
     from pm.host.diagnostics import configure_logging
     configure_logging(root)
     OperatingSystem.install_child_cleanup()
-    from pm.llm.prompt_log import backfill_cache_logs
-    backfill_cache_logs()
     output = sys.stdout
     sys.stdout = sys.stderr  # Dependency output must not corrupt the event stream.
     lock = threading.Lock()
@@ -112,32 +110,29 @@ def run(settings: InstanceSettings, root: Path) -> None:
         started = time.perf_counter()
         call_id = uuid4().hex
         workflow = getattr(context, "workflow", None)
-        generation_fields: dict[str, object] = dict(generation)
-        if cancel is not None:
-            generation_fields["cancel"] = cancel
         fields = {"call_id": call_id, "node": workflow["node"] if workflow else threading.current_thread().name,
                   "owner_module": threading.current_thread().name,
                   "run_id": workflow["run_id"] if workflow else None,
                   "correlation_id": workflow["correlation_id"] if workflow else getattr(context, "correlation", ""),
-                  "messages": messages, "generation": generation_fields}
+                  "message_count": len(messages)}
         emit("model.start", **fields)
         try:
             result = await original_complete(client, messages, cancel=cancel, **generation)
-            emit("model.end", **{k: v for k, v in fields.items() if k not in {"messages", "generation"}},
+            emit("model.end", **fields,
                  seconds=time.perf_counter() - started, result=result.model_dump(mode="json"))
             return result
         except BaseException as exc:
-            emit("model.error", **{k: v for k, v in fields.items() if k not in {"messages", "generation"}},
+            emit("model.error", **fields,
                  seconds=time.perf_counter() - started, error=str(exc))
             raise
 
     ChatClient.complete = complete
-    from pm.app.operator_config import operator_config
-    model_config, environment, _ = operator_config(settings.get("config") or None)
-    load(settings.get("operator_hooks") or DEFAULT_OPERATOR_HOOKS).prepare_environment(environment)
+    from pm.app.operator_config import default_config_path
+    from pm.llm.config import load_config
+    config_path = settings.get("config") or default_config_path()
     build_app = load(settings.get("assembly") or DEFAULT_ASSEMBLY).build_app
-    app = build_app(settings["seed"], root, checkpoint_path=root / "ghost.pickle",
-                    cognition=settings["cognition"], config_path=settings.get("config") or None,
+    app = build_app(settings["seed"], root, checkpoint_path=root / "ghost.db",
+                    cognition=settings["cognition"], config_path=config_path,
                     emit_reply=lambda text: None)
     pending: dict[str, str] = {
         item.metadata["exchange_correlation"]: item.metadata.get("session", "recovered")
@@ -266,7 +261,11 @@ def run(settings: InstanceSettings, root: Path) -> None:
                         record.tick_id = -1
                         batch.create(record)
                     else:
-                        if batch.view().revisions[record.id] != command["revision"]:
+                        # A superseded or absent id is a stale page, not a deep
+                        # commit conflict: the operator must reload before saving.
+                        view = batch.view()
+                        if (record.id not in view.all_knoxels
+                                or view.revisions.get(record.id) != command["revision"]):
                             raise ValueError("The memory changed. Reload the record before you save it.")
                         batch.replace(record)
                     receipt = app.ghost.commit(batch)

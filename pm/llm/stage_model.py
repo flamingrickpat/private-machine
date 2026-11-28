@@ -6,51 +6,90 @@ activates the configured connection on the calling module thread; later
 completions reuse it. Activation is therefore explicit and observable, and no
 model switch can happen while another completion is in flight.
 
-Visible completions have no automatic ``max_tokens`` cap. Workflows can budget
-hidden reasoning separately. The application shares admission slots across
-module threads. Cancellation releases a slot after the request finishes
-cleanup. An empty response is retried at most once. An endpoint that is down
-pauses activation and requests until it returns; it never ends the session.
+Visible completions are bounded by ``Connection.completion_token_limit`` (8192
+by default) so a degenerate sample cannot run to the provider's whole output
+ceiling. Workflows can budget hidden reasoning separately, and an explicit
+``max_tokens`` from the caller still wins. The application shares admission
+slots across module threads. Cancellation releases a slot after the request finishes
+cleanup. Unusable completions that can recover by resampling retry until
+cancellation. An endpoint that is down pauses activation and requests until
+it returns.
 """
 from __future__ import annotations
 
 import asyncio
-from threading import BoundedSemaphore, Event, Lock
-from contextlib import asynccontextmanager
-from collections.abc import AsyncIterator, Sequence
-from dataclasses import dataclass
-from pm.llm.contracts import ContextMeasurement, ModelProtocolContext
+import logging
+from threading import Event, Lock
+from collections.abc import Sequence
+from pm.llm.contracts import ContextMeasurement
+from pm.llm.generation import GenerationSettings
 
-from pm.llm.activation import ChatClient, ModelActivation, OpenAICompletionBackend
-from pm.llm.http_client import EmptyCompletionError
+from pm.llm.activation import ChatClient, ChatResult, ModelActivation
+from pm.constants import CYCLE_RETRY_DELAY_SECONDS, CYCLE_RETRY_MAX_DELAY_SECONDS
+from pm.llm.http_client import RetryableCompletionError, TruncatedCompletionError, cancellable
 from pm.llm.config import Connection
-from pm.llm.completion import AsyncTextCompletion, Completion, ToolCompletion
+from pm.llm.completion import AnswerAttemptsExhausted, Completion
+from pm.context_render.prompt import RendererCaptureOptions
 from pm.llm.prompt_encoding import TurnInput
 from pm.llm.concurrency import inference_admission
+
+
+async def complete_chat_with_retry(
+    client: ChatClient,
+    messages: Sequence[TurnInput],
+    settings: GenerationSettings,
+    cancel: Event | None = None,
+) -> ChatResult:
+    """Resample unusable output with the original prompt, tools and schema.
+
+    The provider retains a separate prompt receipt for each sample. The delay
+    holds no inference slot. Only a complete result reaches the caller.
+    """
+    attempt = 1
+    consecutive_truncations = 0
+    reasoning_truncations = 0
+    delay_seconds = CYCLE_RETRY_DELAY_SECONDS
+    logger = logging.getLogger(__name__)
+    while True:
+        try:
+            generation = settings.for_request(fresh_sample=attempt > 1)
+            return await client.complete(messages, settings=generation, cancel=cancel)
+        except RetryableCompletionError as error:
+            if attempt >= client.connection.io.validation_attempts:
+                raise AnswerAttemptsExhausted("", str(error)) from error
+            if isinstance(error, TruncatedCompletionError):
+                consecutive_truncations += 1
+                reasoning_truncations = reasoning_truncations + 1 if error.reasoning_dominated else 0
+                if reasoning_truncations == 2 and not client.connection.require_reasoning:
+                    settings = settings.for_request(disable_reasoning=True)
+                    logger.warning("Two reasoning-heavy truncations; retrying this request with thinking disabled.")
+                elif consecutive_truncations >= 2:
+                    maximum = client.connection.retry_completion_token_limit
+                    current = settings.output_allowance(client.connection.completion_token_limit)
+                    if maximum is not None and maximum > current and error.output_headroom is not None:
+                        expanded = min(maximum, error.output_headroom, current * 2)
+                        if expanded > current:
+                            settings = settings.for_request(output_tokens=expanded)
+                            logger.warning("Truncated answer; retry output allowance increased from %s to %s.", current, expanded)
+            else:
+                consecutive_truncations = 0
+                reasoning_truncations = 0
+            logger.warning("Model completion retry attempt=%s delay_seconds=%g error_type=%s reason=%s",
+                           attempt, delay_seconds, type(error).__name__, error)
+            await cancellable(asyncio.sleep(delay_seconds), cancel)
+            attempt += 1
+            delay_seconds = min(delay_seconds * 2, CYCLE_RETRY_MAX_DELAY_SECONDS)
 
 
 async def complete_with_retry(
     client: ChatClient,
     messages: Sequence[TurnInput],
-    generation: dict[str, object],
+    settings: GenerationSettings,
+    cancel: Event | None = None,
 ) -> str:
-    """One completion with a bounded empty-content retry.
-
-    An empty completion is stochastic, so one fresh sample is worth asking
-    for. A second empty answer fails loudly: the prompt or the generation
-    configuration needs a human look, and no fallback text replaces it.
-    """
-    last: EmptyCompletionError | None = None
-    for attempt in range(2):
-        try:
-            result = await client.complete(messages, **generation)
-        except EmptyCompletionError as error:
-            if attempt == 1:
-                raise
-            last = error
-            continue
-        return result.text
-    raise last if last is not None else EmptyCompletionError("The model returned no content.")
+    """Return the final text of :func:`complete_chat_with_retry`."""
+    result = await complete_chat_with_retry(client, messages, settings, cancel)
+    return result.text
 
 
 class LazyStageModel:
@@ -62,45 +101,28 @@ class LazyStageModel:
         owner: ModelActivation,
         *,
         live_test: bool = False,
-        max_concurrency: int = 4,
+        capture_options: RendererCaptureOptions | None = None,
     ) -> None:
         self.connection = connection
         self.owner = owner
         self.live_test = live_test
-        self.admission = inference_admission(connection.base_url)
+        self.capture_options = capture_options if capture_options is not None else RendererCaptureOptions()
+        self.admission = inference_admission(connection.base_url, max_concurrent_requests=connection.max_concurrent_requests)
         self._lock = Lock()
         self._client: ChatClient | None = None
-        self._slots = BoundedSemaphore(max_concurrency)
 
-    @asynccontextmanager
-    async def slot(self, cancel: Event | None = None) -> AsyncIterator[None]:
-        """Admit one request across module threads. Waiting consumes no worker thread."""
-        while not self._slots.acquire(blocking=False):
-            if cancel is not None and cancel.is_set():
-                raise asyncio.CancelledError
-            await asyncio.sleep(0.05)
-        try:
-            if cancel is not None and cancel.is_set():
-                raise asyncio.CancelledError
-            yield
-        finally:
-            self._slots.release()
+    async def complete_chat_async(self, messages: Sequence[TurnInput], settings: GenerationSettings = GenerationSettings(),
+                                  cancel: Event | None = None) -> ChatResult:
+        client = await self.ensure_client_async(cancel=cancel)
+        return await complete_chat_with_retry(client, messages, settings, cancel)
 
-    async def _preflight(self, messages: Sequence[TurnInput], cancel: Event | None, generation: dict[str, object]) -> None:
-        """Reject impossible rendered context before a text, reasoning, or tool call."""
-        from pm.llm.context_window import measure_context
-        from pm.context_render.budget import RequiredContextTooLarge
-        measurement = await measure_context(self.connection, messages, cancel if cancel is not None else Event(),
-            live_test=self.live_test, protocol_context=ModelProtocolContext.model_validate(generation))
-        if measurement["input_tokens"] > measurement["input_budget_tokens"]:
-            raise RequiredContextTooLarge(f"Rendered prompt estimate {measurement['input_tokens']} exceeds input ceiling {measurement['input_budget_tokens']}.")
-
-    async def _complete(self, messages: Sequence[TurnInput], generation: dict[str, object]) -> str:
-        cancel = generation.get("cancel")
-        assert cancel is None or isinstance(cancel, Event)
-        await self._preflight(messages, cancel, generation)
-        async with self.slot(cancel):
-            return await complete_with_retry(self.ensure_client(cancel=cancel), messages, generation)
+    async def ensure_client_async(self, *, cancel: Event | None = None) -> ChatClient:
+        if not self.owner.is_ready(self.connection):
+            await self.owner.activate(self.connection, cancel=cancel, live_test=self.live_test)
+        with self._lock:
+            if self._client is None:
+                self._client = ChatClient(self.connection, self.owner, live_test=self.live_test)
+            return self._client
 
     @property
     def activated(self) -> bool:
@@ -133,98 +155,24 @@ class LazyStageModel:
                 self._client = ChatClient(self.connection, self.owner, live_test=self.live_test)
             return self._client
 
-    def complete(self, messages: Sequence[TurnInput], **generation: object) -> str:
-        """Synchronous completion for Python-role stages."""
-        self.ensure_client(cancel=generation.get("cancel"))
-        return asyncio.run(self._complete(messages, generation))
+    def complete(self, messages: Sequence[TurnInput], settings: GenerationSettings = GenerationSettings(),
+                 cancel: Event | None = None) -> str:
+        return self.complete_chat(messages, settings, cancel).text
 
-    def complete_result(self, messages: Sequence[TurnInput], **generation: object) -> Completion:
-        """Return final content and reasoning separately for an explicit caller.
+    def complete_chat(self, messages: Sequence[TurnInput], settings: GenerationSettings = GenerationSettings(),
+                      cancel: Event | None = None) -> ChatResult:
+        return asyncio.run(self.complete_chat_async(messages, settings, cancel))
 
-        Activation and provider errors retain their existing boundaries.
-        This method does not substitute reasoning for a missing final answer.
-        """
-        client = self.ensure_client(cancel=generation.get("cancel"))
-
-        async def complete() -> Completion:
-            cancel = generation.get("cancel")
-            assert cancel is None or isinstance(cancel, Event)
-            await self._preflight(messages, cancel, generation)
-            async with self.slot(cancel):
-                return await OpenAICompletionBackend(client).complete(messages, **generation)
-
-        return asyncio.run(complete())
-
-    def measure_context(self, messages: Sequence[TurnInput], *, cancel: Event | None = None, **generation: object) -> ContextMeasurement:
-        """Measure tokens using the same activated connection as inference.
-
-        A dead endpoint pauses this call until the endpoint returns. It does
-        not raise for an unavailable endpoint.
-        """
-        from threading import Event
-        from pm.llm.context_window import measure_context
-        self.ensure_client(cancel=cancel)
-        with self.owner.use(self.connection):
-            return asyncio.run(measure_context(self.connection, messages, cancel if cancel is not None else Event(),
-                                               live_test=self.live_test, **generation))
-
-    def build_async_tool(self, *, cancel: Event | None = None) -> AsyncTextCompletion:
-        """Return an async completion callable for roles that run their own loop.
-
-        Activation happens now, when the tool is built on the module thread,
-        so the tool body only awaits an already-activated client. ``cancel``
-        also stops readiness waits before the tool exists.
-        """
-        self.ensure_client(cancel=cancel)
-
-        return AsyncModelTool(self, cancel)
-
-    def build_tool_completion(self, *, cancel: Event | None = None) -> ToolCompletion:
-        """Return an async tool-calling completion that preserves tool_calls.
-
-        Assistant dialogue needs the full assistant message, including any
-        requested tool calls. Activation happens when the tool is built.
-        ``cancel`` stops that activation when the owning workflow stops.
-        """
-        client = self.ensure_client(cancel=cancel)
-
-        async def complete_tool(messages: Sequence[TurnInput], tools=None, **generation: object) -> Completion:
-            selected_cancel = generation.get("cancel", cancel)
-            assert selected_cancel is None or isinstance(selected_cancel, Event)
-            if tools:
-                generation["tools"] = tools
-            await self._preflight(messages, selected_cancel, generation)
-            last: EmptyCompletionError | None = None
-            for attempt in range(3):
-                try:
-                    async with self.slot(generation.get("cancel")):
-                        result = await client.complete(messages, **generation)
-                    return result.completion()
-                except EmptyCompletionError as error:
-                    last = error
-                    if attempt == 2:
-                        raise
-                    await asyncio.sleep(0.3 * (attempt + 1))
-            raise last if last is not None else EmptyCompletionError("The model returned no content.")
-
-        return complete_tool
-
-
-__all__ = ["LazyStageModel", "complete_with_retry"]
-
-
-@dataclass(frozen=True)
-class AsyncModelTool:
-    """A measured asynchronous completion with an explicit owner cancellation event."""
-
-    model: LazyStageModel
-    owner_cancel: Event | None
-
-    async def __call__(self, turns: Sequence[TurnInput], /, *, cancel: Event | None = None,
-                       **generation: object) -> str:
-        generation["cancel"] = cancel if cancel is not None else self.owner_cancel
-        return await self.model._complete(turns, generation)
+    def complete_result(self, messages: Sequence[TurnInput], settings: GenerationSettings = GenerationSettings(),
+                        cancel: Event | None = None) -> Completion:
+        return self.complete_chat(messages, settings, cancel).completion()
 
     def measure_context(self, messages: Sequence[TurnInput], *, cancel: Event | None = None,
-                        **generation: object) -> ContextMeasurement:
-        return self.model.measure_context(messages, cancel=cancel if cancel is not None else self.owner_cancel, **generation)
+                        settings: GenerationSettings = GenerationSettings()) -> ContextMeasurement:
+        from pm.llm.context_window import measure_context
+        return asyncio.run(measure_context(self.connection, messages, cancel if cancel is not None else Event(),
+                                           live_test=self.live_test, settings=settings))
+
+
+
+__all__ = ["LazyStageModel", "complete_chat_with_retry", "complete_with_retry"]

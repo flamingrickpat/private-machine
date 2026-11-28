@@ -6,6 +6,10 @@ scripted model that answers each phase from a fixed stage report fixture.
 """
 from __future__ import annotations
 
+from workflows.memory_consolidation.artifact_consolidation import Consolidator
+
+from pm.host.application import Application
+
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -76,12 +80,13 @@ def _module(ghost, reports, tmp, module_id="main_cog"):
     bus = BusSystem()
     errors: list[BaseException] = []
     module = MainCogLoop(
-        module_id, bus, errors.append, ManualClock(), None,
+        module_id, Application(bus, [], clock=ManualClock()), None,
         working_target=MemoryBashTarget(ghost, "read"),
         workflow=REAL_MANIFEST,
         tools_factory=scripted_tools(ScriptedModel(reports=reports)),
         runtime_root=Path(tmp) / "runtime",
         ghost=ghost,
+        consolidator=Consolidator(ghost),
     )
     bus.subscribe(module.module_id, module.accepts, module.deliver)
     return module, bus, errors
@@ -372,7 +377,7 @@ class EventOriginTests(unittest.TestCase):
             bus = BusSystem()
             errors: list[BaseException] = []
             module = InnerThoughtLoop(
-                "inner_thought", bus, errors.append, ManualClock(), None,
+                "inner_thought", Application(bus, [], clock=ManualClock()), None,
                 working_target=MemoryBashTarget(ghost, "read"),
                 workflow=INNER_MANIFEST,
                 tools_factory=lambda environment, batch: {},
@@ -388,6 +393,24 @@ class EventOriginTests(unittest.TestCase):
 
 
 class LifecycleTests(unittest.TestCase):
+    def test_checkpoint_distinguishes_clean_stop_from_later_interrupted_boot(self) -> None:
+        with TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "ghost.pickle"
+            ghost = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"), checkpoint=checkpoint)
+            record_startup(ghost, boot_id="clean-boot")
+            first = record_shutdown(ghost, boot_id="clean-boot")
+            self.assertIsNotNone(first)
+            self.assertEqual(first, record_shutdown(ghost, boot_id="clean-boot"))
+            ghost.save()
+
+            clean = MemoryStore.from_checkpoint(checkpoint)
+            restart = record_startup(clean, boot_id="interrupted-boot")
+            self.assertEqual(restart["end_kind"], CLEAN_END)
+
+            interrupted = MemoryStore.from_checkpoint(checkpoint)
+            newest = record_startup(interrupted, boot_id="next-boot")
+            self.assertEqual(newest["end_kind"], UNCERTAIN_END)
+
     def test_abrupt_startup_reports_uncertain_gap(self):
         ghost = _small_ghost()
         boot = record_startup(ghost, boot_id="boot-a")

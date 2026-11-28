@@ -8,15 +8,22 @@ Publication follows that commit.
 Checkpoint restart can replay an unacknowledged utterance or dispatch a selected terminal task reply.
 
 Parent: [public dialogue](public-dialogue.md).
-Related: [operator service](console.md), [managed work](managed-work.md), and [A09 verification](../work_items/verification/a09-public-dialogue.md).
-Accepted companion actions and managed progress also use [durable publication recovery](recovery-publication.md).
+Accepted companion actions use [live delivery and clean restart](recovery-publication.md).
 
 ## Input and durable ownership
 
 [`workflows.public_speech.user_input.UserInputProxy.submit`][] assigns the correlation ID before it stores the user's utterance.
 The Feature retains `exchange_correlation`, `exchange_status=pending`, and the console session name.
-These fields live in the existing Ghost checkpoint.
+These fields live in Ghost memory and enter the next explicit or completed-cycle checkpoint.
 There is no separate state authority or broker.
+
+Incoming delivery opts into an explicit recovery root through
+[`pm.memory.write_batch.WriteBatch.preserve_on_recovery`][].
+This keeps recorded input evidence attributable. Restart resolves unfinished exchanges and does not redispatch them.
+An early classification uses the same mechanism for its control receipt.
+Neither receipt creates a GWT turn or an accepted character decision.
+Recovery roots can depend only on already recoverable evidence.
+They cannot preserve unrelated unfinished cognitive branches through their dependencies.
 
 [`workflows.public_speech.publication.commit_public_reply`][] creates the companion utterance and resolves the corresponding user record in one Ghost batch.
 The user record retains `public_reply_id` and any recovery outcome.
@@ -27,10 +34,29 @@ A failed commit cannot alter their live metadata.
 ## Asynchronous generation and publication
 
 The public context freezes the evidence available to one speaking action.
-New user messages and later cognitive states do not invalidate that draft.
+Ordinary classified input and later feelings do not automatically invalidate that draft.
+Unclassified incoming input holds publication until early triage completes.
+Critical input requires accepted reconsideration and invalidates older draft epochs.
 Delivery order remains the order shown in chat.
 Causal metadata records the earlier context separately.
 See [asynchronous conversation review](async-conversation-review.md).
+
+[`workflows.input_triage.host.InputTriage`][] classifies incoming partner input independently of the full cycle.
+[`workflows.cognitive_control.host.CognitiveControl`][] retains pending classification and critical source IDs.
+A successful main cycle clears only critical sources that it actually includes.
+Another critical input can therefore keep the barrier active during reconsideration.
+
+Public speech receives typed scheduling callbacks through
+[`workflows.public_speech.publication_control.PublicationControl`][].
+The speech library does not import the cognitive-control host.
+The memory-store lock covers the final barrier check and utterance commit.
+Cooperative cancellation alone cannot authorize a late model response.
+
+An obsolete draft produces a superseded-action receipt and leaves its exchange pending.
+It does not become companion speech or an application failure.
+Already committed utterances remain actual events and follow the existing delivery-replay contract.
+The first early classifier covers `user.input`, including attributed peers.
+Other stimulus kinds still receive triage inside the full cognitive cycle.
 
 [`workflows.public_speech.publication.validate_public_context`][] rejects changed source meaning.
 [`workflows.public_speech.public_context.source_fingerprint`][] excludes exchange, publication, and dispatch bookkeeping from that comparison.
@@ -43,7 +69,14 @@ These fields describe the generation context. They do not prescribe chat order o
 One action can address several pending user messages.
 The commit resolves those stimulus records together.
 Each action retains `public_reply_id`, which prevents repeated action delivery from publishing duplicate speech.
-A different action can produce a follow-up with the same correlation.
+Covered exchange IDs also prevent competing ordinary actions from answering already resolved input twice.
+An explicit terminal-task reply can follow an interim answer because the completed outcome is new evidence.
+Generic recovery text alone does not grant that exception.
+
+An [ordinary interaction](ordinary-interaction.md) draft additionally captures its partner's input frontier.
+New input from that partner supersedes the older draft without an application error.
+The refreshed selection retains still-unanswered input.
+Messages from another partner do not invalidate this exchange.
 
 Before commit, the module checks current Minecraft tools and connection state.
 It also verifies successful task bytes again.
@@ -77,7 +110,11 @@ Other errors remain visible during shutdown.
 The operator can inspect the failed workflow and pending input before recovery.
 A restart preserves committed speech and pending publication.
 
-## Terminal task replies
+## Managed task replies
+
+An opted-in workflow can receive a short acknowledgment after the supervisor accepts its start.
+The acknowledgment is a separate speech action keyed by the run and its accepted action.
+It can report the admitted state. Progress and completion require their own evidence.
 
 [`workflows.public_speech.reply_recovery.ReplyRecovery`][] consumes terminal managed-run events.
 It also consumes self-management receipts for rejected requests that never started a worker.
@@ -97,35 +134,35 @@ A completed `local_task` proves that the control worker finished.
 Its artifacts do not establish arbitrary instruction execution.
 The public receipt must preserve that limit.
 
-[`workflows.note_task.steps.run`][] provides actual agent-backed note execution.
-It leases the configured normal chat connection through the existing model-session provider.
-The installed pm-coder driver writes the requested file in the task outbox.
-Its normal automatic compaction remains available.
+[`workflows.note_task.steps.run`][] provides exact note execution.
+The model selects content when required. The host writes accepted text as exact UTF-8 bytes in the task outbox.
 The host compares the actual file bytes with the requested UTF-8 bytes.
 Self-management retains the original user request and its source ID in the run arguments.
 The note specification comes from that original request when it exists.
 Rewritten action instructions cannot override the requested file contents.
 The extractor first determines whether that original message requests a new note operation.
 An apology, affection, frustration, or completion event cannot become note content by default.
-A rejected extraction stops before the agent starts or writes a file.
-The report retains expected and actual hexadecimal bytes, SHA-256, session reference, and verification status.
+A rejected extraction stops before the host writes a file.
+The report retains expected and actual hexadecimal bytes, SHA-256, and verification status.
 
 [`workflows.public_speech.reply_recovery.task_evidence`][] reads the report and verifies note bytes again before public dispatch.
 A changed file or extra newline invalidates task verification.
 A workflow can also declare `reply_evidence` in its specification.
 [`ReplyRecovery`][workflows.public_speech.reply_recovery.ReplyRecovery] adds its fields to the reply evidence.
-For `tool_call`, [`reply_evidence`][workflows.tool_call.report.reply_evidence] reads the report again and checks the bytes of each reported local file.
+For `tool_call`, [`read_reply_evidence`][workflows.tool_call.report.read_reply_evidence] reads the report again and checks the bytes of each reported local file.
 `task_verified` stays false. See the [tool goal guide](../workflows/tool-call.md).
 The control worker always lacks that independent note verification.
-Expected input, model protocol, timeout, and file errors produce rejected note reports.
+Internal note defects propagate to the application error handler. Structured model extraction repairs malformed samples at its own boundary.
 Cancellation propagates to the worker, and unexpected logic errors keep their traceback.
 
 ## Cognitive protocol recovery
 
 Context selection can only use IDs from the current memory candidate list.
-An invalid selection retains its original response in `outbox/selection-rejection.json`.
-One scoped model call receives the actual granted IDs and repairs that protocol error.
-The host validates the repaired result again.
+The retrieve phase passes that list to the answer schema as `RecallValidationContext`, so a copied ID becomes a schema violation inside `pm.llm.structured.complete_json`.
+The repair loop sends the model the broken ID and the marker to copy, then asks again.
+The repair loop logs each rejection with its attempt number. The character database keeps the latest completion for each distinct request.
+Because the rule is part of the schema, no later check can end the cycle over one ID.
+The prompt itself keeps the selectable ID distinct, in the `candidate_id=` marker of a memory, so the repair loop stays rare rather than permanent. See [`memory_candidate_text`][workflows.main_cognition.rendering.memory_candidate_text].
 This procedure does not rewrite public prose or optimize a quality score.
 
 [`workflows.main_cognition.host.MainCogLoop`][] propagates model, stage protocol, and Python failures to application shutdown.
@@ -168,5 +205,3 @@ The in-memory bus still has no durable message queue.
 Checkpoint markers provide recovery for the documented public boundary.
 Other queued prerequisites remain A12 work.
 The second private conscious loop remains A17 work.
-
-Go deeper: [A09 verification](../work_items/verification/a09-public-dialogue.md) and [Ghost state](../ghost.md).

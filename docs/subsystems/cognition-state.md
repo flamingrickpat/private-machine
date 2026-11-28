@@ -17,7 +17,9 @@ Committer: [`workflows.main_cognition.host.MainCogLoop.publish_output`][].
 [`workflows.main_cognition.host.MainCogLoop`][] builds one request from a bus batch.
 Each phase of the cycle adds its typed result to one shared
 [`workflows.main_cognition.cycle_work.CycleWork`][].
-[`workflows.main_cognition.steps.run`][] validates it at the entry of each phase.
+[`workflows.main_cognition.steps.run`][] validates the incoming request once.
+One kernel role runs the Python phases on the same in-memory object.
+Intermediate phase state is neither serialized nor resumed after interruption.
 The final work carries the appraisal, the appraisal affect, the goal changes, the
 dispatches, and the changed cycle state.
 The module applies those proposals inside one Ghost write batch.
@@ -72,6 +74,37 @@ A `defer` or `refuse` of a new request is durable evidence.
 Active intentions alone steer work.
 The request builder reads only active goals.
 
+## Interval review
+
+**Implemented (B07).** A person who takes stock looks back at what they did since they last took stock, whether it arrived, and what they were trying to do then.
+Each main cycle builds that view as a read-only [`IntervalReview`][workflows.main_cognition.interval_review.IntervalReview] from its frozen request view ([`build_interval_review`][workflows.main_cognition.interval_review.build_interval_review]).
+It lists every action committed since the last accepted review: who chose it (main cognition, the fast path, or a task reply), its utterance and delivery status (the shared [`recent_move`][workflows.public_speech.situational_guidance.recent_move] projection), the exact intention versions that held when it was chosen, how each of those goals stands now, and the expectations it opened.
+It also lists every ordinary exchange in which the fast path set accepted guidance aside, with its reason.
+The appraise and goals prompts render it ([`render_interval_review`][workflows.main_cognition.interval_review.render_interval_review]) with three rules: an asked question is not an answer, a sent request is not a finished task, and something good after a move does not prove the move caused it.
+
+```mermaid
+flowchart LR
+    P[previous accepted main state: interval_reviewed_through] --> B[build_interval_review over the frozen view]
+    A[actions with a higher id] --> B
+    I[interaction receipts that declined or suspended guidance] --> B
+    H[intention version history: supersedes_id] --> B
+    B --> R[CycleRequest.interval_review]
+    R --> AP[appraise prompt]
+    R --> GO[goals prompt]
+    R --> S[accepted state: new frontier]
+```
+
+**Frontier.** [`CycleState.interval_reviewed_through`][pm.records.cycle_state.CycleState] is the highest record id the last accepted main cycle's review read.
+Record ids only grow, so an action committed while a cycle calculates is reviewed by the next cycle, and none is reviewed twice.
+A cycle that is not accepted leaves the frontier unchanged.
+A state from before B07 has no frontier: the first cycle then reviews nothing and starts the frontier.
+
+**Attribution.** A goal changes by appending a successor with a new id, and an action records the intention ids that were active at its commit.
+So the review shows an action under the goal text that held then, never under a later version, and says whether that goal is still pursued, revised, completed, deferred, or refused ([`goal_family_heads`][workflows.main_cognition.interval_review.goal_family_heads]).
+An action's `intention_ids` are all active goals at its commit, not the one goal it served.
+
+Observed in the B07 live gate (Part B): a fast-path reply chosen under "Finish the winter-sea story with Jesse this week" while the next main turn completed that goal reached the following real turn's appraise and goals prompts under that text, marked "since completed", and that turn moved the frontier past the reply.
+
 ## Stable actions and prerequisites
 
 [`workflows.main_cognition.phases.route.stable_action_id`][] hashes the workflow,
@@ -94,16 +127,15 @@ durable identity.
 
 ## Lifecycle evidence
 
-[`pm.app.lifecycle_records.record_startup`][] writes one `SystemMessage` Feature.
-The Feature records the boot identity, the last known activity, and the gap.
-When a clean shutdown exists, the gap text says so.
-When no clean shutdown exists, the gap is uncertain.
-[`pm.app.lifecycle_records.record_shutdown`][] writes the clean shutdown event.
-The worker-join callback in [`workflows.companion.build_app`][] calls it after all owned workers stop.
-[`pm.host.application.Application.join`][] waits for that callback.
-An application error or abrupt exit leaves no clean shutdown marker.
-The next startup then reports an uncertain end interval.
-A repeated boot identity or shutdown identity reuses the accepted event.
+Startup saves a `SystemMessage` Feature before the first cognition cycle.
+The Feature records the boot identity, the last known activity, and the offline gap.
+If the immediately preceding boot has a clean shutdown record, the startup Feature includes its ID.
+If that boot has no clean shutdown record, the startup Feature reports an uncertain ending.
+[Startup record][pm.app.lifecycle_records.record_startup]
+
+After worker cleanup, PM records the clean shutdown as a `SystemMessage` Feature for the current boot.
+The final checkpoint includes this Feature. Repeated boot or shutdown requests reuse the same record for that boot.
+[Shutdown record][pm.app.lifecycle_records.record_shutdown]
 
 At construction, [`workflows.companion.build_app`][] records the boot event.
 For real cognition it also puts a `system.lifecycle` envelope on the bus.
@@ -121,7 +153,9 @@ The GWT turn record of that batch lists the shard changes of the cycle
 It commits once.
 A failure before the commit leaves accepted state unchanged.
 A stale revision raises `GhostConflict`, so no partial update lands.
-The checkpoint write precedes action publication.
+The completed main cycle writes the checkpoint before action publication.
+Ordinary memory commits stay in memory. A crash can lose messages received after the last checkpoint.
+Restart loads accepted memory, including pending message records. The new process starts with fresh execution state.
 The [wait controller](inference-wait.md) can accept a pause in that same commit.
 Its generation fence prevents a late sleep decision from hiding newer input.
 
@@ -138,13 +172,10 @@ A queued prerequisite is not retried inside this item.
 A12 owns publication recovery and requeue.
 The current model still returns `DEFAULT_WORKFLOWS` when no configuration
 catalogue is supplied.
-Only a successful application join records a clean shutdown.
-A hard process kill leaves the interval uncertain by design.
 
 ## Go deeper
 
 Read [emotional dynamics](emotional-dynamics.md) for the bounded affect step.
-Read [A06 verification](../work_items/verification/a06-cognition-state.md) for the checks and
 the receipts.
 Read [Cognition](cognition.md) for the stage order.
 Read [Ghost and bus](../ghost.md) for the commit boundary.

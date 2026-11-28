@@ -15,9 +15,6 @@ It builds on the private thought loop from A17 and the scoped memory tools
 from A14B.
 
 Parent: [cognitive pipeline](cognition.md).
-Design: [self-model and reflection](../work_items/alpha-plan/reflection.md).
-Work item: [A18](../work_items/alpha-plan/work-items/a18.md).
-Evidence: [A18 verification](../work_items/verification/a18-self-model.md).
 Runtime: [`pm.introspection`][], [`workflows.introspection.snapshot`][].
 
 ## Where it runs
@@ -126,6 +123,7 @@ It adds no second trace store.
 
 - committed GWT turns: claimed stimuli, shard changes, codelet runs, the experience, and the decision record;
 - committed private thoughts;
+- executed operations of the private inquiry graph, with kind `inquiry_operation`;
 - action schemas;
 - managed-run receipts.
 
@@ -135,6 +133,24 @@ The outcome is `committed`, `idle`, `rejected`, `cancelled`, `failed`, or
 `unresolved`.
 An incomplete episode stays queryable.
 A cancelled cycle and a rejected proposal are episodes, not missing rows.
+
+The private loop has two shapes, and both are episodes.
+The linear monologue records `loop: "inner"`.
+The live inquiry graph records `loop: "inquiry"`, and each accepted step becomes
+one `inquiry_operation` episode built by
+[`pm.introspection.episodes.EpisodeIndex`][].
+That step's own evidence, its result, the branches it opened or dismissed, and
+the earlier node it answered all come from the committed record and its lineage.
+A generative step opens branches; a discriminatory step compares or dismisses
+them. Neither settles a branch that it only generated.
+[`workflows.inner_thought.graph_host.PrivateInquiryOwner.accept_step`][] writes the
+operation and the inner workspace turn that holds it, so owner queries keep two rows:
+the turn reports what the private mind was holding, and the decision row cites why.
+The companion-facing projections read the step once: `EpisodeIndex.recent` and
+`EpisodeIndex.all` keep both rows, while
+[`pm.introspection.episodes.recent_without_duplicate_inner_frames`][] drops an
+inner frame row when the list holds the private episode it outputs.
+An inquiry outcome outside the recorded mapping raises instead of being guessed.
 
 Causal links are explicit.
 The `links` field maps `cause`, `evidence`, `output`, `proposal`, and

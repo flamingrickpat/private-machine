@@ -1,27 +1,31 @@
 """``PublicDialogue``: the shared bus module of Story and Assistant replies.
 
 It validates evidence and commits each utterance before publication. Story
-and Assistant subclass it. Each draft receives one review. Story revises rejected
-drafts. Declared model-output exhaustion leaves the exchange pending. Other errors reach the
-application. Host failure strings never become companion speech.
+and Assistant subclass it. Completed drafts receive a review. Critical
+reconsideration cancels obsolete calculation; its epoch still fences publication
+when completion races cancellation. Story revises rejected
+drafts within the configured validation budget. Internal errors reach the application. Host failure strings never become companion speech.
 """
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from workflows.minecraft_body.capabilities import CapabilitySnapshotOwner
 
-from pm.host.durable_files import atomic_json
-from pm.llm.http_client import EmptyCompletionError, ProviderCompletionError
-from pm.llm.structured import ModelFormatError
+import logging
+from typing import TYPE_CHECKING
+from pm.llm.completion import AnswerAttemptsExhausted
+
+from pm.llm.concurrency import InferenceRole, inference_role
 from pm.utils import yaml_util
 
 from pm.bus.envelopes import Envelope, new_id
 from workflows.main_cognition.schemas import ActionMetadata, ActionRequest, Stimulus
-from workflows.public_speech.public_context import build_public_context
+from workflows.public_speech.public_context import build_public_context, order_dialogue
 from workflows.public_speech.shard_context import shard_context
-from workflows.public_speech.speech_text import SpeechOutputError
-from workflows.public_speech.publication import commit_public_reply, publish_reply
+from workflows.public_speech.publication import commit_public_reply, exchange_record, publish_reply, retire_answered_action
 from pm.bus.envelopes import new_envelope
 from pm.runs.workflow_module import CognitiveWorkflow
+from workflows.public_speech.publication_control import PublicationControl, ReplySuperseded
+from workflows.public_speech.dependencies import InteractionContextChanged
 
 if TYPE_CHECKING:
     from pydantic import JsonValue
@@ -40,7 +44,7 @@ def _clip(text: str, limit: int = 500) -> str:
 class PublicDialogue(CognitiveWorkflow):
     """Shared evidence guards and visible failures for public workflows."""
 
-    capability_provider = None
+    capability_owner: CapabilitySnapshotOwner | None = None
     inference_admission = None
 
     # Shared embedding service for context planning. The assembly sets it;
@@ -50,6 +54,23 @@ class PublicDialogue(CognitiveWorkflow):
     # Input token budget from the model's serving context * context_input_fraction.
     # The assembly sets it once at startup. Without it, the plan YAML value is used.
     context_budget: int | None = None
+    cognitive_control: PublicationControl | None = None
+    _composing_reply: bool = False
+    _reply_committed: bool = False
+    _interrupted_epoch: int | None = None
+
+    def defer_for_critical(self, epoch: int) -> None:
+        """Stop obsolete generation/review while retaining accepted utterances.
+
+        The state owner calls this after accepting a Critical assessment.
+        Explicit owner cancellation never sets the reconsideration marker.
+        The durable publication guard still rejects a late model completion.
+        """
+        with self.ghost.lock:
+            if not self._composing_reply or self._reply_committed:
+                return
+            self._interrupted_epoch = epoch
+            self.run_stop.set()
 
     def partner_stimuli(self, request: ActionRequest) -> list[Stimulus]:
         """Return the spoken lines of the request's stimuli, with their accepted text.
@@ -84,11 +105,15 @@ class PublicDialogue(CognitiveWorkflow):
         # Refresh the durable private ontology before the snapshot. The review
         # reads the terms and bindings from the frozen public context.
         from workflows.public_speech.ontology import observe_ontology
-        observe_ontology(self.ghost, authority_id=request.knoxel_id)
-        capabilities = self.capability_provider() if self.capability_provider else None
+        if request.action_origin != "task_reply":
+            observe_ontology(self.ghost, authority_id=request.knoxel_id)
+        capabilities = self.capability_owner.snapshot() if self.capability_owner is not None else None
         with self.ghost.lock:
             self._public_context = build_public_context(self.ghost, request, capabilities=capabilities,
                                                         planned=planned, late_ids=list(late_ids))
+            if self.cognitive_control is not None:
+                self._public_context.reconsideration_epoch = self.cognitive_control.publication_epoch(
+                    request.task_receipt.stop_source_id if request.task_receipt else None)
         return self._public_context
 
     def reply_context(self, request: ActionRequest, late_ids: list[int] = ()) -> PlannedContext:
@@ -109,7 +134,7 @@ class PublicDialogue(CognitiveWorkflow):
         with self.ghost.lock:
             view = self.ghost.snapshot()
         shard = shard_context(view, request, self.ghost.get_companion_name(), late_ids=list(late_ids))
-        if self.context_embeddings is None:
+        if request.action_origin == "task_reply":
             return shard
         # Build the focus from the workspace, stimuli, and goals.
         from workflows.public_speech.context_planning import FocusInput, plan_reply_context
@@ -117,6 +142,8 @@ class PublicDialogue(CognitiveWorkflow):
         focus = FocusInput(
             workspace=request.workspace or "",
             current_message=" ".join(stimulus_texts),
+            selected_action_id=request.knoxel_id,
+            current_ids=tuple(stimulus.knoxel_id for stimulus in request.stimuli),
             attention_texts=[request.content] if request.content else [],
             exclude_ids=[s.knoxel_id for s in request.stimuli if s.knoxel_id],
         )
@@ -135,6 +162,7 @@ class PublicDialogue(CognitiveWorkflow):
                 merged_evidence.append(item)
                 existing_ids.add(item.knoxel_id)
         shard.evidence = merged_evidence
+        shard.temporal_history = planned.temporal_history
         # Merge planned utterances into the spoken transcript. The shard tail
         # holds the recent window; the planner adds older real utterances. Keep
         # one copy per record and order by world time so the assistant turn
@@ -147,9 +175,8 @@ class PublicDialogue(CognitiveWorkflow):
             merged_dialogue.append(turn)
             if turn.knoxel_id:
                 seen.add(turn.knoxel_id)
-        merged_dialogue.sort(key=lambda t: (t.timestamp or "", t.knoxel_id or 0))
-        shard.dialogue = merged_dialogue
-        shard.trace["planned_lanes"] = planned.trace.get("lanes", [])
+        shard.dialogue = order_dialogue(merged_dialogue)
+        shard.trace.planned_lanes = planned.trace.lanes
         return shard
 
     def prepare_reply(self, request: ActionRequest) -> tuple[list[Stimulus], PlannedContext, PublicContext]:
@@ -201,7 +228,7 @@ class PublicDialogue(CognitiveWorkflow):
         the user or another agent count, as in :meth:`partner_stimuli`. A
         recovery or task reply has no cycle, so it has no late lines.
         """
-        if request.recovery_outcome or not request.shards:
+        if request.recovery_outcome or request.action_origin == "task_reply" or not request.shards:
             return []
         frontier = self.cycle_frontier(request)
         partner = request.partner_name or self.ghost.get_user_name()
@@ -228,9 +255,14 @@ class PublicDialogue(CognitiveWorkflow):
 
         A newer partner line does not make the reply stale. The reply
         re-anchors to that line instead (``late_partner_lines``).
+
+        A terminal task receipt adds evidence after an acknowledgment. Its
+        action has its own durable public-reply identity.
         """
-        from workflows.public_speech.publication import exchange_record
         if request.recovery_outcome:
+            return ""
+        if (request.action_origin == "task_reply" and request.task_receipt is not None
+                and not request.task_receipt.admission_only):
             return ""
         exchange = exchange_record(self.ghost, envelope.correlation_id) if envelope.correlation_id else None
         if exchange is None:
@@ -250,19 +282,13 @@ class PublicDialogue(CognitiveWorkflow):
         return ""
 
     def deliver(self, envelope: Envelope) -> None:
-        """Reserve reply priority before queueing the action."""
-        if self.inference_admission is not None and envelope.kind != "control":
-            self.inference_admission.reserve(envelope.id)
+        """Queue speech without reserving the endpoint between model calls."""
         super().deliver(envelope)
 
     def handle_batch(self, batch: list[Envelope]) -> None:
-        """Release reply reservations even after rejection or cancellation."""
-        try:
+        """Prioritize individual generation and review calls as ordinary interaction."""
+        with inference_role(InferenceRole.Interaction):
             self._handle_priority_batch(batch)
-        finally:
-            if self.inference_admission is not None:
-                for envelope in batch:
-                    self.inference_admission.release(envelope.id)
 
     def _handle_priority_batch(self, batch: list[Envelope]) -> None:
         # Each public action owns one report and one exchange resolution.
@@ -270,9 +296,18 @@ class PublicDialogue(CognitiveWorkflow):
         for envelope in batch:
             request = ActionRequest.model_validate(envelope.payload)
             action = self.ghost.get_knoxel_by_id(request.knoxel_id) if request.knoxel_id is not None else None
-            if action is not None and ActionMetadata.model_validate(action.metadata).public_reply_id is not None:
-                continue
-            stale = self.stale_reply_reason(envelope, request)
+            if action is not None:
+                action_state = ActionMetadata.model_validate(action.metadata)
+                if (action_state.public_reply_id is not None or action_state.dispatch_status == "cancelled"
+                        or action_state.recovery_outcome == "speech_validation_exhausted"):
+                    continue
+            with self.ghost.lock:
+                stale = self.stale_reply_reason(envelope, request)
+                if stale and request.knoxel_id is not None:
+                    current = self.ghost.snapshot({request.knoxel_id}).get(request.knoxel_id)
+                    exchange = exchange_record(self.ghost, envelope.correlation_id)
+                    assert exchange is not None, "An answered exchange must have a source."
+                    retire_answered_action(self.ghost, current, {int(exchange.metadata["public_reply_id"])})
             if stale:
                 # Do not spend a model call on a line that is already answered.
                 self.bus.put(new_envelope(self.module_id, "telemetry", "action.receipt", envelope.correlation_id,
@@ -283,29 +318,56 @@ class PublicDialogue(CognitiveWorkflow):
             # receipt must never become the recovery evidence for this action.
             self._public_context = None
             try:
+                control = self.cognitive_control
+                if control is not None:
+                    control.validate_selection(request.interaction_selection_id)
+                    stop_source = request.task_receipt.stop_source_id if request.task_receipt else None
+                    if not control.wait_for_reconsideration(self.stop_event, stop_source):
+                        if self.application.draining.is_set() and not self.stop_event.is_set():
+                            self.supersede_reply(envelope, "Shutdown left required reconsideration pending.")
+                        return
+                with self.ghost.lock:
+                    if control is not None:
+                        control.validate_publication(control.publication_epoch(stop_source), request.gwt_tick, stop_source)
+                    self._composing_reply = True
+                    self._reply_committed = False
+                    self._interrupted_epoch = None
                 super().handle_batch([envelope])
-            except (EmptyCompletionError, ProviderCompletionError, SpeechOutputError, ModelFormatError) as error:
-                self.defer_reply(envelope, error)
+                if self._interrupted_epoch is not None:
+                    self.supersede_reply(envelope,
+                        f"Critical assessment {self._interrupted_epoch} interrupted obsolete public calculation.")
+            except AnswerAttemptsExhausted as error:
+                logging.getLogger(__name__).error("Speech validation exhausted for %s: %s", envelope.correlation_id, error)
+                if request.knoxel_id is not None:
+                    with self.ghost.lock:
+                        current = self.ghost.snapshot({request.knoxel_id}).get(request.knoxel_id)
+                        state = ActionMetadata.model_validate(current.metadata)
+                        if state.public_reply_id is None and state.dispatch_status != "cancelled":
+                            changes = self.ghost.begin_batch(f"speech-validation-failed:{current.id}", embed=False)
+                            changes.set_lifecycle(current.id, dispatch_status="admitted", execution_status="failed",
+                                                  recovery_outcome="speech_validation_exhausted")
+                            self.ghost.commit(changes)
+                self.bus.put(new_envelope(self.module_id, "telemetry", "action.receipt", envelope.correlation_id,
+                    {"status": "rejected", "workflow_name": self.WORKFLOW_NAME, "rejection_reason": str(error),
+                     "recovery_outcome": "speech_validation_exhausted"}, causation_id=envelope.id))
+            except ReplySuperseded as error:
+                self.supersede_reply(envelope, str(error))
+                if self.cognitive_control is not None:
+                    self.cognitive_control.refresh_action(request)
+            except InteractionContextChanged as error:
+                self.supersede_reply(envelope, str(error))
+                if self.cognitive_control is not None:
+                    self.cognitive_control.refresh_action(request)
+            finally:
+                with self.ghost.lock:
+                    self._composing_reply = False
 
-    def defer_reply(self, envelope: Envelope,
-                    error: EmptyCompletionError | ProviderCompletionError | SpeechOutputError | ModelFormatError) -> None:
-        """Retain exhausted model-output evidence and keep the exchange pending.
-
-        Only declared model-output errors reach this method. Snapshot, tool,
-        filesystem, cancellation, and programming errors keep their boundaries.
-        No reply commits, and no tool action repeats. A later action or restart
-        can retry the pending exchange. Saving evidence must succeed.
-        """
-        environment = self.last_environment
-        files = {"inbox/request.yaml": environment.read_text("inbox/request.yaml")}
-        files.update({path: environment.read_text(path) for path in environment.list_files("scratch")})
-        path = self.runtime_root / self.module_id / self.invocation_id / "speech-failure.json"
-        atomic_json(path, {"error_type": type(error).__name__, "reason": str(error),
-                           "correlation_id": envelope.correlation_id, "files": files})
+    def supersede_reply(self, envelope: Envelope, reason: str) -> None:
+        """Retain obsolete draft evidence without speech or application failure."""
         self.bus.put(new_envelope(self.module_id, "telemetry", "action.receipt", envelope.correlation_id,
-            {"status": "generation_failed", "workflow_name": self.WORKFLOW_NAME,
-             "rejection_reason": str(error), "recovery_outcome": "not_published", "artifact_path": str(path)},
-            causation_id=envelope.id))
+            {"status": "superseded", "workflow_name": self.WORKFLOW_NAME,
+             "rejection_reason": reason, "recovery_outcome": "not_published",
+             "invocation_id": self.invocation_id}, causation_id=envelope.id))
 
     def reject_reply(self, batch: list[Envelope], reason: str, *, status: str = "rejected") -> None:
         """Retain a rejection and stop execution without invented speech.
@@ -332,30 +394,44 @@ class PublicDialogue(CognitiveWorkflow):
         from pm.memory.snapshot import GhostConflict
         envelope = batch[0]
         request = ActionRequest.model_validate(envelope.payload)
+        if self.cognitive_control is not None:
+            if not self.cognitive_control.wait_for_classification(self.stop_event):
+                if self.application.draining.is_set() and not self.stop_event.is_set():
+                    self.supersede_reply(envelope, "Shutdown left required input classification pending.")
+                return
         try:
-            if self.capability_provider is not None:
-                current = self.capability_provider().get("minecraft", {})
-                prior = self._public_context.capabilities.get("minecraft", {})
-                if (current.get("status"), current.get("tools")) != (prior.get("status"), prior.get("tools")):
+            if self.capability_owner is not None:
+                current = self.capability_owner.snapshot().minecraft
+                prior = self._public_context.capabilities.minecraft
+                if (current.status, current.tools) != (prior.status, prior.tools):
                     raise GhostConflict("Minecraft capability changed during public generation.")
-            if self._public_context.task_receipt.get("task_verified"):
+            task_receipt = self._public_context.task_receipt
+            if task_receipt is not None and (task_receipt.task_verified or task_receipt.file_checks):
                 from workflows.public_speech.reply_recovery import task_evidence
-                try:
-                    current_task = task_evidence(self._public_context.task_receipt)
-                except (OSError, ValueError, KeyError, TypeError, yaml_util.YAMLError) as error:
-                    self._public_context.task_receipt = {**self._public_context.task_receipt,
-                        "task_verified": False, "verification_error": type(error).__name__}
-                    raise GhostConflict("Task evidence became unreadable during public generation.") from error
-                if not current_task.get("task_verified"):
-                    self._public_context.task_receipt = current_task
+                current_task = task_evidence(task_receipt)
+                self._public_context.task_receipt = current_task
+                if task_receipt.task_verified and not current_task.task_verified:
                     raise GhostConflict("Verified task bytes changed during public generation.")
-            reply_id = commit_public_reply(
-                self.ghost, text, envelope.correlation_id, commit_id=self.invocation_id or new_id(),
-                action_id=None if recovery_outcome else request.knoxel_id, context=self._public_context,
-                addressee_entity_id=request.partner_entity_id,
-                recovery=recovery_outcome, review_reason=review_reason, review_judgment=review_judgment,
-                cancel=self.stop_event,
-            )
+                if current_task.file_checks != task_receipt.file_checks:
+                    raise GhostConflict("Reported artifact bytes changed during public generation.")
+            with self.ghost.lock:
+                reply_id = commit_public_reply(
+                    self.ghost, text, envelope.correlation_id, commit_id=self.invocation_id or new_id(),
+                    action_id=None if recovery_outcome else request.knoxel_id, context=self._public_context,
+                    addressee_entity_id=request.partner_entity_id,
+                    recovery=recovery_outcome, review_reason=review_reason, review_judgment=review_judgment,
+                    cognitive_control=self.cognitive_control,
+                    action_guidance_tick=request.gwt_tick,
+                    cancel=self.run_stop,
+                )
+                # A committed utterance remains an event if Critical arrives
+                # before its outbox publication or this invocation's exit.
+                self._reply_committed = True
+        except InteractionContextChanged as error:
+            self.supersede_reply(envelope, str(error))
+            if self.cognitive_control is not None:
+                self.cognitive_control.refresh_action(request)
+            return
         except GhostConflict as error:
             self.reject_reply(batch, str(error), status="stale")
             return

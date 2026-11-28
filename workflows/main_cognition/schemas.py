@@ -9,11 +9,15 @@ The request and the shared phase state are in
 """
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Self
+from pm.memory.evidence import EvidenceItem as MemoryCandidate
+from pm.memory.reconsolidation.coordination import ReconsolidationMode
+
+from enum import StrEnum
+from typing import Literal, Self
+from workflows.public_speech.task_receipts import TaskReceipt, read_optional_task_receipt
 
 from pydantic import (
-    BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, ValidationInfo, model_serializer, model_validator,
+    AliasChoices, AliasPath, BaseModel, ConfigDict, Field, JsonValue, SerializerFunctionWrapHandler, ValidationInfo, model_serializer, model_validator, field_validator,
 )
 
 from pm.constants import CODELET_BUDGET_DEFAULT, CODELET_BUDGET_MAX, DECISION_VARIANTS, EXPECTATION_COUNT
@@ -23,7 +27,9 @@ from pm.records.global_workspace import ShardChange
 from pm.context_render.story import RecordView
 from pm.records.workspace import ShardKey, WorkspaceShard
 from workflows.cognitive_control.schemas import FocusProposal, FocusState, WaitRequest
-from workflows.public_speech.public_context import Presentation
+from workflows.public_speech.public_context import ActionOrigin, Presentation
+from workflows.public_speech.dependencies import WorkDependencies
+from workflows.entity_context.schemas import EntityContextView, EntityClaimLayer
 
 
 class Stimulus(BaseModel):
@@ -64,10 +70,17 @@ class ActionArguments(BaseModel):
 
     operation: str = ""
     run_id: str = ""
+    related_run_id: str = ""
+    expected_epoch: int | None = None
+    yield_body: bool = False
+    change_source_id: int | None = None
+    change_reason: str = ""
     workflow_name: str = ""
     instructions: str = ""
     instruction: str = ""
-    minecraft_read: str = ""
+    constraints: list[str] = Field(default_factory=list[str])
+    minecraft_read: Literal["", "inventory", "state"] = ""
+    reconsolidation_mode: ReconsolidationMode = ReconsolidationMode.Background
     timeout_seconds: float | None = Field(default=None, strict=True)
 
     @model_serializer(mode="wrap")
@@ -76,7 +89,7 @@ class ActionArguments(BaseModel):
         return {key: value for key, value in data.items()
                 if key in self.model_fields_set or key not in type(self).model_fields}
 
-    def payload(self) -> dict:
+    def payload(self) -> dict[str, JsonValue]:
         """Return the supplied arguments for the target workflow."""
         return self.model_dump(mode="json")
 
@@ -95,8 +108,8 @@ class ExpectationDraft(BaseModel):
     content: str = ""
     expected_valence: float = Field(default=0.0, ge=-1.0, le=1.0)
     urgency: float = Field(default=0.3, ge=0.0, le=1.0)
-    about_entity_ids: list[int] = Field(default_factory=list)
-    supersedes_ids: list[int] = Field(default_factory=list)
+    about_entity_ids: list[int] = Field(default_factory=list[int])
+    supersedes_ids: list[int] = Field(default_factory=list[int])
 
 
 class ActionDispatch(BaseModel):
@@ -126,16 +139,22 @@ class ActionDispatch(BaseModel):
     action_type: str = "Reply"
     content: str = ""
     arguments: ActionArguments = Field(default_factory=ActionArguments)
-    depends_on: list[str] = Field(default_factory=list)
-    requires_completed: list[str] = Field(default_factory=list)
+    depends_on: list[str] = Field(default_factory=list[str])
+    requires_completed: list[str] = Field(default_factory=list[str])
     gwt_tick_id: int | None = None
     status: str = "proposed"  # proposed | dispatched | queued | rejected
     rejection_reason: str = ""
     presentation: Presentation = Field(default_factory=Presentation)
     group: ShardKey = Field(default_factory=ShardKey)
-    stimulus_ids: list[int] = Field(default_factory=list)
+    stimulus_ids: list[int] = Field(default_factory=list[int])
     correlation_id: str = ""
-    expectations: list[ExpectationDraft] = Field(default_factory=list)
+    expectations: list[ExpectationDraft] = Field(default_factory=list[ExpectationDraft])
+
+    def starts_memory_sleep(self) -> bool:
+        """Identify the private start that parks ordinary cognition for this worker."""
+        return (self.workflow_name == "memory_reconsolidation" and self.action_type == "ToolCall"
+                and self.arguments.reconsolidation_mode is ReconsolidationMode.Sleep
+                and not self.arguments.run_id and self.arguments.operation in {"", "start"})
 
 
 class RequestShard(BaseModel):
@@ -189,16 +208,25 @@ class ActionRequest(BaseModel):
     group: ShardKey = Field(default_factory=ShardKey)
     partner_entity_id: int | None = None
     partner_name: str = ""
-    stimuli: list[Stimulus] = Field(default_factory=list)
-    shards: list[RequestShard] = Field(default_factory=list)
+    stimuli: list[Stimulus] = Field(default_factory=list[Stimulus])
+    shards: list[RequestShard] = Field(default_factory=list[RequestShard])
     presentation: Presentation = Field(default_factory=Presentation)
     workspace: str = ""
     affect: str = ""
     regulation: str = ""
-    task_receipt: dict = Field(default_factory=dict)
+    task_receipt: TaskReceipt | None = None
     recovery_outcome: str = ""
+    action_origin: ActionOrigin = "main"
+    interaction_selection_id: str = ""
+    interaction_dependencies: WorkDependencies | None = None
+    entity_contexts: list[EntityContextView] = Field(default_factory=list[EntityContextView])
 
-    def payload(self) -> dict:
+    @field_validator("task_receipt", mode="before")
+    @classmethod
+    def read_task_receipt(cls, value: object) -> TaskReceipt | None:
+        return read_optional_task_receipt(value)
+
+    def payload(self) -> dict[str, JsonValue]:
         """Return the JSON payload of the envelope."""
         return self.model_dump(mode="json")
 
@@ -225,6 +253,7 @@ class ActionMetadata(BaseModel):
     presentation: Presentation = Field(default_factory=Presentation)
     affect_summary: str = ""
     regulation: str = ""
+    recovery_outcome: str = ""
     public_reply_id: int | None = None
 
 
@@ -247,6 +276,16 @@ class RecordMetadataView(BaseModel):
 
     memory_kind: str = ""
     exchange_status: str = ""
+    recovery_outcome: str = ""
+
+
+class WorkflowTaskRequest(BaseModel):
+    """Explicit work requested by the speaker of this triaged input."""
+
+    model_config = ConfigDict(extra="forbid")
+    workflow_name: str
+    constraints: list[str] = Field(default_factory=list[str], max_length=12,
+        description="Verbatim clauses naming quantities, items, locations, return targets, or other requirements.")
 
 
 class TriageItem(BaseModel):
@@ -256,11 +295,22 @@ class TriageItem(BaseModel):
     urgency: float = 0.0
     relevance: float = 0.0
     reasoning: str = ""
-    evidence_ids: list[int] = Field(default_factory=list)
+    evidence_ids: list[int] = Field(default_factory=list[int])
+    body_operation: Literal['stop', 'status', 'resume', 'yield'] | None = None
+    workflow_task: WorkflowTaskRequest | None = None
 
 
 #: Triage categories from the least to the most important.
 TRIAGE_CATEGORIES = ("Insignificant", "Moderate", "Significant", "Critical")
+
+
+class TriageCheck(BaseModel):
+    stimulus_ids: tuple[int, ...]
+    shown_evidence_ids: frozenset[int]
+    workflow_task_names: frozenset[str] = frozenset()
+    classify_body_operation: bool = False
+    shown_inputs: dict[int, str] = Field(default_factory=dict[int, str])  # pm-lint: allow PM004 -- rendered utterances by source ID
+    original_inputs: dict[int, str] = Field(default_factory=dict[int, str])  # pm-lint: allow PM004 -- original utterances indexed by source knoxel ID
 
 
 class TriageResult(BaseModel):
@@ -271,15 +321,40 @@ class TriageResult(BaseModel):
     and so drop its decision.
     """
 
-    items: list[TriageItem] = Field(default_factory=list)
+    items: list[TriageItem] = Field(default_factory=list[TriageItem])
     codelet_budget: int = Field(default=CODELET_BUDGET_DEFAULT, ge=1, le=CODELET_BUDGET_MAX)
 
     @model_validator(mode="after")
-    def _known_categories(self) -> Self:
+    def _known_categories(self, info: ValidationInfo) -> Self:
         unknown = sorted({item.category for item in self.items} - set(TRIAGE_CATEGORIES))
         if unknown:
             raise ValueError(f"Unknown categories {', '.join(map(repr, unknown))}. "
                              f"Use one of {', '.join(TRIAGE_CATEGORIES)}.")
+        if info.context is not None:
+            if not isinstance(info.context, TriageCheck):
+                raise TypeError("Triage requires a typed TriageCheck validation context.")
+            expected_ids = info.context.stimulus_ids
+            actual_ids = [item.knoxel_id for item in self.items]
+            if len(actual_ids) != len(set(actual_ids)) or set(actual_ids) != set(expected_ids):
+                raise ValueError(f"Classify exactly these event IDs once each: {expected_ids}.")
+            for item in self.items:
+                if info.context.classify_body_operation and "body_operation" not in item.model_fields_set:
+                    raise ValueError(f"Add body_operation inside items for knoxel_id {item.knoxel_id}: status, stop, resume, yield, or null.")
+                if item.body_operation and item.workflow_task:
+                    raise ValueError("An existing body operation and a new workflow task cannot share a triage item.")
+                unknown_sources = sorted(set(item.evidence_ids) - info.context.shown_evidence_ids)
+                if unknown_sources:
+                    raise ValueError(f"Evidence IDs {unknown_sources} were not shown. Cite actual source IDs or use an empty evidence_ids list.")
+                task = item.workflow_task
+                if task is None:
+                    continue
+                if item.category == "Critical" or task.workflow_name not in info.context.workflow_task_names:
+                    raise ValueError("Set workflow_task to null for Critical inputs or unavailable workflows.")
+                original = info.context.original_inputs[item.knoxel_id]
+                shown = info.context.shown_inputs.get(item.knoxel_id, original)
+                for clause in task.constraints:
+                    if not clause.strip() or clause not in original or clause not in shown:
+                        raise ValueError(f"Workflow task constraint {clause!r} must quote the current input exactly.")
         return self
 
 
@@ -294,10 +369,10 @@ class AppraisalResult(BaseModel):
     """
 
     feeling: str = ""
-    emotion_delta: dict[str, float] = Field(default_factory=dict)
-    need_delta: dict[str, float] = Field(default_factory=dict)
+    emotion_delta: dict[str, float] = Field(default_factory=dict[str, float])
+    need_delta: dict[str, float] = Field(default_factory=dict[str, float])
     appraisal: dict[str, float] = Field(
-        default_factory=dict,
+        default_factory=dict[str, float],
         description="Optional appraisal axes. Keys match AppraisalGeneral or AppraisalSocial fields.",
     )
     expectation_error: float = Field(
@@ -305,7 +380,7 @@ class AppraisalResult(BaseModel):
         description="Observed minus anticipated outcome. Positive is better than expected.",
     )
     reasoning: str = ""
-    evidence_ids: list[int] = Field(default_factory=list)
+    evidence_ids: list[int] = Field(default_factory=list[int])
 
     @model_validator(mode="after")
     def _known_names(self) -> Self:
@@ -331,7 +406,7 @@ class AppraisalResult(BaseModel):
         return AppraisalGeneral.model_validate(self.appraisal)
 
     def social(self) -> AppraisalSocial:
-        """Return the social appraisal axes. An omitted axis has its default."""
+        """Validate social values, retaining supplied field names for relationship updates."""
         return AppraisalSocial.model_validate(self.appraisal)
 
 
@@ -349,7 +424,7 @@ class AppraisalAffect(BaseModel):
     """
 
     appraisal_state: FullMentalState = Field(default_factory=FullMentalState)
-    delta_vec: list[float] = Field(default_factory=list)
+    delta_vec: list[float] = Field(default_factory=list[float])
     entity_id: int | None = None
     regulation: str = ""
     felt: str = ""
@@ -372,14 +447,54 @@ class BeliefUpdate(BaseModel):
     quote: str = Field(min_length=1)
     belief_key: str = Field(min_length=1)
     correction: bool = False
+    subject_entity_id: int | None = Field(default=None, gt=0)
+    entity_layer: EntityClaimLayer = "background"
+    correction_target_ids: list[str] = Field(default_factory=list[str])
+
+
+class RecallValidationContext(BaseModel):
+    """The memory candidates that one recall answer may select.
+
+    The retrieve phase passes this as the pydantic validation context of
+    :class:`ContextResult`. A selected id outside the supplied candidates is
+    then a schema violation, so :func:`pm.llm.structured.complete_json` rejects
+    the answer and asks the model again in its own repair loop. The phase does
+    not run a separate check afterwards, which would end the cycle.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    candidate_ids: frozenset[int]
 
 
 class ContextResult(BaseModel):
-    memories: list[str] = Field(default_factory=list)
-    active_goals: list[str] = Field(default_factory=list)
-    capabilities: list[str] = Field(default_factory=list)
-    candidate_ids: list[int] = Field(default_factory=list)
-    belief_updates: list[BeliefUpdate] = Field(default_factory=list)
+    """One model answer to the retrieval prompt."""
+
+    memories: list[str] = Field(default_factory=list[str])
+    active_goals: list[str] = Field(default_factory=list[str])
+    capabilities: list[str] = Field(default_factory=list[str])
+    candidate_ids: list[int] = Field(default_factory=list[int])
+    belief_updates: list[BeliefUpdate] = Field(default_factory=list[BeliefUpdate], max_length=4)
+
+    @model_validator(mode="after")
+    def check_candidate_ids(self, info: ValidationInfo) -> Self:
+        """Reject a selected id that was never offered as a candidate.
+
+        The recall prompt shows many record ids that are not selectable, so
+        copying an id out of the story is a common answer. The message names
+        the offending id and the marker to copy, because the repair turn shows
+        the model this exact problem.
+        """
+        context = info.context
+        if isinstance(context, RecallValidationContext):
+            for candidate_id in self.candidate_ids:
+                if candidate_id not in context.candidate_ids:
+                    raise ValueError(
+                        f"candidate_ids contains {candidate_id}, which is not a supplied memory candidate. Copy"
+                        " each id from the 'candidate_id=' marker that opens a memory. Numbers elsewhere, inside a"
+                        " memory's text or in the story, are evidence sources and record references, not"
+                        " selectable candidates.")
+        return self
 
 
 class VariantPercept(BaseModel):
@@ -401,13 +516,13 @@ class VariantPercept(BaseModel):
     record_id: int = 0
     percept_type: str = ""
     text: str = ""
-    details: dict[str, str | list[str]] = Field(default_factory=dict)
+    details: dict[str, str | list[str]] = Field(default_factory=dict[str, str | list[str]])
     salience: float = 0.0
     valence: float = 0.0
-    appraisal_general: AppraisalGeneral = Field(default_factory=AppraisalGeneral)
-    appraisal_social: AppraisalSocial = Field(default_factory=AppraisalSocial)
-    appraisal_vec: list[float] = Field(default_factory=list)
-    delta_vec: list[float] = Field(default_factory=list)
+    appraisal_general: AppraisalGeneral = Field(default=AppraisalGeneral(goal_congruence=0.0, certainty=0.5, control_self=0.5, agency_other=0.0, novelty=0.0, norm_violation=0.0, bodily_threat=0.0, pattern_fit=0.0, body_signal=0.0, aversive_pressure=0.0, attractor_distance=0.0, repulsor_distance=0.0, salience=0.0))
+    appraisal_social: AppraisalSocial = Field(default=AppraisalSocial(perceived_warmth=0.0, fairness=0.0, inclusion_exclusion=0.0, reciprocity=0.0, power_imbalance=0.0, perceived_intimacy=0.0, trust_cues=0.0, embarrassment=0.0, admiration=0.0, contempt=0.0))
+    appraisal_vec: list[float] = Field(default_factory=list[float])
+    delta_vec: list[float] = Field(default_factory=list[float])
     activation: float = 0.0
 
 
@@ -424,16 +539,16 @@ class CodeletVariant(BaseModel):
 
     recommendation: str = ""
     recommendation_id: int = 0
-    recommendation_vec: list[float] = Field(default_factory=list)
-    recommendation_delta_vec: list[float] = Field(default_factory=list)
+    recommendation_vec: list[float] = Field(default_factory=list[float])
+    recommendation_delta_vec: list[float] = Field(default_factory=list[float])
     salience: float = 0.0
     valence: float = 0.0
-    percepts: list[VariantPercept] = Field(default_factory=list)
+    percepts: list[VariantPercept] = Field(default_factory=list[VariantPercept])
     target_shard: ShardKey = Field(default_factory=ShardKey)
     #: The target word the model wrote, when it named a shard that this cycle
     #: does not have. Empty when the target needed no correction.
     target_note: str = ""
-    about_ids: list[int] = Field(default_factory=list)
+    about_ids: list[int] = Field(default_factory=list[int])
 
 
 class CodeletOutput(BaseModel):
@@ -442,7 +557,7 @@ class CodeletOutput(BaseModel):
     codelet: str = ""
     mode: str = ""
     wave: int = 0
-    variants: list[CodeletVariant] = Field(default_factory=list)
+    variants: list[CodeletVariant] = Field(default_factory=list[CodeletVariant])
 
 
 class ActivationScore(BaseModel):
@@ -476,8 +591,8 @@ class PathwayBoost(BaseModel):
     source: str = ""
     target: str = ""
     strength: float = 0.0
-    skipped: list[str] = Field(default_factory=list)
-    precursor_ids: list[int] = Field(default_factory=list)
+    skipped: list[str] = Field(default_factory=list[str])
+    precursor_ids: list[int] = Field(default_factory=list[int])
 
 
 class CodeletRun(BaseModel):
@@ -494,8 +609,8 @@ class CodeletRun(BaseModel):
     status: str = "ran"
     reason: str = ""
     score: float = 0.0
-    view_ids: list[int] = Field(default_factory=list)
-    precursor_ids: list[int] = Field(default_factory=list)
+    view_ids: list[int] = Field(default_factory=list[int])
+    precursor_ids: list[int] = Field(default_factory=list[int])
     calls: int = 0
     seconds: float = 0.0
 
@@ -524,13 +639,13 @@ class CodeletsResult(BaseModel):
     definitions_version: str = ""
     definitions_digest: str = ""
     budget: int = 0
-    scores: list[ActivationScore] = Field(default_factory=list)
-    ratings: dict[str, float] = Field(default_factory=dict)
+    scores: list[ActivationScore] = Field(default_factory=list[ActivationScore])
+    ratings: dict[str, float] = Field(default_factory=dict[str, float])
     patterns: str = ""
-    echo_ids: list[int] = Field(default_factory=list)
-    runs: list[CodeletRun] = Field(default_factory=list)
-    outputs: list[CodeletOutput] = Field(default_factory=list)
-    pathway_boosts: list[PathwayBoost] = Field(default_factory=list)
+    echo_ids: list[int] = Field(default_factory=list[int])
+    runs: list[CodeletRun] = Field(default_factory=list[CodeletRun])
+    outputs: list[CodeletOutput] = Field(default_factory=list[CodeletOutput])
+    pathway_boosts: list[PathwayBoost] = Field(default_factory=list[PathwayBoost])
     cost: CodeletCost = Field(default_factory=CodeletCost)
 
 
@@ -545,7 +660,7 @@ class CodeletRatings(BaseModel):
     """
 
     patterns: str = ""
-    ratings: dict[str, float] = Field(default_factory=dict)
+    ratings: dict[str, float] = Field(default_factory=dict[str, float])
 
     @model_validator(mode="after")
     def _bounded(self) -> Self:
@@ -569,10 +684,10 @@ class AgentCodeletJob(BaseModel):
     codelet: str = ""
     story: str = ""
     instruction: str = ""
-    retrieval_plan: list[str] = Field(default_factory=list)
+    retrieval_plan: list[str] = Field(default_factory=list[str])
     view: str = ""
-    view_ids: list[int] = Field(default_factory=list)
-    known_ids: list[int] = Field(default_factory=list)
+    view_ids: list[int] = Field(default_factory=list[int])
+    known_ids: list[int] = Field(default_factory=list[int])
 
 
 class AgentCodeletAnswer(BaseModel):
@@ -585,8 +700,8 @@ class AgentCodeletAnswer(BaseModel):
     """
 
     recommendation: str = Field(default="", min_length=1)
-    evidence_ids: list[int] = Field(default_factory=list)
-    records: list[RecordView] = Field(default_factory=list)
+    evidence_ids: list[int] = Field(default_factory=list[int])
+    records: list[RecordView] = Field(default_factory=list[RecordView])
     session_ref: str = ""
 
 
@@ -599,7 +714,7 @@ class ShardStream(BaseModel):
     """
 
     key: ShardKey = Field(default_factory=ShardKey)
-    record_ids: list[int] = Field(default_factory=list)
+    record_ids: list[int] = Field(default_factory=list[int])
 
 
 class StructureDraft(BaseModel):
@@ -620,8 +735,8 @@ class StructureDraft(BaseModel):
     kind: str = ""
     theme: str = ""
     reason: str = ""
-    record_ids: list[int] = Field(default_factory=list)
-    relations: list[StructureRelation] = Field(default_factory=list)
+    record_ids: list[int] = Field(default_factory=list[int])
+    relations: list[StructureRelation] = Field(default_factory=list[StructureRelation])
     target_shard: ShardKey = Field(default_factory=ShardKey)
     valence: float = 0.0
     salience: float = 0.0
@@ -649,8 +764,8 @@ class BoundStructure(BaseModel):
 
     theme: str = Field(default="", min_length=1)
     reason: str = Field(default="", min_length=1)
-    record_ids: list[int] = Field(default_factory=list, min_length=2)
-    relations: list[BoundRelation] = Field(default_factory=list)
+    record_ids: list[int] = Field(default_factory=list[int], min_length=2)
+    relations: list[BoundRelation] = Field(default_factory=list[BoundRelation])
     target: str = "self"
 
 
@@ -659,7 +774,7 @@ class BinderAnswer(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    structures: list[BoundStructure] = Field(default_factory=list)
+    structures: list[BoundStructure] = Field(default_factory=list[BoundStructure])
 
 
 class StructuresResult(BaseModel):
@@ -670,8 +785,8 @@ class StructuresResult(BaseModel):
     number of topical clusters.
     """
 
-    structures: list[StructureDraft] = Field(default_factory=list)
-    view_ids: list[int] = Field(default_factory=list)
+    structures: list[StructureDraft] = Field(default_factory=list[StructureDraft])
+    view_ids: list[int] = Field(default_factory=list[int])
     clusters: int = 0
     calls: int = 0
 
@@ -691,7 +806,7 @@ class StructureRatings(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    ratings: list[StructureRating] = Field(default_factory=list)
+    ratings: list[StructureRating] = Field(default_factory=list[StructureRating])
 
 
 class RatedStructure(BaseModel):
@@ -717,7 +832,7 @@ class ShardRatings(BaseModel):
     """The attention scores of all structures for one shard."""
 
     key: ShardKey = Field(default_factory=ShardKey)
-    ratings: list[RatedStructure] = Field(default_factory=list)
+    ratings: list[RatedStructure] = Field(default_factory=list[RatedStructure])
 
 
 class AttentionResult(BaseModel):
@@ -730,10 +845,10 @@ class AttentionResult(BaseModel):
     a ``deliberate_focus`` endorsement. ``calls`` counts the rating calls.
     """
 
-    ratings: list[ShardRatings] = Field(default_factory=list)
-    changes: list[ShardChange] = Field(default_factory=list)
+    ratings: list[ShardRatings] = Field(default_factory=list[ShardRatings])
+    changes: list[ShardChange] = Field(default_factory=list[ShardChange])
     focus: FocusState | None = None
-    focus_ids: list[int] = Field(default_factory=list)
+    focus_ids: list[int] = Field(default_factory=list[int])
     calls: int = 0
 
 
@@ -746,7 +861,7 @@ class GoalChange(BaseModel):
 
 
 class GoalsResult(BaseModel):
-    changes: list[GoalChange] = Field(default_factory=list)
+    changes: list[GoalChange] = Field(default_factory=list[GoalChange])
 
 
 class GroupExperience(BaseModel):
@@ -783,7 +898,7 @@ class ExperienceResult(BaseModel):
     text: str = ""
     seed: str = ""
     record_id: int = 0
-    groups: list[GroupExperience] = Field(default_factory=list)
+    groups: list[GroupExperience] = Field(default_factory=list[GroupExperience])
 
     def text_for(self, key: ShardKey) -> str:
         """Return the experience that the calls of group ``key`` read."""
@@ -822,6 +937,46 @@ TICKET_OPENINGS = ("generate", "validate", "acknowledge", "provide", "ensure", "
 SYSTEM_WORDS = ("ToolCall", "workflow", "action_type")
 
 
+class InhibitionVerdict(StrEnum):
+    """The gate's three-way judgment on one proposed move."""
+
+    ALLOW = "allow"
+    REVISE = "revise"
+    SILENCE = "silence"
+
+
+class DecisionInhibition(BaseModel):
+    """A retained judgment on whether a proposed move is justified now.
+
+    ``revise`` is the model's "she should speak, but differently". It behaves as
+    ``allow`` until a rewrite step exists, so the gate no longer has to choose
+    between an unsuitable move and silence.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    verdict: InhibitionVerdict = Field(
+        description="allow the move as proposed, revise for a smaller or gentler move that is treated as allow "
+        "for now, or silence to withhold the move.")
+    reason: str = Field(min_length=1, description="Reason grounded in actual events and delivery history.")
+
+
+class ReminderEvidence(BaseModel):
+    """Public words underlying an attempted reminder about an unanswered question."""
+
+    question_record_id: int | None
+    question_quote: str
+    partner_or_event_record_id: int | None
+    reason_to_interrupt_quote: str
+
+
+class InhibitionAssessment(DecisionInhibition):
+    """A reminder needs inspectable evidence even when the model approves it."""
+
+    reminds_partner_about_unanswered_question: bool
+    reminder_evidence: ReminderEvidence | None
+
+
 class DecisionCheck(BaseModel):
     """The validation context of one decide answer.
 
@@ -829,7 +984,7 @@ class DecisionCheck(BaseModel):
     names one is routing text, not a choice of the character.
     """
 
-    workflow_names: list[str] = Field(default_factory=list)
+    workflow_names: list[str] = Field(default_factory=list[str])
 
 
 class DecisionAnswer(BaseModel):
@@ -844,13 +999,15 @@ class DecisionAnswer(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    variants: list[str] = Field(default_factory=list)
+    variants: list[str] = Field(default_factory=list[str])
 
     @model_validator(mode="after")
     def _story_words(self, info: ValidationInfo) -> Self:
         if len(self.variants) not in (0, DECISION_VARIANTS):
             raise ValueError(f"Write exactly {DECISION_VARIANTS} decision variants, or an empty list.")
-        check = DecisionCheck.model_validate(info.context or {})
+        check = info.context if info.context is not None else DecisionCheck()
+        if not isinstance(check, DecisionCheck):
+            raise TypeError("Decision validation requires DecisionCheck.")
         for text in self.variants:
             words = text.strip()
             if not words:
@@ -868,7 +1025,12 @@ class DecisionAnswer(BaseModel):
 class RouteCheck(BaseModel):
     """The validation context of one route answer: the available workflow names."""
 
-    workflow_names: list[str] = Field(default_factory=list)
+    workflow_names: list[str] = Field(default_factory=list[str])
+    visible_run_ids: frozenset[str] = frozenset()
+    updatable_run_ids: frozenset[str] = frozenset()
+    pending_revision_run_ids: frozenset[str] = frozenset()
+    partner_sources: frozenset[int] = frozenset()
+    change_sources: frozenset[int] = frozenset()
 
 
 class RouteChoice(BaseModel):
@@ -900,15 +1062,56 @@ class RouteAnswer(RouteChoice):
 
     model_config = ConfigDict(extra="forbid")
 
+    parallel_inquiry: str = Field(default="", description="Independent private assistant inquiry to perform alongside this managed task.")
+
     @model_validator(mode="after")
     def _known(self, info: ValidationInfo) -> Self:
         if self.action_type not in ACTION_TYPES:
             raise ValueError(f"Unsupported action_type {self.action_type!r}. Allowed: {', '.join(ACTION_TYPES)}.")
-        allowed = RouteCheck.model_validate(info.context or {}).workflow_names
+        check = info.context if info.context is not None else RouteCheck()
+        if not isinstance(check, RouteCheck):
+            raise TypeError("Route validation requires RouteCheck.")
+        args = self.arguments
+        if "reconsolidation_mode" in args.model_fields_set:
+            if self.workflow_name != "memory_reconsolidation" or args.operation not in {"", "start"} or args.run_id:
+                if args.reconsolidation_mode is not ReconsolidationMode.Background:
+                    raise ValueError("Choose the memory_reconsolidation workflow to start memory work in either mode.")
+                # Target payloads contain only explicitly supplied fields. Omit the neutral default.
+                self.arguments = ActionArguments.model_validate(args.model_dump(exclude={"reconsolidation_mode"}))
+            if args.reconsolidation_mode is ReconsolidationMode.Sleep and self.action_type != "ToolCall":
+                raise ValueError("Sorting memories while asleep requires a private ToolCall.")
+        if args.related_run_id and (self.workflow_name not in {"assistant", "tool_call"}
+                                    or args.related_run_id not in check.visible_run_ids):
+            raise ValueError("A related tool inquiry needs a run ID from the supplied receipts.")
+        if self.workflow_name == "self_management" and args.operation not in {
+                "start", "update", "status", "list", "terminate", "answer", "resume"}:
+            raise ValueError("Choose a named self-management operation.")
+        if self.action_type not in QUIET_ACTIONS and (args.operation == "update" or
+                (args.run_id and not args.operation and self.workflow_name != "self_management")):
+            if args.run_id not in check.updatable_run_ids:
+                raise ValueError("The target run must be open for instruction changes.")
+            if args.change_source_id not in check.change_sources or not args.change_reason.strip():
+                raise ValueError("An update needs a current change_source_id and a concrete change_reason. "
+                                 "If the goal is unchanged, let the worker continue.")
+            if args.run_id in check.pending_revision_run_ids and args.change_source_id not in check.partner_sources:
+                raise ValueError("The worker has not consumed its last revision. Let it reach its boundary "
+                                 "unless a new partner instruction supersedes that revision.")
+            if not (args.instructions.strip() or args.instruction.strip()):
+                raise ValueError("Supply the revised task, retaining the original site and unaffected requirements.")
+        if self.workflow_name == "assistant" and self.action_type != "ToolCall":
+            raise ValueError("The assistant action is private and requires ToolCall.")
+        if self.parallel_inquiry and ("assistant" not in check.workflow_names or self.workflow_name == "assistant"
+                                     or self.action_type not in {"ToolCall", "ToolCallAndReply"}):
+            raise ValueError("A parallel inquiry requires an available assistant and an independent task.")
+        if self.parallel_inquiry and args.run_id and args.run_id not in check.visible_run_ids:
+            raise ValueError("A parallel inquiry can refer only to a worker in the supplied receipts.")
+        allowed = check.workflow_names
         if self.action_type not in QUIET_ACTIONS and self.workflow_name not in allowed:
             raise ValueError(f"workflow_name {self.workflow_name!r} is not available. "
                              f"Available: {', '.join(allowed)}.")
         if self.action_type == "Sleep" and "timeout_seconds" in self.arguments.model_fields_set:
+            if self.arguments.timeout_seconds is None:
+                raise ValueError("Sleep requires a numeric timeout_seconds.")
             WaitRequest(seconds=self.arguments.timeout_seconds)
         return self
 
@@ -923,7 +1126,7 @@ class RoutedDecision(BaseModel):
     """
 
     group: ShardKey = Field(default_factory=ShardKey)
-    stimulus_ids: list[int] = Field(default_factory=list)
+    stimulus_ids: list[int] = Field(default_factory=list[int])
     correlation_id: str = ""
     decision: str = ""
     route: RouteChoice = Field(default_factory=RouteChoice)
@@ -944,7 +1147,7 @@ class ExpectationAnswer(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    expectations: list[ExpectationAnswerItem] = Field(default_factory=list)
+    expectations: list[ExpectationAnswerItem] = Field(default_factory=list[ExpectationAnswerItem])
 
     @model_validator(mode="after")
     def _count(self) -> Self:
@@ -958,7 +1161,8 @@ class OpenExpectation(BaseModel):
 
     The fields copy the ``ExpectationRecord``. ``revision`` is the revision
     that the cycle read, so the commit can reject a concurrent change.
-    ``tick_id`` is the tick that recorded it.
+    ``tick_id`` is the tick that recorded it. ``origin`` and
+    ``counted_observation_ids`` have no default: the host always knows them.
     """
 
     record_id: int = 0
@@ -968,7 +1172,11 @@ class OpenExpectation(BaseModel):
     fulfillment: float = 0.0
     tick_id: int = 0
     revision: int = 1
-    about_entity_ids: list[int] = Field(default_factory=list)
+    about_entity_ids: list[int] = Field(default_factory=list[int])
+    origin: Literal["main_cognition", "private_loop"] = Field(
+        description="Which loop recorded the expectation. Main cognition checks both kinds.")
+    counted_observation_ids: list[int] = Field(
+        description="Observed records already rated against this expectation; the check skips them.")
 
 
 class ExpectationFulfillment(BaseModel):
@@ -991,7 +1199,7 @@ class ExpectationCheckAnswer(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    fulfillments: list[ExpectationFulfillment] = Field(default_factory=list)
+    fulfillments: list[ExpectationFulfillment] = Field(default_factory=list[ExpectationFulfillment])
 
 
 class ExpectationOutcome(BaseModel):
@@ -1015,34 +1223,14 @@ class ExpectationOutcome(BaseModel):
     valence_impact: float = 0.0
     fear_impact: float = 0.0
     status: str = "pending"
-    observation_ids: list[int] = Field(default_factory=list)
-
-
-class MemoryCandidate(BaseModel):
-    """One retrieved memory that the cycle may select.
-
-    ``scope`` and ``provenance`` are record fields as the retrieval service
-    serialized them. The cycle passes them on unchanged.
-    """
-
-    knoxel_id: int = 0
-    text: str = ""
-    revision: int = 1
-    memory_kind: str = "attributed_record"
-    scope: dict = Field(default_factory=dict)
-    provenance: dict | None = None
-    source_ids: list[int] = Field(default_factory=list)
-    timestamp: str | None = None
-    historical: bool = False
-    score: float = 0.0
-    reasons: list[str] = Field(default_factory=list)
-    deception_intent_id: int | None = None
-    evidence_role: str = "background"
+    observation_ids: list[int] = Field(default_factory=list[int])
 
 
 class WorkflowOption(BaseModel):
     name: str = ""
     description: str = ""
+    routine_start: bool = False
+    exclusive_resource: str = ""
 
 
 class ManagedRunView(BaseModel):
@@ -1053,6 +1241,12 @@ class ManagedRunView(BaseModel):
     state: str | None = None
     instructions: str | None = None
     parent_correlation: str | None = None
+    singleton_key: str = ""
+    original_instructions: str = Field(default="", validation_alias=AliasChoices("original_instructions",
+        AliasPath("events", 0, "message", "receipt", "instructions"), AliasPath("arguments", "instructions")))
+    revision: int = 0
+    applied_revision: int = 0
+    updates_open: bool = True
 
 
 class GoalRecordView(BaseModel):
@@ -1074,8 +1268,8 @@ class MentalProposal(BaseModel):
     instruction: str = ""
     summary: str = ""
     disposition: str = "propose"
-    evidence_ids: list[int] = Field(default_factory=list)
-    goal_changes: list[GoalChange] = Field(default_factory=list)
+    evidence_ids: list[int] = Field(default_factory=list[int])
+    goal_changes: list[GoalChange] = Field(default_factory=list[GoalChange])
 
 
 class FocusProposalRef(BaseModel):

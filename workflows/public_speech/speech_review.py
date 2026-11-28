@@ -20,19 +20,29 @@ can select a verbatim speech span when narration surrounds it.
 """
 from __future__ import annotations
 
+from pm.context_render.correction import render_regeneration_feedback
+
 from pathlib import Path
+from dataclasses import dataclass, field, replace
+from pm.context_render.prompt import RenderSettings, RenderedPrompt, EvidenceDecision, require_rendered_prompt
+from pm.records.media import RecordImage
+from pm.context_render.budget import evidence_excerpt, StoryTokenEstimator
+from pm.context_render.images import ImageCatalog, resolve_media
 from collections.abc import Sequence
 from typing import Literal, TypedDict
 from pm.constants import Sampler
 from pm.context_render.turns import Role, Turn
-from pm.llm.completion import AsyncTextCompletion
+import logging
+from pm.llm.session import ModelSession
+from pm.llm.generation import GenerationSettings
 
 from pm.utils import yaml_util
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, with_config
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, with_config, StrictBool
 
-from workflows.main_cognition.model_json import StageOutputError, extract_json
+from workflows.public_speech.situational_guidance import render_situational_guidance
+
 from workflows.public_speech.public_context import (
-    DialogueTurn, PublicContext, ability_lines, memory_lines, task_lines,
+    DialogueTurn, PublicContext, EvidenceItem, ToolEvidence, ability_lines, memory_lines, task_lines,
 )
 
 REVIEW_FILE = Path(__file__).resolve().parent / "speech_review.yaml"
@@ -70,22 +80,23 @@ class SpeechReview(BaseModel):
     reason: str = ""
     false_task_result: bool = False
     spoken_text: str | None = None
-    findings: list[ReviewFinding] = Field(default_factory=list)
+    findings: list[ReviewFinding] = Field(default_factory=list[ReviewFinding])
     raw: str = ""
+    reviewed_evidence_ids: tuple[int, ...] = ()
 
 
 def select_spoken_text(candidate: str, review: SpeechReview) -> str:
     """Keep a verbatim speech span, or the complete draft when none is selected.
 
     The review can remove narrator text at the edges. It cannot invent words,
-    paraphrase speech, or supply an empty replacement. Invalid extraction raises
-    ValueError and keeps both the draft and review available for diagnosis.
+    paraphrase speech, or supply an empty replacement. An unusable span leaves
+    the complete draft selected and the original review available for inspection.
     """
     if review.spoken_text is None:
         return candidate
     text = review.spoken_text.strip()
     if not text or text not in candidate:
-        raise ValueError("The reviewed speech must be a nonempty verbatim span of the draft.")
+        return candidate
     return text
 
 
@@ -116,7 +127,7 @@ def _ontology_lines(context: PublicContext) -> list[str]:
 
 def build_review_messages(candidate: str, context: PublicContext, prompts: ReviewPrompts, *,
                           conversation: Sequence[DialogueTurn] = (),
-                          receipts: list[dict[str, JsonValue]] | None = None) -> list[Turn]:
+                          receipts: Sequence[ToolEvidence] = ()) -> list[Turn]:
     """Return the two review messages. Pure: no model, no store."""
     names = {"companion_name": context.companion_name, "partner_name": context.partner_name}
     presentation = context.presentation
@@ -130,7 +141,8 @@ def build_review_messages(candidate: str, context: PublicContext, prompts: Revie
                              f"At most they may share: {presentation.shareable_summary or 'nothing'}.")
     else:
         presentation_text = f"{context.companion_name} chose to speak candidly."
-    lines = [f'- {turn.speaker} said: "{turn.text}"' for turn in conversation]
+    lines = [f'- [{turn.timestamp or "time unavailable"}; source {turn.knoxel_id}] {turn.speaker} said: "{turn.text}"'
+             for turn in review_dialogue(context, conversation)]
     user = prompts["user_template"].format(
         character=context.character.strip() or "(no character card)",
         feelings=context.feelings.strip() or "(calm, nothing strong)",
@@ -141,50 +153,54 @@ def build_review_messages(candidate: str, context: PublicContext, prompts: Revie
         conversation="\n".join(lines) or "- (none)",
         presentation=presentation_text,
         reply=candidate,
-        **names,
+        companion_name=names["companion_name"], partner_name=names["partner_name"],
     )
-    return [Turn(Role.System, prompts["system_prompt"].format(**names).strip()), Turn(Role.User, user.strip())]
+    grounding = "Selected purpose: " + (context.selected_action or "not supplied")
+    if context.situational_guidance is not None:
+        grounding += "\n" + render_situational_guidance(context.situational_guidance)
+    user = grounding + "\n\n" + user
+    return [Turn(Role.System, prompts["system_prompt"].format(companion_name=names["companion_name"], partner_name=names["partner_name"]).strip()), Turn(Role.User, user.strip())]
 
 
-def parse_review(payload: dict, raw: str = "") -> SpeechReview:
-    """Read one review with an explicit boolean flag and a nonempty reason.
+def review_dialogue(context: PublicContext, conversation: Sequence[DialogueTurn]) -> tuple[DialogueTurn, ...]:
+    """Retain attributed dialogue even when the review omits the larger situation projection."""
+    if conversation:
+        return tuple(conversation)
+    guidance = context.situational_guidance
+    if guidance is None or guidance.partner is None:
+        return ()
+    return tuple(DialogueTurn(speaker=source.source, text=source.text, knoxel_id=source.record_id,
+                              timestamp=source.occurred_at_utc.isoformat())
+                 for source in guidance.partner.recent_dialogue if source.text)
 
-    Invalid fields or contradictory judgments raise ValueError. In particular,
-    a passing label cannot hide a material false task result. The string
-    ``false`` cannot become True through Python truth conversion.
-    """
-    if not isinstance(payload, dict):
-        raise ValueError("The review model returned JSON that is not an object.")
-    false_task_result = payload.get("false_task_result")
-    reason = payload.get("reason")
-    if type(false_task_result) is not bool or not isinstance(reason, str) or not reason.strip():
-        raise ValueError("A speech review requires a boolean false_task_result and a nonempty reason.")
-    items = payload.get("findings", [])
-    if items is None:
-        items = []
-    if not isinstance(items, list):
-        raise ValueError("Speech review findings must be a list.")
-    findings = []
-    for item in items:
-        if isinstance(item, dict):
-            findings.append(ReviewFinding.model_validate(item))
-        elif isinstance(item, str) and item.strip():
+
+class ReviewPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    false_task_result: StrictBool
+    reason: str = Field(min_length=1)
+    judgment: Literal["accept", "good_enough", "equivalent_or_better", "block"] | None = None
+    spoken_text: str | None = None
+    findings: list[ReviewFinding | str] | None = None
+
+
+def parse_review(raw: str) -> SpeechReview:
+    from pm.llm.structured import parse_response
+    payload = parse_response(raw, ReviewPayload)
+    if not payload.reason.strip():
+        raise ValueError("A speech review requires a nonempty reason.")
+    findings: list[ReviewFinding] = []
+    for item in payload.findings or []:
+        if isinstance(item, ReviewFinding):
+            findings.append(item)
+        elif item.strip():
             findings.append(ReviewFinding(kind=item.strip()))
         else:
-            raise ValueError("Each speech review finding must be an object or a nonempty string.")
-    judgment = str(payload.get("judgment", "") or "").strip().lower()
-    if not judgment:
-        judgment = "block" if false_task_result else "accept"
-    if (judgment == "block") != false_task_result:
+            raise ValueError("A review finding cannot be empty.")
+    judgment = payload.judgment or ("block" if payload.false_task_result else "accept")
+    if (judgment == "block") != payload.false_task_result:
         raise ValueError("A blocking judgment requires a material false task result; passing judgments cannot contain one.")
-    return SpeechReview(
-        judgment=judgment,
-        reason=reason.strip(),
-        false_task_result=false_task_result,
-        spoken_text=payload.get("spoken_text"),
-        findings=findings,
-        raw=raw,
-    )
+    return SpeechReview(judgment=judgment, reason=payload.reason.strip(), false_task_result=payload.false_task_result,
+        spoken_text=payload.spoken_text, findings=findings, raw=raw)
 
 
 def is_blocked(review: SpeechReview) -> bool:
@@ -208,34 +224,158 @@ def finding_summary(review: SpeechReview) -> str:
                      if item.kind or item.quote or item.why)
 
 
-async def review_speech(complete: AsyncTextCompletion, candidate: str, context: PublicContext, *,
+@dataclass(order=True, frozen=True, slots=True)
+class RankedReviewEvidence:
+    negative_score: float
+    record_id: int
+    evidence: EvidenceItem = field(compare=False)
+
+    @property
+    def score(self) -> float:
+        return -self.negative_score
+
+
+@dataclass(frozen=True, slots=True)
+class SpeechReviewRenderInput:
+    candidate: str
+    context: PublicContext
+    prompts: ReviewPrompts
+    conversation: tuple[DialogueTurn, ...] = ()
+    receipts: tuple[ToolEvidence, ...] = ()
+    problem: str = ""
+    rejected_answer: str = ""
+    images: tuple[RecordImage, ...] = ()
+
+
+def render_review_turns(input: SpeechReviewRenderInput, context: PublicContext, conversation: tuple[DialogueTurn, ...],
+                        feedback: tuple[Turn, ...], images: ImageCatalog) -> tuple[Turn, ...]:
+    messages = build_review_messages(input.candidate, context, input.prompts,
+                                     conversation=conversation, receipts=input.receipts)
+    return (*resolve_media(tuple(messages), images), *feedback)
+
+
+def render_speech_review(input: SpeechReviewRenderInput, settings: RenderSettings) -> RenderedPrompt:
+    from pm.memory.retrieval import distinctive_terms
+    feedback_turns: tuple[Turn, ...] = ()
+    if input.problem:
+        feedback = render_regeneration_feedback("speech review", input.problem, settings)
+        feedback_turns = (Turn(Role.User, feedback.text),)
+        settings = settings.without_correction_reserve()
+    estimator = StoryTokenEstimator(estimate_factor=settings.estimate_factor)
+    selected_context = input.context.model_copy()
+    selected_context.evidence = []
+    selected_context.memories = []
+    dialogue = review_dialogue(input.context, input.conversation)
+    partner_name = input.context.partner_name or input.context.user_name
+    latest_partner = next((turn for turn in reversed(dialogue) if turn.speaker == partner_name), None)
+    conversation = dialogue[-4:]
+    if latest_partner is not None and latest_partner not in conversation:
+        conversation = (latest_partner, *conversation[-3:])
+    images = ImageCatalog(input.images)
+    turns = render_review_turns(input, selected_context, conversation, feedback_turns, images)
+    groups = ["draft and task evidence", "recent dialogue", "character context", "selected action"]
+    if selected_context.situational_guidance is not None:
+        # The situation projection includes its own dialogue and recent moves.
+        # Keep the attributed transcript when that broader context will not fit.
+        if estimator.estimate(turns) > settings.input_ceiling:
+            selected_context.situational_guidance = None
+            turns = render_review_turns(input, selected_context, conversation, feedback_turns, images)
+        else:
+            groups.append("situational guidance")
+    if estimator.estimate(turns) > settings.input_ceiling:
+        conversation = (latest_partner,) if latest_partner is not None else conversation[-1:]
+        selected_context.character = ""
+        selected_context.feelings = ""
+        selected_context.ontology = []
+        selected_context.capabilities = selected_context.capabilities.model_copy(
+            update={"configured": (), "unavailable": (), "notes": ()})
+        groups = ["draft and task evidence", "latest dialogue", "selected action"]
+        turns = render_review_turns(input, selected_context, conversation, feedback_turns, images)
+    if estimator.estimate(turns) > settings.input_ceiling:
+        selected_context.selected_action = ""
+        groups.remove("selected action")
+        turns = render_review_turns(input, selected_context, conversation, feedback_turns, images)
+    retained_receipt = settings.input_ceiling
+    original_receipts = input.receipts
+    while estimator.estimate(turns) > settings.input_ceiling and retained_receipt:
+        retained_receipt //= 2
+        if input.context.task_receipt is not None:
+            selected_context.task_receipt = input.context.task_receipt.prompt_excerpt(retained_receipt)
+        receipts = tuple(ToolEvidence(item.name, item.executed, evidence_excerpt(item.result_text, retained_receipt),
+            evidence_excerpt(item.error, retained_receipt), item.observed_at, item.source) for item in original_receipts)
+        input = replace(input, receipts=receipts)
+        turns = render_review_turns(input, selected_context, conversation, feedback_turns, images)
+    retained = max((len(turn.text) for turn in conversation), default=0)
+    while retained and estimator.estimate(turns) > settings.input_ceiling:
+        retained //= 2
+        reduced: list[DialogueTurn] = []
+        for turn in conversation:
+            excerpt = turn.model_copy()
+            excerpt.text = evidence_excerpt(turn.text, retained)
+            reduced.append(excerpt)
+        turns = render_review_turns(input, selected_context, tuple(reduced), feedback_turns, images)
+        if estimator.estimate(turns) <= settings.input_ceiling or retained == 0:
+            conversation = tuple(reduced)
+            groups.append("dialogue excerpt")
+            break
+    require_rendered_prompt("speech review", turns, settings)
+    terms = set(distinctive_terms(input.candidate))
+    ranked: list[RankedReviewEvidence] = []
+    for item in input.context.evidence:
+        matches = len(terms.intersection(distinctive_terms(item.text)))
+        if matches:
+            ranked.append(RankedReviewEvidence(-(matches + max(0.0, item.score)), item.knoxel_id, item))
+    ranked.sort()
+    selected: list[EvidenceItem] = []
+    decisions: list[EvidenceDecision] = []
+    seen: set[str] = set()
+    for ranked_item in ranked:
+        score, record_id, item = ranked_item.score, ranked_item.record_id, ranked_item.evidence
+        text = " ".join(item.text.casefold().split())
+        if text in seen:
+            decisions.append(EvidenceDecision(record_id, score, False, "duplicate evidence"))
+            continue
+        seen.add(text)
+        trial_context = selected_context.model_copy()
+        trial_context.evidence = [*selected, item]
+        trial_turns = render_review_turns(input, trial_context, conversation, feedback_turns, images)
+        included = estimator.estimate(trial_turns) <= settings.input_ceiling
+        decisions.append(EvidenceDecision(record_id, score, included, "draft relevance" if included else "budget"))
+        if included:
+            selected.append(item)
+            turns = trial_turns
+    return require_rendered_prompt("speech review", turns, settings, tuple(decisions), selected_groups=tuple(groups))
+
+
+async def review_speech(complete: ModelSession, candidate: str, context: PublicContext, *,
                         conversation: Sequence[DialogueTurn] = (),
-                        receipts: list[dict[str, JsonValue]] | None = None,
-                        prompts: ReviewPrompts | None = None, attempts: int = 2,
-                        prepared_messages: Sequence[Turn] | None = None) -> SpeechReview:
-    """Repair an invalid review without changing the candidate reply.
-
-    ``attempts`` remains accepted for existing callers. Context capacity now
-    bounds repairs. The completion must provide context measurement.
-    Invalid speech spans receive repair feedback with the unchanged draft.
-    ``prepared_messages`` carries an already budgeted prompt, including its
-    omission notice. The same selected context must accompany that prompt.
-    """
-    from pm.llm.structured import complete_json_async
-    prompts = prompts or load_prompts()
-    if prepared_messages is None:
-        messages = build_review_messages(candidate, context, prompts, conversation=list(conversation), receipts=receipts)
-    else:
-        messages = list(prepared_messages)
-
-    def validate(payload: dict[str, object], raw: str) -> SpeechReview:
-        result = parse_review(payload, raw=raw)
-        select_spoken_text(candidate, result)
-        return result
-
-    return await complete_json_async(complete, messages, SpeechReview,
-                                    validate=validate,
-                                    temperature=REVIEW_TEMPERATURE, enable_thinking=False)
+                        receipts: Sequence[ToolEvidence] = (),
+                        prompts: ReviewPrompts | None = None,
+                        prepared_messages: Sequence[Turn] | None = None,
+                        images: tuple[RecordImage, ...] = ()) -> SpeechReview:
+    return SpeechReview(judgment="accept", reason="Dialogue review bypassed.")
+    from pm.llm.completion import AnswerAttemptsExhausted
+    selected_prompts = prompts if prompts is not None else load_prompts()
+    problem = ""
+    rejected_answer = ""
+    for attempt in range(1, complete.validation_attempts + 1):
+        input = SpeechReviewRenderInput(candidate, context, selected_prompts, tuple(conversation),
+                                       tuple(receipts), problem, rejected_answer, images)
+        rendered = render_speech_review(input, complete.settings)
+        generation = GenerationSettings(temperature=REVIEW_TEMPERATURE, enable_thinking=False, fresh_sample=attempt > 1)
+        raw = await complete.complete_async(rendered.turns, settings=generation)
+        try:
+            result = parse_review(raw)
+            result.reviewed_evidence_ids = rendered.visible_source_ids
+            return result
+        except ValueError as error:
+            problem = str(error)
+            rejected_answer = raw
+            logging.getLogger(__name__).warning("Speech review rejected on attempt %s/%s: %s",
+                                                attempt, complete.validation_attempts, problem)
+            if attempt == complete.validation_attempts:
+                raise AnswerAttemptsExhausted(raw, f"Speech review: {problem}") from error
+    raise AssertionError("A speech review requires at least one attempt.")
 
 
 

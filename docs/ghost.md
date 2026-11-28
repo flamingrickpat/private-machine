@@ -2,7 +2,7 @@
 
 ## Summary
 
-Ghost accepts a complete batch of memory changes after its checkpoint save succeeds.
+Ghost writes each complete batch to SQLite. Main cycles record the inputs that belong to accepted history.
 Each bus subscriber receives an independent JSON copy.
 The same module `step()` supports direct debugging and threaded operation.
 
@@ -11,7 +11,7 @@ Parent: [project README](index.md).
 ## Accepted state
 
 The [`pm.memory.store.MemoryStore`][] owns accepted records, indexes, GWT records, revisions, counters, and commit receipts.
-The store retains each loaded knoxel instance. Reads and views share those records and their central owner.
+The persistent store keeps an ordered membership of knoxel IDs. Reading an ID loads its typed record. A weak reference lets readers share the object until the last caller releases it.
 A snapshot captures membership and revisions. Its record values remain shared.
 
 A [`pm.memory.write_batch.WriteBatch`][] captures record references and revisions and collects private proposals.
@@ -29,17 +29,16 @@ The virtual Bash target uses this snapshot for each invocation.
 The service performs these steps under one commit lock:
 
 1. Reject cancellation, invalid references, or stale replacement revisions.
-2. Collect typed state with the existing records and the staged changes.
-3. Write and flush a temporary sibling of the checkpoint.
-4. Replace the previous checkpoint with the temporary file.
-5. Install only the new or replaced records and update their indexes.
+2. Construct the accepted record changes and causal receipt in memory.
+3. Write the changed knoxels, causal transaction, and receipt in one SQLite transaction.
+4. Publish the new heads to live readers after SQLite commits.
 
 The module publishes its bus output after the commit returns.
 No model or network call runs under this lock.
 
 An unrelated append does not cause a conflict.
 Two replacements of the same revision produce one winner and one `GhostConflict`.
-A failed save preserves accepted memory and the previous checkpoint.
+A failed save preserves the previous checkpoint. Newer in-memory changes can be lost when the failed application stops.
 The error reaches the direct caller or the application error handler.
 
 Unchanged records retain object identity across every commit, including receipt-only commits.
@@ -47,8 +46,7 @@ No commit serializes records into dictionaries and then reconstructs the store.
 
 A repeated commit ID returns its original receipt without duplicate memories.
 Callers use the receipt's IDs, not IDs from a repeated attempt.
-Cancellation before checkpoint replacement rejects the batch.
-Cancellation after replacement does not undo an accepted commit.
+Cancellation before in-memory acceptance rejects the batch. An accepted batch is not rolled back by later cancellation.
 
 ## Direct debugger example
 
@@ -60,20 +58,22 @@ from pm.records.memory_records import Feature
 from pm.records.enums import FeatureType
 
 ghost = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"),
-              checkpoint=Path(".runtime/example-ghost.pickle"))
+              checkpoint=Path(".runtime/example-ghost.db"))
 batch = ghost.begin_batch("example-turn", new_tick=True)
 proposal = batch.create(Feature(feature_type=FeatureType.Dialogue, content="Hello, Spamuel."))
 assert ghost.get_knoxel_by_id(proposal.id) is None
 assert batch.view().get(proposal.id).content == "Hello, Spamuel."
-receipt = ghost.commit(batch)  # breakpoint: validation, disk replacement, installation
+batch.preserve_on_recovery()
+receipt = ghost.commit(batch)  # breakpoint at validation and SQLite commit
+ghost.save()  # explicit checkpoint boundary
 restarted = MemoryStore.from_checkpoint(ghost.checkpoint)
 assert restarted.get_knoxel_by_id(receipt.added_ids[0]).content == "Hello, Spamuel."
 ```
 
 `replace(record)` stages a replacement of a visible record.
 For an isolated edit, call `record.copy_for_edit()` before mutation.
-This method copies that record with pickle and retains its central owner.
-Ordinary getters never copy record values. Direct mutations are immediately visible through shared references.
+This method deep-copies the record fields and retains the owner for reference lookup.
+A getter loads the typed record by ID. The membership holds a weak reference while callers use it.
 It retains the record's ID, class, scope, and creation tick.
 The service validates typed memory references before acceptance.
 It does not reinterpret IDs inside free-form metadata.
@@ -84,7 +84,7 @@ Use a batch for related records, replacements, GWT state, and managed-run receip
 
 ## Persistence and restart
 
-The CLI uses `<runtime-root>/ghost.pickle` by default.
+The CLI uses `<runtime-root>/ghost.db` by default.
 `--checkpoint PATH` selects another checkpoint.
 `--ephemeral` disables accepted-state persistence.
 The `build_app()` function remains in-memory unless its caller supplies a checkpoint or a persistent Ghost.
@@ -94,48 +94,26 @@ A missing checkpoint starts from the seed and saves on the first accepted change
 Loading a corrupt checkpoint raises an error. It never silently starts a new memory.
 A bare store constructor makes no model requests.
 Real application startup calls `initialize_embeddings()` before workflow execution.
-It embeds every missing record, builds FAISS, and saves the completed vectors once.
+It writes missing record embeddings into the character database as FP16 blobs.
 New record commits also embed missing vectors before the store accepts those records.
 
-The default format is a pickle of the typed [`pm.memory.checkpoint.Checkpoint`][].
-[`pm.memory.checkpoint.PickleCheckpointSerializer`][] preserves subclasses, all record fields, and every embedding.
-The record pickle excludes its runtime owner and lock. Loading restores the same central owner on every record.
-Load pickle files only from trusted character homes.
-[`pm.memory.store.MemoryStore.load`][] accepts pickle, JSON, and legacy YAML seeds.
-[`pm.memory.checkpoint.JsonCheckpointSerializer`][] remains available for explicit JSON export and legacy imports.
-The application prefers `ghost.pickle` and accepts an older `ghost.json` when no pickle exists.
-Future saves use pickle. YAML remains an import format.
-Read [inference settings](subsystems/inference-settings.md#checkpoint-serialization) for the persistence boundary.
-Mental-state arrays remain unchanged.
-The source YAML remains a separate, unchanged seed.
-Fresh YAML imports retain source hashes and explicit background provenance.
+The character database contains persona settings, knoxels, embeddings, images, workspace history, causal receipts, and PM HTTP requests.
+The vector search ranks visible IDs by cosine similarity. Snapshots capture membership and resolve records on access.
+Copy the closed database to branch a character. For a running character, use [`MemoryStore.backup`][pm.memory.store.MemoryStore.backup].
+
+Convert a trusted existing pickle into a new database from the repository root:
+
+```powershell
+uv run python -m dev.tools.convert_pickle_character path/to/ghost.pickle path/to/ghost.db
+```
+
 Read [experienced memory](subsystems/experienced-memory.md) for attribution, retrieval, and interval queries.
 
 Restart restores accepted memory, not threads or external effects.
-Previously active run receipts become `interrupted` in the restored Ghost.
-The next commit persists this classification.
-The managed-run supervisor uses these receipts for real workflow execution.
-
-## Observed performance
-
-The comparison uses the same 11,202-record Spamuel seed and installed interpreter.
-The baseline is repository revision `5fda8044cc412045985f3a9846b82b2f55c50ce0`.
-Both comparison checkpoints contain the seed's empty embedding fields.
-
-| Operation | Baseline | Shared records and pickle |
-| --- | --- | --- |
-| Snapshot | 515 ms | 2.35 ms |
-| 1,000 record getters | 260 ms | 0.48 ms |
-| Full-state commit | 2.05 s | 0.54 s |
-| Checkpoint reload | 2.60 s | 0.42 s |
-
-The local `embeddinggemma-300m` pass embedded all 11,202 records in about 161 seconds.
-The resulting pickle holds every 768-dimensional vector and occupies about 113 MB.
-Loading this complete file took about 1.86 seconds. Initialization took another 21 ms and made zero embedding requests.
-A fresh semantic query took about 179 ms, including one local embedding request.
-These measurements establish storage and retrieval mechanics. They do not establish companion reply quality.
-The machine receipts remain under `.runtime/performance-20261021/`.
-The earlier OpenRouter HTTP 401 receipt remains there as failed development evidence.
+Unfinished inboxes, unpublished replies, and parked workers are discarded on ordinary restart.
+Historical records remain inspectable, but the application does not automatically answer old pending inputs.
+An interrupted cycle has no intermediate state to resume. Recent unsaved messages can be lost.
+Raw inspection preserves the original records. Clean export writes a separate accepted checkpoint without modifying its source.
 
 ## Bus behavior
 
@@ -153,8 +131,7 @@ Unsupported live objects and callback errors raise errors.
 
 This is one Ghost owner in one process, not a multi-process database.
 Only that owner can write its checkpoint.
-Each commit serializes the full state. No incremental journal or database migration is necessary for this version.
-Atomic replacement protects the previous file during a failed save. It does not promise recovery from every hardware or power failure.
+SQLite rolls back a partially written batch when the database reopens. A causal receipt determines whether a complete batch belongs in the recovered character.
 
 The bus has no durable replay or exactly-once delivery.
 A crash after the checkpoint save can leave an accepted result without a delivered event.

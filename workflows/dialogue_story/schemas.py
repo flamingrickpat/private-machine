@@ -7,22 +7,18 @@ Runtime ownership is described in [the Story host overview][workflows.dialogue_s
 """
 from __future__ import annotations
 
-from typing import Literal, NotRequired, TypedDict
+from datetime import datetime
+from typing import Literal, NotRequired
 
+from pm.records.media import RecordImage
+from pm.llm.generation import GenerationSettings
 from pydantic import BaseModel, ConfigDict, Field, with_config
 from pm.context_render.budget import SelectionReceipt
+from pm.memory.dependencies import SourceDependency
+from pm.memory.reconsolidation.assessment import StoryHistoryObservation
 from workflows.public_speech.public_context import DialogueTurn, MemoryLaneTemplate, PublicContext, TimeTemplates
 from workflows.public_speech.story_rendering import DialogueTemplates
 from workflows.public_speech.speech_review import SpeechReview
-
-
-@with_config(ConfigDict(extra="forbid"))
-class StoryGenerationParameters(TypedDict, total=False):
-    """Supported provider parameters in the Story prompt configuration."""
-
-    temperature: float
-    top_p: float
-    enable_thinking: bool
 
 
 @with_config(ConfigDict(extra="forbid"))
@@ -56,7 +52,44 @@ class StoryPrompts(TimeTemplates, DialogueTemplates):
     reply_prefix: str
     empty_completion_recovery: str
     rejected_reply_recovery: str
-    generation: NotRequired[StoryGenerationParameters]
+    generation: NotRequired[GenerationSettings]
+
+
+class StorySituation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = "operator"
+    now: str = ""
+    current_user_message: str
+    workspace: str = ""
+    prior_dialogue: list[DialogueTurn] = Field(default_factory=list[DialogueTurn])
+
+
+class EvaluationPrompts(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: str
+    system_prompt: str
+    user_template: str
+
+
+class StoryGuidance(BaseModel):
+    """Accepted main guidance anchored to the evidence it actually observed.
+
+    Later dialogue follows this frame in the prompt. Rebuilding a fast-path
+    prompt must not move the frame past the speech that already used it.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tick_id: int
+    through_record_id: int = Field(description="Last record in the main cycle's frozen input view.")
+    observed_at_utc: datetime
+    shard_story: str
+    workspace: str
+    feelings: str
+    regulation: str
+    goals: tuple[str, ...]
+    selected_action: str
+    sources: tuple[SourceDependency, ...] = Field(description="Exact historical meanings; no current-head authority.")
 
 
 class StoryRequest(BaseModel):
@@ -65,6 +98,7 @@ class StoryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_version: Literal["pm.story-request.v1"] = "pm.story-request.v1"
+    images: tuple[RecordImage, ...] = Field(default_factory=tuple)
     companion_name: str = Field(min_length=1)
     partner_name: str = Field(min_length=1)
     character_card_story: str
@@ -85,8 +119,11 @@ class StoryRequest(BaseModel):
     memories: list[str] = Field(default_factory=list)
     workspace: str = ""
     selected_action: str = ""
+    guidance: StoryGuidance | None = Field(default=None,
+        description="Historical main context, rendered once before subsequent conversation.")
     public_context: PublicContext | None = None
     input_budget_tokens: int | None = Field(default=None, gt=0, description="Conservative ceiling for the complete rendered prompt, when supplied by the runtime.")
+    required_evidence_ids: tuple[int, ...] = Field(default=(), description="Evidence the reviewer must retain because it was supplied to speech generation.")
 
 
 class OntologyViolation(BaseModel):
@@ -119,6 +156,8 @@ class StoryAttempt(BaseModel):
     blocked: bool = False
     message_roles: list[str] = Field(default_factory=list)
     generation_error: str = ""
+    history_observation: StoryHistoryObservation | None = Field(default=None,
+        description="Temporal coverage measured on this generation attempt, before speech review.")
     context_selection: SelectionReceipt | None = Field(default=None, description="Actual optional memory selection for this completion, including repair turns.")
     review_context_selection: SelectionReceipt | None = Field(default=None, description="Actual optional memory selection for the review layout and complete generated draft.")
 

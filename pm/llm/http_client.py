@@ -13,89 +13,147 @@ tokenizer probes that do not go through :class:`JsonClient`.
 """
 from __future__ import annotations
 
-from pm.utils.operating_system import OperatingSystem
 import asyncio
-import json
 import secrets
+import json
+import sqlite3
+from contextlib import closing
 import sys
-import time
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable
 from pathlib import Path
 from threading import Event
 from typing import TypeVar
+from urllib.parse import urlsplit
 
 import httpx
+from pydantic import JsonValue, TypeAdapter, BaseModel, ValidationError
 
 from pm.llm.config import Connection
-from pm.llm.cache import completion_path, publish
+from pm.llm.prompt_log import ConversationCache, conversation_cache
+from pm.llm.cache import completion_hash
+from pm.llm.prompt_images import store_prompt_images
 from pm.llm.concurrency import inference_admission
 
 #: A value returned by one awaited endpoint operation.
 T = TypeVar("T")
 
 
-def replay_response(path: Path) -> httpx.Response | None:
-    """Return the reserved wire response, or None when the file is absent."""
-    try:
-        content = path.read_bytes()
-    except FileNotFoundError:
-        return None
-    return httpx.Response(200, content=content)
-
-
-def store_response(path: Path, content: bytes) -> None:
-    """Keep one exact wire response so a matching completion skips the endpoint.
-
-    A write failure warns on stderr. It cannot change the completion result.
-    """
-    try:
-        publish(path, content)
-    except OSError as error:
-        print(f"Completion cache write failed: {type(error).__name__}: {error}", file=sys.stderr)
-
-
 class ModelError(RuntimeError):
     pass
 
 
-class EmptyCompletionError(ModelError):
+class ModelRequestRejected(RuntimeError):
+    def __init__(self, reason: str, *, status_code: int) -> None:
+        super().__init__(reason)
+        self.status_code = status_code
+
+
+class RetryableCompletionError(ModelError):
+    """A new sample can recover from this unusable completion."""
+
+
+class EmptyCompletionError(RetryableCompletionError):
     """The provider returned neither usable text nor a tool call."""
 
 
+class TruncatedCompletionError(RetryableCompletionError):
+    """The provider reached the requested output limit before finishing."""
+
+    def __init__(self, reason: str, *, completion_tokens: int = 0, reasoning_tokens: int = 0) -> None:
+        super().__init__(reason)
+        self.completion_tokens = completion_tokens
+        self.reasoning_tokens = reasoning_tokens
+        self.output_headroom: int | None = None
+
+    @property
+    def reasoning_dominated(self) -> bool:
+        return self.completion_tokens > 0 and self.reasoning_tokens * 2 >= self.completion_tokens
+
+
 class ProviderCompletionError(ModelError):
-    """The provider failed or filtered generation. Partial text is not a result."""
+    """The provider ended generation. Partial text is not a result."""
 
 
-def completion_error(data: object) -> ProviderCompletionError | None:
-    """Recognize a failed completion inside a successful HTTP response.
+class ProviderGenerationError(ProviderCompletionError, RetryableCompletionError):
+    """The provider reported an error during generation."""
 
-    Some providers return partial content with finish_reason=error and HTTP
-    200. Do not pass that fragment to a stage parser or retry a content filter.
-    An ordinary completed refusal remains a valid model response.
-    """
-    if not isinstance(data, dict) or not isinstance(data.get("choices"), list):
+
+class CompletionChoiceStatus(BaseModel):
+    finish_reason: str | None = None
+    error: JsonValue = None
+
+
+class CompletionStatus(BaseModel):
+    choices: tuple[CompletionChoiceStatus, ...] = ()
+
+
+class CompletionTokenDetails(BaseModel):
+    reasoning_tokens: int | None = None
+
+
+class TruncatedUsage(BaseModel):
+    completion_tokens: int | None = None
+    completion_tokens_details: CompletionTokenDetails | None = None
+
+
+class TruncatedResponse(BaseModel):
+    usage: TruncatedUsage | None = None
+
+
+class ProviderErrorMessage(BaseModel):
+    message: str = ""
+
+
+class ProviderErrorEnvelope(BaseModel):
+    error: ProviderErrorMessage
+
+
+def http_failure_reason(response: httpx.Response) -> str:
+    """Translate known provider errors without copying private text or account URLs into status."""
+    status = f"HTTP {response.status_code}"
+    try:
+        message = ProviderErrorEnvelope.model_validate_json(response.content).error.message
+    except ValidationError:
+        return status
+    if message == "Reasoning is mandatory for this endpoint and cannot be disabled.":
+        return f"{status}: the endpoint requires reasoning to be enabled"
+    if message.startswith("Key limit exceeded"):
+        return f"{status}: the API key reached its spending limit"
+    return status
+
+
+def completion_error(data: JsonValue | None) -> ProviderCompletionError | RetryableCompletionError | None:
+    try:
+        status = CompletionStatus.model_validate(data)
+    except ValidationError:
         return None
-    for choice in data["choices"]:
-        if isinstance(choice, dict) and (choice.get("error") is not None
-                or choice.get("finish_reason") in {"error", "content_filter"}):
-            return ProviderCompletionError("The model provider failed or filtered generation. No partial completion was accepted.")
+    for choice in status.choices:
+        if choice.finish_reason == "content_filter":
+            return ProviderCompletionError("The model provider filtered generation. No partial completion was accepted.")
+        if choice.finish_reason == "length":
+            try:
+                usage = TruncatedResponse.model_validate(data).usage
+            except ValidationError:
+                # Length is authoritative even when a backend omits or malforms its counters.
+                usage = None
+            details = usage.completion_tokens_details if usage else None
+            return TruncatedCompletionError("The completion reached the output limit (finish_reason=length).",
+                completion_tokens=(usage.completion_tokens or 0) if usage else 0,
+                reasoning_tokens=(details.reasoning_tokens or 0) if details else 0)
+        if choice.error is not None or choice.finish_reason == "error":
+            return ProviderGenerationError("The model provider failed during generation. No partial completion was accepted.")
     return None
 
 
 def rejected_message_protocol(response: httpx.Response) -> bool:
-    """Identify llama.cpp's deterministic parser rejection without exposing text.
-
-    A malformed tool transcript cannot recover through transport retries.
-    Other server errors retain the existing transient retry behavior.
-    """
     if response.status_code < 500:
         return False
     try:
-        error = response.json().get("error", {})
-    except (ValueError, AttributeError):
+        envelope = ProviderErrorEnvelope.model_validate_json(response.content)
+    except ValidationError:
         return False
-    return isinstance(error, dict) and str(error.get("message", "")).startswith("Failed to parse messages:")
+    return envelope.error.message.startswith("Failed to parse messages:")
 
 
 async def cancellable(awaitable: Awaitable[T], cancel: Event | None) -> T:
@@ -116,39 +174,26 @@ async def cancellable(awaitable: Awaitable[T], cancel: Event | None) -> T:
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def wait_until_ready(step: Callable[[], Awaitable[T]], cancel: Event | None = None, *,
-                           live_test: bool = False, delay_seconds: float = 30,
-                           label: str = "Model endpoint") -> T:
-    """Call ``step`` again and again until it succeeds. This wait has no limit.
+class EndpointRetry:
+    def __init__(self, label: str, cancel: Event | None, *, live_test: bool = False,
+                 delay_seconds: float = 30) -> None:
+        self.label = label
+        self.cancel = cancel
+        self.live_test = live_test
+        self.delay_seconds = delay_seconds
+        self.attempts = 0
 
-    ``step`` is an async callable that talks to a model endpoint. A closed
-    port, a model that is still loading, and a broken endpoint answer all mean
-    "not ready yet". Print one line, sleep, and call ``step`` again. The
-    program never fails here. The operator can restart the server and the
-    paused call continues on its own, so no work is lost.
-
-    ``cancel`` ends the wait with ``asyncio.CancelledError``.
-    ``live_test=True`` raises the first error instead of waiting. Tests,
-    startup probes, and one-shot diagnostics use that mode. Any other
-    exception type is a code fault and propagates unchanged.
-    """
-    attempts = 0
-    while True:
-        try:
-            return await step()
-        except (ModelError, httpx.HTTPError) as error:
-            if live_test:
-                raise
-            # Never put response bodies or credentials in this reason.
-            reason = str(error) if isinstance(error, ModelError) else "The connection failed."
-        # The endpoint is not ready. Wait, then repeat the same call.
-        if cancel is not None and cancel.is_set():
+    async def wait(self, error: ModelError | httpx.HTTPError) -> None:
+        if self.live_test:
+            raise error
+        if self.cancel is not None and self.cancel.is_set():
             raise asyncio.CancelledError
-        attempts += 1
-        logging.getLogger(__name__).warning("Endpoint wait label=%s attempt=%s reason=%s", label, attempts, reason)
-        print(f"{label} is not ready: {reason} Retrying in {delay_seconds:g} seconds "
-              f"(attempt {attempts}; this wait has no limit).", file=sys.stderr)
-        await cancellable(asyncio.sleep(delay_seconds), cancel)
+        self.attempts += 1
+        reason = str(error) if isinstance(error, ModelError) else "The connection failed."
+        logging.getLogger(__name__).warning("Endpoint wait label=%s attempt=%s reason=%s", self.label, self.attempts, reason)
+        print(f"{self.label} is not ready: {reason} Retrying in {self.delay_seconds:g} seconds "
+              f"(attempt {self.attempts}; until cancellation).", file=sys.stderr)
+        await cancellable(asyncio.sleep(self.delay_seconds), self.cancel)
 
 
 class JsonClient:
@@ -169,64 +214,11 @@ class JsonClient:
         self.retry_delay_seconds = retry_delay_seconds
         self.request_count = 0
         self.cache_hits = 0
+        self.database: Path | None = None
+        self.conversation = ConversationCache()
 
-    async def _send(self, client: httpx.AsyncClient, method: str, route: str, headers: dict[str, str],
-                    payload: dict[str, object] | None, cancel: Event | None, cache_path: Path | None = None,
-                    transcript_path: Path | None = None) -> httpx.Response:
-        """Log each inference attempt before dispatch, including retries.
-
-        The caller reserves the cache position before transport retries.
-        A replay writes its receipt but reaches no inference endpoint.
-        Cancellation leaves the prompt and an error receipt. Logging failures
-        cannot change the HTTP result. Readiness requests have no prompt log.
-        """
-        from pm.llm.prompt_log import start_prompt_log, finish_prompt_log
-        started = time.monotonic()
-        replayed = replay_response(cache_path) if cache_path is not None else None
-        path = start_prompt_log(connection=self.connection, payload=payload, route=route,
-                                request_count=self.request_count) if method == "POST" else None
-        logger = logging.getLogger(__name__)
-        logger.info("Model request start route=%s model=%s cache_hit=%s",
-                    route, self.connection.model, replayed is not None)
-        if replayed is not None:
-            self.cache_hits += 1
-            response = replayed
-        else:
-            try:
-                self.request_count += 1
-                response = await cancellable(client.request(
-                    method, f"{self.connection.base_url}/{route}", headers=headers, json=payload,
-                ), cancel)
-            except BaseException as error:
-                finish_prompt_log(path, error=error, elapsed=time.monotonic() - started)
-                logger.info("Model request stopped route=%s error=%s", route, type(error).__name__)
-                raise
-            self._store(cache_path, response)
-        try:
-            data = response.json()
-        except ValueError:
-            data = None
-        error = completion_error(data) if response.is_success else ModelError(f"HTTP {response.status_code}")
-        finish_prompt_log(path, response=data, error=error, elapsed=time.monotonic() - started,
-                          replayed=replayed is not None)
-        logger.info("Model request end route=%s status=%s seconds=%.3f", route, response.status_code,
-                    time.monotonic() - started)
-        return response
-
-    @staticmethod
-    def _store(path: Path | None, response: httpx.Response) -> None:
-        """Store a successful chat response. Errors and partial results are not replayable."""
-        if path is None or not response.is_success:
-            return
-        try:
-            data = response.json()
-        except ValueError:
-            return
-        if isinstance(data, dict) and "error" not in data and completion_error(data) is None:
-            store_response(path, response.content)
-
-    async def request(self, method: str, route: str, *, payload: dict[str, object] | None = None,
-                      cancel: Event | None = None, transcript_path: Path | None = None) -> dict:
+    async def request(self, method: str, route: str, *, payload: dict[str, JsonValue] | None = None,
+                      cancel: Event | None = None, fresh_sample: bool = False) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- provider response JSON
         """Wait through temporary failures until recovery or cancellation.
 
         Production waits have no retry quota. An explicit transient_retries
@@ -238,17 +230,22 @@ class JsonClient:
         because each route has its own shape; the caller validates it (for chat
         through :class:`~pm.llm.activation.ChatResult`) or reads named fields.
         """
-        headers = {}
+        if cancel is not None and cancel.is_set():
+            raise asyncio.CancelledError
+        headers: dict[str, str] = {}
         key = self.connection.api_key.get_secret_value()
         if key:
             headers["Authorization"] = f"Bearer {key}"
-        cache_path: Path | None = None
+        request_hash: str | None = None
         chat = method == "POST" and route == "chat/completions"
-        cached_chat = chat and OperatingSystem.environment.get("PM_COMPLETION_CACHE", "1") != "0"
+        cached_chat = chat and self.connection.io.completion_cache and not self.live_test and not fresh_sample
         if chat:
             payload = {**(payload or {}), "seed": secrets.randbelow(2**31)}
-        # Connecting can fail. Once connected, inference has no speed deadline.
-        async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10.0)) as client:
+            if urlsplit(self.connection.base_url).hostname == "openrouter.ai":
+                if self.connection.provider is not None:
+                    payload["provider"] = {"only": [self.connection.provider], "allow_fallbacks": False}
+        # The read timeout includes time queued inside a local inference server.
+        async with httpx.AsyncClient(timeout=httpx.Timeout(self.connection.request_timeout_seconds, connect=10.0)) as client:
             retries = 0
             while True:
                 if cancel is not None and cancel.is_set():
@@ -256,35 +253,74 @@ class JsonClient:
                 failure = None
                 try:
                     if chat:
-                        async with inference_admission(self.connection.base_url).slot(cancel):
-                            if cached_chat and cache_path is None:
-                                # Queue cancellation must not advance the response counter.
-                                cache_path = completion_path(self.connection.base_url, payload or {})
-                            response = await self._send(client, method, route, headers, payload, cancel, cache_path, transcript_path)
+                        async with inference_admission(self.connection.base_url,
+                                max_concurrent_requests=self.connection.max_concurrent_requests).slot(cancel):
+                            if request_hash is None and self.database is not None:
+                                assert payload is not None
+                                request_hash = completion_hash(self.connection.base_url, payload)
+                                self.database.parent.mkdir(parents=True, exist_ok=True)
+                                with closing(sqlite3.connect(self.database)) as db, db:
+                                    db.execute("create table if not exists prompts(hash text primary key, request text not null, completion blob)")
+                                    row = db.execute("select completion from prompts where hash=?", (request_hash,)).fetchone()
+                                    if row is None:
+                                        db.execute("create table if not exists media(id text primary key, content blob not null)")
+                                        stored = store_prompt_images(db, payload)
+                                        db.execute("insert or ignore into prompts(hash,request) values (?,?)",
+                                                   (request_hash, json.dumps(stored, ensure_ascii=False, separators=(",", ":"))))
+                                    conversation = conversation_cache() or self.conversation
+                                    previous_hash = conversation.previous_hash
+                                    conversation.previous_hash = request_hash
+                                    if cached_chat and previous_hash != request_hash and row is not None:
+                                        content, = row
+                                        if content is not None:
+                                            self.cache_hits += 1
+                                            return TypeAdapter(dict[str, JsonValue]).validate_json(content)
+                            self.request_count += 1
+                            response = await cancellable(client.request(method, f"{self.connection.base_url}/{route}",
+                                                                         headers=headers, json=payload), cancel)
                     else:
-                        response = await self._send(client, method, route, headers, payload, cancel, cache_path, transcript_path)
+                        self.request_count += 1
+                        response = await cancellable(client.request(method, f"{self.connection.base_url}/{route}",
+                                                                     headers=headers, json=payload), cancel)
                 except httpx.TransportError:
                     # A transport failure is retryable: the request may never
                     # have reached the model, and the wait has no quota.
                     failure = "Model connection failed. Check the endpoint."
                 else:
+                    if response.is_error:
+                        provider_error_text = response.text.lower()
+                        context_overflow_markers = (
+                            "context_length_exceeded", "maximum context length",
+                            "exceed_context_size", "prompt is too long", "input is too long",
+                            "exceeds the available context", "exceeds the context window",
+                        )
+                        if any(marker in provider_error_text for marker in context_overflow_markers):
+                            from pm.context_render.budget import RequiredContextTooLarge
+                            raise RequiredContextTooLarge(
+                                f"The model rejected the rendered prompt as too large (HTTP {response.status_code}).")
                     if rejected_message_protocol(response):
                         raise ModelError("The model rejected the message protocol. Inspect the tool-call transcript.")
                     if response.status_code == 429 or response.status_code >= 500:
                         failure = f"Model service returned HTTP {response.status_code}."
                     elif not response.is_success:
-                        raise ModelError(f"Model request failed (HTTP {response.status_code}). Check credentials, credit, and request config.")
+                        raise ModelRequestRejected(f"Model request rejected ({http_failure_reason(response)}).",
+                                                   status_code=response.status_code)
                     else:
                         try:
-                            data = response.json()
-                        except ValueError:
-                            raise ModelError("The model service returned invalid JSON.") from None
-                        if not isinstance(data, dict) or "error" in data:
+                            data = TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_json(response.content)
+                        except ValueError as error:
+                            if chat:
+                                raise RetryableCompletionError("The model service returned invalid completion JSON.") from error
+                            raise ModelError("The model service returned invalid JSON.") from error
+                        if "error" in data:
                             raise ModelError("The model service returned an invalid result or an API error.")
                         provider_error = completion_error(data)
                         if provider_error is not None:
                             raise provider_error
-                        return data
+                        if request_hash is not None and self.database is not None:
+                            with closing(sqlite3.connect(self.database)) as db, db:
+                                db.execute("update prompts set completion=? where hash=?", (response.content, request_hash))
+                        return TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_python(data)
                 # Exhaustion is only reachable through an explicit diagnostic
                 # bound. Production keeps the same request until cancellation.
                 if self.transient_retries is not None and retries >= self.transient_retries:

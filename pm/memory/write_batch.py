@@ -6,10 +6,12 @@ host API, not an unrestricted tool grant. Role-scoped write tools belong to W3.
 """
 from __future__ import annotations
 
-from pm.records.copying import pickle_copy
+from copy import deepcopy
 
 from threading import Event
+from collections import ChainMap
 from collections.abc import Iterable
+from pm.memory.membership import RecordMembership
 from typing import TYPE_CHECKING, Any
 
 from pm.records.cycle_state import CycleState
@@ -19,6 +21,7 @@ from pm.records.base import RecordBase
 from pm.records.base import get_causal_datetime, get_real_datetime
 from pm.records.lineage import RecordLineage
 from pm.memory.snapshot import GhostCancelled, Snapshot
+from pm.memory.dependencies import SourceDependency
 
 if TYPE_CHECKING:
     from pm.memory.store import MemoryStore
@@ -28,12 +31,14 @@ class WriteBatch:
     """Stage typed records. Callers copy accepted records before an isolated edit."""
 
     def __init__(self, ghost: MemoryStore, commit_id: str, snapshot: Snapshot, tick_id: int,
-                 cancel: Event | None, *, embed: bool = True) -> None:
+                 cancel: Event | None, *, embed: bool = True, thread_name: str = "main_cognition") -> None:
         self._ghost = ghost
         self.commit_id = commit_id
         self._snapshot = snapshot
+        self._historical_links: dict[int, RecordBase] = {}
         self.tick_id = tick_id
         self.cancel = cancel
+        self.thread_name = thread_name
         self.embed = embed
         self._new: dict[int, RecordBase] = {}
         self._replacements: dict[int, RecordBase] = {}
@@ -44,7 +49,9 @@ class WriteBatch:
         self._input_commits: set[str] = set()
         self._authority: int | None = None
         self._manifest: dict[str, Any] = {}
+        self._recovery_root: bool = False
         self._expected: dict[int, int] = {}
+        self._source_dependencies: list[SourceDependency] = []
         self._heads: set[int] = set()
         self._metadata_guards: list[tuple[str, object, dict[int, int]]] = []
         self._initial_runs = dict(ghost.managed_runs)
@@ -55,6 +62,11 @@ class WriteBatch:
         self._gwt: GwtTurnRecord | None = None
         self._cycle: CycleState | None = None
         self._closed = False
+
+    @property
+    def store(self) -> MemoryStore:
+        """Return the owning store for typed host acceptance collaborators."""
+        return self._ghost
 
     def check_cancelled(self) -> None:
         """Raise GhostCancelled when this batch is closed or its owner stopped."""
@@ -67,17 +79,18 @@ class WriteBatch:
         Superseded sources move into the historical part of the view so their
         successors can still resolve references to them.
         """
-        records = {key: record for key, record in self._snapshot._records.items() if key not in self._superseded}
-        records.update(self._new)
-        records.update(self._replacements)
-        if visible_ids is not None:
-            records = {record_id: records[record_id] for record_id in visible_ids}
-        gwt = {tick: raw for tick, raw in self._snapshot._gwt.items()
-               if set(raw.knoxel_ids).issubset(set(records) | set(self._snapshot.historical_records))}
-        history = {**self._snapshot.historical_records,
-                   **{key: self._snapshot.get(key) for key in self._superseded}}
-        if visible_ids is not None:
-            history = {}
+        base = self._snapshot._records
+        keep = set(visible_ids) if visible_ids is not None else None
+        ids = [key for key in base if key not in self._superseded and (keep is None or key in keep)]
+        selected = base.select(ids) if isinstance(base, RecordMembership) else {key: base[key] for key in ids}
+        staged = {key: record for key, record in (self._new | self._replacements).items() if keep is None or key in keep}
+        records = ChainMap(staged, selected)
+        if keep is not None and keep.difference(records):
+            raise KeyError(f"Unknown record IDs {sorted(keep.difference(records))}")
+        history = (ChainMap({key: self._snapshot.get(key) for key in self._superseded},
+                            self._snapshot.historical_records) if keep is None else {})
+        allowed = set(records) | set(history)
+        gwt = {tick: raw for tick, raw in self._snapshot._gwt.items() if set(raw.knoxel_ids).issubset(allowed)}
         revisions = {key: revision for key, revision in self._snapshot.revisions.items() if key in records or key in history}
         return Snapshot(records, gwt, revisions, self._snapshot.embedding_index, self._snapshot.commit_ids, history)
 
@@ -94,10 +107,9 @@ class WriteBatch:
         if record.tick_id == -1:
             record.tick_id = self.tick_id
         if isinstance(record, Feature) and not record.entity_id and record.override_source:
-            for entity in self._snapshot._records.values():
-                if isinstance(entity, Entity) and entity.content == record.override_source:
-                    record.entity_id = entity.id
-                    break
+            entity_id = self._snapshot.entity_id_for_content(record.override_source)
+            if entity_id is not None:
+                record.entity_id = entity_id
         record._owner = self._ghost
         self._new[record.id] = record
         return record
@@ -127,6 +139,8 @@ class WriteBatch:
             raise ValueError("Replacement cannot change a knoxel's class, visibility scope, or creation tick.")
         if knoxel.content != previous.content:
             knoxel.embedding = []
+        elif not knoxel.embedding:
+            knoxel.embedding = self._ghost.stored_vector(previous.id)
         previous_id = knoxel.id
         self._expected.setdefault(previous_id, self._snapshot.revisions[previous_id])
         self._input_ids.add(previous_id)
@@ -151,7 +165,7 @@ class WriteBatch:
         self.check_cancelled()
         if record_id not in self._snapshot._records and record_id not in self._new:
             raise ValueError("Lifecycle source is outside the batch view.")
-        self._lifecycle.setdefault(record_id, {}).update(pickle_copy(fields))
+        self._lifecycle.setdefault(record_id, {}).update(deepcopy(fields))
         if record_id not in self._new:
             self._input_ids.add(record_id)
 
@@ -164,11 +178,20 @@ class WriteBatch:
             self._authority = authority
             self._input_ids.add(authority)
         if manifest is not None:
-            self._manifest.update(pickle_copy(manifest))
+            self._manifest.update(deepcopy(manifest))
 
     def depend_on_commits(self, commit_ids: Iterable[str]) -> None:
         """Retain receipt and collection-view dependencies without a knoxel."""
         self._input_commits.update(commit_ids)
+
+    def preserve_on_recovery(self) -> None:
+        """Retain this append-only receipt without requiring a main cognition cycle.
+
+        Commit rejects speculative dependencies and any workspace or state
+        mutation. This opt-in does not give dependent drafts acceptance.
+        """
+        self.check_cancelled()
+        self._recovery_root = True
 
     def delete(self, record_id: int) -> RecordBase:
         """Append a tombstone. An excluded deletion cannot hide accepted data."""
@@ -216,6 +239,31 @@ class WriteBatch:
             raise ValueError("The evidence is outside the batch view.")
         self._expected[record_id] = revision
 
+    def include_reference(self, source: Snapshot, record_id: int) -> None:
+        """Retain an exact historical link from the owner's frozen source grant.
+
+        A prepared successor can cite a predecessor's old sources without
+        reading them as current evidence. Accept only the frozen identity.
+        """
+        if record_id in self._snapshot.revisions:
+            return
+        if not self._historical_links:
+            self._snapshot.historical_records = ChainMap(self._historical_links, self._snapshot.historical_records)
+        self._historical_links[record_id] = source.get(record_id)
+        self._snapshot.revisions[record_id] = source.revisions[record_id]
+
+    def expect_source(self, dependency: SourceDependency) -> None:
+        """Guard captured source meaning at the atomic commit boundary.
+
+        The original fingerprint remains unchanged. Equal source meaning can
+        survive operational revision changes. An additional ``expect_revision``
+        or ``expect_head`` keeps its stricter status-dependent requirement.
+        """
+        self.check_cancelled()
+        if dependency.record_id not in self._snapshot.revisions:
+            raise ValueError("The source dependency is outside the batch view.")
+        self._source_dependencies.append(dependency)
+
     def expect_head(self, record_id: int, revision: int) -> None:
         """Require a cited version to remain current through this commit.
 
@@ -233,7 +281,7 @@ class WriteBatch:
         This guard closes the gap that a revision check on the old head leaves.
         """
         self.check_cancelled()
-        self._metadata_guards.append((key, pickle_copy(value), dict(revisions)))
+        self._metadata_guards.append((key, deepcopy(value), dict(revisions)))
 
     def set_gwt(self, record: GwtTurnRecord, cycle: CycleState | None = None) -> None:
         """Publish one workspace turn, and its cycle state when the run has one."""
@@ -248,12 +296,12 @@ class WriteBatch:
         self.check_cancelled()
         if receipt["state"] not in {"accepted", "running", "waiting_for_input", "completed", "failed", "cancelled", "interrupted"}:
             raise ValueError("Unknown managed-run state.")
-        self._runs[run_id] = pickle_copy(receipt)
+        self._runs[run_id] = deepcopy(receipt)
 
     def set_consolidation_receipt(self, key: str, receipt: dict[str, Any]) -> None:
         """Stage one consolidation receipt. Repeated keys reuse accepted state."""
         self.check_cancelled()
-        self._consolidations[key] = pickle_copy(receipt)
+        self._consolidations[key] = deepcopy(receipt)
 
     def guard_consolidation_run(self, run_id: str) -> None:
         """Require the run's artifact ledger to stay unchanged until commit."""

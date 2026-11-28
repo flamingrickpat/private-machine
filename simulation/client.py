@@ -18,17 +18,40 @@ import json
 from pathlib import Path
 import queue
 import subprocess
-import sys
 import threading
 import time
 from typing import IO
 
 import httpx
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue, TypeAdapter
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 
+from pm.host.durable_files import atomic_json, read_json
 from pm.paths import REPO_ROOT
+
+
+class ParticipantFailure(BaseModel):
+    """Participant error shared by the control server and its attempt supervisor."""
+
+    error: str
+
+    def save(self, path: Path) -> None:
+        atomic_json(path, self.model_dump(mode="json"))
+
+
+class ParticipantExit(BaseModel):
+    """The control acknowledgment and actual exit of one participant process."""
+
+    pid: int
+    exit_code: int
+    shutdown_status: str
+    clock: str
+
+
+class ShutdownRequest(BaseModel):
+    status: str
+    clock: str
 
 
 class PMProcess:
@@ -39,12 +62,15 @@ class PMProcess:
     """
 
     def __init__(self, participant_id: str, home: Path, config: str, endpoint_file: Path,
-                 *, source_root: Path = REPO_ROOT) -> None:
+                 *, source_root: Path = REPO_ROOT, minecraft_mcp_url: str | None = None) -> None:
         self.id: str = participant_id
         self.home: Path = home
         self.config: str = config
         self.endpoint_file: Path = endpoint_file
+        self.failure_file: Path = endpoint_file.with_suffix(".failure.json")
         self.source_root: Path = source_root
+        # The one Minecraft body this participant holds for the run, or None.
+        self.minecraft_mcp_url: str | None = minecraft_mcp_url
         self.process: subprocess.Popen[bytes] | None = None
         self.url: str = ""
         # Public speech, already decoded. The engine drains this queue and owns
@@ -56,7 +82,7 @@ class PMProcess:
         self.http: httpx.Client = httpx.Client(timeout=None, trust_env=False)
         self._log: IO[bytes] | None = None
 
-    def launch(self, clock: str) -> None:
+    def launch(self, clock: str, *, record_lifecycle: bool = False) -> None:
         """Start a hidden participant process and request real runtime startup.
 
         The child writes its ready file with the bound URL. This method waits for
@@ -66,11 +92,10 @@ class PMProcess:
         """
         self.endpoint_file.parent.mkdir(parents=True, exist_ok=True)
         self.endpoint_file.unlink(missing_ok=True)
+        self.failure_file.unlink(missing_ok=True)
         self._log = (self.endpoint_file.parent / f"{self.id}-process.log").open("ab")
-        from pm.llm.env_file import env_file_path
         environment = dict(OperatingSystem.environment)
         environment.update(PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
-        environment.setdefault("PM_ENV_FILE", str(env_file_path().resolve()))
         self.process = OperatingSystem.start_logged_process(
             [OperatingSystem.python_executable(), "-m", "simulation.participant", "--home", str(self.home), "--config", self.config,
              "--ready-file", str(self.endpoint_file.resolve())], cwd=self.source_root,
@@ -78,8 +103,13 @@ class PMProcess:
         while not self.endpoint_file.exists():
             self.check_process()
             time.sleep(.05)
-        self.url = json.loads(self.endpoint_file.read_text(encoding="utf-8"))["url"].rstrip("/")
-        self.post("/control/start", {"clock_start": clock, "cognition": "real", "character": str(self.home)})
+        ready_url = TypeAdapter(str).validate_python(read_json(self.endpoint_file)["url"])
+        self.url = ready_url.rstrip("/")
+        start: dict[str, JsonValue] = {"clock_start": clock, "cognition": "real", "character": str(self.home),  # pm-lint: allow PM004 -- HTTP start request
+                                       "minecraft_mcp_url": self.minecraft_mcp_url}
+        if record_lifecycle:
+            start["record_lifecycle"] = True
+        self.post("/control/start", start)  # pm-lint: allow PM005 -- HTTP request
         while self.state()["status"] == "starting":
             self.check_process()
             time.sleep(.1)
@@ -87,13 +117,27 @@ class PMProcess:
     def check_process(self) -> None:
         """Raise for process or stream failure before another dependent operation."""
         if self.process is not None and self.process.poll() is not None:
+            self.raise_recorded_failure()
             raise RuntimeError(f"Participant {self.id} exited ({self.process.returncode}). Evidence: {self.endpoint_file.parent}")
         if self.reader_error is not None:
+            self.raise_recorded_failure()
             raise RuntimeError(f"Participant {self.id} event stream failed.") from self.reader_error
+
+    def raise_recorded_failure(self) -> None:
+        """Explain a lost control connection with this attempt's participant error."""
+        try:
+            failure = ParticipantFailure.model_validate(read_json(self.failure_file))
+        except FileNotFoundError:
+            return
+        raise RuntimeError(f"Participant {self.id} failed: {failure.error}. Evidence: {self.failure_file}")
 
     def post(self, path: str, body: dict[str, JsonValue]) -> dict[str, JsonValue]:
         """Send one JSON request. HTTP errors remain visible to the run."""
-        response = self.http.post(self.url + path, json=body)
+        try:
+            response = self.http.post(self.url + path, json=body)
+        except httpx.TransportError:
+            self.raise_recorded_failure()
+            raise
         response.raise_for_status()
         return response.json()
 
@@ -105,7 +149,11 @@ class PMProcess:
         continued past it would record evidence the runtime never produced.
         """
         self.check_process()
-        response = self.http.get(self.url + "/control/state")
+        try:
+            response = self.http.get(self.url + "/control/state")
+        except httpx.TransportError:
+            self.raise_recorded_failure()
+            raise
         response.raise_for_status()
         result = response.json()
         if result["status"] == "failed":
@@ -141,14 +189,40 @@ class PMProcess:
         self.reader = threading.Thread(target=read, name=f"speech-{self.id}", daemon=False)
         self.reader.start()
 
+    def request_shutdown(self) -> ShutdownRequest:
+        """Request a clean drain while keeping the controller available to observe it."""
+        if self.process is None or not self.url:
+            raise RuntimeError(f"Participant {self.id} did not start.")
+        if self.process.poll() is not None:
+            self.raise_recorded_failure()
+            raise RuntimeError(f"Participant {self.id} already exited with code {self.process.returncode}.")
+        self.reader_stop.set()
+        receipt = self.post("/control/shutdown", {})  # pm-lint: allow PM005 -- HTTP request
+        return ShutdownRequest.model_validate(receipt)
+
+    def wait_for_exit(self, request: ShutdownRequest, *, timeout_seconds: float) -> ParticipantExit | None:
+        process = self.process
+        if process is None:
+            raise RuntimeError(f"Participant {self.id} did not start.")
+        try:
+            exit_code = process.wait(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            return None
+        if exit_code:
+            self.raise_recorded_failure()
+            raise RuntimeError(f"Participant {self.id} exited with code {exit_code} during shutdown.")
+        return ParticipantExit(pid=process.pid, exit_code=exit_code,
+                               shutdown_status=request.status, clock=request.clock)
+
     def close(self) -> None:
-        """Drain approved work, then wait for normal process exit."""
+        """Drain approved work and release the local stream and process handles."""
         self.reader_stop.set()
         try:
             if self.process is not None and self.process.poll() is None and self.url:
                 self.post("/control/shutdown", {})
                 self.process.wait()
             if self.process is not None and self.process.poll() not in {None, 0}:
+                self.raise_recorded_failure()
                 raise RuntimeError(f"Participant {self.id} exited with code {self.process.returncode} during shutdown.")
         finally:
             if self.reader is not None:

@@ -1,84 +1,142 @@
 """Validated model calls of memory reconsolidation.
 
 Every call returns one JSON object that a pydantic schema validates. An
-invalid answer gets a repair turn with the validation error. A provider
-failure (``ModelError``: a filtered, cut-off, or empty completion) repeats
-the same call. Transport errors and HTTP 429/5xx already retry inside
+invalid answer gets a repair turn with the validation error, and every
+rejection is logged with its attempt number. A provider failure
+(``ModelError``: a filtered, cut-off, or empty completion) repeats the same
+call. Rejected answers retry within the session's configured validation budget. Transport errors and HTTP 429/5xx already retry inside
 ``pm.llm.http_client.JsonClient``. Other errors and cancellation propagate.
 
-Calls of one stage can run in parallel with :meth:`ModelCalls.map`. The
-number of workers is bounded. A failed call stops the calls that did not
-start yet, and the first error propagates after all workers end.
+Each episode finishes its own requests before the next episode starts.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
-from threading import Event, Lock
+from threading import Event
+from dataclasses import dataclass, replace
+from pm.context_render.budget import TokenEstimator
+from pm.llm.generation import GenerationSettings
 from typing import TypeVar
-
-from pydantic import BaseModel
-
-from pm.constants import (RECONSOLIDATION_PROVIDER_RETRIES, RECONSOLIDATION_TEMPERATURE,
-                          RECONSOLIDATION_WORKERS)
-from pm.llm.completion import TextCompletion
-from pm.llm.concurrency import ordered_parallel_map
-from pm.llm.http_client import ModelError
-
-T = TypeVar("T", bound=BaseModel)
-I = TypeVar("I")
-R = TypeVar("R")
-
-from pm.llm.structured import (
-    complete_json, context_measure, extract_json as extract_object,
-    ModelFormatError as ReconsolidationOutputError,
+from pydantic import BaseModel, ValidationError
+from pm.constants import RECONSOLIDATION_TEMPERATURE
+from pm.llm.stage_model import LazyStageModel
+from pm.llm.session import ModelSession
+from pm.llm.completion import AnswerAttemptsExhausted
+from pm.context_render.prompt import RenderedPrompt
+from pm.context_render.correction import CorrectionHistory, JsonCorrectionInput, render_json_correction
+from pm.llm.structured import parse_response, JsonOutputError, extract_json as extract_object, ModelFormatError as ReconsolidationOutputError
+from pm.memory.reconsolidation.schemas import SummaryAnswer, MentalStateAnswer, FactsAnswer, FilingAnswer, FactFiling, NarrativeAnswer, FactExtractionValidation, FactClassificationValidation
+from pm.memory.reconsolidation.rendering import (
+    SceneSummaryInput, TemporalSummaryInput, RecordedStateInput, FactExtractionInput, FactClassificationInput, NarrativeRenderInput,
+    render_scene_summary, render_temporal_summary, render_recorded_state, render_fact_extraction, render_fact_classification, render_narrative,
 )
+T = TypeVar("T", bound=BaseModel)
+
+
+@dataclass(frozen=True, slots=True)
+class NarrativeRefinement:
+    answer: NarrativeAnswer
+    selected_ids: tuple[int, ...]
 
 
 class ModelCalls:
     """Make validated model calls and count them.
 
-    ``complete`` is a ``TextCompletion``, for example
-    ``LazyStageModel.complete``. ``cancel`` reaches every call, so a stopped
+    ``complete`` is the configured stage model. ``cancel`` reaches each call, so a stopped
     run also stops the calls in flight. ``calls`` counts every request that
     this object sent, repairs and repeats included.
     """
 
-    def __init__(self, complete: TextCompletion, *, cancel: Event | None = None,
-                 temperature: float = RECONSOLIDATION_TEMPERATURE, workers: int = RECONSOLIDATION_WORKERS):
-        self.complete = complete
-        self.cancel = cancel
+    def __init__(self, complete: LazyStageModel, *, cancel: Event | None = None,
+                 temperature: float = RECONSOLIDATION_TEMPERATURE) -> None:
+        self.model = complete
+        self.cancel = cancel if cancel is not None else Event()
+        self.session = ModelSession(complete, self.cancel)
         self.temperature = temperature
-        self.workers = workers
+        self.generation = GenerationSettings(temperature=temperature, enable_thinking=False)
         self.calls = 0
-        self._lock = Lock()
 
-    def _send(self, turns: list[dict]) -> str:
-        """Send one request. Repeat it after a provider failure."""
-        for attempt in range(RECONSOLIDATION_PROVIDER_RETRIES + 1):
-            with self._lock:
-                self.calls += 1
+    def json(self, rendered: RenderedPrompt, schema: type[T], *, context: BaseModel | None = None) -> T:
+        original = rendered.turns
+        operation = rendered.operation
+        corrections = CorrectionHistory()
+        settings = self.session.renderer_settings_for(self.generation)
+        while True:
+            self.calls += 1
+            generation = self.generation.for_request(fresh_sample=corrections.rejected_answers > 0)
+            raw = self.session.complete(rendered.turns, settings=generation)
             try:
-                return self.complete(turns, cancel=self.cancel, temperature=self.temperature, enable_thinking=False)
-            except ModelError:
-                if attempt == RECONSOLIDATION_PROVIDER_RETRIES:
-                    raise
-        raise AssertionError("unreachable")
+                return parse_response(raw, schema, validation_context=context)
+            except (JsonOutputError, ValidationError) as error:
+                diagnostic = corrections.record_rejection(operation, str(error))
+                if corrections.rejected_answers >= self.session.validation_attempts:
+                    raise AnswerAttemptsExhausted(raw, diagnostic) from error
+                input = JsonCorrectionInput(operation, original, raw, diagnostic)
+                rendered = render_json_correction(input, settings)
 
-    def json(self, system: str, user: str, schema: type[T], *, context: dict | None = None) -> T:
-        """Return validated JSON. Repair turns accumulate until the context is full."""
-        original = [{"role": "system", "content": system.strip()}, {"role": "user", "content": user.strip()}]
-        return complete_json(lambda turns, **settings: self._send(turns), original, schema,
-                             measure=context_measure(self.complete), validation_context=context,
-                             cancel=self.cancel, temperature=self.temperature, enable_thinking=False)
+    def bounded_scene(self, scene: SceneSummaryInput, field_tokens: int) -> SceneSummaryInput:
+        intro = self.session.summarize_long_source(scene.intro, "character introduction", field_tokens)
+        story = self.session.summarize_long_source(scene.story, "scene", field_tokens)
+        return replace(scene, intro=intro, story=story)
 
-    def map(self, operation: Callable[[I], R], items: Iterable[I]) -> list[R]:
-        """Run ``operation`` for each item with bounded workers. Keep the input order."""
-        items = list(items)
-        if not items:
-            return []
-        if self.workers <= 1 or len(items) == 1:
-            return [operation(item) for item in items]
-        return ordered_parallel_map(operation, items, workers=self.workers, cancel=Event())
+    def summarize_scene(self, input: SceneSummaryInput) -> SummaryAnswer:
+        settings = self.session.renderer_settings_for(self.generation)
+        input = self.bounded_scene(input, settings.input_ceiling // 5)
+        rendered = render_scene_summary(input, settings)
+        return self.json(rendered, SummaryAnswer)
+
+    def summarize_temporal(self, input: TemporalSummaryInput) -> SummaryAnswer:
+        settings = self.session.renderer_settings_for(self.generation)
+        input = replace(input, scene=self.bounded_scene(input.scene, settings.input_ceiling // 5))
+        rendered = render_temporal_summary(input, settings)
+        return self.json(rendered, SummaryAnswer)
+
+    def describe_recorded_state(self, input: RecordedStateInput) -> MentalStateAnswer:
+        settings = self.session.renderer_settings_for(self.generation)
+        input = replace(input, scene=self.bounded_scene(input.scene, settings.input_ceiling // 6),
+            recorded=self.session.summarize_long_source(input.recorded, "recorded state", settings.input_ceiling // 6))
+        rendered = render_recorded_state(input, settings)
+        return self.json(rendered, MentalStateAnswer)
+
+    def extract_facts(self, input: FactExtractionInput, line_count: int) -> FactsAnswer:
+        settings = self.session.renderer_settings_for(self.generation)
+        rendered = render_fact_extraction(input, settings)
+        return self.json(rendered, FactsAnswer, context=FactExtractionValidation(line_count=line_count))
+
+    def classify_facts(self, input: FactClassificationInput) -> list[FactFiling]:
+        settings = self.session.renderer_settings_for(self.generation)
+        estimator = TokenEstimator(estimate_factor=settings.estimate_factor)
+        # The answer has one sizable schema entry per fact. Batch both sides of the request.
+        maximum_facts = max(1, settings.reserved_output_tokens // 400)
+        evidence = list(input.facts)
+        for options in input.claim_options:
+            evidence.extend(option.statement for option in options)
+        for priors in input.canonical_options:
+            evidence.extend(prior.statement for prior in priors)
+        listing = "\n".join(evidence)
+        if len(input.facts) > 1 and (len(input.facts) > maximum_facts
+                or estimator.text_tokens(listing) > settings.input_ceiling // 3):
+            middle = len(input.facts) // 2
+            first = self.classify_facts(replace(input, facts=input.facts[:middle], claim_options=input.claim_options[:middle],
+                canonical_options=input.canonical_options[:middle], source_times=input.source_times[:middle]))
+            second = self.classify_facts(replace(input, facts=input.facts[middle:], claim_options=input.claim_options[middle:],
+                canonical_options=input.canonical_options[middle:], source_times=input.source_times[middle:]))
+            for filing in second:
+                filing.index += middle
+            return [*first, *second]
+        intro = self.session.summarize_long_source(input.intro, "character introduction", settings.input_ceiling // 6)
+        input = replace(input, intro=intro)
+        rendered = render_fact_classification(input, settings)
+        subjects = tuple(subject.identity for subject in input.subjects)
+        allowed = subjects or (input.companion_name, input.user_name, "both", "other")
+        return self.json(rendered, FilingAnswer, context=FactClassificationValidation(
+            fact_count=len(input.facts), allowed_subjects=allowed, claim_options=input.claim_options,
+            canonical_options=input.canonical_options)).facts
+
+    def refine_narrative(self, input: NarrativeRenderInput) -> NarrativeRefinement:
+        settings = self.session.renderer_settings_for(self.generation)
+        rendered = render_narrative(input, settings)
+        selected_ids = tuple(item.record_id for item in rendered.evidence if item.included)
+        return NarrativeRefinement(self.json(rendered, NarrativeAnswer), selected_ids)
 
 
 __all__ = ["ModelCalls", "ReconsolidationOutputError", "extract_object"]

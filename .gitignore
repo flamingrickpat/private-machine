@@ -4,6 +4,7 @@
 __pycache__/
 *.pyc
 .runtime/
+.runtime-archive/
 .idea/
 .env
 .env.*
@@ -18,3 +19,7 @@ hs_err_pid*.log
 /artifacts/
 /scratch/
 /test_data/situations/story_continuation/recorded/llm-logs
+
+# Local investigation notes kept out of history
+/investigation-*.md
+/config_simulation.yaml

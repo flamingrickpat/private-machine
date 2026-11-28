@@ -8,7 +8,6 @@ The workflow chooses the view and decision policy.
 The runtime supplies stable snapshots, graph pages, embedding coverage, cancellation, and source revision guards.
 
 Parent: [workflow runtime](../runtime.md).
-Related: [draft sessions](draft-sessions.md), [experienced memory](experienced-memory.md), and [A14B evidence](../work_items/verification/a14b-agent-memory.md).
 
 ## Construction and callers
 
@@ -19,7 +18,7 @@ Query words rank relevance within that grant.
 
 [`pm.memory.agent_tools.MemoryToolConfig`][] selects semantic, lexical, and graph tools.
 At least one group must be enabled.
-Its optional embedding service reads vectors from the shared records and ranks them with FAISS.
+The embedding service ranks visible records by cosine similarity using sqlite-vector.
 Construction performs no network work.
 
 [`pm.memory.agent_tools.MemoryReadSession`][] captures the accepted owner and constructs the read tools.
@@ -62,8 +61,9 @@ Its returned `next_offset` continues that exact representation.
 Source and graph offsets count entries.
 Unavailable IDs use one generic error.
 
-Startup embeds every missing record and saves its vector in the pickle checkpoint.
-Search prepares any remaining missing record vectors before FAISS ranking.
+Startup stores missing embeddings as FP16 blobs in the character database.
+A snapshot loads each record body on first access. Snapshots with the same lifecycle state share that body. Repeated scans reuse it in memory. Similarity operations read stored vectors separately.
+Search prepares missing vectors before ranking. Each batch writes its records, allocation counters, and causal receipt in one SQLite transaction. Existing databases acquire the separate counter row on their next write. On restart, the receipt history determines which records appear in memory. Copy the closed character database to branch the character.
 Missing coverage does not hide records from lookup or lexical search.
 Provider errors produce an explicit lexical fallback.
 Cancellation and index errors propagate.
@@ -85,7 +85,6 @@ Original statements, corrections, speculation, companion speech, and old world o
 ## Managed ownership and operation
 
 The [managed memory lifecycle](agent-memory-lifecycle.md) explains the enabled planner view, commit guards, cancellation, restart, and diagnosis.
-The [small comparison gate](../work_items/verification/a14b-agent-memory.md) measures source use, practical choices, and tool overhead.
 It does not establish house completion, public reply latency, or human immersion.
 
 ## Central record rendering

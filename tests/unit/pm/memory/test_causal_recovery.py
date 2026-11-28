@@ -2,8 +2,10 @@
 import tempfile
 import unittest
 from pathlib import Path
+from collections.abc import Sequence
 
 from pm.memory.store import MemoryStore
+from pm.memory.agent_tools import accepted_in_world_view
 from pm.memory.snapshot import GhostConflict
 from pm.records.cycle_state import PersonaConfig
 from pm.records.cycle_state import CycleState
@@ -22,26 +24,29 @@ class CausalRecoveryTests(unittest.TestCase):
     def feature(self, text):
         return Feature(content=text, feature_type=FeatureType.Dialogue)
 
-    def admit(self, inputs=()):
+    def admit(self, inputs: Sequence[int] = ()) -> Feature:
         batch = self.ghost.begin_batch(f"main-{self.ghost.current_tick_id + 1}", new_tick=True)
         batch.depend_on(inputs)
         action = batch.create(self.feature("approved action"))
         batch.set_gwt(GwtTurnRecord(tick_id=batch.tick_id, slot_id="main", stimulus_ids=list(inputs), knoxel_ids=[action.id, *inputs]))
         self.ghost.commit(batch)
+        self.ghost.save()  # Completed-cycle boundary.
         return action
 
-    def result(self, action, inputs=()):
+    def result(self, action: Feature, inputs: Sequence[int] = ()) -> Feature:
         batch = self.ghost.begin_batch("reply")
         batch.depend_on(inputs, authority=action.id)
         reply = batch.create(self.feature("completed reply"))
         batch.set_lifecycle(action.id, execution_status="completed", public_reply_id=reply.id)
         self.ghost.commit(batch)
+        self.ghost.save()  # Explicit forensic save to exercise causal projection.
         return reply
 
-    def test_default_restart_excludes_latest_message_and_keeps_raw_history(self):
+    def test_explicit_forensic_save_keeps_raw_history_but_restart_excludes_unaccepted_input(self) -> None:
         first = self.ghost.store_knoxel(self.feature("accepted input"))
         self.admit([first.id])
         latest = self.ghost.store_knoxel(self.feature("failed latest input"))
+        self.ghost.save()  # Preserve provisional history deliberately, not automatically.
         clean = MemoryStore.from_checkpoint(self.path)
         self.assertIsNotNone(clean.get_knoxel_by_id(first.id))
         self.assertIsNone(clean.get_knoxel_by_id(latest.id))
@@ -58,6 +63,18 @@ class CausalRecoveryTests(unittest.TestCase):
         self.assertIsNone(clean.get_knoxel_by_id(latest.id))
         self.assertIsNotNone(clean.get_knoxel_by_id(reply.id))
         self.assertEqual(clean.get_knoxel_by_id(action.id).metadata["execution_status"], "completed")
+
+    def test_project_memory_grant_excludes_unaccepted_input_after_reopen(self) -> None:
+        accepted = self.admit()
+        provisional = self.ghost.store_knoxel(self.feature("unfinished input"))
+        self.ghost.save()
+
+        reopened = MemoryStore.from_checkpoint(self.path)
+        self.assertIn(provisional.id, reopened.revisions)
+        grant = accepted_in_world_view(reopened)
+        self.assertIn(accepted.id, grant.record_ids)
+        self.assertNotIn(provisional.id, grant.record_ids)
+        reopened.snapshot(grant.record_ids)
 
     def test_reply_that_read_unaccepted_input_is_excluded_and_action_stays_pending(self):
         action = self.admit()
@@ -183,9 +200,10 @@ class CausalRecoveryTests(unittest.TestCase):
         self.assertEqual(clean.get_knoxel_by_id(action.id).metadata["execution_status"], "completed")
         self.assertNotIn("execution_status", clean._history[action.id].metadata)
 
-    def test_clean_restart_never_reuses_excluded_record_ids(self):
+    def test_clean_restart_never_reuses_persisted_excluded_record_ids(self) -> None:
         self.admit()
         excluded = self.ghost.store_knoxel(self.feature("excluded"))
+        self.ghost.save()  # Unsaved IDs are deliberately lost on restart.
         clean = MemoryStore.from_checkpoint(self.path)
         next_record = clean.store_knoxel(self.feature("new branch"))
         self.assertGreater(next_record.id, excluded.id)
@@ -231,7 +249,7 @@ class CausalRecoveryTests(unittest.TestCase):
         from pm.memory.checkpoint import write_checkpoint
         action = self.admit()
         legacy = self.ghost.checkpoint_data().model_copy(update={"causal_history": None})
-        write_checkpoint(self.path, legacy, lambda: None)
+        write_checkpoint(self.path, legacy)
         migrated = MemoryStore.from_checkpoint(self.path)
         migrated.save()
         reopened = MemoryStore.from_checkpoint(self.path)
@@ -250,6 +268,7 @@ class CausalRecoveryTests(unittest.TestCase):
         batch.depend_on([action.id], authority=action.id)
         replacement = batch.create(self.feature("retried against accepted input"))
         restored.commit(batch)
+        restored.save()
         reopened = MemoryStore.from_checkpoint(self.path)
         self.assertIsNone(reopened.get_knoxel_by_id(excluded.id))
         self.assertIsNotNone(reopened.get_knoxel_by_id(replacement.id))
@@ -287,5 +306,53 @@ class CausalRecoveryTests(unittest.TestCase):
         live.embedding_model = "new-model"
         self.ghost.save()
         restored = MemoryStore.from_checkpoint(self.path)
-        self.assertEqual(restored.get_knoxel_by_id(action.id).embedding, [1.0, 2.0])
+        # A vector written to a record lives in the store's vector index. A body
+        # that a later process reads back from the database carries no vector of
+        # its own, because a Python list per resident record costs about 53 KB.
+        self.assertEqual(restored.embedding_index.stored_vector(action.id), [1.0, 2.0])
+        self.assertEqual(restored.get_knoxel_by_id(action.id).embedding, [])
         self.assertEqual(restored.get_knoxel_by_id(action.id).embedding_model, "new-model")
+
+    # ---------------------------------------------- reconsolidation acceptance
+    # A reconsolidation run commits outside a workspace slot, so no commit of its own can
+    # be ``main``. Its one receipt commit names the commits it finished, so a finished run
+    # is admitted as a unit and an interrupted run is not. Measured 2026-11-23 on a
+    # rebuilt personal-character home: without this rule 8166 stored records reopened
+    # as 633 live ones.
+
+    def commit_like_a_reconsolidation(self, names: Sequence[str], *, write_receipt: bool) -> list[int]:
+        """Commit derived records in background batches, then optionally the receipt."""
+        created: list[int] = []
+        commit_ids: list[str] = []
+        for name in names:
+            batch = self.ghost.begin_batch(f"reconsolidation:run-1:{name}")
+            created.append(batch.create(self.feature(f"derived {name}")).id)
+            commit_ids.append(batch.commit_id)
+            self.ghost.commit(batch)
+        if write_receipt:
+            receipt = self.ghost.begin_batch("reconsolidation:run-1:receipt")
+            receipt.set_consolidation_receipt("reconsolidation:run-1",
+                                              {"run_id": "run-1", "kind": "memory_reconsolidation"})
+            receipt.depend_on_commits(commit_ids)
+            self.ghost.commit(receipt)
+        self.ghost.save()
+        return created
+
+    def test_finished_reconsolidation_admits_every_record_the_run_committed(self) -> None:
+        created = self.commit_like_a_reconsolidation(["cluster", "fact", "narrative"], write_receipt=True)
+        reopened = MemoryStore.from_checkpoint(self.path)
+        for record_id in created:
+            self.assertIsNotNone(reopened.get_knoxel_by_id(record_id),
+                                 f"record {record_id} of a finished run is missing from live memory")
+        self.assertIn("reconsolidation:run-1", reopened.consolidations,
+                      "the receipt must survive the save, or nothing admits the run")
+
+    def test_reconsolidation_without_its_receipt_stays_unaccepted_but_kept_raw(self) -> None:
+        created = self.commit_like_a_reconsolidation(["cluster", "fact"], write_receipt=False)
+        reopened = MemoryStore.from_checkpoint(self.path)
+        for record_id in created:
+            self.assertIsNone(reopened.get_knoxel_by_id(record_id))
+        raw = MemoryStore.from_checkpoint(self.path, raw=True)
+        for record_id in created:
+            self.assertIsNotNone(raw.get_knoxel_by_id(record_id),
+                                 "unconfirmed work stays in the file as evidence, not as live memory")

@@ -8,9 +8,10 @@ The Ghost commits public speech and exchange resolution together.
 Exhausted model-output repair retains its evidence and leaves the exchange pending.
 Programming and filesystem errors still reach application error handling.
 
+[Situational guidance](situational-guidance.md) adds current partner evidence, accepted intentions, and previous actions to the frozen context.
+It supplies evidence for generic reasoning about the partner's ability to receive and respond.
+
 Parent: [cognition](cognition.md).
-Related: [experienced memory](experienced-memory.md), [publication and recovery](public-publication.md), [the private ontology](private-ontology.md), and [A09 verification](../work_items/verification/a09-public-dialogue.md).
-Design: [private ontology](../work_items/alpha-plan/ontology.md).
 
 ## Context and entry points
 
@@ -98,6 +99,15 @@ They exclude narrator lines, stage directions, and raw thought transcripts.
 The companion can disagree, refuse, tease, express affection, or choose privacy.
 The prompts do not require a repeated disclaimer about the companion's nature.
 
+## Complete prompt fitting
+
+Generation and review use the serving-window input budget.
+Optional retrieval and older dialogue use the shared 40% recency, 40% salience, and 20% randomness ranking.
+The current message, newest four dialogue lines, required purpose, and mandatory evidence remain intact.
+The review retains every evidence record supplied to the generated reply, including its supplied source support.
+Correction requests can displace optional conversation history; they do not erase the review's factual evidence.
+Original dialogue and full source records remain in the Ghost.
+
 ## Domain capabilities and private ontology
 
 [`workflows.minecraft_body.capabilities.capability_snapshot`][] reads configured workflows and current Minecraft transport availability.
@@ -159,14 +169,17 @@ An incidental discrepancy can pass with its reason and finding intact.
 Findings name an invented ability, an invented event, an unsupported label, or a private leak.
 A finding stays in the receipt for review. It never blocks a reply and never triggers regeneration.
 
+Story uses the available configured context capacity for relevant evidence.
+Review fits that evidence again against its own complete prompt. Retrieved memories
+remain optional even when generation used them; relevance does not make them required.
+The selector preserves required dialogue, selected action, and workspace shards.
+
 Only a material false task result is a hard block.
 A false task result can change what the user does with a real object.
 Python decides the block from the model's explicit `false_task_result` flag, so an invented kind cannot reject a reply.
 A chosen lie, a tease, an exaggeration, or a metaphor is not a false task result.
 The accepted reply records `review.reason` beside its durable utterance and in the published reply.
 The A09 claim-by-claim review and its grounding recovery were removed on 2026-10-13.
-The [A09 verification](../work_items/verification/a09-public-dialogue.md) keeps their historical evidence.
-[A09R](../work_items/verification/a09r-private-ontology.md) replaced the weighted hallucination policy with this review.
 
 ## Model-output failures
 
@@ -174,25 +187,26 @@ The LLM boundary distinguishes unusable external output from faults in the appli
 [`EmptyCompletionError`][pm.llm.http_client.EmptyCompletionError] means that the provider returned no usable text or tool call.
 Whitespace-only content also counts as empty.
 A completion with tool calls remains valid even when it has no text.
-The shared text client retries declared empty output once.
-The tool-completion client permits two empty-output retries without repeating any tool execution.
-Other model errors do not enter these empty-output retries.
+The shared completion client retries empty, truncated, and other recoverable generations until it gets usable output or receives cancellation.
+It retries only the completion. Any tool effects from earlier turns remain in the transcript.
 HTTP transport retries keep their existing client policy.
 
 Story permits one [empty-output recovery](story-speech.md#completion-echoes) with the original context.
 Review syntax, findings, and speech-span errors enter the existing context-bounded JSON repair loop.
 The draft stays unchanged during review repair.
+When a review exceeds its budget, the renderer can omit the wider situation and character context.
+The full draft, the latest partner message, and the task and tool receipts are required.
+If those cannot fit, the exchange stays pending and the runtime records the failure.
 The standalone Story adapter binds context measurement to the same active client as generation.
 Its reviews can therefore repair invalid JSON or speech spans without a missing-measurement error.
 Assistant stores completed tool receipts before requesting more model output.
 An empty Assistant result cannot cause those tools to run again.
 
-[`PublicDialogue.defer_reply`][workflows.public_speech.public_dialogue.PublicDialogue.defer_reply] handles only declared model-output exhaustion:
+[Reply recovery][workflows.public_speech.reply_recovery.ReplyRecovery] handles only declared model-output exhaustion:
 
-- `EmptyCompletionError`: the empty-completion retries ended without usable output.
 - [`ProviderCompletionError`][pm.llm.http_client.ProviderCompletionError]: the provider failed or filtered generation. Partial text never reaches publication.
 - [`SpeechOutputError`][workflows.public_speech.speech_text.SpeechOutputError]: the speech workflow exhausted its usable-output attempts.
-- [`ModelFormatError`][pm.llm.structured.ModelFormatError]: JSON repair exhausted the available input context.
+- [`ModelFormatError`][pm.llm.structured.ModelFormatError]: the model response could not be repaired within the input budget, or the speech review's required evidence exceeded that budget.
 
 The host writes `<runtime>/<module>/<invocation>/speech-failure.json` before it publishes a `generation_failed` action receipt.
 This file retains the request and scratch evidence, including Story attempts or completed Assistant tool receipts.
@@ -219,7 +233,6 @@ They keep their prompts under their own fresh `.runtime/stability/` directory.
 
 ## Inspect a real exchange
 
-Run the [A09 console gate](../work_items/verification/a09-public-dialogue.md).
 Read the correlated public request and the workflow report.
 For Story, read `attempts` and `speech_review`: the attempt holds the draft and its one review.
 Inspect the public Feature's `review_reason`, `review_judgment`, `factual_promotion`, `action_schema_id`, and presentation attribution.

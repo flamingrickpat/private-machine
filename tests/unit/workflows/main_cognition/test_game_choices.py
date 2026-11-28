@@ -13,7 +13,23 @@ from workflows.main_cognition.cycle_commits import apply_goal_changes
 
 
 class GameChoiceTests(unittest.TestCase):
-    def test_real_quiet_choice_is_accepted_without_starting_a_workflow(self):
+    def test_route_accepts_redundant_background_and_keeps_sleep_explicit(self) -> None:
+        from pydantic import ValidationError
+        from pm.llm.structured import parse_response
+        from workflows.main_cognition.schemas import RouteAnswer, RouteCheck
+
+        check = RouteCheck(workflow_names=["assistant", "memory_reconsolidation"])
+        for arguments in ('{}', '{"reconsolidation_mode":"background"}'):
+            raw = '{"action_type":"ToolCall","workflow_name":"assistant","arguments":' + arguments + '}'
+            route = parse_response(raw, RouteAnswer, validation_context=check)
+            self.assertNotIn("reconsolidation_mode", route.arguments.payload())
+        sleep = '{"action_type":"ToolCall","workflow_name":"memory_reconsolidation","arguments":{"reconsolidation_mode":"sleep"}}'
+        route = parse_response(sleep, RouteAnswer, validation_context=check)
+        self.assertEqual(route.arguments.payload()["reconsolidation_mode"], "sleep")
+        with self.assertRaises(ValidationError):
+            parse_response(sleep.replace("memory_reconsolidation", "assistant"), RouteAnswer, validation_context=check)
+
+    def test_real_quiet_choice_is_accepted_without_starting_a_workflow(self) -> None:
         from workflows.main_cognition.phases.route import action_dispatches
         from workflows.main_cognition.schemas import RouteAnswer, RouteCheck, RouteChoice, RoutedDecision
         original = json.loads(Path("test_data/captures/alpha/game-quiet-choice.json").read_text(encoding="utf-8"))["result"]
@@ -23,7 +39,7 @@ class GameChoiceTests(unittest.TestCase):
             {key: action[key] for key in ("action_type", "workflow_name", "arguments", "presentation")},
             context=RouteCheck(workflow_names=["minecraft"]).model_dump())
         routed = RoutedDecision(decision=action["content"], route=RouteChoice.model_validate(answer.model_dump()))
-        self.assertEqual(action_dispatches([routed]), [])
+        self.assertEqual(action_dispatches([routed], decision_tick=1), [])
         self.assertEqual(routed.decision, action["content"])
 
     def test_negative_affect_round_trips_without_changing_vector_size(self):

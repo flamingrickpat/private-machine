@@ -4,18 +4,30 @@ from functools import partial
 import json
 from threading import Event
 from types import SimpleNamespace
+from typing import Literal
 import unittest
 from unittest.mock import patch
 
 from pydantic import BaseModel, Field, model_validator
 
 from pm.context_render.budget import RequiredContextTooLarge
-from pm.llm.structured import complete_json, complete_json_async, ModelFormatError, repair_agent_result
+from pm.llm.structured import (
+    complete_json, complete_json_async, ModelFormatError, RepeatedRejectionError, repair_agent_result,
+)
 from pm.memory.reconsolidation.schemas import NarrativeAnswer
 
 
 class Answer(BaseModel):
     value: int = Field(ge=0)
+
+
+class Detail(BaseModel):
+    kind: Literal["report", "estimate"]
+
+
+class AnswerWithOptionalDetail(BaseModel):
+    value: int = Field(ge=0)
+    detail: Detail | None = None
 
 
 def measure(turns, **settings):
@@ -63,7 +75,9 @@ class RepairPolicyTests(unittest.TestCase):
                 messages = [{"role": "system", "content": "Keep source 17."},
                             {"role": "user", "content": "Return a nonnegative value."}]
                 original = [dict(turn) for turn in messages]
-                responses = iter(['{"value": -1}'] * 19 + ['{"value": 3}'])
+                # The second conversation holds one different problem, so its
+                # failures are not one identical problem and a third starts.
+                responses = iter(['{"value": -1}'] * 9 + ['not json'] + ['{"value": -1}'] * 9 + ['{"value": 3}'])
                 calls, measured, rejected = [], [], []
 
                 def complete(turns, **settings):
@@ -84,6 +98,44 @@ class RepairPolicyTests(unittest.TestCase):
                 self.assertEqual([row[0] for row in rejected], list(range(1, 10)) * 2 + [1])
                 self.assertEqual(measured, calls)
                 self.assertEqual(messages, original)
+
+    def test_identical_problem_in_two_complete_conversations_stops_the_repair(self):
+        for run in (complete_json, complete_json_via_async):
+            with self.subTest(policy=run.__name__):
+                calls, rejected = [], []
+
+                def complete(turns, **settings):
+                    calls.append(turns)
+                    return '{"value": -1}'
+
+                with self.assertRaises(RepeatedRejectionError) as raised:
+                    run(complete, [{"role": "user", "content": "Return a nonnegative value."}], Answer,
+                        measure=measure, on_rejection=lambda *row: rejected.append(row))
+                # Nine rejections, a fresh conversation, nine more, and no third conversation.
+                self.assertEqual(len(calls), 18)
+                self.assertEqual([len(turns) for turns in calls], [1 + 2 * (i % 9) for i in range(18)])
+                self.assertEqual(raised.exception.rejected_answers, 18)
+                self.assertEqual({row[2] for row in rejected}, {raised.exception.problem})
+                self.assertIsInstance(raised.exception, ModelFormatError)
+
+    def test_context_shortened_conversation_is_not_a_complete_sample(self):
+        for run in (complete_json, complete_json_via_async):
+            with self.subTest(policy=run.__name__):
+                calls = []
+
+                def complete(turns, **settings):
+                    calls.append(turns)
+                    return '{"value": -1}' if len(calls) < 30 else '{"value": 3}'
+
+                def small_budget(turns, **settings):
+                    # Three rejected answers fill the context, so every
+                    # conversation ends early and none is a complete sample.
+                    return {"input_tokens": len(turns), "input_budget_tokens": 6}
+
+                result = run(complete, [{"role": "user", "content": "Return a nonnegative value."}], Answer,
+                             measure=small_budget)
+                self.assertEqual(result.value, 3)
+                self.assertEqual(len(calls), 30)
 
     def test_reset_keeps_validation_context(self):
         class Cited(BaseModel):
@@ -118,6 +170,27 @@ class RepairPolicyTests(unittest.TestCase):
                              measure=measure, validate=validate)
                 self.assertEqual(result.value, 3)
                 self.assertEqual(seen, [({"value": 2}, '{value: 2}'), ({"value": 3}, '{value: 3}')])
+
+    def test_wrong_value_in_an_optional_field_is_not_reported_as_expected_null(self):
+        """A model told "Expected null" drops the field. It must hear which value is wrong."""
+        for run in (complete_json, complete_json_via_async):
+            with self.subTest(policy=run.__name__):
+                responses = iter(['{"value": 3, "detail": {"kind": "guess"}}',
+                                  '{"value": 3, "detail": {"kind": "estimate"}}'])
+                rejected = []
+                result = run(lambda *args, **kwargs: next(responses), [], AnswerWithOptionalDetail,
+                             measure=measure, on_rejection=lambda *row: rejected.append(row))
+                self.assertEqual(result.detail, Detail(kind="estimate"))
+                self.assertEqual(len(rejected), 1)
+                self.assertNotIn("Expected null", rejected[0][2])
+                self.assertIn("$.detail.kind", rejected[0][2])
+
+    def test_null_in_an_optional_field_is_still_accepted(self):
+        for run in (complete_json, complete_json_via_async):
+            with self.subTest(policy=run.__name__):
+                result = run(lambda *args, **kwargs: '{"value": 3, "detail": null}', [],
+                             AnswerWithOptionalDetail, measure=measure)
+                self.assertIsNone(result.detail)
 
     def test_invalid_field_type_receives_another_repair_turn(self):
         for run in (complete_json, complete_json_via_async):

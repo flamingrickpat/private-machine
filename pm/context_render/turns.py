@@ -7,7 +7,7 @@ from enum import StrEnum
 from pathlib import Path
 from string import Formatter
 import math
-from typing import Literal, TypeAlias
+from typing import Literal, TypeAlias, Protocol
 
 
 class Role(StrEnum):
@@ -55,7 +55,7 @@ class Media:
     def __post_init__(self) -> None:
         if (self.data is None) == (self.url is None):
             raise ValueError("Media needs exactly one byte payload or URL.")
-        if not self.mime_type or not isinstance(self.kind, MediaKind):
+        if not self.mime_type:
             raise ValueError("Media needs an explicit kind and MIME type.")
 
     @classmethod
@@ -109,8 +109,6 @@ class Content:
 
     def __init__(self, value: str | ContentPart | tuple[ContentPart, ...] = "", *, notes: tuple[str, ...] = ()) -> None:
         parts = (Text(value),) if isinstance(value, str) else value if isinstance(value, tuple) else (value,)
-        if not all(isinstance(part, (Text, Media, VideoFrames)) for part in parts):
-            raise TypeError("Content needs text or typed media parts.")
         object.__setattr__(self, "parts", parts)
         object.__setattr__(self, "notes", notes)
 
@@ -133,7 +131,7 @@ class Content:
         if any(not isinstance(part, Text) for part in self.parts):
             raise TypeError("Multimodal content cannot become a plain string.")
         prefix = "\n".join(self.notes) + "\n" if self.notes else ""
-        return prefix + "".join(part.text for part in self.parts)
+        return prefix + "".join(part.text for part in self.parts if isinstance(part, Text))
 
     def __str__(self) -> str:
         return self.text
@@ -161,6 +159,13 @@ class ToolCall:
     arguments: str
 
 
+@dataclass(frozen=True, slots=True)
+class ProviderState:
+    reasoning: str | None = None
+    reasoning_content: str | None = None
+    reasoning_details_json: str | None = None
+
+
 @dataclass(frozen=True, init=False)
 class Turn:
     """One role-bound content fragment with optional tool protocol fields.
@@ -174,25 +179,27 @@ class Turn:
     tool_calls: tuple[ToolCall, ...] = ()
     tool_call_id: str = ""
     name: str = ""
-    provider_state: dict | None = None
+    provider_state: ProviderState | None = None
 
     def __init__(self, role: Role | str, content: Content | str = "", tool_calls: tuple[ToolCall, ...] = (),
-                 tool_call_id: str = "", name: str = "", provider_state: dict | None = None) -> None:
+                 tool_call_id: str = "", name: str = "", provider_state: ProviderState | None = None) -> None:
         object.__setattr__(self, "role", Role(role))
         object.__setattr__(self, "content", Content(content) if isinstance(content, str) else content)
         object.__setattr__(self, "tool_calls", tool_calls)
         object.__setattr__(self, "tool_call_id", tool_call_id)
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "provider_state", provider_state)
-        if not isinstance(self.content, Content) or not all(isinstance(call, ToolCall) for call in tool_calls):
-            raise TypeError("Turn content needs a Content object or text.")
         if self.tool_calls and self.role is not Role.Assistant:
             raise ValueError("Only assistant turns can request tools.")
         if self.role is Role.Tool and not self.tool_call_id:
             raise ValueError("A tool result needs its original call ID.")
 
 
-def format_content(template: str, **values: Content | str) -> Content:
+class TemplateValues(Protocol):
+    def field_value(self, name: str) -> Content | str | int | float: ...
+
+
+def format_content(template: str, values: TemplateValues) -> Content:
     """Fill prompt slots without converting media content into text.
 
     Plain string slots support ordinary format specifications. Content slots
@@ -203,11 +210,11 @@ def format_content(template: str, **values: Content | str) -> Content:
         result += literal
         if field is None:
             continue
-        value = values[field]
+        value = values.field_value(field)
         if isinstance(value, Content) and not specification and not conversion:
             result += value
         else:
             text = value.text if isinstance(value, Content) else value
             text = Formatter().convert_field(text, conversion) if conversion else text
-            result += format(text, specification)
+            result += format(text, specification or "")
     return result

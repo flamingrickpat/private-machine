@@ -13,6 +13,12 @@ started the command, not for the page.
 from __future__ import annotations
 
 import traceback
+from contextlib import closing
+import json
+import sqlite3
+
+from pm.llm.prompt_images import restore_prompt_images
+from pm.records.media import metadata_media
 
 from pm.tools.inspector.model import MemoryIndex
 from pm.tools.inspector.rendering import StoryPrompts, StoryRenderer
@@ -87,6 +93,18 @@ class InspectorApi:
             return 200, {"tree": self.index.tree()}
         if name == "census" and not rest:
             return 200, {"edges": [row.model_dump() for row in self.index.relation_census()]}
+        if name == "requests":
+            database = self.index.store.checkpoint
+            if database is None:
+                return 200, []
+            with closing(sqlite3.connect(database.resolve().as_uri()+"?mode=ro", uri=True)) as db:
+                if not rest:
+                    return 200, [row[0] for row in db.execute("select hash from prompts order by rowid desc")]
+                row = db.execute("select request,completion from prompts where hash=?", (rest[0],)).fetchone()
+                if row is None:
+                    raise KeyError(rest[0])
+                return 200, {"request": restore_prompt_images(db, json.loads(row[0])),
+                             "completion": json.loads(row[1]) if row[1] else None}
         if name == "prompts" and not rest:
             return 200, self.prompts.describe()
         if name == "errors" and not rest:
@@ -120,6 +138,9 @@ class InspectorApi:
         """Return one record: its fields, its render, or its shard history."""
         if not rest:
             return 200, self.index.detail(record_id).model_dump()
+        if rest[0] == "images":
+            media = metadata_media(self.index.records[record_id].metadata)
+            return 200, [{"src": image.data_url(), "alt": image.alt_text} for image in media.images]
         if rest[0] == "render":
             return 200, self.renderer.record(record_id).model_dump()
         if rest[0] == "shards":

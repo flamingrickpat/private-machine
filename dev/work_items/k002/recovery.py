@@ -5,6 +5,7 @@ or a model service. Real inference must finish the checkpoint's approved reply.
 """
 from __future__ import annotations
 
+from pm.app.operator_config import default_config_path
 from pm.utils.operating_system import OperatingSystem
 import argparse
 from datetime import datetime, timezone
@@ -57,7 +58,7 @@ def run(args: RecoveryOptions) -> RecoveryReceipt:
     progress("fork")
     source = freeze_source(args.out / "source", args.config)
     home = fork_home(args.home, args.out / "participant", snapshot=args.snapshot)
-    initial = MemoryStore.from_checkpoint(home.ghost_pickle)
+    initial = MemoryStore.from_checkpoint(home.ghost_db)
     selected = [record.id for record in initial.all_knoxels.values()
                 if record.metadata.get("dispatch_status") == "pending"
                 and record.metadata.get("workflow_name") == "dialogue_story"]
@@ -66,7 +67,7 @@ def run(args: RecoveryOptions) -> RecoveryReceipt:
     first_id = initial.current_knoxel_id + 1
     first_tick = initial.current_tick_id
     cursor = event_cursor(initial)
-    process = PMProcess("recovery", home.root, source["config"], args.out / "endpoint.json", source_root=Path(source["source"]))
+    process = PMProcess("recovery", home.root, str(source.config), args.out / "endpoint.json", source_root=source.source)
     process.launch(args.clock)
     process.listen(cursor)
     progress("waiting_for_approved_reply", action_ids=selected, original_tick=first_tick)
@@ -103,8 +104,8 @@ def run(args: RecoveryOptions) -> RecoveryReceipt:
     process.reader.join()
     process.http.close()
     process._log.close()
-    clean = MemoryStore.from_checkpoint(home.ghost_pickle)
-    raw = MemoryStore.from_checkpoint(home.ghost_pickle, raw=True)
+    clean = MemoryStore.from_checkpoint(home.ghost_db)
+    raw = MemoryStore.from_checkpoint(home.ghost_db, raw=True)
     latest = next(record for record in raw.all_features if record.metadata.get("delivery_id") == delivery)
     if clean.get_knoxel_by_id(latest.id) is not None:
         raise AssertionError("The new cognition run finished before the crash. The exclusion gate did not execute.")
@@ -113,10 +114,10 @@ def run(args: RecoveryOptions) -> RecoveryReceipt:
     if clean.current_tick_id != first_tick:
         raise AssertionError("The forced interruption unexpectedly admitted a new main cycle.")
     progress("restart", reply=event, excluded_input_id=latest.id)
-    restarted = PMProcess("reopened", home.root, source["config"], args.out / "reopened-endpoint.json", source_root=Path(source["source"]))
+    restarted = PMProcess("reopened", home.root, str(source.config), args.out / "reopened-endpoint.json", source_root=source.source)
     restarted.launch(args.clock)
     restarted.state()
-    reopened = MemoryStore.from_checkpoint(home.ghost_pickle)
+    reopened = MemoryStore.from_checkpoint(home.ghost_db)
     if reopened.get_knoxel_by_id(latest.id) is not None:
         raise AssertionError("A normal process restart restored the provisional input.")
     restarted.close()
@@ -137,7 +138,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--home", type=Path, required=True)
     parser.add_argument("--snapshot", type=Path, required=True)
-    parser.add_argument("--config", type=Path, default=Path("config.alpha.example.yaml"))
+    parser.add_argument("--config", type=Path, default=Path(default_config_path()))
     parser.add_argument("--clock", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parsed = parser.parse_args()
