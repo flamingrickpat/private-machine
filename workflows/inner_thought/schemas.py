@@ -513,8 +513,10 @@ class InquiryStep(InquiryContract):
     @model_validator(mode="after")
     def continuation_contract(self) -> Self:
         """Keep unfinished questions explicit and reject contradictory outcomes."""
-        if (self.outcome == "continue") != bool(self.next_operation.strip()):
-            raise ValueError("Only a continuing inquiry names its next operation.")
+        if self.outcome == "continue" and not self.next_operation.strip():
+            raise ValueError("For outcome='continue', set next_operation to an exact catalogue name.")
+        if self.outcome != "continue" and self.next_operation.strip():
+            raise ValueError(f'For outcome={self.outcome!r}, set next_operation to the empty string "".')
         if self.outcome == "information_gap" and not self.information_gap.strip():
             raise ValueError("An information-gap outcome requires its missing evidence.")
         return self

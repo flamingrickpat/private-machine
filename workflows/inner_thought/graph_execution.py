@@ -305,7 +305,8 @@ def graph_thought_instruction(request: GraphThoughtRequest) -> str:
         "A missing fact stays an information gap. Imagined content is never an observation. "
         "Do not change needs, contact anyone, execute external actions, or turn a proposal into an external fact. "
         "Continue only with a specific useful question and a delivered next operation. Otherwise state the outcome "
-        "and remaining uncertainty. Only outcome='continue' names next_operation; all other outcomes use an empty string.\n"
+        "and remaining uncertainty. For outcome='continue', next_operation is the exact catalogue name alone "
+        "(for example, \"memory_search\"). Put the explanation in reason. All other outcomes use an empty string.\n"
         "Available operations:\n" + "\n".join(operation_lines())
     )
 
@@ -435,7 +436,8 @@ def validate_graph_step(request: GraphThoughtRequest, step: InquiryStep) -> Inqu
         try:
             validate_operation(step.next_operation)
         except KeyError as error:
-            raise ModelProposalError("The next operation must come from the delivered catalogue.") from error
+            raise ModelProposalError("For outcome='continue', set next_operation to an exact catalogue name alone. "
+                                     "For every other outcome, set next_operation to \"\". Put the explanation in reason.") from error
     permitted = {source.record_id for source in request.grant.sources}
     evidence = set(step.evidence_ids)
     for alternative in step.alternatives:

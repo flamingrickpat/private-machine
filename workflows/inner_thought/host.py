@@ -198,7 +198,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
         assert isinstance(environment, MemoryBashEnvironment)
         assert self.stage_model is not None
         runner = PrivateStageRunner(self.stage_model, self.runtime_root,
-            read_environment=environment, cancel=self.run_stop, yield_requested=self.yield_requested)
+            cancel=self.run_stop, yield_requested=self.yield_requested)
         invocation = PrivateInvocation(self, runner, environment)
         return PrivateThoughtRuntime(environment=environment, tools={}, stop_event=self.run_stop,
             propagate_python_errors=True, embedding_service=self.embedding_service,

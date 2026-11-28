@@ -375,7 +375,8 @@ class ChatClient:
         })
         with self.activation.use(self.connection):
             try:
-                response = await self.client.request("POST", "chat/completions", payload=payload, cancel=cancel)
+                response = await self.client.request("POST", "chat/completions", payload=payload, cancel=cancel,
+                                                     fresh_sample=settings.fresh_sample)
             except TruncatedCompletionError as error:
                 headroom = limits.context_window - prompt.estimated_tokens - limits.protocol_tokens
                 provider = self.activation.metadata(self.connection).get("top_provider", {})

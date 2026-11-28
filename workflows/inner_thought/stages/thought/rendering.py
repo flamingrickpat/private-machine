@@ -15,9 +15,11 @@ from dataclasses import dataclass
 from workflows.inner_thought.rendering import inspection as render_inspection
 
 from pm.constants import Sampler
+from pm.context_render.correction import CorrectionHistory
 from pm_workflows.python_role import RoleContext
 
 from workflows.inner_thought.operations import validate_operation
+from workflows.inner_thought.pipeline import ModelProposalError
 from workflows.inner_thought.schemas import PrivateRoleResult
 from workflows.inner_thought.schemas import InnerRequest, ThoughtResult, TriggerChoice
 from pm.runs.role_io import load_yaml, read_request, write_report
@@ -137,6 +139,15 @@ class ThoughtStageRequest(RootModel[Annotated[GraphThoughtRequest | ThoughtEnvel
     pass
 
 
+def inquiry_correction(kernel_data: Path, repairs: CorrectionHistory, raw: str, problem: ValueError) -> str:
+    correction = repairs.record_rejection("private inquiry", str(problem))
+    receipt = kernel_data / f"inquiry-rejected-{repairs.rejected_answers:03}.txt"
+    receipt.write_text(raw + "\n" + str(problem), encoding="utf-8")
+    if repairs.rejected_answers >= 2:
+        raise ModelProposalError(f"Private inquiry correction rejected: {problem}. See {receipt}.") from problem
+    return correction
+
+
 def run(context: RoleContext) -> PrivateRoleResult:
     assert context.runtime is not None
     request = read_request(context.runtime.environment, ThoughtStageRequest).root
@@ -146,10 +157,11 @@ def run(context: RoleContext) -> PrivateRoleResult:
     attempt = 0
     if isinstance(request, GraphThoughtRequest):
         parsed_graph = request
+        repairs = CorrectionHistory()
         while True:
-            render_input = GraphRenderInput(parsed_graph, correction)
             rendered = render_graph_thought(parsed_graph, settings, correction)
-            raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempReasoning))
+            generation = GenerationSettings(temperature=Sampler.TempReasoning, fresh_sample=bool(correction))
+            raw = session.complete(rendered.turns, settings=generation)
             try:
                 graph_result = validate_graph_step(parsed_graph, parse_response(raw, InquiryStep))
                 known = {item.record_id for item in rendered.evidence if item.included}
@@ -161,11 +173,9 @@ def run(context: RoleContext) -> PrivateRoleResult:
                 cited.update(relation.target_record_id for relation in graph_result.relations)
                 cited.update(graph_result.progress.compared_node_ids)
                 if cited - known:
-                    raise ValueError("Inquiry citations must name evidence selected for this prompt.")
-            except (ValidationError, JsonOutputError, ValueError) as error:
-                attempt += 1
-                correction = str(error)
-                context.runtime.environment.write_text(f"scratch/inquiry-rejected-{attempt:03}.txt", raw + "\n" + correction)
+                    raise ModelProposalError("Inquiry citations must name evidence selected for this prompt.")
+            except (ModelProposalError, ValidationError, JsonOutputError) as error:
+                correction = inquiry_correction(context.kernel_data, repairs, raw, error)
                 continue
             break
         write_report(context.runtime.environment, graph_result)
@@ -173,7 +183,6 @@ def run(context: RoleContext) -> PrivateRoleResult:
     parsed = request
     prompts = load_prompts()
     while True:
-        render_input = ThoughtRenderInput(parsed, prompts, correction)
         rendered = render_thought(parsed, prompts, settings, correction)
         raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempReasoning))
         try:

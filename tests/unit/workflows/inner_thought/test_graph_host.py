@@ -26,12 +26,13 @@ from pm.records.memory_records import Entity, Feature
 from pm.records.mental_state import FullMentalState
 from pm.records.qualia_records import QualeRecord
 from workflows.cognitive_control.schemas import ControlConfig
+from workflows.cognitive_control.attention import captured_private_focus
 from workflows.inner_thought.graph_execution import (
     graph_thought_instruction, graph_thought_request, validate_graph_step,
 )
 from workflows.inner_thought.pipeline import ModelProposalError
 from workflows.inner_thought.graph_host import (
-    FrozenProjectionPayload, MENTAL_ACTION_KEY, PrivateInquiryOwner, accepted_source_ids, active_inquiry,
+    FrozenProjectionPayload, MENTAL_ACTION_KEY, PrivateCommitOwner, PrivateInquiryOwner, accepted_source_ids, active_inquiry,
     attach_inner_projection, capture_felt_state, deliberate_inquiry, pending_findings,
 )
 from workflows.inner_thought.graph_outcomes import capture_graph_outcome
@@ -67,7 +68,7 @@ class GraphHostTests(unittest.TestCase):
         batch.preserve_on_recovery()
         self.commit(batch)
         self.cancel: Event = Event()
-        self.owner: PrivateInquiryOwner = PrivateInquiryOwner(self.store, commit=self.commit,
+        self.owner: PrivateInquiryOwner = PrivateInquiryOwner(self.store, commit_owner=PrivateCommitOwner(self.store, None, 0),
             cancel=self.cancel, limits=ControlConfig())
         self.now: datetime = datetime(2026, 11, 12, 17, 0)
         self.judgments: ThoughtJudgments = ThoughtJudgments(interestingness=0.8, character_relevance=0.7,
@@ -92,7 +93,8 @@ class GraphHostTests(unittest.TestCase):
         selected = self.owner.accept_attention([records[0].record.id],
             ThoughtAttentionDecision(nomination_id=records[0].record.id, disposition="select",
                 reason="This unresolved question fits current private attention."),
-            commit_id="attention", episode_id="private-sketch", now_utc=self.now)
+            commit_id="attention", episode_id="private-sketch", now_utc=self.now,
+            focus=captured_private_focus(self.store.snapshot(capture=False), self.now))
         assert selected.inquiry is not None
         return selected.inquiry
 
@@ -523,6 +525,9 @@ class GraphHostTests(unittest.TestCase):
                                        self.owner.execution_grant(selected))
         generation = self.generation()
         self.assertEqual(validate_graph_step(request, generation), generation)
+        explained = generation.model_copy(update={"next_operation": "memory_search — recall the label"})  # pm-lint: allow PM005 -- reproduce the invalid model field on a typed proposal
+        with self.assertRaisesRegex(ModelProposalError, "exact catalogue name"):
+            validate_graph_step(request, explained)
         with self.assertRaises(ModelProposalError):
             validate_graph_step(request, generation.model_copy(update={"evidence_ids": (999999,)}))
         with self.assertRaises(ModelProposalError):

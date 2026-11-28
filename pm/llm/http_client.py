@@ -19,7 +19,6 @@ import json
 import sqlite3
 from contextlib import closing
 import sys
-import time
 import logging
 from collections.abc import Awaitable
 from pathlib import Path
@@ -219,7 +218,7 @@ class JsonClient:
         self.conversation = ConversationCache()
 
     async def request(self, method: str, route: str, *, payload: dict[str, JsonValue] | None = None,
-                      cancel: Event | None = None) -> dict[str, JsonValue]:
+                      cancel: Event | None = None, fresh_sample: bool = False) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- provider response JSON
         """Wait through temporary failures until recovery or cancellation.
 
         Production waits have no retry quota. An explicit transient_retries
@@ -239,7 +238,7 @@ class JsonClient:
             headers["Authorization"] = f"Bearer {key}"
         request_hash: str | None = None
         chat = method == "POST" and route == "chat/completions"
-        cached_chat = chat and self.connection.io.completion_cache and not self.live_test
+        cached_chat = chat and self.connection.io.completion_cache and not self.live_test and not fresh_sample
         if chat:
             payload = {**(payload or {}), "seed": secrets.randbelow(2**31)}
             if urlsplit(self.connection.base_url).hostname == "openrouter.ai":

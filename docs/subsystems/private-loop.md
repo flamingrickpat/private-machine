@@ -588,6 +588,12 @@ The retained linear path samples at its own commit, with the same threshold and 
 
 ## Failure modes and evidence limits
 
+The parent selects the memories for a private stage. Each Python child receives that evidence
+in its request and writes its report in an invocation-local text workspace. If an inquiry step
+fails validation, the child saves the rejected answer and reason beside its kernel journal.
+It asks the model for one fresh correction. If that also fails, the parent publishes
+`thought.rejected` and yields until a later opportunity. The last accepted graph step survives.
+
 | Condition | Current behavior |
 | --- | --- |
 | No opportunity | no nomination call |
@@ -604,7 +610,6 @@ The retained linear path samples at its own commit, with the same threshold and 
 | A citable record comes from a derived commit that no main cycle has read | leave it out of the request and the grant ([`accepted_source_ids`][workflows.inner_thought.graph_host.accepted_source_ids]); a graph commit cannot depend on an unaccepted commit |
 | Deliberate work is parked at a bound or displaced before an outcome | the deliberate owner commits a short notice and delivers it; main cognition hears back |
 | A generative step claims discrimination progress | reject with a message that names the operation mode, separately from the two-node rule |
-| One identical rejection fills two complete repair conversations | `RepeatedRejectionError` discards the cycle with `thought.rejected` telemetry |
 | Broken manifest, catalogue, or internal contract | fail through the actual error path |
 
 The B05 engineering work distinguishes connected workflow evidence from generated-content review and sustained behavior.

@@ -46,6 +46,7 @@ class ProviderRouting(BaseModel):
 
 class GenerationSettings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
+    fresh_sample: bool = Field(default=False, exclude=True, description="Bypass local completion replay for a new model sample.")
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
@@ -81,6 +82,7 @@ class GenerationSettings(BaseModel):
                     output_tokens: int | None = None) -> GenerationSettings:
         """Carry the sampler and schema into a tool turn or a retry with revised output controls."""
         return GenerationSettings(
+            fresh_sample=self.fresh_sample,
             temperature=self.temperature,
             top_p=self.top_p,
             top_k=self.top_k,

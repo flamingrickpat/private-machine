@@ -1,10 +1,8 @@
 """The ``run_stage`` tool for the private thought loop.
 
 Each private stage runs through the shared kernel as a child workflow of the
-parent manifest. The environment is a frozen read-only snapshot of the
-MemoryStore, exactly as in the main cognitive loop. Private stages never
-receive the public grounding block: their material stays private until the
-host publishes an accepted self-origin event.
+parent manifest. The parent selects frozen evidence for the typed request.
+The child exchanges its request and report through invocation-local text files.
 """
 from __future__ import annotations
 
@@ -16,7 +14,7 @@ from enum import StrEnum
 from uuid import uuid4
 
 from pm.llm.stage_model import LazyStageModel
-from pm.memory.bash_view import MemoryBashEnvironment
+from pm.runs.role_io import PythonRoleFiles
 from pm.runs.workflow_runner import PROJECT_ROOT, WorkflowRequest, WorkflowRunner, WorkflowStatus, WorkflowResult
 
 from workflows.inner_thought.schemas import InnerRequest, TriggerChoice, ThoughtAttentionDecision, ThoughtResult, InquiryStep, IntegrationResult, NominationBatch
@@ -43,12 +41,11 @@ class PrivateStage(StrEnum):
 
 class PrivateStageRunner:
     def __init__(self, model: LazyStageModel, runtime_root: Path,
-                 read_environment: MemoryBashEnvironment, cancel: threading.Event,
+                 cancel: threading.Event,
                  yield_requested: threading.Event) -> None:
         self.model = model
         self.yield_requested = yield_requested
         self.runtime_root = runtime_root
-        self.read_environment = read_environment
         self.stop = cancel
 
     def trigger(self, request: InnerRequest) -> TriggerChoice:
@@ -77,7 +74,7 @@ class PrivateStageRunner:
         from pm.runs.role_runtime import PMWorkflowRuntime
         from pm.llm.session import ModelSession
         stage_run_id = f"{stage.value}-{uuid4().hex[:12]}"
-        environment = MemoryBashEnvironment(self.read_environment.visible_knoxels, self.read_environment.turns, "read")
+        environment = PythonRoleFiles()
         runtime = PMWorkflowRuntime(environment=environment, tools={}, stop_event=self.stop,
             propagate_python_errors=True, model_session=ModelSession(self.model, self.stop, yield_requested=self.yield_requested))
         manifest = STAGES_DIR / stage.value / f"{stage.value}.workflow.md"
