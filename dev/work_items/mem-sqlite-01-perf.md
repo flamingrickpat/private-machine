@@ -236,6 +236,13 @@ machine rather than a change in `pm/memory/bash_view.py`. Target design item 4 i
 downgraded: rounds used about five bash environments, so this is 3 to 4 seconds of a
 665 second round.
 
+One measured risk of the blunt limit 1: with the debug session left running idle from
+01:18 to 02:33, `main_cog` queued work grew from 9 items to 12 items, and I found no
+staleness or coalescing rule in `pm/runs/` that drops a superseded cognition cycle. A
+single shared FIFO slot can therefore accumulate a backlog of deep thinking that keeps
+getting older. Whatever admission policy is chosen, cognition cycles that have been
+overtaken by new world state should be dropped rather than executed.
+
 ## Owner decisions still open
 
 1. Removing `embedding` from the loaded record body changes a public contract with
