@@ -267,3 +267,15 @@ overtaken by new world state should be dropped rather than executed.
    produced no `Context reduced` and no `ContextWindowExceeded` event, so either prompt
    parts are added after fitting, or a path bypasses `fit_context_to_budget`, or only
    byte budgets are consulted.
+
+## Populated SQLite regression, November 28
+
+The shipped Spamuel overnight archive contains 15,125 records and 979 cycles. The accepted projection initially contains 14,799 heads. Two passes over the same populated snapshot reproduced the 8,000-body cache eviction cycle. The second pass loaded 14,373 bodies and took 6.26 seconds. With shared resident bodies it loaded zero and took 0.0031 seconds. The cold pass still takes about six seconds. RAM grows with the number and size of bodies read.
+
+A normal restart of this archive discards unfinished work. Its first write now appends the disposition receipt. It previously selected a full checkpoint export. The archive also has a 12 MB character header. Allocation counters now have their own SQLite row and advance in the record transaction. Read-only opens retain the old format. Use the updated reader for databases that have advanced through the new counter row.
+
+On the populated test copy, two dialogue commits took 0.173 and 0.174 seconds and issued 49,716 and 57,916 process write bytes. The original header was byte-for-byte identical afterward. Reopening recovered the new record and tick. The OpenRouter encoder round trip preserved the 1,024-dimensional vector through restart and clean export. The second initialization made only its encoder quality probe.
+
+Reproduction and evidence are under `.runtime/sqlite-repair/`. `check_position.py` measures cold and warm scans, process I/O, and durable writes. `verified.py` runs the ordinary companion assembly against a fresh extraction of the synthetic archive with the configured real services. The private character was unavailable.
+
+The uncached storage path on a fresh archive opened in 34.14 seconds including startup embedding work. The configured OpenRouter run published a reply after 368.1 seconds and logged 53 successful chat-completion requests across the session. After graceful shutdown, the accepted projection reopened in 10.64 seconds at tick 1206. Jesse's input 16873, Spamuel's reply 16941, and acknowledgement `public-ack:16941` survived. See `verified.txt`, `verified-log.txt`, and `reopened.txt`. The final vector write and rebuild changes were checked separately against the real encoder and by the 96 focused tests. No private-character run or interactive IDE session was performed. The commit call frame and its typed transaction and receipt were inspected with Python profiling.

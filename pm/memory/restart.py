@@ -42,6 +42,7 @@ class RestartSummary:
 
     records: int
     runs: int
+    commit_id: str | None
 
 
 def discard_unfinished_work(ghost: MemoryStore) -> RestartSummary:
@@ -121,4 +122,4 @@ def discard_unfinished_work(ghost: MemoryStore) -> RestartSummary:
         ghost.commit(batch)
     else:
         batch.discard()
-    return RestartSummary(records=record_count, runs=run_count)
+    return RestartSummary(record_count, run_count, batch.commit_id if record_count or run_count else None)

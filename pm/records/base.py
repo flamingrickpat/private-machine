@@ -246,7 +246,15 @@ class RecordBase(BaseModel):
         if name == "content" and previous is not None and previous != value:
             self.embedding = []
         elif name in {"embedding", "embedding_model"} and self._owner is not None:
-            self._owner.index_embedding(self)
+            self._owner.index_embedding(self, model_only=name == "embedding_model")
+
+    def set_embedding(self, vector: list[float], model: str) -> None:
+        super().__setattr__("embedding_model", model)
+        self.embedding = vector
+
+    def use_stored_embedding(self, model: str) -> None:
+        super().__setattr__("embedding_model", model)
+        super().__setattr__("embedding", [])
 
     def as_payload(self, *, include_embedding: bool = True) -> dict[str, Any]:
         """Render this record at a JSON or tool boundary, including its vector."""
@@ -309,7 +317,10 @@ class RecordOwner:
     def record_access_time(self, record: RecordBase) -> None:
         """An in-memory owner already holds the updated record."""
 
-    def index_embedding(self, record: RecordBase) -> None:
+    def stored_vector(self, record_id: int) -> list[float]:
+        return self.all_knoxels[record_id].embedding
+
+    def index_embedding(self, record: RecordBase, *, model_only: bool = False) -> None:
         """Accept a vector update. Plain record containers have no search index."""
 
     def get_knoxel_by_id(self, knoxel_id: int) -> RecordBase | None:

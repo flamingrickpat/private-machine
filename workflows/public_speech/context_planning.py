@@ -13,8 +13,9 @@ plan directly. Final Story prompt fitting belongs to
 each as a weighted query. Required ids enter the ``focus`` lane. The lanes
 and budgets come from ``context_plans.yaml``.
 
-Network work embeds the temporary focus queries. Record vectors come from
-the central knoxels. Application startup embeds every missing record.
+Network work embeds the temporary focus queries. Record vectors come from the
+store's vector index, because a record body read from the database keeps its
+vector on disk. Application startup embeds every missing record.
 An explicitly absent encoder leaves direct planning on lexical scoring.
 A configured encoder owns transport retries. Its permanent errors and internal
 planning errors propagate instead of producing a partial reply context.
@@ -27,7 +28,8 @@ from workflows.public_speech.public_context import order_dialogue
 
 from pm import vclock
 
-from collections.abc import Sequence
+from array import array
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from threading import Event
@@ -147,10 +149,14 @@ async def _embed_focus(
 
 
 def freeze_temporal_history(view: Snapshot, records: dict[int, RecordBase], focus: FocusInput,
-                            embedded: EmbeddedFocus) -> TemporalHistoryInput:
+                            embedded: EmbeddedFocus, stored_vectors: Mapping[int, Sequence[float] | None] | None = None) -> TemporalHistoryInput:
     """Freeze source membership beside citations for the final Story prompt fitter."""
     items: list[TemporalHistoryItem] = []
     membership = ClusterMembership.from_snapshot(view)
+    # Score a source by the vector memory holds for it. A record body read from the
+    # database keeps that vector on disk, so read the group in one query here.
+    if stored_vectors is None:
+        stored_vectors = view.vectors(records) if embedded.vectors else {}
     anchors = set(focus.current_ids)
     intention_ids: set[int] = set()
     direct_causes: set[int] = set()
@@ -196,11 +202,12 @@ def freeze_temporal_history(view: Snapshot, records: dict[int, RecordBase], focu
         else:
             continue
         relevance = 0.0
-        if record.embedding:
+        vector = stored_vectors.get(record_id) or record.embedding
+        if vector:
             for query in embedded.vectors:
-                if len(query.vector) != len(record.embedding):
+                if len(query.vector) != len(vector):
                     raise ValueError(f"History source {record_id} embedding dimension differs from focus.")
-                similarity = sum(left * right for left, right in zip(query.vector, record.embedding, strict=True))
+                similarity = sum(left * right for left, right in zip(query.vector, vector, strict=True))
                 relevance = max(relevance, query.weight * similarity)
         if isinstance(record, Feature):
             linked = record_id in direct_causes
@@ -236,11 +243,21 @@ async def plan_reply_context(view: Snapshot, plan_name: str, focus: FocusInput,
     records, _ = scoped_records(view, scopes=_scopes(view, scope_ids))
     from pm.llm.token_estimate import record_tokens
     token_costs = {key: record_tokens(record_text(record)) for key, record in records.items()}
-    vectors = {key: record.embedding or None for key, record in records.items()}
+    # The optimizer needs one entry per candidate and tolerates a missing vector,
+    # so build the complete map here. A record written in this process still holds
+    # its own vector; a body read from the database keeps it in the vector index.
+    vectors: dict[int, Sequence[float] | None] = {}
+    keys = list(records)
+    for start in range(0, len(keys), 256):
+        group = keys[start:start + 256]
+        stored = view.vectors(group)
+        for key in group:
+            vector = records[key].embedding or stored.get(key)
+            vectors[key] = array("f", vector) if vector else None
 
     queries = focus_queries(focus)
     embedded_focus = await _embed_focus(embeddings, queries, cancel)
-    temporal_history = freeze_temporal_history(view, records, focus, embedded_focus)
+    temporal_history = freeze_temporal_history(view, records, focus, embedded_focus, vectors)
     spec = spec.model_copy(deep=True)
     spec.lanes = [lane for lane in spec.lanes if lane.name != "history"]
     spec.priority = [name for name in spec.priority if name != "history"]

@@ -110,6 +110,7 @@ class CausalHistory(BaseModel):
         The graph uses commit order. Reject forward links and missing inputs
         instead of treating incomplete evidence as accepted history.
         """
+        baseline_ids = set(self.baseline_ids)
         accepted: set[str] = set()
         sequences = [item.sequence for item in self.transactions.values()]
         if len(set(sequences)) != len(sequences) or any(value < 1 for value in sequences):
@@ -121,7 +122,7 @@ class CausalHistory(BaseModel):
                 or transaction.manifest.get("gwt")
             ):
                 raise ValueError("A recovery root must only append input or control records.")
-            if transaction.baseline_authority and transaction.authority_record_id not in self.baseline_ids:
+            if transaction.baseline_authority and transaction.authority_record_id not in baseline_ids:
                 raise ValueError("A baseline action authority must identify an imported record.")
             for dependency in (*transaction.dependencies, *([transaction.authority] if transaction.authority else [])):
                 parent = self.transactions.get(dependency)
@@ -193,10 +194,11 @@ class CausalHistory(BaseModel):
 
     def producers(self) -> dict[int, str]:
         """Map each appended record to its single creating transaction."""
-        result = {}
+        baseline_ids = set(self.baseline_ids)
+        result: dict[int, str] = {}  # pm-lint: allow PM004 -- producer commit keyed by record ID
         for transaction in self.transactions.values():
             for record_id in transaction.created_ids:
-                if record_id in result or record_id in self.baseline_ids:
+                if record_id in result or record_id in baseline_ids:
                     raise ValueError(f"Duplicate historical knoxel ID: {record_id}.")
                 result[record_id] = transaction.commit_id
         return result

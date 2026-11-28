@@ -101,6 +101,16 @@ create table if not exists prompts(hash text primary key, request text not null,
 """
 
 
+def store_position(db: sqlite3.Connection, knoxel_id: int, tick_id: int, reserved_tick_id: int) -> None:
+    """Save allocation counters in the caller's transaction, including on a legacy database."""
+    db.execute("""create table if not exists character_position(
+        id integer primary key check(id=1), current_knoxel_id integer not null,
+        current_tick_id integer not null, reserved_tick_id integer not null, persona text)""")
+    db.execute("""insert into character_position values (1,?,?,?,null) on conflict(id) do update set
+        current_knoxel_id=excluded.current_knoxel_id, current_tick_id=excluded.current_tick_id,
+        reserved_tick_id=excluded.reserved_tick_id""", (knoxel_id, tick_id, reserved_tick_id))
+
+
 def store_record(db: sqlite3.Connection, record: RecordBase, revision: int) -> None:
     payload = record.as_payload(include_embedding=False)
     for image in payload["data"]["metadata"].get("media", {}).get("images", []):
@@ -150,6 +160,8 @@ def write_checkpoint(path: Path, checkpoint: Checkpoint, cancel: Event | None = 
 def _write_character_contents(path: Path, checkpoint: Checkpoint, cancel: Event | None) -> None:
     with closing(sqlite3.connect(path)) as db, db:
         db.executescript("begin immediate;\n" + _SCHEMA)
+        store_position(db, checkpoint.current_knoxel_id, checkpoint.current_tick_id, checkpoint.reserved_tick_id)
+        db.execute("update character_position set persona=null where id=1")
         header = checkpoint.model_dump(mode="json", exclude={"state","gwt_turns","revisions","applied_commits","causal_history"})
         header["state"] = checkpoint.state.model_dump(mode="json", exclude={"knoxels","cycles"})
         history = checkpoint.causal_history
@@ -203,8 +215,7 @@ def append_commit(path: Path, transaction: Transaction, receipt: CommitReceipt, 
             db.execute("insert into cycles values (?,?)", (cycle.tick_id,cycle.model_dump_json()))
         if workspace is not None:
             db.execute("insert into workspace values (?,?)", (transaction.tick_id,workspace.model_dump_json()))
-        db.execute("""update character set state=json_set(state,'$.current_knoxel_id',?,
-                   '$.current_tick_id',?,'$.reserved_tick_id',?) where id=1""", (knoxel_id,tick_id,reserved_tick_id))
+        store_position(db, knoxel_id, tick_id, reserved_tick_id)
 
 
 def read_checkpoint(path: Path, *, include_records: bool = True) -> Checkpoint:
@@ -212,6 +223,15 @@ def read_checkpoint(path: Path, *, include_records: bool = True) -> Checkpoint:
     with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
         db.execute("begin")
         header = json.loads(db.execute("select state from character").fetchone()[0])
+        if db.execute("select 1 from sqlite_master where type='table' and name='character_position'").fetchone():
+            knoxel_id, tick_id, reserved_tick_id, persona = db.execute(
+                "select current_knoxel_id,current_tick_id,reserved_tick_id,persona from character_position where id=1"
+            ).fetchone()
+            header["current_knoxel_id"] = knoxel_id
+            header["current_tick_id"] = tick_id
+            header["reserved_tick_id"] = reserved_tick_id
+            if persona is not None:
+                header["state"] = json.loads(persona)
         state = header["state"]
         state["knoxels"] = []
         revisions = {}
@@ -231,7 +251,7 @@ def read_checkpoint(path: Path, *, include_records: bool = True) -> Checkpoint:
         for key, receipt, causal in db.execute("select id,receipt,causal from commits order by rowid"):
             receipts[key] = json.loads(receipt)
             if causal:
-                transactions[key] = json.loads(causal)
+                transactions[key] = Transaction.model_validate_json(causal)
         header["applied_commits"] = receipts
         if header["causal_history"] is not None:
             header["causal_history"]["transactions"] = transactions

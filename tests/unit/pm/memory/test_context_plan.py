@@ -12,7 +12,7 @@ from datetime import datetime
 
 from pm.records.base import RecordBase
 from pm.memory.yaml_codec import KNOXEL_TYPE_REGISTRY
-from pm.memory.context_plan import Focus, LaneSpec, LaneWeights, PlanSpec, _Scorer, plan_context
+from pm.memory.context_plan import ContextPlan, SelectedVectors, WeightedFocusText, WeightedFocusVector, Focus, LaneSpec, LaneWeights, PlanSpec, _Scorer, plan_context
 
 NOW = datetime(2026, 10, 13, 12, 0)
 
@@ -49,8 +49,10 @@ def lane(name, share, select="score", **extra) -> LaneSpec:
     return LaneSpec(name=name, budget_share=share, select=select, **extra)
 
 
-def run(spec: PlanSpec, focus: Focus, **kwargs):
-    return plan_context(records(), spec, focus, vector_of=VECTORS.get, tokens_of=lambda key: 10, now=NOW, **kwargs)
+def run(spec: PlanSpec, focus: Focus, vectors: dict[int, list[float]] = VECTORS) -> ContextPlan:
+    candidates = records()
+    return plan_context(candidates, spec, focus, vectors={key: vectors.get(key) for key in candidates},
+                        token_costs=dict.fromkeys(candidates, 10), now=NOW)
 
 
 class LaneTests(unittest.TestCase):
@@ -58,29 +60,25 @@ class LaneTests(unittest.TestCase):
         candidates = records()
         vectors: dict[int, list[float]] = {20: [0.1, 0.2, 0.3], 21: [0.3, 0.2, 0.1]}
 
-        def vector_of(key: int) -> list[float] | None:
-            return vectors.get(key)
-
-        scorer = _Scorer(candidates, Focus(), vector_of, NOW)
+        scorer = _Scorer(candidates, Focus(), vectors, NOW)
+        selected = SelectedVectors(scorer)
+        selected.add(21)
         left = [value / math.hypot(*vectors[20]) for value in vectors[20]]
         right = [value / math.hypot(*vectors[21]) for value in vectors[21]]
         exact_similarity = math.sumprod(left, right)
-        self.assertTrue(scorer.similar(20, [21], exact_similarity))
-        self.assertTrue(scorer.similar(20, [21], exact_similarity - 1e-15))
-        self.assertFalse(scorer.similar(20, [21], exact_similarity + 1e-15))
+        self.assertTrue(selected.similar(20, exact_similarity))
+        self.assertTrue(selected.similar(20, exact_similarity - 1e-15))
+        self.assertFalse(selected.similar(20, exact_similarity + 1e-15))
 
     def test_a_new_plan_observes_changed_vectors(self):
         spec = PlanSpec(name="fresh", total_tokens=10, lanes=[
             lane("history", 1.0, order="score", record_types=["MemoryClusterKnoxel"],
                  weights=LaneWeights(semantic=1.0, lexical=0.0))])
         vectors = dict(VECTORS)
-        focus = Focus(vectors=[(1.0, [1.0, 0.0])])
-        def plan():
-            return plan_context(records(), spec, focus, vector_of=vectors.get,
-                                tokens_of=lambda key: 10, now=NOW)
-        self.assertEqual(plan().lane("history").ids, [10])
+        focus = Focus(vectors=[WeightedFocusVector(weight=1.0, vector=[1.0, 0.0])])
+        self.assertEqual(run(spec, focus, vectors).lane("history").ids, [10])
         vectors[10], vectors[11] = [0.0, 1.0], [1.0, 0.0]
-        self.assertEqual(plan().lane("history").ids, [11])
+        self.assertEqual(run(spec, focus, vectors).lane("history").ids, [11])
 
     def test_recent_lane_is_the_newest_contiguous_window_in_time_order(self):
         spec = PlanSpec(name="t", total_tokens=100, lanes=[
@@ -100,10 +98,10 @@ class LaneTests(unittest.TestCase):
     def test_score_lane_ranks_by_focus_and_records_who_lost(self):
         spec = PlanSpec(name="t", total_tokens=100, lanes=[
             lane("history", 0.2, order="score", record_types=["MemoryClusterKnoxel"])])
-        plan = run(spec, Focus(texts=[(1.0, "the plant")], vectors=[(1.0, [1.0, 0.0])]))
+        plan = run(spec, Focus(texts=[WeightedFocusText(weight=1.0, text="the plant")], vectors=[WeightedFocusVector(weight=1.0, vector=[1.0, 0.0])]))
         history = plan.lane("history")
         self.assertEqual(history.ids, [10, 12])
-        self.assertEqual([item["id"] for item in history.competing], [11])
+        self.assertEqual([item.id for item in history.competing], [11])
         self.assertGreater(history.scores[10], history.scores[11])
 
     def test_importance_weight_lifts_an_important_fact(self):
@@ -129,10 +127,10 @@ class LaneTests(unittest.TestCase):
             lane("facts", 0.5, record_types=["DeclarativeFactKnoxel", "MemoryClusterKnoxel"], max_similarity=0.95,
                  weights=LaneWeights(semantic=1.0, lexical=0.0))])
         # Records 10 and 20 have the same vector; only the stronger one stays.
-        plan = run(spec, Focus(vectors=[(1.0, [1.0, 0.0])]))
+        plan = run(spec, Focus(vectors=[WeightedFocusVector(weight=1.0, vector=[1.0, 0.0])]))
         facts = plan.lane("facts")
         self.assertEqual(len({10, 20} & set(facts.ids)), 1)
-        self.assertIn("similar", {item["reason"] for item in facts.competing})
+        self.assertIn("similar", {item.reason for item in facts.competing})
         self.assertTrue(facts.exhausted)
 
     def test_latest_per_keeps_the_newest_narrative_refinement(self):
@@ -149,7 +147,7 @@ class BudgetTests(unittest.TestCase):
         plan = run(spec, Focus())
         self.assertEqual(plan.lane("facts").used, 20)
         self.assertEqual(len(plan.lane("history").ids), 3)
-        self.assertEqual(plan.rounds[0]["to"], "history")
+        self.assertEqual(plan.rounds[0].to, "history")
 
     def test_unknown_lane_names_are_rejected(self):
         spec = PlanSpec(name="t", total_tokens=100, priority=["missing"], lanes=[lane("facts", 0.5)])

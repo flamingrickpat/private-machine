@@ -364,7 +364,8 @@ class MainCogLoop(CognitiveWorkflow):
             propagate_python_errors=base.propagate_python_errors, agent_model=base.agent_model,
             mcp_servers=base.mcp_servers, child_factory=base.child_factory,
             classification_models=base.classification_models, classification_session=base.classification_session,
-            model_session=base.model_session, embedding_service=base.embedding_service, codelet_agent=agent)
+            model_session=base.model_session, embedding_service=base.embedding_service,
+            memory_store=self.ghost, codelet_agent=agent)
 
     def prioritize_critical(self, source_ids: set[int]) -> None:
         """Interrupt older full cognition and retain its unaccepted causes.
@@ -983,6 +984,11 @@ class MainCogLoop(CognitiveWorkflow):
         previous CSM and workspace hold committed records only, so each of
         them is in the frozen view. A missing record is a bug and raises
         KeyError.
+
+        A view of a memory that was read from the character database carries no
+        vector. ``workflows.main_cognition.csm_view.Embedder`` supplies the vectors
+        it compares from the store's vector index, so the views of a cycle do not
+        hold copies of vectors they may never compare.
         """
         views = {source.id: record_view(source) for source in sources}
         stimulus_ids = set(views)

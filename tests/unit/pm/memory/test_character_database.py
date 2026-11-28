@@ -1,13 +1,13 @@
 """Verify database-only restart and lazy snapshot membership using real SQLite files."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
-from pm.memory.membership import RecordMembership
 from pm.memory.store import MemoryStore
 from pm.records.cycle_state import PersonaConfig
 from pm.records.enums import FeatureType
@@ -42,7 +42,7 @@ class CharacterDatabaseTests(unittest.TestCase):
             with closing(sqlite3.connect(database)) as db:
                 self.assertEqual(db.execute("select thread_id,length(embedding) from knoxels where id=?", (key,)).fetchone(), (2, 4))
 
-    def test_resident_bodies_evict_the_least_recently_used_past_the_limit(self) -> None:
+    def test_snapshots_reuse_resident_bodies_across_full_scans(self) -> None:
         with TemporaryDirectory() as directory:
             database = Path(directory) / "ghost.db"
             store = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"), checkpoint=database)
@@ -53,22 +53,38 @@ class CharacterDatabaseTests(unittest.TestCase):
                 batch.preserve_on_recovery()
                 store.commit(batch)
             reopened = MemoryStore.from_checkpoint(database)
-            # One view with a pin limit of one body, sharing the stored records of
-            # the store's own view, so eviction is observable through both.
-            resident = RecordMembership(reopened, database,
-                                        {key: reopened.all_knoxels.members[key] for key in keys}, pin_limit=1)
-            first = resident[keys[0]]
-            self.assertEqual(resident.db_loads, 1)
-            self.assertIs(resident[keys[0]], first)
-            self.assertEqual(resident.db_loads, 1)
-            second = resident[keys[1]]
-            self.assertEqual(resident.db_loads, 2)
-            self.assertIsNone(reopened.all_knoxels.members[keys[0]].cached)
-            reloaded = resident[keys[0]]
-            self.assertEqual(resident.db_loads, 3)
-            self.assertIsNot(reloaded, first)
-            self.assertEqual(reloaded.content, "thought 0")
-            self.assertEqual(second.content, "thought 1")
+            resident = reopened.snapshot().all_knoxels
+            iterator = iter(resident.values())
+            first_record = next(iterator)
+            # Keep one reader open while another thread fills the same shared members.
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                other_scan = worker.submit(list, resident.values()).result()
+            first_scan = [first_record, *iterator]
+            self.assertTrue(all(a is b for a, b in zip(first_scan, other_scan, strict=True)))
+            second_view = reopened.snapshot().all_knoxels
+            second_scan = list(second_view.values())
+            self.assertEqual([record.id for record in second_scan], keys)
+            self.assertTrue(all(a is b for a, b in zip(first_scan, second_scan, strict=True)))
+            self.assertEqual(second_view.db_loads, 0)
+
+    def test_existing_database_advances_without_rewriting_baseline(self) -> None:
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "ghost.db"
+            store = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"), checkpoint=database)
+            store.save()
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute("drop table character_position")
+                original_header, = db.execute("select state from character").fetchone()
+            store = MemoryStore.from_checkpoint(database)
+            batch = store.begin_batch("first new turn", new_tick=True, embed=False)
+            thought = batch.create(Feature(content="A new thought", feature_type=FeatureType.Thought))
+            batch.preserve_on_recovery()
+            store.commit(batch)
+            with closing(sqlite3.connect(database)) as db:
+                self.assertEqual(db.execute("select state from character").fetchone(), (original_header,))
+            reopened = MemoryStore.from_checkpoint(database)
+            self.assertEqual(reopened.current_tick_id, batch.tick_id)
+            self.assertEqual(reopened.snapshot().get(thought.id).content, thought.content)
 
     def test_unanswered_input_stays_absent_after_restarting_and_saving_again(self) -> None:
         with TemporaryDirectory() as directory:

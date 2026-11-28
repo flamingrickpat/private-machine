@@ -20,6 +20,7 @@ import hashlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import batched
 from pathlib import Path
 import json
 import sqlite3
@@ -48,9 +49,9 @@ from pm.records.base import RecordBase, RecordKind
 from pm.records.memory_records import Entity
 from pm.records.enums import RecordSubtypeBase
 from pm.memory.yaml_codec import ghost_state_to_dict, load_ghost_state_from_yaml
-from pm.memory.vector_index import VectorIndex
+from pm.memory.vector_index import RecordVectors, VectorIndex
 from pm.memory.embeddings import EmbeddingService, run_embedding_work
-from pm.memory.checkpoint import CommitReceipt, Checkpoint, append_commit, copy_database, promote_input_roots, read_checkpoint, write_checkpoint
+from pm.memory.checkpoint import CommitReceipt, Checkpoint, append_commit, copy_database, promote_input_roots, store_position, read_checkpoint, write_checkpoint
 from pm.records.media import MEDIA_KEY, RecordImage, merge_alt_text, metadata_media
 
 if TYPE_CHECKING:
@@ -89,6 +90,12 @@ class MemoryStore(RecordIndex):
             if key in self._live_transactions:
                 for record_id, fields in transaction.lifecycle.items():
                     overlays.setdefault(record_id, {}).update(fields)
+        for record in self._history.values():
+            if record.embedding:
+                record.use_stored_embedding(record.embedding_model)
+        for record in self._visible_history.values():
+            if record.embedding:
+                record.use_stored_embedding(record.embedding_model)
         raw = {key: StoredRecord(key, {}, record) for key, record in self._history.items()}
         visible = {key: StoredRecord(key, overlays[key], record) if key in overlays else raw[key]
                    for key, record in self._visible_history.items()}
@@ -203,7 +210,8 @@ class MemoryStore(RecordIndex):
         self.lock = RLock()
         self.causal_history: CausalHistory | None = None
         self._pending_input_roots: set[str] = set()
-        self._pending_restart = False
+        self._baseline_needs_save = False
+        self._restart_commit_id: str | None = None
         self._live_transactions: set[str] = set()
         super().__init__(None, config)
         self.embedding_index = VectorIndex()
@@ -334,7 +342,8 @@ class MemoryStore(RecordIndex):
         if not raw:
             from pm.memory.restart import discard_unfinished_work
             discarded = discard_unfinished_work(ghost)
-            ghost._pending_restart = bool(discarded.records or discarded.runs)
+            ghost._restart_commit_id = discarded.commit_id
+            ghost._baseline_needs_save = data.causal_history is None or (discarded.commit_id is not None and not lazy)
         ghost.checkpoint = path
         if path is not None and path.is_file():
             ghost.embedding_index = VectorIndex(path)
@@ -372,7 +381,7 @@ class MemoryStore(RecordIndex):
             if self.causal_history is not None and any(item.main for item in self.causal_history.transactions.values()):
                 raise ValueError("A running persona cannot replace its causal baseline.")
             self.causal_history = None
-            self._pending_restart = True
+            self._baseline_needs_save = True
             self._ensure_history()
             self.save()
 
@@ -412,7 +421,7 @@ class MemoryStore(RecordIndex):
                 })
             history = self.causal_history.model_copy(update={"transactions": transactions})
             data = data.model_copy(update={
-                "state": self.state({key: self._history[key] for key in ids},
+                "state": self.state({record.id: record for record in data.state.knoxels if record.id in ids},
                                     [cycle for cycle in self._raw_cycles if cycle.tick_id in ticks]),
                 "revisions": {key: self.revisions[key] for key in ids},
                 "gwt_turns": {key: value for key, value in self._raw_gwt.items() if key in ticks},
@@ -442,7 +451,7 @@ class MemoryStore(RecordIndex):
             if transaction.commit_id not in accepted:
                 continue
             is_published = transaction.commit_id in public_commits
-            if not is_published and not set(transaction.input_ids).issubset(ids):
+            if not is_published and any(key not in ids for key in transaction.input_ids):
                 raise ValueError(f"Missing causal input in {transaction.commit_id!r}.")
             for record_id in transaction.created_ids:
                 ids[record_id] = None
@@ -518,8 +527,7 @@ class MemoryStore(RecordIndex):
         """Read the default clean projection without replacing live runtime state.
 
         Explicit recovery roots remain visible. Unaccepted branches and their
-        lifecycle overlays do not enter. This view has no vector index because
-        the live index can contain speculative heads. IDs and counters remain
+        lifecycle overlays do not enter. Persistent vector reads use the IDs of this projection. IDs and counters remain
         unchanged. Capture records only the projected record and commit IDs.
         """
         with self.lock:
@@ -541,9 +549,10 @@ class MemoryStore(RecordIndex):
             if capture and reads is not None:
                 reads.observe(self, records, accepted)
             return Snapshot(records, gwt, {key: self.revisions[key] for key in allowed},
+                            embedding_index=self.embedding_index if self.embedding_index.path else None,
                             commit_ids=frozenset(accepted), historical_records=historical)
 
-    def state(self, records: dict[int, RecordBase] | None = None, cycles: list[CycleState] | None = None) -> CycleStateModel:
+    def state(self, records: Mapping[int, RecordBase] | None = None, cycles: list[CycleState] | None = None) -> CycleStateModel:
         """Return typed state with shared records. This method copies no record values."""
         return CycleStateModel.model_construct(
             **self.ghost_config.model_dump(), previous_emb_model=self.previous_emb_model,
@@ -551,10 +560,31 @@ class MemoryStore(RecordIndex):
             knoxels=list((self._all_knoxels if records is None else records).values()),
         )
 
+    def _with_stored_vectors(self, records: Mapping[int, RecordBase]) -> Mapping[int, RecordBase]:
+        """Return export copies of records that each carry the vector memory holds.
+
+        A body read back from the database keeps its vector in the vector index, so
+        an export that serialized the bodies alone would quietly drop every vector.
+        These copies exist only for the export; the resident bodies are left without
+        a vector, which is what the separation buys. Reading the whole vector table
+        costs a few hundred MB briefly, and only an explicit export pays it.
+        """
+        if self.embedding_index.path is None:
+            return records
+        exported: dict[int, RecordBase] = {}
+        for group in batched(records.values(), 256):
+            stored = self.embedding_index.vectors(record.id for record in group if not record.embedding)
+            for record in group:
+                vector = stored.get(record.id)
+                if vector is not None:
+                    record = record.model_copy(update={"embedding": vector})
+                exported[record.id] = record
+        return exported
+
     def state_dict(self) -> dict[str, JsonValue]:
         """Render an explicit JSON export. Normal commits append SQLite rows."""
         with self.lock:
-            return ghost_state_to_dict(self.state())
+            return ghost_state_to_dict(self.state(self._with_stored_vectors(self._all_knoxels)))
 
     def recovery_snapshot_at(self, view: Snapshot) -> Snapshot:
         with self.lock:
@@ -579,7 +609,7 @@ class MemoryStore(RecordIndex):
             gwt = {tick: turn for tick, turn in view.gwt_turns.items()
                    if tick in projection.ticks and set(turn.knoxel_ids).issubset(allowed)}
             return Snapshot(records, gwt, {key: view.revisions[key] for key in allowed},
-                None, frozenset(accepted), historical)
+                self.embedding_index if self.embedding_index.path else None, frozenset(accepted), historical)
 
     def snapshot(self, visible_ids: Iterable[int] | None = None, *, capture: bool = True) -> Snapshot:
         """Capture membership and revisions while sharing the central record instances.
@@ -609,7 +639,8 @@ class MemoryStore(RecordIndex):
             gwt = {tick: record for tick, record in self.gwt_turns.items()
                    if set(record.knoxel_ids).issubset(allowed)}
             snapshot = Snapshot(records, gwt, {key: self.revisions[key] for key in allowed}, self.embedding_index,
-                                frozenset(self._live_transactions), historical)
+                                frozenset(self._live_transactions), historical,
+                                tuple(key for key in self._knoxels_by_class[Entity] if key in records))
             logging.getLogger(__name__).info(
                 "Memory snapshot knoxels=%s historical=%s gwt=%s seconds=%.3f",
                 len(records), len(historical), len(gwt), _time.monotonic() - _started)
@@ -621,13 +652,26 @@ class MemoryStore(RecordIndex):
                 db.execute("update knoxels set payload=json_set(payload,'$.data.last_accessed',?) where id=?",
                            (record.last_accessed.isoformat(), record.id))
 
-    def index_embedding(self, record: RecordBase) -> None:
+    def vectors(self, record_ids: Iterable[int]) -> RecordVectors:
+        """Return the stored vector of each requested record without holding bodies.
+
+        A body loaded from the character database carries no vector, so ranking
+        and comparison work reads the FP16 column here (one query for the whole
+        request). A record with no stored vector is absent from the result.
+        """
+        return self.embedding_index.vectors(record_ids)
+
+    def stored_vector(self, record_id: int) -> list[float]:
+        """Return the stored vector of one record. Empty when it has none."""
+        return self.embedding_index.stored_vector(record_id)
+
+    def index_embedding(self, record: RecordBase, *, model_only: bool = False) -> None:
         """Index a vector update only when this record is the accepted central instance."""
         if self._all_knoxels.get(record.id) is not record:
             return
         with self.lock:
             if self._all_knoxels.get(record.id) is record:
-                self.embedding_index.update(record)
+                self.embedding_index.update(record, model_only=model_only)
                 if isinstance(self._history, RecordMembership):
                     raw = self._history.members[record.id]
                     if raw is not self._all_knoxels.members[record.id]:
@@ -649,20 +693,27 @@ class MemoryStore(RecordIndex):
                            progress: Callable[[int, int], None] | None = None) -> int:
         """Recompute every stored vector with the current model, then save.
 
-        This is the ``--embed`` path. It drops all vectors first, so no vector
-        from the old model survives the run. The endpoint probe runs before
-        anything is dropped: a bad endpoint leaves the checkpoint untouched.
+        The endpoint probe precedes the first vector write. SQLite replaces each
+        batch of vectors and model identifiers together.
         Records keep their IDs, so links, states, and story text do not change.
         Returns the number of records that carry a vector afterwards.
         """
         self.embeddings = embeddings
         self.check_embeddings(embeddings)
         records = self.snapshot().all_knoxels
-        for record in records.values():
-            record.embedding = []
-        run_embedding_work(embeddings.prepare_index(records, progress=progress))
+        if isinstance(records, RecordMembership):
+            completed = 0
+            for group in batched(records, 32):
+                run_embedding_work(embeddings.encode_stored_records(records, group, self.embedding_index))
+                completed += len(group)
+                if progress is not None:
+                    progress(completed, len(records))
+        else:
+            for record in records.values():
+                record.embedding = []
+            run_embedding_work(embeddings.prepare_index(records, progress=progress))
         self.previous_emb_model = embeddings.config.model
-        embedded = sum(1 for record in records.values() if record.embedding)
+        embedded = self.embedding_index.count_vectors(records)
         if self.checkpoint is not None:
             self.save()
         return embedded
@@ -678,16 +729,13 @@ class MemoryStore(RecordIndex):
         self.check_embeddings(embeddings)
         records = self.snapshot().all_knoxels
         if isinstance(records, RecordMembership):
-            with closing(sqlite3.connect(records.path)) as db:
-                missing_ids = [key for key, in db.execute("""select id from knoxels where embedding is null
-                    or length(embedding) != ? or json_extract(payload,'$.data.embedding_model') != ?""",
-                    (embeddings.dimensions * 2, embeddings.config.model)) if key in records]
-            pending = {key: records[key] for key in missing_ids}
-            for record in pending.values():
-                record.embedding = []
-            run_embedding_work(embeddings.prepare_index(pending))
+            missing_ids = self.embedding_index.require_encoding(records, embeddings.config.model, embeddings.dimensions)
+            if missing_ids:
+                run_embedding_work(embeddings.encode_stored_records(records, missing_ids, self.embedding_index))
+            changed_model = self.previous_emb_model != embeddings.config.model
             self.previous_emb_model = embeddings.config.model
-            self.save()
+            if missing_ids or changed_model or self._restart_commit_id is not None:
+                self.save(accept_pending_inputs=False)
             return
         changed_model = bool(self.previous_emb_model and self.previous_emb_model != embeddings.config.model)
         for record in records.values():
@@ -708,7 +756,8 @@ class MemoryStore(RecordIndex):
         self._ensure_history()
         self._sync_caches()
         return Checkpoint(
-            state=self.state(self._history, self._raw_cycles), current_knoxel_id=self.current_knoxel_id,
+            state=self.state(self._with_stored_vectors(self._history), self._raw_cycles),
+            current_knoxel_id=self.current_knoxel_id,
             current_tick_id=self.current_tick_id, reserved_tick_id=self._reserved_tick_id,
             revisions=self.revisions, gwt_turns=self._raw_gwt,
             applied_commits=self._raw_commits, managed_runs=self.managed_runs,
@@ -742,22 +791,28 @@ class MemoryStore(RecordIndex):
         with self.lock:
             if self.checkpoint is not None:
                 if (isinstance(self._history, RecordMembership) and self._history.path == self.checkpoint
-                        and not self._pending_restart):
+                        and not self._baseline_needs_save):
+                    if self._restart_commit_id is not None:
+                        restart_id = self._restart_commit_id
+                        append_commit(self.checkpoint, self.causal_history.transactions[restart_id],
+                                      self._raw_commits[restart_id], [], self.revisions, None, None,
+                                      self.current_knoxel_id, self.current_tick_id, self._reserved_tick_id, set())
+                        self._restart_commit_id = None
                     persona = self.ghost_config.model_dump(mode="json")
                     persona["previous_emb_model"] = self.previous_emb_model
                     with closing(sqlite3.connect(self.checkpoint)) as db, db:
                         if accept_pending_inputs:
                             promote_input_roots(db, self._pending_input_roots)
-                        db.execute("""update character set state=json_set(state,'$.state',json(?),
-                                   '$.current_knoxel_id',?, '$.reserved_tick_id',?)""",
-                                   (json.dumps(persona), self.current_knoxel_id, self._reserved_tick_id))
+                        store_position(db, self.current_knoxel_id, self.current_tick_id, self._reserved_tick_id)
+                        db.execute("update character_position set persona=? where id=1", (json.dumps(persona),))
                     if accept_pending_inputs:
                         self._pending_input_roots.clear()
                     return
                 write_checkpoint(self.checkpoint, self.checkpoint_data())
                 self.embedding_index = VectorIndex(self.checkpoint)
                 self._bind_memberships(self.checkpoint)
-                self._pending_restart = False
+                self._baseline_needs_save = False
+                self._restart_commit_id = None
 
     def backup(self, destination: Path | None = None) -> Path | None:
         """Save full history beside the ghost. Default loading opens its accepted view.
@@ -1068,7 +1123,7 @@ class MemoryStore(RecordIndex):
             # Persist before publishing any live heads.
             batch.check_cancelled()
             if self.checkpoint is not None:
-                if self.embedding_index.path != self.checkpoint or self._pending_restart:
+                if self.embedding_index.path != self.checkpoint or self._baseline_needs_save or self._restart_commit_id is not None:
                     self.save()
                 published_inputs: set[str] = set()
                 if batch.commit_id.startswith("public-ack:") and authority is not None:
@@ -1079,6 +1134,9 @@ class MemoryStore(RecordIndex):
                 append_commit(self.checkpoint, transaction, raw_commits[transaction_id], list(batch._new.values()),
                               revisions, batch._cycle, batch._gwt, self.current_knoxel_id,
                               max(self.current_tick_id, batch.tick_id), self._reserved_tick_id, published_inputs)
+                for created in batch._new.values():
+                    if created.embedding:
+                        created.use_stored_embedding(created.embedding_model)
                 self._pending_input_roots.difference_update(published_inputs)
                 if transaction.recovery_root and transaction.manifest.get("kind") in {"stimulus_delivery", "input_triage"}:
                     self._pending_input_roots.add(transaction_id)

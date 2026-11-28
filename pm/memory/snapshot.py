@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, Protocol
 
+from pm.records.memory_records import Entity
 from pm.records.base import RecordBase
 from pm.records.global_workspace import GwtTurnRecord
-from pm.memory.vector_index import VectorIndex
+from pm.memory.vector_index import RecordVectors, VectorIndex
 
 
 class RecordView(Protocol):
@@ -18,6 +19,10 @@ class RecordView(Protocol):
 
     @property
     def revisions(self) -> Mapping[int, int]: ...
+
+    def vectors(self, record_ids: Iterable[int]) -> RecordVectors:
+        """Return the stored vector of each requested record. Empty map when none."""
+        ...
 
 
 class GhostConflict(RuntimeError):
@@ -60,6 +65,16 @@ class Snapshot:
     commit_ids: frozenset[str] = frozenset()
     historical_records: Mapping[int, RecordBase] = field(default_factory=dict)
 
+    entity_ids: tuple[int, ...] | None = None
+
+    def entity_id_for_content(self, name: str) -> int | None:
+        keys = self.entity_ids if self.entity_ids is not None else self._records
+        for key in keys:
+            record = self._records[key]
+            if isinstance(record, Entity) and record.content == name:
+                return key
+        return None
+
     @property
     def all_knoxels(self) -> Mapping[int, RecordBase]:
         """Return this view's members without copying their records."""
@@ -83,6 +98,25 @@ class Snapshot:
     def get_entity_name(self, entity_id: int) -> str:
         """Return the content of a visible entity."""
         return self.get(entity_id).content
+
+    def vectors(self, record_ids: Iterable[int]) -> RecordVectors:
+        """Return the stored vector of each requested member.
+
+        The record bodies this view shares carry no vector after a disk load, so
+        similarity work reads the FP16 column through the vector index the store
+        bound here. A member with no stored vector is absent from the result.
+        """
+        keys = list(record_ids)
+        for key in keys:
+            if key not in self._records and key not in self.historical_records:
+                raise KeyError(key)
+        if self.embedding_index is not None:
+            return self.embedding_index.vectors(keys)
+        return {key: self.get(key).embedding for key in keys if self.get(key).embedding}
+
+    def stored_vector(self, record_id: int) -> list[float]:
+        """Return the stored vector of one member. Empty when it has none."""
+        return self.vectors((record_id,)).get(record_id, [])
 
     def serialize_knoxels(self) -> dict[int, dict[str, Any]]:
         """Render records for external tools and evidence capture.

@@ -62,7 +62,8 @@ Source and graph offsets count entries.
 Unavailable IDs use one generic error.
 
 Startup stores missing embeddings as FP16 blobs in the character database.
-Search prepares missing vectors before ranking. Each batch writes its records and causal receipt in one SQLite transaction. On restart, the receipt history determines which records appear in memory. Copy the closed character database to branch the character.
+A snapshot loads each record body on first access. Snapshots with the same lifecycle state share that body. Repeated scans reuse it in memory. Similarity operations read stored vectors separately.
+Search prepares missing vectors before ranking. Each batch writes its records, allocation counters, and causal receipt in one SQLite transaction. Existing databases acquire the separate counter row on their next write. On restart, the receipt history determines which records appear in memory. Copy the closed character database to branch the character.
 Missing coverage does not hide records from lookup or lexical search.
 Provider errors produce an explicit lexical fallback.
 Cancellation and index errors propagate.

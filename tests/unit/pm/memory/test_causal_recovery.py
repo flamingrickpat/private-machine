@@ -306,7 +306,11 @@ class CausalRecoveryTests(unittest.TestCase):
         live.embedding_model = "new-model"
         self.ghost.save()
         restored = MemoryStore.from_checkpoint(self.path)
-        self.assertEqual(restored.get_knoxel_by_id(action.id).embedding, [1.0, 2.0])
+        # A vector written to a record lives in the store's vector index. A body
+        # that a later process reads back from the database carries no vector of
+        # its own, because a Python list per resident record costs about 53 KB.
+        self.assertEqual(restored.embedding_index.stored_vector(action.id), [1.0, 2.0])
+        self.assertEqual(restored.get_knoxel_by_id(action.id).embedding, [])
         self.assertEqual(restored.get_knoxel_by_id(action.id).embedding_model, "new-model")
 
     # ---------------------------------------------- reconsolidation acceptance

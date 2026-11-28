@@ -103,7 +103,7 @@ class RebuildTests(unittest.TestCase):
             # admits them, so read the raw history to inspect their vectors.
             reloaded = MemoryStore.from_checkpoint(checkpoint, raw=True)
             self.assertEqual(reloaded.previous_emb_model, "stub-vectors")
-            stored = [tuple(record.embedding) for record in reloaded.all_knoxels.values()]
+            stored = list(reloaded.vectors(reloaded.all_knoxels).values())
             self.assertEqual(len(stored), 5)
             # A checkpoint stores embeddings as float16, the same precision the
             # vector index searches, so compare within that resolution.
@@ -145,7 +145,11 @@ class RunRebuildTests(unittest.TestCase):
             # admits them, so read the raw history to inspect their vectors.
             reloaded = MemoryStore.from_checkpoint(checkpoint, raw=True)
             self.assertEqual(reloaded.previous_emb_model, "stub-vectors")
-            self.assertTrue(all(record.embedding for record in reloaded.all_knoxels.values()))
+            # A rebuilt vector lives in the vector index. A body read back from the
+            # character database keeps no vector of its own.
+            self.assertTrue(all(reloaded.embedding_index.stored_vector(record.id)
+                                for record in reloaded.all_knoxels.values()))
+            self.assertFalse(any(record.embedding for record in reloaded.all_knoxels.values()))
 
     def test_run_refuses_a_missing_checkpoint_without_printing_a_traceback(self):
         with tempfile.TemporaryDirectory() as folder:

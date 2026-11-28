@@ -70,17 +70,21 @@ class EmbeddingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(edited._owner, self.store)
         self.assertAlmostEqual(self.store.embedding_index.search([1, 0], [successor.id])[0][1], 1)
 
-    def test_pickle_restart_retains_every_vector_and_rebuilds_index(self):
+    def test_restart_retains_every_vector_in_the_index(self) -> None:
         record = self.record("durable", [1.0, 0.5])
+        expected = list(record.embedding)
         with tempfile.TemporaryDirectory() as directory:
             self.store.checkpoint = Path(directory) / "ghost.pickle"
             self.store.save()
             restored = MemoryStore.from_checkpoint(self.store.checkpoint, raw=True)
             loaded = restored.get_knoxel_by_id(record.id)
-            self.assertEqual(loaded.embedding, record.embedding)
+            # A stored vector belongs to the store. The body that a restart reads
+            # back from the database keeps none of it in Python RAM.
+            self.assertEqual(loaded.embedding, [])
+            self.assertEqual(restored.embedding_index.stored_vector(record.id), expected)
             self.assertIs(restored.snapshot().get(record.id), loaded)
             self.assertIs(loaded._owner, restored)
-            self.assertAlmostEqual(restored.embedding_index.search(record.embedding, [record.id])[0][1], 1, places=6)
+            self.assertAlmostEqual(restored.embedding_index.search(expected, [record.id])[0][1], 1, places=6)
 
     def test_native_index_reads_and_writes_share_a_lock(self):
         index = VectorIndex()

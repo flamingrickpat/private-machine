@@ -314,9 +314,14 @@ def import_chat(home: CharacterHome, csv_path: Path, config_path: str, *, limit:
 
 
 def _embed_records(store: "MemoryStore", embeddings: "EmbeddingService", ids: list[int]) -> None:
-    """Store every missing vector on its record before the final import save."""
+    """Store every missing vector on its record before the final import save.
+
+    The store's own vector index is the source of truth for records that already
+    have one, so an imported record keeps its stored vector instead of paying for
+    a re-embed of unchanged text.
+    """
     import asyncio
-    asyncio.run(embeddings.prepare_index(store.snapshot(set(ids)).all_knoxels))
+    asyncio.run(embeddings.prepare_index(store.snapshot(set(ids)).all_knoxels, index=store.embedding_index))
 
 
 def reconsolidate_home(home: CharacterHome, config_path: str) -> ReconsolidationReport:

@@ -378,7 +378,12 @@ async def retrieve(view: Snapshot, query: str, embeddings: EmbeddingService | No
             semantic_status = RetrievalSemantic(status="unavailable", base_url=embeddings.config.base_url,
                 model=embeddings.config.model, error=str(error), fallback="lexical_and_recent" if reserve_context else "lexical")
         semantic = dict(ranked)
-        indexed = sum(bool(record.embedding) for record in typed.values())
+        # Count from the store when it has one: a disk-loaded body carries no
+        # vector of its own, so asking its body would report memory as unindexed.
+        if view.embedding_index is not None:
+            indexed = view.embedding_index.count_vectors(typed.keys())
+        else:
+            indexed = sum(1 for record in typed.values() if record.embedding)
         coverage = RetrievalCoverage(indexed=indexed, total=len(texts), missing=len(texts) - indexed)
     lex_max = max(lexical.values(), default=1) or 1
     semantic_ready = semantic_status.status == "ready"

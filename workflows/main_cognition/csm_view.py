@@ -4,7 +4,7 @@ The CSM holds record ids. The phases render those records as story lines
 and embed them through the ``embed_texts`` tool of the run. The host grants
 that tool. The story line itself comes from
 :mod:`pm.context_render.story`, which the memory inspector shares.
- Loaded record views carry the vectors of their central knoxels.
+Record views read stored vectors when a phase compares them.
 Prompts never show embeddings.
 
 The retrieve phase calls :func:`enter_retrieval`. It adds the current
@@ -16,7 +16,7 @@ enters the CSM"). Prune keeps the items that the CSM requirements of
 from __future__ import annotations
 
 import asyncio
-from pm.llm.role_model import role_embeddings
+from pm.llm.role_model import role_embeddings, role_vector_index
 
 from collections.abc import Iterable
 from pathlib import Path
@@ -59,11 +59,19 @@ class Embedder:
     typed record views of the cycle. The embedder reads it at each call, so views that the phase adds
     later are found too. A record id without a view raises KeyError: that is
     a bug in the phase that added the id.
+
+    A view of a memory that was read from the character database carries no vector,
+    because the store keeps that vector on disk. This class reads such a vector from
+    the store's vector index, in one query per group. Without that read it would
+    re-embed the text of every older record it compares, which costs an embedding
+    request per record and gives a different vector than the one its neighbours were
+    encoded with.
     """
 
     def __init__(self, context: RoleContext, records: dict[int, RecordView]) -> None:
         self.service = role_embeddings(context.runtime)
         self.cancel = context.runtime.stop_event if context.runtime is not None else None
+        self.index = role_vector_index(context.runtime)
         self._records = records
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
@@ -71,8 +79,8 @@ class Embedder:
 
     async def embed_texts_async(self, texts: list[str]) -> list[list[float]]:
         results: list[list[float]] = []
-        for text in texts:
-            results.append(await self.service.embed(text, cancel=self.cancel))
+        for start in range(0, len(texts), 32):
+            results.extend(await self.service.embed_many(texts[start:start + 32], cancel=self.cancel))
         return results
 
     def prefetch(self, texts: Iterable[str]) -> dict[str, list[float]]:
@@ -85,10 +93,10 @@ class Embedder:
         return self.embed_texts([text])[0]
 
     def record(self, record_id: int) -> list[float]:
-        """Return the stored vector of one record. Embed its content only when missing."""
+        """Return the vector of one record: its own, then memory's, then a new one."""
         record = self._records[record_id]
         if not record.embedding:
-            record.embedding = self.text(record.content)
+            self.prefetch_records((record_id,))
         return record.embedding
 
     def comparison_vectors(self, csm: SituationalModel, record_id: int) -> dict[int, list[float]]:
@@ -100,8 +108,19 @@ class Embedder:
         return {key: self._records[key].embedding for key in record_ids}
 
     def prefetch_records(self, record_ids: Iterable[int]) -> None:
-        """Fill missing vectors on record views in one tool call."""
-        records = [self._records[key] for key in dict.fromkeys(record_ids) if not self._records[key].embedding]
+        """Fill missing vectors from memory, then embed the rest in one tool call."""
+        lacking = [key for key in dict.fromkeys(record_ids) if not self._records[key].embedding]
+        if self.index is not None and lacking:
+            stored = self.index.vectors(lacking)
+            still_lacking: list[int] = []
+            for key in lacking:
+                vector = stored.get(key)
+                if vector:
+                    self._records[key].embedding = vector
+                else:
+                    still_lacking.append(key)
+            lacking = still_lacking
+        records = [self._records[key] for key in lacking]
         if records:
             for record, vector in zip(records, self.embed_texts([record.content for record in records]), strict=True):
                 record.embedding = vector

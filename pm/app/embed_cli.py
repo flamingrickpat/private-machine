@@ -83,10 +83,15 @@ def vector_sample_stats(store: MemoryStore, *, limit: int = SAMPLE_VECTORS) -> V
     ``CSM_MERGE_SIMILARITY``, the situational model merges all of memory into
     one item, and that is the failure this reports. Deterministic sample, so
     two runs of the same checkpoint compare directly.
+
+    The vectors come from the store's vector index, not from the record bodies: a
+    body loaded from the database carries no vector, and reading 8,000 of them
+    into Python lists is what this tool must not do to measure them.
     """
-    vectors = [record.embedding for record in store.all_knoxels.values() if record.embedding]
-    total = len(vectors)
-    sampled = random.Random(SAMPLE_SEED).sample(vectors, min(limit, total)) if total else []
+    keys = sorted(store.embedding_index.ids.intersection(store.all_knoxels))
+    total = len(keys)
+    sample_keys = random.Random(SAMPLE_SEED).sample(keys, min(limit, len(keys))) if keys else []
+    sampled = list(store.embedding_index.vectors(sample_keys).values())
     scores = [cosine_similarity(left, right)
               for index, left in enumerate(sampled) for right in sampled[index + 1:]]
     if not scores:
@@ -174,8 +179,9 @@ def run_embedding_rebuild(plan: "LaunchPlan") -> int:
         _print(str(error))
         return 1
     _print(f"  checkpoint: {store.checkpoint}")
+    stored_vectors = store.embedding_index.count_vectors(store.all_knoxels.keys())
     _print(f"  records: {len(store.all_knoxels)}   stored vectors:"
-           f" {sum(1 for record in store.all_knoxels.values() if record.embedding)}"
+           f" {stored_vectors}"
            f"   model in checkpoint: '{store.previous_emb_model}'")
     probe = store.check_embeddings(embeddings)
     _print("  probe: " + ", ".join(f"{key}={value:.4f}" for key, value in probe.items()))

@@ -218,9 +218,9 @@ class GhostCommitTests(unittest.TestCase):
         batch.set_gwt(GwtTurnRecord(tick_id=batch.tick_id))
         self.ghost.commit(batch)
         corruptions = (
-            "update character set state=json_set(state,'$.current_knoxel_id',0)",
-            "update character set state=json_set(state,'$.current_tick_id',0)",
-            "update character set state=json_set(state,'$.reserved_tick_id',0)",
+            "update character_position set current_knoxel_id=0",
+            "update character_position set current_tick_id=0",
+            "update character_position set reserved_tick_id=0",
             "update knoxels set revision=0",
             "update character set state=json_set(state,'$.schema_id','unknown')",
             "update workspace set tick=22",

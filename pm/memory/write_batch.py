@@ -107,18 +107,9 @@ class WriteBatch:
         if record.tick_id == -1:
             record.tick_id = self.tick_id
         if isinstance(record, Feature) and not record.entity_id and record.override_source:
-            import logging
-            import time
-            _started = time.monotonic()
-            _scanned = 0
-            for entity in self._snapshot._records.values():
-                _scanned += 1
-                if isinstance(entity, Entity) and entity.content == record.override_source:
-                    record.entity_id = entity.id
-                    break
-            logging.getLogger(__name__).info(
-                "Write batch entity lookup source=%r matched=%s scanned=%s seconds=%.3f",
-                record.override_source, record.entity_id is not None, _scanned, time.monotonic() - _started)
+            entity_id = self._snapshot.entity_id_for_content(record.override_source)
+            if entity_id is not None:
+                record.entity_id = entity_id
         record._owner = self._ghost
         self._new[record.id] = record
         return record
@@ -148,6 +139,8 @@ class WriteBatch:
             raise ValueError("Replacement cannot change a knoxel's class, visibility scope, or creation tick.")
         if knoxel.content != previous.content:
             knoxel.embedding = []
+        elif not knoxel.embedding:
+            knoxel.embedding = self._ghost.stored_vector(previous.id)
         previous_id = knoxel.id
         self._expected.setdefault(previous_id, self._snapshot.revisions[previous_id])
         self._input_ids.add(previous_id)

@@ -36,12 +36,14 @@ from __future__ import annotations
 
 import math
 from array import array
+from collections.abc import Mapping, Sequence
 from collections import Counter
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
+from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field
 
 from pm.memory.embeddings import valid_vector
@@ -240,7 +242,7 @@ class _Scorer:
     """Score records against one focus. Lexical weights use inverse frequency."""
 
     def __init__(self, records: dict[int, RecordBase], focus: Focus,
-                 vectors: dict[int, list[float] | None], now: datetime) -> None:
+                 vectors: Mapping[int, Sequence[float] | None], now: datetime) -> None:
         self.records = records
         self.focus = focus
         self.vectors = vectors
@@ -258,7 +260,7 @@ class _Scorer:
         self.lexical_max = max((self._lexical_raw(key) for key in texts), default=1.0) or 1.0
 
     @staticmethod
-    def _normalized(vector: list[float]) -> array[float]:
+    def _normalized(vector: Sequence[float]) -> array[float]:
         """Validate once and retain a compact unit vector for dot products."""
         valid_vector(vector, len(vector))
         norm = math.hypot(*vector)
@@ -275,37 +277,6 @@ class _Scorer:
         text = self.texts.get(key, "")
         return sum(item.weight * self.idf[item.term] for item in self.terms if item.term in text)
 
-    def similar(self, key: int, chosen: list[int], threshold: float) -> bool:
-        """Return whether a candidate repeats selected text or a unit vector.
-
-        Large remote contexts can admit thousands of records. Batch their dot
-        products in NumPy, then confirm possible matches with ``math.sumprod``.
-        The conservative floating-point margin keeps threshold decisions with
-        the original calculation, including values close to the boundary.
-        """
-        text = self.texts.get(key, "")
-        vector = self._vector(key)
-        selected_vectors: list[array[float]] = []
-        for other in chosen:
-            if text and text == self.texts.get(other, ""):
-                return True
-            other_vector = self._vector(other)
-            if vector is not None and other_vector is not None:
-                selected_vectors.append(other_vector)
-        if vector is None or not selected_vectors:
-            return False
-        matrix = np.asarray(selected_vectors, dtype=np.float64)
-        similarities = np.einsum("ij,j->i", matrix, np.asarray(vector), optimize=False)
-        # Each unit-vector dot product has at most one rounding error per
-        # coordinate. Leave extra room for NumPy's reduction order; all possible
-        # matches still use the original scalar comparison.
-        rounding_margin = 4 * len(vector) * np.finfo(np.float64).eps
-        possible_matches = np.flatnonzero(similarities >= threshold - rounding_margin)
-        for index in possible_matches:
-            if math.sumprod(vector, selected_vectors[int(index)]) >= threshold:
-                return True
-        return False
-
     def score(self, key: int, weights: LaneWeights) -> float:
         if key not in self._semantic:
             vector = self._vector(key)
@@ -321,6 +292,46 @@ class _Scorer:
             age = max(0.0, (self.now - _timestamp(self.records[key])).total_seconds() / 86400.0)
             value *= weights.decay_per_day ** age
         return round(value, 6)
+
+
+class SelectedVectors:
+    """Keep one growing comparison matrix for the records accepted by one lane."""
+
+    def __init__(self, scorer: _Scorer) -> None:
+        self.scorer = scorer
+        self.texts: set[str] = set()
+        self.vectors: list[array[float]] = []
+        self.matrix: NDArray[np.float64] = np.empty((0, 0), dtype=np.float64)
+
+    def add(self, key: int) -> None:
+        self.texts.add(self.scorer.texts[key])
+        vector = self.scorer._vector(key)
+        if vector is None:
+            return
+        size = len(self.vectors)
+        if size == len(self.matrix):
+            capacity = max(8, 2 * size)
+            matrix = np.empty((capacity, len(vector)), dtype=np.float64)
+            if size:
+                matrix[:size] = self.matrix
+            self.matrix = matrix
+        self.matrix[size] = vector
+        self.vectors.append(vector)
+
+    def similar(self, key: int, threshold: float) -> bool:
+        text = self.scorer.texts[key]
+        if text and text in self.texts:
+            return True
+        vector = self.scorer._vector(key)
+        if vector is None or not self.vectors:
+            return False
+        matrix = self.matrix[:len(self.vectors)]
+        similarities = np.einsum("ij,j->i", matrix, np.asarray(vector), optimize=False)
+        rounding_margin = 4 * len(vector) * np.finfo(np.float64).eps
+        for index in np.flatnonzero(similarities >= threshold - rounding_margin):
+            if math.sumprod(vector, self.vectors[int(index)]) >= threshold:
+                return True
+        return False
 
 
 def selection_group(key: int, lane: LaneSpec, pool: set[int], records: dict[int, RecordBase],
@@ -385,28 +396,39 @@ def _run_pass(records: dict[int, RecordBase], spec: PlanSpec, budgets: dict[str,
             ranked = sorted(pool, key=lambda key: (-plan.scores[key], -key))
             chosen = []
             budget_limited = False
+            selected_vectors = SelectedVectors(scorer)
+            pool_ids = set(pool)
+            selected_ids = set(used_ids)
+            type_tokens: Counter[str] = Counter()
+            type_items: Counter[str] = Counter()
             for key in ranked:
-                if lane.max_similarity is not None and scorer.similar(key, chosen, lane.max_similarity):
+                if lane.max_similarity is not None and selected_vectors.similar(key, lane.max_similarity):
                     plan.competing.append(CompetingRecord(id=key, score=plan.scores.get(key), reason="similar"))
                     continue
-                if key in chosen:
+                if key in selected_ids:
                     continue
-                group = selection_group(key, lane, set(pool), records, used_ids | set(chosen))
+                group = selection_group(key, lane, pool_ids, records, selected_ids)
                 cost = sum(token_costs[record_id] for record_id in group)
-                type_tokens: dict[str, int] = {}
-                type_items: dict[str, int] = {}
-                for record_id in [*chosen, *group]:
+                group_tokens: Counter[str] = Counter()
+                group_items: Counter[str] = Counter()
+                for record_id in group:
                     record_type = records[record_id].type.value
-                    type_tokens[record_type] = type_tokens.get(record_type, 0) + token_costs[record_id]
-                    type_items[record_type] = type_items.get(record_type, 0) + 1
-                exceeds_type_budget = any(type_tokens.get(record_type, 0) > int(plan.budget * share)
-                                          for record_type, share in lane.type_token_shares.items())
-                exceeds_type_count = any(type_items.get(record_type, 0) > limit
-                                         for record_type, limit in lane.type_item_limits.items())
+                    group_tokens[record_type] += token_costs[record_id]
+                    group_items[record_type] += 1
+                exceeds_type_budget = any(type_tokens[kind] + group_tokens[kind] > int(plan.budget * share)
+                                          for kind, share in lane.type_token_shares.items())
+                exceeds_type_count = any(type_items[kind] + group_items[kind] > limit
+                                         for kind, limit in lane.type_item_limits.items())
                 if plan.used + cost > plan.budget or exceeds_type_budget or exceeds_type_count:
                     budget_limited = True
                     plan.competing.append(CompetingRecord(id=key, score=plan.scores.get(key), tokens=cost, reason="budget"))
                     continue
+                type_tokens.update(group_tokens)
+                type_items.update(group_items)
+                selected_ids.update(group)
+                if lane.max_similarity is not None:
+                    for record_id in group:
+                        selected_vectors.add(record_id)
                 chosen.extend(group)
                 plan.used += cost
             plan.exhausted = not budget_limited
@@ -464,7 +486,7 @@ def _run_preserve_history_lane(lane: LaneSpec, pool: list[int], records: dict[in
 
 
 def plan_context(records: dict[int, RecordBase], spec: PlanSpec, focus: Focus, *,
-                 vectors: dict[int, list[float] | None], token_costs: dict[int, int],
+                 vectors: Mapping[int, Sequence[float] | None], token_costs: dict[int, int],
                  now: datetime, total_tokens: int | None = None) -> ContextPlan:
     """Plan all lanes, then move unused budget to priority lanes and plan again.
 

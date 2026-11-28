@@ -518,7 +518,7 @@ def build_app(
     tasks = TaskTable(app.clock.monotonic)
 
     on_error = app.on_error
-    runtime_root = Path(runtime_root)
+    runtime_root = Path(runtime_root).resolve()
     user_input = UserInputProxy("user_input", app, ghost, emit_reply)
     app.bind_operator(ghost, user_input, runtime_root)
 
