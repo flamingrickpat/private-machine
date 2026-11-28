@@ -32,6 +32,7 @@ from collections.abc import Sequence
 from typing import Literal, TypedDict
 from pm.constants import Sampler
 from pm.context_render.turns import Role, Turn
+import logging
 from pm.llm.session import ModelSession
 from pm.llm.generation import GenerationSettings
 
@@ -88,14 +89,14 @@ def select_spoken_text(candidate: str, review: SpeechReview) -> str:
     """Keep a verbatim speech span, or the complete draft when none is selected.
 
     The review can remove narrator text at the edges. It cannot invent words,
-    paraphrase speech, or supply an empty replacement. Invalid extraction raises
-    ValueError and keeps both the draft and review available for diagnosis.
+    paraphrase speech, or supply an empty replacement. An unusable span leaves
+    the complete draft selected and the original review available for inspection.
     """
     if review.spoken_text is None:
         return candidate
     text = review.spoken_text.strip()
     if not text or text not in candidate:
-        raise ValueError("The reviewed speech must be a nonempty verbatim span of the draft.")
+        return candidate
     return text
 
 
@@ -349,27 +350,31 @@ def render_speech_review(input: SpeechReviewRenderInput, settings: RenderSetting
 async def review_speech(complete: ModelSession, candidate: str, context: PublicContext, *,
                         conversation: Sequence[DialogueTurn] = (),
                         receipts: Sequence[ToolEvidence] = (),
-                        prompts: ReviewPrompts | None = None, attempts: int = 2,
+                        prompts: ReviewPrompts | None = None,
                         prepared_messages: Sequence[Turn] | None = None,
                         images: tuple[RecordImage, ...] = ()) -> SpeechReview:
-    from pm.llm.structured import JsonOutputError, ModelFormatError
-    from pydantic import ValidationError
+    from pm.llm.completion import AnswerAttemptsExhausted
     selected_prompts = prompts if prompts is not None else load_prompts()
     problem = ""
     rejected_answer = ""
-    while True:
+    for attempt in range(1, complete.validation_attempts + 1):
         input = SpeechReviewRenderInput(candidate, context, selected_prompts, tuple(conversation),
                                        tuple(receipts), problem, rejected_answer, images)
         rendered = render_speech_review(input, complete.settings)
-        raw = await complete.complete_async(rendered.turns, settings=GenerationSettings(temperature=REVIEW_TEMPERATURE, enable_thinking=False))
+        generation = GenerationSettings(temperature=REVIEW_TEMPERATURE, enable_thinking=False, fresh_sample=attempt > 1)
+        raw = await complete.complete_async(rendered.turns, settings=generation)
         try:
             result = parse_review(raw)
             result.reviewed_evidence_ids = rendered.visible_source_ids
-            select_spoken_text(candidate, result)
             return result
-        except (JsonOutputError, ValidationError, ValueError) as error:
+        except ValueError as error:
             problem = str(error)
             rejected_answer = raw
+            logging.getLogger(__name__).warning("Speech review rejected on attempt %s/%s: %s",
+                                                attempt, complete.validation_attempts, problem)
+            if attempt == complete.validation_attempts:
+                raise AnswerAttemptsExhausted(raw, f"Speech review: {problem}") from error
+    raise AssertionError("A speech review requires at least one attempt.")
 
 
 

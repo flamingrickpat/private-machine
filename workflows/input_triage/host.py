@@ -51,6 +51,7 @@ from pm.context_render.story import record_view
 from pm.context_render.budget import RequiredContextTooLarge
 from pm.llm.http_client import ModelError
 from pm.llm.structured import ModelFormatError
+from pm.llm.completion import AnswerAttemptsExhausted
 from pm.memory.bash_view import MemoryBashEnvironment
 from pm.memory.store import MemoryStore
 from pm.llm.concurrency import InferenceRole, inference_role
@@ -58,6 +59,7 @@ from pm.memory.snapshot import GhostConflict, Snapshot
 from pm.records.enums import FeatureType
 from copy import deepcopy
 from pm.records.memory_records import Entity, Feature
+from pm.records.media import RecordImage, image_ids
 from pm.records.workspace import SELF_SHARD, ShardKey
 from pm.runs.workflow_module import CognitiveWorkflow
 from workflows.minecraft_body.capabilities import CapabilitySnapshotOwner
@@ -128,12 +130,19 @@ class InputTriage(CognitiveWorkflow):
     def classify_batch(self, batch: list[Envelope]) -> None:
         """Classify one batch, retrying only failures that can change on retry."""
         delay = CYCLE_RETRY_DELAY_SECONDS
+        format_rejections = 0
         while not self.stop_event.is_set():
             try:
                 with inference_role(InferenceRole.Triage):
                     super().handle_batch(batch)
                 return
             except (ModelError, ModelFormatError, GhostConflict) as error:
+                if isinstance(error, ModelFormatError):
+                    format_rejections += 1
+                    assert self.stage_model is not None
+                    if format_rejections >= self.stage_model.connection.io.validation_attempts:
+                        self.record_rejection(batch, error, retry_delay_seconds=None)
+                        raise AnswerAttemptsExhausted("", str(error)) from error
                 self.record_rejection(batch, error, retry_delay_seconds=delay)
                 if self.stop_event.wait(delay):
                     return
@@ -263,7 +272,16 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
             reserve_entity_context(previous.workspace, records, guidance, tick=previous.tick_id)
         world = next((record for record in reversed(features)
                       if record.feature_type == FeatureType.WorldEvent and record.metadata.get("origin") == "minecraft.world"), None)
+        required_images: set[str] = set()
+        for record in records.values():
+            required_images.update(image_ids(record.content))
+        images: list[RecordImage] = []
+        for image_id in sorted(required_images):
+            image = ghost.find_image(image_id)
+            if image is not None:
+                images.append(image)
         cycle = CycleRequest(
+            images=tuple(images),
             latest_body_observation_id=world.id if world else None,
             latest_body_observation=(f"Last observed at {world.timestamp_world_begin} [source {world.id}]: {world.content[:1200]}"
                                      if world else ""),

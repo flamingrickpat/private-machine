@@ -66,6 +66,7 @@ class InteractionReceipt(BaseModel):
     dispatch: ActionDispatch | None = None
     dependencies: WorkDependencies
     action_request: ActionRequest | None = None
+    replaced_reply_ids: tuple[int, ...] = Field(default=(), description="Older reply actions displaced by this selection.")
 
     @model_validator(mode="after")
     def coherent_outcome(self) -> Self:

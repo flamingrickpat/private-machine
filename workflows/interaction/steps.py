@@ -8,6 +8,7 @@ from __future__ import annotations
 from pm_workflows.python_role import RoleContext
 
 from pm.llm.role_model import role_model
+from pm.llm.completion import AnswerAttemptsExhausted
 from copy import deepcopy
 from pm.records.cycle_records import ActionDecision
 from pm.utils import yaml_util
@@ -77,7 +78,11 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
     messages = decide.build_messages(work, phase_prompts("decide"), prefix, group,
                                      exchange_instruction=exchange_instruction)
     check = DecisionCheck(workflow_names=[item.name for item in decide.available_workflows(work)])
-    answer = complete(context, messages, InteractionDecision, validation_context=check)
+    try:
+        answer = complete(context, messages, InteractionDecision, validation_context=check)
+    except AnswerAttemptsExhausted as error:
+        context.kernel_data.joinpath("interaction-decision-rejected.txt").write_text(str(error), encoding="utf-8")
+        answer = InteractionDecision(variants=[], guidance_reason="No valid interaction decision before the attempt limit.")
     source_ids = [item.knoxel_id for item in request.cycle.stimuli]
     inhibition: DecisionInhibition | None = None
     if answer.variants:

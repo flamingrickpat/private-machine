@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from pm.constants import DEFAULT_VALIDATION_ATTEMPTS
 from pm.utils import yaml_util
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictInt, field_validator, model_validator
 
@@ -30,6 +31,8 @@ class InferenceIO(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    validation_attempts: StrictInt = Field(default=DEFAULT_VALIDATION_ATTEMPTS, ge=1,
+        description="Maximum samples for one output validation, including the initial answer.")
     completion_cache: bool = Field(default=True, description="Replay matching completions from disk.")
     cache_directory: Path = Field(default=Path("~/.pm/private-machine/cache"))
     prompt_log: bool = Field(default=True, description="Write request and response evidence.")

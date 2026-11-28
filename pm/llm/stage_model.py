@@ -28,7 +28,7 @@ from pm.llm.activation import ChatClient, ChatResult, ModelActivation
 from pm.constants import CYCLE_RETRY_DELAY_SECONDS, CYCLE_RETRY_MAX_DELAY_SECONDS
 from pm.llm.http_client import RetryableCompletionError, TruncatedCompletionError, cancellable
 from pm.llm.config import Connection
-from pm.llm.completion import Completion
+from pm.llm.completion import AnswerAttemptsExhausted, Completion
 from pm.context_render.prompt import RendererCaptureOptions
 from pm.llm.prompt_encoding import TurnInput
 from pm.llm.concurrency import inference_admission
@@ -52,8 +52,11 @@ async def complete_chat_with_retry(
     logger = logging.getLogger(__name__)
     while True:
         try:
-            return await client.complete(messages, settings=settings, cancel=cancel)
+            generation = settings.for_request(fresh_sample=attempt > 1)
+            return await client.complete(messages, settings=generation, cancel=cancel)
         except RetryableCompletionError as error:
+            if attempt >= client.connection.io.validation_attempts:
+                raise AnswerAttemptsExhausted("", str(error)) from error
             if isinstance(error, TruncatedCompletionError):
                 consecutive_truncations += 1
                 reasoning_truncations = reasoning_truncations + 1 if error.reasoning_dominated else 0

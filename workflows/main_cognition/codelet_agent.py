@@ -19,7 +19,7 @@ as follows:
 
 Invalid final JSON receives repair turns without another tool session.
 An uninspected cited id or a session deadline starts a
-fresh read-only session with the latest reason until cancellation. Provider
+fresh read-only session with the latest reason within the configured attempt limit. Provider
 and cancellation errors propagate.
 
 Sessions of one run take turns. They share the in-memory Bash machine of
@@ -161,12 +161,13 @@ class CodeletAgent:
         assert runtime is not None
         if runtime.classification_session is None:
             raise RuntimeError("Agent codelets need workflow models for their pm-coder sessions.")
+        from pm.llm.role_model import role_model
+        from pm.llm.completion import AnswerAttemptsExhausted
+        model_session = role_model(runtime)
         problems: list[str] = []
         with self.turn:
-            attempt = 0
-            while True:
+            for attempt in range(1, model_session.validation_attempts + 1):
                 runtime.check_cancelled()
-                attempt += 1
                 if problems:
                     logging.getLogger(__name__).warning("Codelet %s retry %d: %s", job.codelet, attempt, problems[-1])
                     problems = problems[-1:]
@@ -190,8 +191,6 @@ class CodeletAgent:
                         if image is None:
                             raise ValueError(f"Native codelet references missing image {image_id}.")
                         images.append(image.model_copy(deep=True))
-                    from pm.llm.role_model import role_model
-                    model_session = role_model(runtime)
                     settings = model_session.render_settings()
                     render_input = CodeletAgentRenderInput(job, SKILL.read_text(encoding="utf-8"), tuple(problems), tuple(images))
                     rendered = render_codelet_agent(render_input, settings)
@@ -225,6 +224,7 @@ class CodeletAgent:
                     completed.records = views
                     completed.session_ref = result.session_ref
                     return completed
+            raise AnswerAttemptsExhausted("", f"Codelet {job.codelet}: {problems[-1]}")
 
 
 

@@ -25,10 +25,8 @@ in user turns cannot leak into it. There is no assistant prefill.
 
 The review (``speech_review.yaml``):
 
-- Empty output or a classifier report without speech permits one recovery with the original context.
-- Each valid companion line receives one review.
-- A false task result receives correction feedback until a reply passes.
-- After ten follow-ups, generation starts again from the original context.
+- Empty output, classifier-only output, and blocked speech share one configured draft budget.
+- Each valid companion line receives a review. A false task result receives correction feedback.
 - Each review returns a judgment, a reason, and advisory findings.
 - Only ``false_task_result`` blocks the reply. A finding such as an invented
   ability or an invented event stays in the receipt for review.
@@ -54,6 +52,7 @@ from pm_workflows.python_role import RoleContext
 from pm.context_render.turns import Turn
 from pm import vclock
 from pm.llm.session import ModelSession
+from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.generation import GenerationSettings
 from pm.llm.role_model import role_model
 from pm_workflows.working_target import WorkingEnvironment
@@ -92,10 +91,6 @@ from workflows.dialogue_story.schemas import (
 )
 
 WORKFLOW_DIR = Path(__file__).resolve().parent
-
-#: Correction turns requested before the conversation restarts from its origin.
-FOLLOWUPS_PER_RESTART = 10
-
 
 def load_prompts(path: Path | None = None) -> StoryPrompts:
     """Validate the existing YAML fields before any rendering or model call."""
@@ -551,9 +546,8 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
     """Revise rejected speech until the review accepts a draft.
 
     Each rejection adds the draft and review reason to the generation context.
-    After ten follow-ups, discard repair turns and start from the original context.
+    Empty and blocked drafts share the configured generation attempt budget.
     Retries print their progress to stdout. No tool actions or memory commits occur.
-    Empty speech retries until cancellation.
     Transport, cancellation, recording, and programming errors propagate.
     ``on_attempt`` records each attempt before review and after its result.
     Runtime prompts select optional evidence against their full rendered layout.
@@ -568,7 +562,6 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
     prefill = ""  # The interleaved layout has no assistant prefill.
     recorder = review_deps.recorder
     attempts: list[StoryAttempt] = []
-    followups = 0
     while True:
         while True:
             generate.check_cancelled()
@@ -586,7 +579,8 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
                 source_ids=rendered.visible_source_ids, episode_ids=())
             error = ""
             try:
-                raw = asyncio.run(generate.complete_async(messages, settings=prompts.get("generation", GenerationSettings())))
+                generation = prompts.get("generation", GenerationSettings()).for_request(fresh_sample=bool(attempts))
+                raw = asyncio.run(generate.complete_async(messages, settings=generation))
             except EmptyCompletionError as failure:
                 raw, error = "", str(failure)
             other_speakers = {context.user_name}
@@ -620,6 +614,8 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
                 recorder.record(len(attempts), attempt)
             if candidate:
                 break
+            if len(attempts) >= generate.validation_attempts:
+                raise AnswerAttemptsExhausted(raw, attempt.generation_error)
             print(f"[dialogue_story] Attempt {len(attempts)} returned no speech; asking again.", flush=True)
             problem = prompts["empty_completion_recovery"].format(
                 companion_name=request.companion_name, partner_name=request.partner_name)
@@ -646,16 +642,10 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
             return attempts, attempt
         reason = block_reason(review)
         print(f"[dialogue_story] Reply rejected (attempt {len(attempts)}): {reason}", flush=True)
-        if followups >= FOLLOWUPS_PER_RESTART:
-            print("[dialogue_story] Ten follow-ups failed. Restarting from the original context.", flush=True)
-            problem = ""
-            rejected_answer = ""
-            followups = 0
-        else:
-            print(f"[dialogue_story] Requesting correction {followups + 1}/{FOLLOWUPS_PER_RESTART}.", flush=True)
-            problem = prompts["rejected_reply_recovery"].format(reason=reason)
-            rejected_answer = raw
-            followups += 1
+        if len(attempts) >= generate.validation_attempts:
+            raise AnswerAttemptsExhausted(raw, reason)
+        problem = prompts["rejected_reply_recovery"].format(reason=reason)
+        rejected_answer = raw
 
 
 class StoryRoleResult(TypedDict):

@@ -4,12 +4,14 @@ The host overview explains acceptance and publication ordering.
 """
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+import logging
+from typing import Annotated
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, WithJsonSchema, field_validator
 from datetime import datetime
 
 from pm.memory.dependencies import SourceDependency
 from pm.records.base import RecordScope
-from workflows.entity_context.schemas import EntityContextKey, EntityContextProposal, EntityContextView, EntityExtractionDraft, EntityUpdateResult
+from workflows.entity_context.schemas import EntityClaimDraft, EntityContextKey, EntityContextProposal, EntityContextView, EntityExtractionDraft, EntityUpdateResult
 
 from workflows.main_cognition.cycle_work import CycleRequest
 from workflows.main_cognition.schemas import TriageResult, WorkflowOption
@@ -60,7 +62,29 @@ class EntityExtractionInput(BaseModel):
 class InputTriageAnswer(TriageResult):
     """One model call classifies input and proposes at most four entity claims."""
 
-    entity_extraction: EntityExtractionDraft
+    # Validate optional claims independently after JSON repair. A malformed claim
+    # must never cause the shared JSON repairer to discard a valid classification.
+    entity_extraction: Annotated[EntityExtractionDraft, WithJsonSchema({})] = Field(default_factory=EntityExtractionDraft)
+
+    @field_validator("entity_extraction", mode="before")
+    @classmethod
+    def read_optional_claims(cls, value: JsonValue | EntityExtractionDraft) -> EntityExtractionDraft:
+        if isinstance(value, EntityExtractionDraft):
+            return value
+        if not isinstance(value, dict):
+            logging.getLogger(__name__).warning("Omitting malformed optional triage extraction.")
+            return EntityExtractionDraft()
+        claims = value.get("claims", [])
+        if not isinstance(claims, list) or len(claims) > 4:
+            logging.getLogger(__name__).warning("Omitting extraction outside the four-claim budget.")
+            return EntityExtractionDraft()
+        accepted: list[EntityClaimDraft] = []
+        for raw_claim in claims:
+            try:
+                accepted.append(EntityClaimDraft.model_validate(raw_claim))
+            except ValidationError as error:
+                logging.getLogger(__name__).warning("Omitting malformed optional triage claim: %s", error)
+        return EntityExtractionDraft(claims=accepted)
 
 
 class BodyRunTarget(BaseModel):

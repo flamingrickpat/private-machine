@@ -16,9 +16,9 @@ from pydantic import BaseModel, ConfigDict
 from pm.bus.bus import BusSystem
 from pm.bus.envelopes import Envelope, new_id
 from pm.memory.causal import public_acknowledgement_id
-from pm.records.memory_records import Feature
+from pm.records.memory_records import ActionSchemaRecord, Feature
 from pm.records.base import Provenance, RecordBase, RecordScope
-from pm.records.enums import FeatureType, InterlocusType, SourceKind
+from pm.records.enums import ActionType, FeatureType, InterlocusType, SourceKind
 from workflows.entity_context.projection import EntityContextChanged, expect_entity_context, validate_entity_context
 from workflows.main_cognition.experience import utterance_metadata
 from workflows.public_speech.publication_control import PublicationControl
@@ -55,6 +55,20 @@ def exchange_record(ghost: MemoryStore, correlation: str) -> RecordBase | None:
     return ghost.snapshot({source.id}).get(source.id) if source is not None else None
 
 
+def retire_answered_action(ghost: MemoryStore, action: RecordBase, reply_ids: set[int]) -> None:
+    """Close an unsent speech action under the publication lock, retaining its resolving evidence."""
+    if not reply_ids or not isinstance(action, ActionSchemaRecord) or action.action_type != ActionType.Reply:
+        return
+    state = _PublicActionLifecycle.model_validate(action.metadata)
+    if state.dispatch_status != "pending" or state.public_reply_id is not None:
+        return
+    changes = ghost.begin_batch(f"answered-before-dispatch:{action.id}", embed=False)
+    changes.depend_on(reply_ids)
+    changes.set_lifecycle(action.id, dispatch_status="cancelled", execution_status="cancelled",
+                          recovery_outcome="already_answered")
+    ghost.commit(changes)
+
+
 def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, commit_id: str,
                         action_id: int | None = None, context: PublicContext | None = None,
                         recovery: str = "", review_reason: str = "", review_judgment: str = "",
@@ -84,7 +98,7 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
         action = ghost.snapshot({action_id}).get(action_id) if action_id is not None else None
         if action is not None:
             lifecycle = _PublicActionLifecycle.model_validate(action.metadata)
-            if lifecycle.public_reply_id is not None:
+            if lifecycle.public_reply_id is not None or lifecycle.dispatch_status == "cancelled":
                 return None
             if lifecycle.dispatch_status == "deferred":
                 raise InteractionContextChanged("The selected public action already awaits reconsideration.")
@@ -93,13 +107,18 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
             covered_ids.add(exchange.id)
         origin = context.action_origin if context is not None else action_origin
         if origin != "task_reply" and covered_ids:
+            reply_ids: set[int] = set()
             unresolved = False
             for record_id in covered_ids:
                 source = ghost.snapshot({record_id}).get(record_id)
                 lifecycle = _ExchangeLifecycle.model_validate(source.metadata)
                 if lifecycle.exchange_status != "resolved":
                     unresolved = True
+                elif lifecycle.public_reply_id is not None:
+                    reply_ids.add(lifecycle.public_reply_id)
             if not unresolved:
+                if action is not None:
+                    retire_answered_action(ghost, action, reply_ids)
                 return None
         reject_classifier_report(text)
         validate_public_speech(text)

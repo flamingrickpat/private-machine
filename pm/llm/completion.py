@@ -11,6 +11,14 @@ from pm.llm.prompt_encoding import TurnInput
 from pm.llm.generation import GenerationSettings
 from pm.context_render.turns import Turn
 
+class AnswerAttemptsExhausted(RuntimeError):
+    """A repeatable model operation used its validation budget without an acceptable answer."""
+
+    def __init__(self, raw_answer: str, problem: str) -> None:
+        self.raw_answer: str = raw_answer
+        super().__init__(problem)
+
+
 @dataclass(frozen=True)
 class Reasoning:
     """Provider reasoning kept apart from final assistant content.

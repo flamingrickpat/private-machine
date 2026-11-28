@@ -31,6 +31,8 @@ from __future__ import annotations
 from workflows.main_cognition.prompt_values import DecisionTemplateValues, InhibitionTemplateValues
 
 from pm.llm.role_model import role_model
+from pm.llm.completion import AnswerAttemptsExhausted
+import logging
 from dataclasses import dataclass
 from hashlib import sha256
 
@@ -198,7 +200,11 @@ def inhibit_decision(context: RoleContext, work: CycleWork, proposal: DecisionAn
         frozenset({"character", "situation", "stimuli", "proposals", "managed_runs"}),
         work.request.images, prefix.settings)
     messages = prefix.ask(instruction)
-    assessment = complete(context, messages, InhibitionAssessment)
+    try:
+        assessment = complete(context, messages, InhibitionAssessment)
+    except AnswerAttemptsExhausted as error:
+        logging.getLogger(__name__).warning("Withholding proposal after inhibition validation exhausted: %s", error)
+        return DecisionInhibition(verdict=InhibitionVerdict.SILENCE, reason="Inhibition produced no valid assessment.")
     result = DecisionInhibition(verdict=assessment.verdict, reason=assessment.reason)
     if assessment.verdict is not InhibitionVerdict.SILENCE and assessment.reminds_partner_about_unanswered_question:
         evidence = assessment.reminder_evidence
@@ -244,8 +250,12 @@ def decide(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix:
            group: StimulusGroup) -> DecisionSelection:
     """Propose and inhibit one group's move in a worker, without changing ``work``."""
     check = DecisionCheck(workflow_names=[item.name for item in available_workflows(work)])
-    proposal = complete(context, build_messages(work, prompts, prefix, group), DecisionAnswer,
-                        validation_context=check)
+    try:
+        proposal = complete(context, build_messages(work, prompts, prefix, group), DecisionAnswer,
+                            validation_context=check)
+    except AnswerAttemptsExhausted as error:
+        logging.getLogger(__name__).warning("No valid decision for group %s: %s", group.key, error)
+        proposal = DecisionAnswer(variants=[])
     inhibition = inhibit_decision(context, work, proposal, group, prompts) if proposal.variants else None
     return DecisionSelection(proposal=proposal, inhibition=inhibition)
 

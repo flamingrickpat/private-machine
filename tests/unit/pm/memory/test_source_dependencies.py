@@ -15,6 +15,8 @@ from pm.records.enums import FeatureType, FrameEnum, SourceKind
 from pm.records.global_workspace import GwtTurnRecord
 from pm.records.lineage import RecordLineage
 from pm.records.memory_records import Feature, SemanticRecord
+from pm.records.media import attach_images, image_from_bytes, record_media, MEDIA_KEY
+from tests.unit.pm.records.test_media import png
 from pm.records.taxonomy import EpistemicStatus
 
 
@@ -46,6 +48,32 @@ class SourceDependencyTests(unittest.TestCase):
         embedded.embedding = [0.4, 0.8]
         embedded.embedding_model = "derived-vector"
         self.assertEqual(source_fingerprint(embedded), original_fingerprint)
+
+    def test_image_annotation_and_storage_preserve_source_identity(self) -> None:
+        image = image_from_bytes(png(8, 8))
+        batch = self.store.begin_batch("image", embed=False)
+        photo = Feature(content=image.tag, feature_type=FeatureType.Dialogue)
+        attach_images(photo.metadata, [image])
+        source = batch.create(photo)
+        batch.preserve_on_recovery()
+        self.store.commit(batch)
+        dependency = capture_source(self.store.snapshot(), source.id, current_head=True)
+        self.store.annotate_alt_text(image.id, "A gray square.", "model")
+        reopened = MemoryStore.from_checkpoint(self.path, raw=True)
+        guarded = reopened.begin_batch("publish", embed=False)
+        guarded.expect_source(dependency)
+        reopened.commit(guarded)
+        edited = reopened.snapshot().get(source.id).copy_for_edit()
+        media = record_media(edited)
+        media.images[0].data_b64 = ""
+        edited.metadata[MEDIA_KEY] = media.model_dump(mode="json")
+        self.assertEqual(source_fingerprint(edited), dependency.fingerprint)
+        media.images[0].alt_text_source = "user"
+        edited.metadata[MEDIA_KEY] = media.model_dump(mode="json")
+        self.assertNotEqual(source_fingerprint(edited), dependency.fingerprint)
+        media.images[0] = image_from_bytes(png(9, 8))
+        edited.metadata[MEDIA_KEY] = media.model_dump(mode="json")
+        self.assertNotEqual(source_fingerprint(edited), dependency.fingerprint)
 
     def test_receipt_fingerprint_ignores_accumulated_computation_time(self) -> None:
         """Two runs of the same accepted step differ only in how long they took."""

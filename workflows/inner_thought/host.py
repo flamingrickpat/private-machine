@@ -72,6 +72,7 @@ from pm.runs.workflow_module import CognitiveWorkflow
 
 from workflows.main_cognition.host import seconds_since_user_input
 from pm.llm.structured import ModelFormatError
+from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.concurrency import InferenceAdmission, background_inference
 from pm.llm.http_client import ModelError
 from workflows.main_cognition.cycle_commits import active_intentions
@@ -389,7 +390,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
         try:
             with background_inference():
                 super().handle_batch(batch)
-        except (ModelProposalError, ModelFormatError, ModelError) as error:
+        except (AnswerAttemptsExhausted, ModelProposalError, ModelFormatError, ModelError) as error:
             diagnostic = {
                 "invocation_id": self.invocation_id,
                 "error_type": type(error).__name__,

@@ -253,6 +253,7 @@ class ActionMetadata(BaseModel):
     presentation: Presentation = Field(default_factory=Presentation)
     affect_summary: str = ""
     regulation: str = ""
+    recovery_outcome: str = ""
     public_reply_id: int | None = None
 
 
@@ -1073,7 +1074,10 @@ class RouteAnswer(RouteChoice):
         args = self.arguments
         if "reconsolidation_mode" in args.model_fields_set:
             if self.workflow_name != "memory_reconsolidation" or args.operation not in {"", "start"} or args.run_id:
-                raise ValueError("Choose the memory_reconsolidation workflow to start memory work in either mode.")
+                if args.reconsolidation_mode is not ReconsolidationMode.Background:
+                    raise ValueError("Choose the memory_reconsolidation workflow to start memory work in either mode.")
+                # Target payloads contain only explicitly supplied fields. Omit the neutral default.
+                self.arguments = ActionArguments.model_validate(args.model_dump(exclude={"reconsolidation_mode"}))
             if args.reconsolidation_mode is ReconsolidationMode.Sleep and self.action_type != "ToolCall":
                 raise ValueError("Sorting memories while asleep requires a private ToolCall.")
         if args.related_run_id and (self.workflow_name not in {"assistant", "tool_call"}

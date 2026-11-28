@@ -147,6 +147,7 @@ from workflows.main_cognition.expectations import SOURCE_REF as EXPECTATION_SOUR
 from workflows.main_cognition.expectations import is_observed, offered_expectations
 from workflows.main_cognition.interval_review import build_interval_review
 from pm.llm.structured import ModelFormatError
+from pm.llm.completion import AnswerAttemptsExhausted
 from workflows.main_cognition.phases.codelets import RECOMMENDATION
 from workflows.main_cognition.phases.intake import group_key
 from workflows.main_cognition.schemas import (
@@ -475,6 +476,7 @@ class MainCogLoop(CognitiveWorkflow):
         from pm.memory.snapshot import GhostConflict
         self._event_stimuli = {}
         attempt = 0
+        format_rejections = 0
         delay = CYCLE_RETRY_DELAY_SECONDS
         while not self.stop_event.is_set():
             try:
@@ -491,6 +493,11 @@ class MainCogLoop(CognitiveWorkflow):
                 self.bus.put(new_envelope(self.module_id, "telemetry", "cycle.rejected",
                     batch[0].correlation_id if batch else "",
                     {key: value for key, value in diagnostic.items() if key != "traceback"}))
+                if isinstance(error, ModelFormatError):
+                    format_rejections += 1
+                    assert self.stage_model is not None
+                    if format_rejections >= self.stage_model.connection.io.validation_attempts:
+                        raise AnswerAttemptsExhausted("", str(error)) from error
                 # No report reached publication. Retain the original input and
                 # its event records while the next invocation reads fresh state.
                 # A failed parallel call sets run_stop to join its siblings.

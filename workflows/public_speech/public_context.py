@@ -639,7 +639,7 @@ def ability_lines(context: PublicContext) -> list[str]:
         lines.append(f"- {context.companion_name} can act inside Minecraft through connected game tools.")
         lines.append("- The tools are reachable now. Connection alone does not establish an observation or completed action.")
     if not minecraft.visual_interpretation:
-        lines.append("- Minecraft observations are structured text. Screenshot pixels have no interpretation support in this session.")
+        lines.append("- The Minecraft tools supply structured observations. They do not interpret game screenshots.")
     return lines
 
 

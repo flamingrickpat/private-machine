@@ -22,6 +22,7 @@ from pm.records.workspace import SELF_SHARD
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -50,7 +51,7 @@ from workflows.public_speech.situational_guidance import GuidanceDisposition
 from workflows.interaction.steps import prepare_work
 from workflows.main_cognition.action_request import partner_key, request_shards
 from workflows.main_cognition.cycle_commits import active_intentions
-from workflows.main_cognition.schemas import ActionRequest
+from workflows.main_cognition.schemas import ActionMetadata, ActionRequest
 from workflows.main_cognition.story_prefix import shard_label
 from workflows.public_speech.dependencies import InteractionContextChanged, capture_dependencies, validate_dependencies
 from workflows.public_speech.publication_control import ReplySuperseded
@@ -68,6 +69,10 @@ class PartnerScope:
     scope: RecordScope
 
 
+class UnchangedSelectionConflict(GhostConflict):
+    """A refreshed request still presents the evidence of a rejected selection."""
+
+
 class Interaction(CognitiveWorkflow):
     """Own ordinary local choices, leaving main state and public effects to their owners."""
 
@@ -76,6 +81,8 @@ class Interaction(CognitiveWorkflow):
     ghost: MemoryStore
     cognitive_control: CognitiveControl
     main_cognition: MainCogLoop
+    _rejected_selection_id: str | None = None
+    _prepared_selection_id: str | None = None
 
     def validate_selection(self, selection_id: str) -> None:
         """Reject a selected action after a newer local choice replaces its sources."""
@@ -211,6 +218,8 @@ class Interaction(CognitiveWorkflow):
     def _select_batch(self, batch: list[Envelope]) -> None:
         """Retry provider output, or coalesce a source conflict with queued newer input."""
         delay = CYCLE_RETRY_DELAY_SECONDS
+        format_rejections = 0
+        self._rejected_selection_id = None
         while not self.stop_event.is_set():
             if not self.cognitive_control.wait_for_reconsideration(self.stop_event):
                 return
@@ -218,18 +227,30 @@ class Interaction(CognitiveWorkflow):
             if not remaining:
                 return
             batch = self.coalesce_pending(remaining)
+            self._prepared_selection_id = None
             try:
                 with inference_role(InferenceRole.Interaction):
                     super().handle_batch(batch)
+                return
+            except UnchangedSelectionConflict as error:
+                logging.getLogger(__name__).error("%s", error)
                 return
             except (GhostConflict, ReplySuperseded) as error:
                 self.bus.put(new_envelope(self.module_id, "telemetry", "interaction.superseded", "",
                     {"reason": str(error), "source_ids": [InputSourcePayload.model_validate(item.payload).knoxel_id
                                                          for item in batch]}))
-                for envelope in batch:
-                    self.deliver(envelope)
-                return
+                if self._prepared_selection_id is None:
+                    raise
+                self._rejected_selection_id = self._prepared_selection_id
+                logging.getLogger(__name__).warning("Refreshing selection %s: %s", self._prepared_selection_id, error)
+                continue
             except (ModelError, ModelFormatError) as error:
+                if isinstance(error, ModelFormatError):
+                    format_rejections += 1
+                    assert self.stage_model is not None
+                    if format_rejections >= self.stage_model.connection.io.validation_attempts:
+                        logging.getLogger(__name__).error("Selection exhausted its format retries: %s", error)
+                        return
                 self.bus.put(new_envelope(self.module_id, "telemetry", "interaction.rejected", "",
                     {"reason": str(error), "retry_delay_seconds": delay}))
                 if self.stop_event.wait(delay):
@@ -267,12 +288,17 @@ class Interaction(CognitiveWorkflow):
             identity_text += str(dependencies.critical_epoch)
             identity_text += "".join(context.projected_meaning_fingerprint for context in dependencies.entity_contexts)
             identity_text += "".join(source.fingerprint for source in dependencies.sources)
+            intention_ids = [goal.id for goal in active_intentions(view) if goal.scope in dependencies.scopes][:8]
+            identity_text += json.dumps([previous.tick_id, intention_ids, dependencies.latest_partner_input_id])
             identity = identity_text.encode("utf-8")
             selection_id = "interaction-" + hashlib.sha256(identity).hexdigest()[:24]
-            intention_ids = [goal.id for goal in active_intentions(view) if goal.scope in dependencies.scopes][:8]
             request = InteractionRequest(selection_id=selection_id, cycle=base.cycle,
                                          dependencies=dependencies, intention_ids=intention_ids)
             self._request: InteractionRequest = request
+            self._prepared_selection_id = selection_id
+            if self._rejected_selection_id == selection_id:
+                raise UnchangedSelectionConflict(f"Selection {selection_id} still has rejected evidence for {source_ids}.")
+            validate_dependencies(self.ghost, dependencies, current_partner_input=True)
         return request.model_dump(mode="json")
 
     def publish_output(self, report: dict[str, JsonValue], batch: list[Envelope]) -> None:
@@ -298,7 +324,9 @@ class Interaction(CognitiveWorkflow):
         with self.ghost.lock, ReadScope() as acceptance_reads:
             acceptance_reads.collecting = False
             if receipt.selection_id in self.ghost.applied_commits:
-                return self.ghost.applied_commits[receipt.selection_id]
+                accepted = self.ghost.applied_commits[receipt.selection_id]
+                self.retire_replaced_replies(accepted)
+                return accepted
             control = self.cognitive_control
             control.validate_publication(receipt.dependencies.critical_epoch, receipt.dependencies.guidance_tick)
             validate_dependencies(self.ghost, receipt.dependencies, current_partner_input=True)
@@ -319,7 +347,23 @@ class Interaction(CognitiveWorkflow):
             request = self._request.cycle
             if request.previous_state is None:
                 raise ValueError("Ordinary selection lost its accepted main state.")
-            scope = self.ghost.snapshot({receipt.source_ids[0]}).get(receipt.source_ids[0]).scope
+            view = self.ghost.recovery_snapshot(capture=False)
+            prior_receipts = interaction_receipts(view)
+            retired_actions: set[int] = set()
+            for source_id in receipt.source_ids:
+                prior = prior_receipts.get(source_id)
+                if prior is None or prior.outcome != InteractionOutcome.Reply or prior.action_request is None:
+                    continue
+                prior_id = prior.action_request.knoxel_id
+                if prior_id is None:
+                    raise ValueError("An accepted reply must identify its action record.")
+                if prior_id in retired_actions:
+                    continue
+                action_state = ActionMetadata.model_validate(self.ghost.snapshot({prior_id}).get(prior_id).metadata)
+                if action_state.dispatch_status == "pending" and action_state.public_reply_id is None:
+                    retired_actions.add(prior_id)
+            receipt = receipt.model_copy(update={"replaced_reply_ids": tuple(sorted(retired_actions))})
+            scope = view.get(receipt.source_ids[0]).scope
             if receipt.outcome == InteractionOutcome.WorkflowAction:
                 dispatch = receipt.dispatch
                 if dispatch is None:
@@ -374,7 +418,28 @@ class Interaction(CognitiveWorkflow):
                 scope=scope,
                 lineage=lineage, metadata={"interaction_receipt": receipt.model_dump(mode="json"),
                                            "exchange_correlation": request.correlation_id}))
-            return self.ghost.commit(batch)
+            accepted = self.ghost.commit(batch)
+            self.retire_replaced_replies(accepted)
+            return accepted
+
+    def retire_replaced_replies(self, accepted: CommitReceipt) -> None:
+        """Apply the append-only selection's disposition under the caller's store lock."""
+        record = self.ghost.snapshot({accepted.added_ids[-1]}).get(accepted.added_ids[-1])
+        selection = InteractionMetadata.model_validate(record.metadata).interaction_receipt
+        if not selection.replaced_reply_ids:
+            return
+        commit_id = f"{selection.selection_id}:retire-replies"
+        if commit_id in self.ghost.applied_commits:
+            return
+        changes = self.ghost.begin_batch(commit_id, embed=False)
+        changes.depend_on([record.id])
+        for action_id in selection.replaced_reply_ids:
+            action = self.ghost.snapshot({action_id}).get(action_id)
+            state = ActionMetadata.model_validate(action.metadata)
+            if state.dispatch_status == "pending" and state.public_reply_id is None:
+                changes.set_lifecycle(action_id, dispatch_status="cancelled", execution_status="cancelled",
+                                      recovery_outcome="superseded")
+        self.ghost.commit(changes)
 
     def resume(self) -> None:
         """Republish unapplied consequential nominations without another local choice."""

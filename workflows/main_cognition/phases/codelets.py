@@ -44,6 +44,8 @@ from workflows.main_cognition.prompt_values import CodeletViewTemplateValues, Co
 from workflows.main_cognition.runtime import cognition_runtime
 
 from pm.llm.role_model import role_model
+from pm.llm.completion import AnswerAttemptsExhausted
+import logging
 
 import math
 import random
@@ -121,6 +123,7 @@ class CodeletJob(BaseModel):
 class JobResult(BaseModel):
     """The model output of one codelet run, before it changes any state."""
 
+    validation_failure: str = ""
     variants: list[CodeletVariant] = Field(default_factory=list[CodeletVariant])
     records: list[RecordView] = Field(default_factory=list[RecordView])
     calls: int = 0
@@ -212,15 +215,19 @@ def execute(context: RoleContext, work: CycleWork, frame: CodeletFrame, definiti
     views.
     """
     runtime = cognition_runtime(context.runtime)
-    if runtime.profiler is None:
-        return evaluate_job(context, work, frame, definition, job)
-    from pm.host.cognition_profiler import SpanEvidence, SpanKind
-    evidence = SpanEvidence(kind=SpanKind.Codelet, parent=runtime.phase_span_id,
-                            knoxel_ids=job.view_ids, wave=job.wave, score=job.score)
-    with runtime.profiler.operation(job.codelet, context.task_id, evidence) as span:
-        result = evaluate_job(context, work, frame, definition, job)
-        span.evidence.retrieved_record_ids = [record.record_id for record in result.records]
-        return result
+    try:
+        if runtime.profiler is None:
+            return evaluate_job(context, work, frame, definition, job)
+        from pm.host.cognition_profiler import SpanEvidence, SpanKind
+        evidence = SpanEvidence(kind=SpanKind.Codelet, parent=runtime.phase_span_id,
+                                knoxel_ids=job.view_ids, wave=job.wave, score=job.score)
+        with runtime.profiler.operation(job.codelet, context.task_id, evidence) as span:
+            result = evaluate_job(context, work, frame, definition, job)
+            span.evidence.retrieved_record_ids = [record.record_id for record in result.records]
+            return result
+    except AnswerAttemptsExhausted as error:
+        logging.getLogger(__name__).warning("Omitting exhausted codelet %s: %s", job.codelet, error)
+        return JobResult(validation_failure=str(error))
 
 
 def evaluate_job(context: RoleContext, work: CycleWork, frame: CodeletFrame, definition: CodeletDefinition,
@@ -324,6 +331,10 @@ def integrate(work: CycleWork, embedder: Embedder, definition: CodeletDefinition
     recommendation into the CSM, and endorse the records that the variant is
     about. Then mark the codelet as fired and apply its pathway boosts.
     """
+    if result.validation_failure:
+        codelets.runs.append(CodeletRun(codelet=job.codelet, mode=job.mode, wave=job.wave, score=job.score,
+            status="rejected", reason=result.validation_failure, view_ids=job.view_ids, precursor_ids=job.precursor_ids))
+        return
     state = work.state
     tick = provisional_tick(work)
     bias = compute_attention_bias(state.mental_state)

@@ -7,7 +7,7 @@ declared validation errors receive repair turns. Completion, measurement,
 recording, and programming errors keep their original boundary and propagate.
 
 Each repair starts with the same fitted evidence and the latest bounded
-diagnostics. A schema rejection can resample until cancellation. Repairing a
+diagnostics. Each rejected sample consumes one configured validation attempt. Repairing a
 completed agent report never runs the agent's tools again.
 """
 from __future__ import annotations
@@ -28,6 +28,7 @@ from pydantic import BaseModel, SecretStr, ValidationError, JsonValue, TypeAdapt
 
 from pm.llm.prompt_encoding import TurnInput
 from pm.llm.session import ModelSession
+from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.workflow_sessions import ConfiguredAgentModel
 from pm.llm.generation import GenerationSettings
 from pm.context_render.prompt import require_rendered_prompt
@@ -278,12 +279,15 @@ def complete_json(session: ModelSession, messages: Sequence[TurnInput], schema: 
     while True:
         if cancel is not None and cancel.is_set():
             raise asyncio.CancelledError
-        raw = initial.raw_text if initial is not None else session.complete(prompt.turns, settings=settings)
+        generation = settings.for_request(fresh_sample=corrections.rejected_answers > 0)
+        raw = initial.raw_text if initial is not None else session.complete(prompt.turns, settings=generation)
         initial = None
         try:
             return parse_response(raw, schema, validation_context=validation_context)
         except (JsonOutputError, ValidationError) as error:
             diagnostic = corrections.record_rejection(schema.__name__, str(error))
+            if corrections.rejected_answers >= session.validation_attempts:
+                raise AnswerAttemptsExhausted(raw, diagnostic) from error
             correction = JsonCorrectionInput(schema.__name__, original, raw, diagnostic)
             prompt = render_json_correction(correction, render_settings)
 
@@ -299,12 +303,15 @@ async def complete_json_async(session: ModelSession, messages: Sequence[TurnInpu
     while True:
         if cancel is not None and cancel.is_set():
             raise asyncio.CancelledError
-        raw = initial.raw_text if initial is not None else await session.complete_async(prompt.turns, settings=settings)
+        generation = settings.for_request(fresh_sample=corrections.rejected_answers > 0)
+        raw = initial.raw_text if initial is not None else await session.complete_async(prompt.turns, settings=generation)
         initial = None
         try:
             return parse_response(raw, schema, validation_context=validation_context)
         except (JsonOutputError, ValidationError) as error:
             diagnostic = corrections.record_rejection(schema.__name__, str(error))
+            if corrections.rejected_answers >= session.validation_attempts:
+                raise AnswerAttemptsExhausted(raw, diagnostic) from error
             correction = JsonCorrectionInput(schema.__name__, original, raw, diagnostic)
             prompt = render_json_correction(correction, render_settings)
 

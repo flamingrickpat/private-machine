@@ -4,13 +4,15 @@ It validates evidence and commits each utterance before publication. Story
 and Assistant subclass it. Completed drafts receive a review. Critical
 reconsideration cancels obsolete calculation; its epoch still fences publication
 when completion races cancellation. Story revises rejected
-drafts until acceptance or cancellation. Internal errors reach the application. Host failure strings never become companion speech.
+drafts within the configured validation budget. Internal errors reach the application. Host failure strings never become companion speech.
 """
 from __future__ import annotations
 
 from workflows.minecraft_body.capabilities import CapabilitySnapshotOwner
 
+import logging
 from typing import TYPE_CHECKING
+from pm.llm.completion import AnswerAttemptsExhausted
 
 from pm.llm.concurrency import InferenceRole, inference_role
 from pm.utils import yaml_util
@@ -19,7 +21,7 @@ from pm.bus.envelopes import Envelope, new_id
 from workflows.main_cognition.schemas import ActionMetadata, ActionRequest, Stimulus
 from workflows.public_speech.public_context import build_public_context, order_dialogue
 from workflows.public_speech.shard_context import shard_context
-from workflows.public_speech.publication import commit_public_reply, publish_reply
+from workflows.public_speech.publication import commit_public_reply, exchange_record, publish_reply, retire_answered_action
 from pm.bus.envelopes import new_envelope
 from pm.runs.workflow_module import CognitiveWorkflow
 from workflows.public_speech.publication_control import PublicationControl, ReplySuperseded
@@ -257,7 +259,6 @@ class PublicDialogue(CognitiveWorkflow):
         A terminal task receipt adds evidence after an acknowledgment. Its
         action has its own durable public-reply identity.
         """
-        from workflows.public_speech.publication import exchange_record
         if request.recovery_outcome:
             return ""
         if (request.action_origin == "task_reply" and request.task_receipt is not None
@@ -295,9 +296,18 @@ class PublicDialogue(CognitiveWorkflow):
         for envelope in batch:
             request = ActionRequest.model_validate(envelope.payload)
             action = self.ghost.get_knoxel_by_id(request.knoxel_id) if request.knoxel_id is not None else None
-            if action is not None and ActionMetadata.model_validate(action.metadata).public_reply_id is not None:
-                continue
-            stale = self.stale_reply_reason(envelope, request)
+            if action is not None:
+                action_state = ActionMetadata.model_validate(action.metadata)
+                if (action_state.public_reply_id is not None or action_state.dispatch_status == "cancelled"
+                        or action_state.recovery_outcome == "speech_validation_exhausted"):
+                    continue
+            with self.ghost.lock:
+                stale = self.stale_reply_reason(envelope, request)
+                if stale and request.knoxel_id is not None:
+                    current = self.ghost.snapshot({request.knoxel_id}).get(request.knoxel_id)
+                    exchange = exchange_record(self.ghost, envelope.correlation_id)
+                    assert exchange is not None, "An answered exchange must have a source."
+                    retire_answered_action(self.ghost, current, {int(exchange.metadata["public_reply_id"])})
             if stale:
                 # Do not spend a model call on a line that is already answered.
                 self.bus.put(new_envelope(self.module_id, "telemetry", "action.receipt", envelope.correlation_id,
@@ -326,6 +336,20 @@ class PublicDialogue(CognitiveWorkflow):
                 if self._interrupted_epoch is not None:
                     self.supersede_reply(envelope,
                         f"Critical assessment {self._interrupted_epoch} interrupted obsolete public calculation.")
+            except AnswerAttemptsExhausted as error:
+                logging.getLogger(__name__).error("Speech validation exhausted for %s: %s", envelope.correlation_id, error)
+                if request.knoxel_id is not None:
+                    with self.ghost.lock:
+                        current = self.ghost.snapshot({request.knoxel_id}).get(request.knoxel_id)
+                        state = ActionMetadata.model_validate(current.metadata)
+                        if state.public_reply_id is None and state.dispatch_status != "cancelled":
+                            changes = self.ghost.begin_batch(f"speech-validation-failed:{current.id}", embed=False)
+                            changes.set_lifecycle(current.id, dispatch_status="admitted", execution_status="failed",
+                                                  recovery_outcome="speech_validation_exhausted")
+                            self.ghost.commit(changes)
+                self.bus.put(new_envelope(self.module_id, "telemetry", "action.receipt", envelope.correlation_id,
+                    {"status": "rejected", "workflow_name": self.WORKFLOW_NAME, "rejection_reason": str(error),
+                     "recovery_outcome": "speech_validation_exhausted"}, causation_id=envelope.id))
             except ReplySuperseded as error:
                 self.supersede_reply(envelope, str(error))
                 if self.cognitive_control is not None:

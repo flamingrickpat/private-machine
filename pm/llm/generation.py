@@ -79,10 +79,10 @@ class GenerationSettings(BaseModel):
         return self.for_request(tools=tools)
 
     def for_request(self, *, tools: tuple[ToolSchema, ...] | None = None, disable_reasoning: bool = False,
-                    output_tokens: int | None = None) -> GenerationSettings:
+                    output_tokens: int | None = None, fresh_sample: bool = False) -> GenerationSettings:
         """Carry the sampler and schema into a tool turn or a retry with revised output controls."""
         return GenerationSettings(
-            fresh_sample=self.fresh_sample,
+            fresh_sample=self.fresh_sample or fresh_sample,
             temperature=self.temperature,
             top_p=self.top_p,
             top_k=self.top_k,

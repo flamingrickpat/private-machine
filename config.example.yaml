@@ -1,6 +1,7 @@
 # Set endpoint URLs and model IDs for your installation. Keep literal keys in local copies.
 # minecraft: null disables the body. For a body, set mcp_url, request_timeout_seconds, and probe_timeout_seconds.
 inference_io:
+  validation_attempts: 10  # Includes the initial answer.
   completion_cache: true
   cache_directory: ~/.pm/private-machine/cache
   prompt_log: true

@@ -7,7 +7,7 @@ A denied tool never runs. A tool receipt is the only support for a claim that
 a management operation happened.
 
 One final utterance then passes an evidence review. A blocked draft returns
-for correction until one draft passes. See ``review_and_revise``.
+for correction within the configured validation budget. See ``review_and_revise``.
 
 ``build_messages`` and the tool-call parsing are pure and tested without a
 kernel, model, or MemoryStore.
@@ -17,13 +17,14 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from dataclasses import replace, dataclass
+from dataclasses import dataclass
 from collections.abc import Sequence
 from typing import Literal, TypedDict
 from pm_workflows.python_role import RoleContext
 from pydantic import TypeAdapter, JsonValue
 from pm.llm.completion import Completion
 from pm.llm.session import ModelSession
+from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.generation import GenerationSettings, ToolSchema, ToolFunctionSchema
 from pm.llm.role_model import role_model
 from pm.context_render.turns import Turn, ToolCall, Role
@@ -300,24 +301,10 @@ def capture_assistant_continuation(session: ModelSession, input: AssistantContin
     return rendered
 
 
-def sample_public_speech(session: ModelSession, request: AssistantRequest, input: AssistantContinuationInput) -> str:
-    """Resample text from the retained transcript without repeating a tool call."""
-    while True:
-        session.check_cancelled()
-        rendered = capture_assistant_continuation(session, input)
-        raw = asyncio.run(session.complete_tools_async(rendered.turns, tools=(), settings=input.generation))
-        message = parse_completion(raw)
-        try:
-            return final_public_speech(message.content.strip(), request)
-        except SpeechOutputError as error:
-            print(f"[dialogue_assistant] Invalid spoken response: {error}. Resampling.", flush=True)
-            input = replace(input, problem=str(error))
-
-
 def review_and_revise(request: AssistantRequest, candidate: str, messages: list[AssistantMessage],
                       receipts: list[ToolReceipt], prompts: AssistantPrompts,
                       complete: ModelSession,
-                      review_complete: ModelSession) -> tuple[str, SpeechReview, list[AssistantMessage]]:
+                      review_complete: ModelSession) -> tuple[str, SpeechReview | None, list[AssistantMessage]]:
     """Revise a blocked reply until one draft passes the evidence review.
 
     Two checks block a draft. The agentic review blocks a false task result.
@@ -336,8 +323,6 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
     its correction request, oldest first, for the report transcript.
     """
     context = request.public_context
-    if context is None:
-        raise ValueError("Speech review requires the accepted public context.")
     review_prompts = load_review_prompts()
     conversation = review_conversation(request)
     receipt_payloads = tuple(item.evidence() for item in receipts)
@@ -347,26 +332,37 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
     attempts = 0
     while True:
         attempts += 1
-        review = asyncio.run(review_speech(review_complete, text, context, prompts=review_prompts,
-                                           conversation=conversation, receipts=receipt_payloads, images=request.images))
-        text = select_spoken_text(text, review)
-        claims = [] if request.task_result_supplied else unsupported_management_claims(text, receipts)
-        reason = (block_reason(review) if is_blocked(review)
-                  else "unsupported management claim: " + ", ".join(claims) if claims else "")
-        if not reason:
-            if attempts > 1:
-                print(f"[dialogue_assistant] Reply accepted after {attempts} attempts.", flush=True)
-            return text, review, trail
+        try:
+            text = final_public_speech(text, request)
+        except SpeechOutputError as error:
+            reason = str(error)
+        else:
+            if context is None:
+                return text, None, trail
+            review = asyncio.run(review_speech(review_complete, text, context, prompts=review_prompts,
+                                               conversation=conversation, receipts=receipt_payloads, images=request.images))
+            text = select_spoken_text(text, review)
+            claims = [] if request.task_result_supplied else unsupported_management_claims(text, receipts)
+            if is_blocked(review):
+                reason = block_reason(review)
+            elif claims:
+                reason = "unsupported management claim: " + ", ".join(claims)
+            else:
+                return text, review, trail
         print(f"[dialogue_assistant] Reply rejected (attempt {attempts}): {reason}", flush=True)
+        if attempts >= complete.validation_attempts:
+            raise AnswerAttemptsExhausted(text, reason)
         problem = prompts["rejected_reply_recovery"].format(reason=reason)
         trail.append(AssistantMessage(role=Role.Assistant, content=text))
         trail.append(AssistantMessage(role=Role.User, content=problem))
-        generation = prompts.get("generation", GenerationSettings())
+        generation = prompts.get("generation", GenerationSettings()).for_request(fresh_sample=True)
         repair_input = AssistantContinuationInput(
             messages=retained, tools=(), images=request.images, generation=generation,
             problem=problem, rejected_answer=text,
         )
-        text = sample_public_speech(complete, request, repair_input)
+        rendered = capture_assistant_continuation(complete, repair_input)
+        raw = asyncio.run(complete.complete_tools_async(rendered.turns, tools=(), settings=generation))
+        text = parse_completion(raw).content.strip()
 
 
 class AssistantRoleResult(TypedDict):
@@ -425,19 +421,8 @@ def run(context: RoleContext) -> AssistantRoleResult:
         final_text = message.content.strip()
         if final_text:
             break
-    try:
-        final_text = final_public_speech(final_text, request)
-    except SpeechOutputError as error:
-        repair = AssistantContinuationInput(tuple(messages), (), request.images, generation, problem=str(error))
-        final_text = sample_public_speech(completion, request, repair)
-    review = None
-    if request.public_context is not None:
-        # A blocked draft returns for correction until one draft passes, so
-        # only an accepted reply ever reaches the report and the host guard.
-        final_text, review, trail = review_and_revise(
-            request, final_text, messages, receipts, prompts, completion,
-            completion)
-        messages.extend(trail)
+    final_text, review, trail = review_and_revise(request, final_text, messages, receipts, prompts, completion, completion)
+    messages.extend(trail)
     messages.append(AssistantMessage(role=Role.Assistant, content=final_text))
     report = AssistantReport(
         companion_name=request.companion_name,

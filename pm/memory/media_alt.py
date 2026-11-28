@@ -27,6 +27,8 @@ if TYPE_CHECKING:
     from pm.memory.store import MemoryStore
 
 import asyncio
+import logging
+from pm.llm.completion import AnswerAttemptsExhausted
 from collections.abc import Sequence
 from pathlib import Path
 from threading import Event, Lock
@@ -99,9 +101,8 @@ def describe_image(image: RecordImage, complete: LazyStageModel, *, cancel: Even
     """Return a model alt text for one image. This call blocks.
 
     ``complete`` is a synchronous text completion (``LazyStageModel.complete``).
-    Provider errors (ModelError) and invalid output are retried, up to
-    :data:`pm.constants.ALT_TEXT_ATTEMPTS` calls; then the last error
-    propagates. Invalid output gets a repair turn that names the problem.
+    Invalid descriptions receive correction feedback up to the configured
+    validation limit. The final rejection retains the description and reason.
     Cancellation propagates from the client.
     """
     prompts = prompts or alt_text_prompts()
@@ -110,16 +111,20 @@ def describe_image(image: RecordImage, complete: LazyStageModel, *, cancel: Even
     settings = session.render_settings()
     problem = ""
     rejected_output = ""
-    while True:
+    for attempt in range(1, session.validation_attempts + 1):
         input = AltTextRenderInput(prompts.system_prompt, prompts.instruction, image_bytes,
             prompts.repair, problem, rejected_output)
         rendered = render_alt_text(input, settings)
-        raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=ALT_TEXT_TEMPERATURE, enable_thinking=False))
+        raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=ALT_TEXT_TEMPERATURE,
+            enable_thinking=False, fresh_sample=attempt > 1))
         try:
             return clean_alt_text(raw)
         except ValueError as error:
             problem = str(error)
             rejected_output = raw
+            if attempt == session.validation_attempts:
+                raise AnswerAttemptsExhausted(raw, problem) from error
+    raise AssertionError("Image description requires at least one attempt.")
 
 
 def complete_alt_text(store: MemoryStore, image_ids: Sequence[str], complete: LazyStageModel, *,
@@ -136,7 +141,11 @@ def complete_alt_text(store: MemoryStore, image_ids: Sequence[str], complete: La
         image = store.find_image(image_id)
         if image is None or image.alt_text:
             continue
-        text = describe_image(image, complete, cancel=cancel)
+        try:
+            text = describe_image(image, complete, cancel=cancel)
+        except AnswerAttemptsExhausted as error:
+            logging.getLogger(__name__).warning("Leaving image %s without a description: %s", image_id, error)
+            continue
         store.annotate_alt_text(image_id, text, "model")
         written[image_id] = text
     return written

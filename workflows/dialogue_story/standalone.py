@@ -25,6 +25,7 @@ from pm.records.memory_records import Feature
 from pm.records.enums import FeatureType, InterlocusType
 from pm.llm.activation import ChatClient
 from pm.llm.session import ModelSession
+from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.generation import GenerationSettings
 from pm.llm.stage_model import LazyStageModel
 from pm.runs.role_runtime import PMWorkflowRuntime
@@ -173,16 +174,19 @@ async def evaluate_candidate(
                               reserved_output_tokens=output_tokens)
     problem = ""
     rejected_answer = ""
-    while True:
+    for attempt in range(1, evaluator.connection.io.validation_attempts + 1):
         input = StoryEvaluationInput(companion_name, current_user_message, candidate, evaluator_prompt,
                                      prior_dialogue, memories, problem, rejected_answer)
         prompt = render_story_evaluation(input, settings)
-        raw = (await evaluator.complete(prompt.turns, settings=GenerationSettings(temperature=Sampler.TempReasoning))).text
+        raw = (await evaluator.complete(prompt.turns, settings=GenerationSettings(temperature=Sampler.TempReasoning, fresh_sample=attempt > 1))).text
         try:
             return StoryQualityScore.model_validate(extract_json(raw))
         except (JsonOutputError, ValidationError) as error:
             problem = str(error)
             rejected_answer = raw
+            if attempt == evaluator.connection.io.validation_attempts:
+                raise AnswerAttemptsExhausted(raw, problem) from error
+    raise AssertionError("Story evaluation requires at least one attempt.")
 
 
 

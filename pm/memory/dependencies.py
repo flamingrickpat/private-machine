@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from pm.memory.snapshot import Snapshot
 from pm.records.base import RecordBase
+from pm.records.media import MEDIA_KEY, metadata_media
 
 
 _LIFECYCLE_METADATA_KEYS: frozenset[str] = frozenset({
@@ -54,11 +55,19 @@ _RECEIPT_TIMING_PLACEHOLDER: float = 0.0
 def _meaning_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     """Return a record's metadata without its process bookkeeping.
 
-    Only fields that differ between two runs of the same accepted state are
-    removed: the lifecycle keys, and the elapsed duration inside an inquiry
-    receipt. Every other metadata field stays significant.
+    Normalize lifecycle fields, inquiry duration, and derived image descriptions.
+    A stored digest identifies image bytes across inline and external storage.
     """
     meaning = {key: value for key, value in metadata.items() if key not in _LIFECYCLE_METADATA_KEYS}
+    if MEDIA_KEY in meaning:
+        media = metadata_media(metadata)
+        for image in media.images:
+            if image.sha256:
+                image.data_b64 = ""
+            if image.alt_text_source == "model":
+                image.alt_text = ""
+                image.alt_text_source = ""
+        meaning[MEDIA_KEY] = media.model_dump(mode="json")
     # Stored metadata is heterogeneous JSON. The nested receipt is checked
     # structurally, then read with its named field boundary.
     stored_receipt = meaning.get("inquiry_receipt")
@@ -75,8 +84,8 @@ def _meaning_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
 def source_fingerprint(record: RecordBase) -> str:
     """Hash source meaning while excluding embeddings and operational receipts.
 
-    The explicit metadata exclusion contains only exchange, publication,
-    dispatch, recovery, and execution bookkeeping. Content, attribution,
+    Generated alt text and the storage location of digested image bytes
+    do not change a source's meaning. Content, attribution,
     provenance, scope, world timestamps, output references, and epistemic
     fields remain significant. This comparison does not authorize a
     status-dependent operation; such an operation also requires an exact

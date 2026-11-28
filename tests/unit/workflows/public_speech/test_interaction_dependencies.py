@@ -49,7 +49,8 @@ class InteractionDependencyTests(unittest.TestCase):
         """Persist an actual selected action for publication-boundary checks."""
         batch = self.store.begin_batch("local-selection-" + uuid4().hex)
         batch.preserve_on_recovery()
-        action = batch.create(ActionSchemaRecord(content=text, action_type=ActionType.Reply))
+        action = batch.create(ActionSchemaRecord(content=text, action_type=ActionType.Reply,
+                                                metadata={"dispatch_status": "pending"}))
         self.store.commit(batch)
         return action.id
 
@@ -196,6 +197,7 @@ class InteractionDependencyTests(unittest.TestCase):
                                         commit_id="second", action_id=second, context=context)
         self.assertIsNotNone(reply_id)
         self.assertIsNone(duplicate)
+        self.assertEqual(self.store.snapshot().get(second).metadata["dispatch_status"], "cancelled")
 
     def test_deferred_action_cannot_resurrect_when_its_evidence_still_matches(self) -> None:
         correlation = self.proxy.submit("One still pending question.")

@@ -4,7 +4,7 @@ Every call returns one JSON object that a pydantic schema validates. An
 invalid answer gets a repair turn with the validation error, and every
 rejection is logged with its attempt number. A provider failure
 (``ModelError``: a filtered, cut-off, or empty completion) repeats the same
-call. Rejected answers retry with bounded correction feedback until cancellation. Transport errors and HTTP 429/5xx already retry inside
+call. Rejected answers retry within the session's configured validation budget. Transport errors and HTTP 429/5xx already retry inside
 ``pm.llm.http_client.JsonClient``. Other errors and cancellation propagate.
 
 Each episode finishes its own requests before the next episode starts.
@@ -20,6 +20,7 @@ from pydantic import BaseModel, ValidationError
 from pm.constants import RECONSOLIDATION_TEMPERATURE
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.session import ModelSession
+from pm.llm.completion import AnswerAttemptsExhausted
 from pm.context_render.prompt import RenderedPrompt
 from pm.context_render.correction import CorrectionHistory, JsonCorrectionInput, render_json_correction
 from pm.llm.structured import parse_response, JsonOutputError, extract_json as extract_object, ModelFormatError as ReconsolidationOutputError
@@ -61,11 +62,14 @@ class ModelCalls:
         settings = self.session.renderer_settings_for(self.generation)
         while True:
             self.calls += 1
-            raw = self.session.complete(rendered.turns, settings=self.generation)
+            generation = self.generation.for_request(fresh_sample=corrections.rejected_answers > 0)
+            raw = self.session.complete(rendered.turns, settings=generation)
             try:
                 return parse_response(raw, schema, validation_context=context)
             except (JsonOutputError, ValidationError) as error:
                 diagnostic = corrections.record_rejection(operation, str(error))
+                if corrections.rejected_answers >= self.session.validation_attempts:
+                    raise AnswerAttemptsExhausted(raw, diagnostic) from error
                 input = JsonCorrectionInput(operation, original, raw, diagnostic)
                 rendered = render_json_correction(input, settings)
 

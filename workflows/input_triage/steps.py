@@ -8,14 +8,16 @@ from __future__ import annotations
 from pm.llm.role_model import role_model
 
 from pm_workflows.python_role import RoleContext
+import logging
 from pathlib import Path
+from workflows.entity_context.schemas import EntityClaimDraft, EntityExtractionDraft
 from pydantic import BaseModel, ValidationError
 
 from pm.utils import yaml_util
 from pm.context_render.budget import RequiredContextTooLarge
 from pm.context_render.turns import Role, Turn
 from pm.llm.structured import ModelFormatError, complete_json
-from pm.context_render.correction import CorrectionHistory
+from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.generation import GenerationSettings
 from pm.constants import Sampler
 from workflows.input_triage.schemas import EarlyTriageAssessment, InputTriageAnswer, InputTriageRequest
@@ -23,7 +25,7 @@ from workflows.input_triage.entity_updates import hydrate_entity_extraction, ren
 from pm.runs.role_io import write_report
 from workflows.main_cognition.phases import intake, triage
 from workflows.main_cognition.phases.model import complete
-from workflows.main_cognition.schemas import TriageResult, TriageCheck
+from workflows.main_cognition.schemas import TriageItem, TriageResult, TriageCheck
 
 
 class EarlyTriagePrompts(BaseModel):
@@ -81,42 +83,43 @@ def run(context: RoleContext) -> dict[str, str]:
         workflow_task_names=frozenset(option.name for option in request.direct_workflows),
         original_inputs={item.knoxel_id: item.text for item in request.cycle.stimuli},  # pm-lint: allow PM005 -- original utterances indexed by source knoxel ID
     )
-    if extraction_input is None:
-        result = complete(context, prompt.turns, TriageResult, validation_context=validation)
-    else:
-        visible_claims = {item.claim.claim_id for family in extraction_input.families
-                          for item in family.context.claims[:claim_limit]}
-        visible_sources = frozenset(prompt.selection.source_ids)
-        corrections = CorrectionHistory()
-        problem = ""
-        generation = GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False)
-        while True:
+    try:
+        if extraction_input is None:
+            result = complete(context, prompt.turns, TriageResult, validation_context=validation)
+        else:
+            generation = GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False)
             answer = complete_json(session, prompt.turns, InputTriageAnswer, validation_context=validation,
-                                   initial_problem=problem, cancel=session.cancel, settings=generation)
-            try:
-                for claim in answer.entity_extraction.claims:
+                                   cancel=session.cancel, settings=generation)
+            result = TriageResult(items=answer.items, codelet_budget=answer.codelet_budget)
+            visible_claims = {item.claim.claim_id for family in extraction_input.families
+                              for item in family.context.claims[:claim_limit]}
+            visible_sources = frozenset(prompt.selection.source_ids)
+            accepted_claims: list[EntityClaimDraft] = []
+            for claim in answer.entity_extraction.claims:
+                try:
                     targets = set(claim.correction_target_ids) | set(claim.challenge_target_ids)
                     if targets - visible_claims or set(claim.source_ids) - visible_sources:
-                        raise ModelFormatError("Entity claims may reference only sources and claim IDs shown in this attempt.")
-                    if claim.exact_quote is not None:
-                        # Historical sources were admitted as whole records. A new input may
-                        # instead be represented by a summary or an explicitly marked excerpt.
-                        quoted = False
-                        for source in extraction_input.sources:
-                            key = source.dependency.record_id
-                            shown = validation.shown_inputs.get(key, source.content)
-                            if key in claim.source_ids and claim.exact_quote in shown and claim.exact_quote in source.content:
-                                quoted = True
-                                break
-                        if not quoted:
-                            raise ModelFormatError("An entity quote must occur in both the visible and original source text.")
-                entity_proposals = hydrate_entity_extraction(extraction_input, answer.entity_extraction,
-                                                             producer="immediate")
-            except (ModelFormatError, ValidationError) as error:
-                problem = corrections.record_rejection("entity extraction", str(error))
-                continue
-            result = TriageResult(items=answer.items, codelet_budget=answer.codelet_budget)
-            break
+                        raise ModelFormatError("The claim cites evidence outside this prompt.")
+                    if claim.exact_quote is not None and not any(
+                        claim.exact_quote in validation.shown_inputs.get(source.dependency.record_id, source.content)
+                        and claim.exact_quote in source.content for source in extraction_input.sources
+                        if source.dependency.record_id in claim.source_ids):
+                        raise ModelFormatError("The quote must occur in both the visible and original source.")
+                    hydrate_entity_extraction(extraction_input, EntityExtractionDraft(claims=[claim]), producer="immediate")
+                except (ModelFormatError, ValidationError) as error:
+                    logging.getLogger(__name__).warning("Omitting unsupported triage claim: %s", error)
+                    continue
+                accepted_claims.append(claim)
+            entity_proposals = hydrate_entity_extraction(extraction_input, EntityExtractionDraft(claims=accepted_claims),
+                                                        producer="immediate")
+    except AnswerAttemptsExhausted as error:
+        # Main cognition reviews the original messages. No unvalidated tool or body operation is admitted.
+        reason = "Classification exhausted its validation budget. Refer to main cognition."
+        logging.getLogger(__name__).warning("%s %s", reason, error)
+        context.runtime.environment.write_text("scratch/triage-rejected.txt", f"{error}\n\n{error.raw_answer}")
+        result = TriageResult(items=[TriageItem(knoxel_id=key, category="Critical", reasoning=reason, body_operation=None)
+                                     for key in validation.stimulus_ids])
+        entity_proposals = [] if extraction_input is not None else None
     assessment = EarlyTriageAssessment(
         source_ids=[item.knoxel_id for item in request.cycle.stimuli],
         source_fingerprints=request.source_fingerprints,

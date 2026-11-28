@@ -5,19 +5,22 @@ choices. The live gate exercises the actual selection and speech kernels.
 """
 from __future__ import annotations
 
-from pm.host.application import Application
-
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 import unittest
 
-from pm.bus.bus import BusSystem
 from pm.bus.envelopes import Envelope, new_envelope
 from pm.memory.bash_view import MemoryBashTarget
 from pm.memory.snapshot import GhostConflict
 from pm.memory.store import MemoryStore
-from pm.memory.store_tools import build_tools
+from pm.llm.mcp_config import ToolCallConfig
+from pm.records.media import RecordImage, image_from_bytes, install_media_lookup
+from pm.context_render.images import ImageCatalog
+from pm.context_render.turns import Role, Turn
+from pm.llm.multimodal import resolve_turns
+from tests.unit.pm.records.test_media import png
+from workflows.companion import build_app
 from pm.records.cycle_records import StimulusGroup
 from pm.records.cycle_state import CycleState, PersonaConfig
 from pm.records.enums import EntityClass, FeatureType
@@ -45,21 +48,20 @@ class InteractionBoundaryTests(unittest.TestCase):
         self.directory = TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.store = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"))
-        self.bus = BusSystem()
+        identities = self.store.begin_batch("identities", embed=False)
+        identities.preserve_on_recovery()
         for name, kind in (("Spamuel", EntityClass.Self), ("Jesse", EntityClass.Human)):
-            self.store.store_knoxel(Entity(content=name, aliases=[], entity_class=kind))
+            identities.create(Entity(content=name, aliases=[], entity_class=kind))
+        self.store.commit(identities)
         self.accept_main([], [])
-        self.control = CognitiveControl("control", Application(self.bus, []), None, ghost=self.store)
-        self.control.enable_input_triage()
-        self.input = UserInputProxy("user_input", Application(self.bus, []), self.store, lambda text: None)
-        self.input.cognitive_control = self.control
+        app = build_app(None, self.directory.name, ghost=self.store, cognition="real",
+            config_path=str(ROOT / "config.example.yaml"), enable_minecraft=False,
+            tool_call=ToolCallConfig(), world_poll_seconds=None)
+        self.addCleanup(install_media_lookup, None)
+        self.control = next(module for module in app.modules if isinstance(module, CognitiveControl))
+        self.input = next(module for module in app.modules if isinstance(module, UserInputProxy))
+        self.module = next(module for module in app.modules if isinstance(module, Interaction))
         self.target = MemoryBashTarget(self.store, recovery_only=True)
-        self.module = Interaction("interaction", Application(self.bus, []), None,
-            ghost=self.store, working_target=self.target,
-            workflow=ROOT / "workflows/interaction/interaction.workflow.md",
-            runtime_root=Path(self.directory.name), tools_factory=build_tools)
-        self.module.cognitive_control = self.control
-        self.module.workflow_catalogue_provider = lambda: []
 
     def accept_main(self, source_ids: list[int], interaction_ids: list[int]) -> None:
         """Commit a deterministic boundary state without claiming cognitive generation."""
@@ -72,9 +74,9 @@ class InteractionBoundaryTests(unittest.TestCase):
                                    decision_id=decision.id), state)
         self.store.commit(batch)
 
-    def submit(self, text: str, category: str = "Moderate") -> Envelope:
+    def submit(self, text: str, category: str = "Moderate", *, images: tuple[RecordImage, ...] = ()) -> Envelope:
         """Use actual durable intake and supply classification as a named boundary input."""
-        correlation = self.input.submit(text)
+        correlation = self.input.submit(text, images=images)
         source = next(record for record in self.store.all_features
                       if record.metadata.get("exchange_correlation") == correlation)
         view = self.store.recovery_snapshot(capture=False)
@@ -105,6 +107,7 @@ class InteractionBoundaryTests(unittest.TestCase):
         tick = self.store.current_tick_id
         result = self.module.accept_selection(self.quiet_receipt(request))
         self.assertEqual(self.store.current_tick_id, tick)
+        self.store.save()  # Clean shutdown explicitly saves the still-unanswered input roots.
         reopened = MemoryStore.from_checkpoint(path)
         receipts = interaction_receipts(reopened.recovery_snapshot(capture=False))
         self.assertEqual(receipts[request.cycle.stimuli[0].knoxel_id].outcome, InteractionOutcome.Quiet)
@@ -130,6 +133,23 @@ class InteractionBoundaryTests(unittest.TestCase):
         with self.assertRaises(GhostConflict):
             self.module.accept_selection(self.quiet_receipt(request))
         self.assertEqual(interaction_receipts(self.store.recovery_snapshot(capture=False)), {})
+
+    def test_image_exchange_carries_pixels_and_text_description_into_selection(self) -> None:
+        image = image_from_bytes(png(8, 8), alt_text="A gray square.")
+        request = self.request([self.submit("What color?", images=(image,))])
+        self.assertEqual(request.cycle.images, (image,))
+        turn = Turn(Role.User, request.cycle.stimuli[0].text)
+        text_only = resolve_turns([turn], ImageCatalog(request.cycle.images), limit=0)
+        self.assertIn("[image: A gray square.]", text_only[0].content.text)
+
+    def test_refresh_with_identical_evidence_stops_before_selection(self) -> None:
+        from workflows.interaction.host import UnchangedSelectionConflict
+        envelope = self.submit("Keep this request current.")
+        self.module._rejected_selection_id = self.request([envelope]).selection_id
+        with self.assertRaises(UnchangedSelectionConflict):
+            self.request([envelope])
+        second = self.submit("More evidence.")
+        self.assertEqual(len(self.request([envelope, second]).cycle.stimuli), 2)
 
     def test_critical_epoch_rejects_old_ordinary_choice(self) -> None:
         envelope = self.submit("An ordinary input.")
@@ -164,3 +184,9 @@ class InteractionBoundaryTests(unittest.TestCase):
                          [InputSourcePayload.model_validate(first.payload).knoxel_id, InputSourcePayload.model_validate(second.payload).knoxel_id])
         combined_request = self.request(combined)
         self.assertEqual(len(combined_request.dependencies.scopes), 1)
+        previous = interaction_receipts(self.store.snapshot())[receipt.source_ids[0]].action_request
+        assert previous is not None and previous.knoxel_id is not None
+        replacement = self.quiet_receipt(combined_request)
+        self.module.accept_selection(replacement)
+        self.module.accept_selection(replacement)
+        self.assertEqual(self.store.snapshot().get(previous.knoxel_id).metadata["dispatch_status"], "cancelled")

@@ -31,6 +31,7 @@ from __future__ import annotations
 from workflows.main_cognition.prompt_values import RouteTemplateValues
 
 from pm.llm.role_model import role_model
+from pm.llm.completion import AnswerAttemptsExhausted
 
 from pm_workflows.python_role import RoleContext
 
@@ -155,8 +156,15 @@ def route(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix: 
         pending_revision_run_ids=frozenset(run.run_id for run in runs if run.run_id and run.revision > run.applied_revision),
         partner_sources=frozenset(item.knoxel_id for item in work.request.stimuli if item.kind == "user.input"),
         change_sources=frozenset(change_sources))
-    return complete(context, build_messages(work, prompts, prefix, decision), RouteAnswer,
-                    validation_context=check)
+    try:
+        return complete(context, build_messages(work, prompts, prefix, decision), RouteAnswer,
+                        validation_context=check)
+    except AnswerAttemptsExhausted as error:
+        assert context.runtime is not None
+        decision_key = hashlib.sha256(decision.model_dump_json().encode()).hexdigest()[:16]
+        context.runtime.environment.write_text(f"scratch/route-rejected-{decision_key}.txt",
+            f"{error}\n\n{error.raw_answer}")
+        return RouteAnswer(action_type="Idle", reasoning="Route validation exhausted. No action dispatched.")
 
 
 def routed_decisions(work: CycleWork, answers: list[RouteAnswer]) -> list[RoutedDecision]:

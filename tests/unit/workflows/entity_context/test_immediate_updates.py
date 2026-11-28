@@ -11,11 +11,12 @@ from pm.host.application import Application
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import json
 import time
 import unittest
 
 from pm.bus.bus import BusSystem
-from pm.llm.structured import ModelFormatError
+from pm.llm.structured import ModelFormatError, parse_response
 from pm.memory.snapshot import GhostConflict
 from pm.memory.store import MemoryStore
 from pm.records.base import RecordScope
@@ -29,7 +30,7 @@ from workflows.entity_context.schemas import (
     EntityExtractionDraft, InteractionClaim,
 )
 from workflows.input_triage.entity_updates import capture_entity_extraction, hydrate_entity_extraction
-from workflows.input_triage.schemas import EarlyTriageAssessment, EntityExtractionInput, TriageEvidence
+from workflows.input_triage.schemas import EarlyTriageAssessment, EntityExtractionInput, InputTriageAnswer, TriageEvidence
 from workflows.main_cognition.schemas import TriageItem, TriageResult
 from workflows.public_speech.publication_control import ReplySuperseded
 from workflows.public_speech.user_input import UserInputProxy
@@ -37,6 +38,15 @@ from workflows.public_speech.user_input import UserInputProxy
 
 class ImmediateEntityUpdateTests(unittest.TestCase):
     """Exercise atomic maintenance independently of a main cycle or ToM action."""
+
+    def test_invalid_optional_claim_keeps_the_classification_and_valid_claim(self) -> None:
+        source = self.submit("I cannot answer until noon.")
+        claim = self.report_draft(source)
+        raw = json.dumps({"items": [{"knoxel_id": source.id, "category": "Moderate"}],
+                          "entity_extraction": {"claims": [claim.model_dump(mode="json"), {"confidence": -1}]}})
+        answer = parse_response(raw, InputTriageAnswer)
+        self.assertEqual(answer.items[0].category, "Moderate")
+        self.assertEqual(answer.entity_extraction.claims, [claim])
 
     def test_foreign_iso_offsets_normalize_before_strict_internal_claim_hydration(self) -> None:
         source = self.submit("I cannot answer until 12:10 UTC.")

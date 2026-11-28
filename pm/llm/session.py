@@ -8,9 +8,9 @@ from collections.abc import Sequence
 from uuid import uuid4
 
 from pm.context_render.prompt import RenderSettings, RendererCaptureSettings, require_rendered_prompt
-from pm.context_render.budget import TokenEstimator
+from pm.context_render.budget import TokenEstimator, evidence_excerpt
 from pm.context_render.turns import Role, Turn
-from pm.llm.completion import Completion
+from pm.llm.completion import AnswerAttemptsExhausted, Completion
 from pm.llm.generation import GenerationSettings, ToolSchema
 from pm.llm.prompt_encoding import TurnInput
 from pm.llm.stage_model import LazyStageModel
@@ -22,6 +22,10 @@ class ModelSession:
     cancel: Event | None = None
     yield_requested: Event | None = None
     _settings: RenderSettings | None = field(default=None, init=False)
+
+    @property
+    def validation_attempts(self) -> int:
+        return self.model.connection.io.validation_attempts
 
     def render_settings(self, *, max_tokens: int | None = None) -> RenderSettings:
         from pm.llm.workflow_sessions import serving_context
@@ -110,12 +114,27 @@ class ModelSession:
                 if width == 0:
                     raise ValueError(f"The source-summary frame for {source_label} leaves no room for a source character.")
             fitted = require_rendered_prompt("source summary", turns, limits)
-            while True:
-                notes = self.complete(fitted.turns, generation).strip()
+            for attempt in range(self.validation_attempts):
+                try:
+                    notes = self.complete(fitted.turns, generation.for_request(fresh_sample=attempt > 0)).strip()
+                except AnswerAttemptsExhausted as error:
+                    notes = ""
+                    logging.getLogger(__name__).warning("Summary generation exhausted for %s: %s", source_label, error)
+                    break
                 if notes and estimator.text_tokens(notes) <= target_tokens:
                     break
                 self.check_cancelled()
                 logging.getLogger(__name__).warning("Resampling oversized or empty summary for %s", source_label)
+            if not notes or estimator.text_tokens(notes) > target_tokens:
+                logging.getLogger(__name__).warning("Using a marked source excerpt after summary exhaustion: %s", source_label)
+                retained = min(len(source_text), target_tokens)
+                excerpt = evidence_excerpt(source_text, retained)
+                while retained and estimator.text_tokens(excerpt) > target_tokens:
+                    retained //= 2
+                    excerpt = evidence_excerpt(source_text, retained)
+                if estimator.text_tokens(excerpt) > target_tokens:
+                    raise AnswerAttemptsExhausted(notes, f"No marked excerpt of {source_label} fits {target_tokens} tokens.")
+                return excerpt
             offset += width
         return f"[Summary of {source_label}] {notes}"
 

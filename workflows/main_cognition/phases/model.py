@@ -28,6 +28,7 @@ from pm.llm.prompt_encoding import TurnInput, normalize_turns
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.prompt_config import PhasePrompts, load_prompts
 from pm.llm.structured import complete_json
+from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.generation import GenerationSettings
 from pm.llm.role_model import role_model
 from pm.context_render.prompt import require_rendered_prompt
@@ -76,11 +77,10 @@ def complete(context: RoleContext, messages: Sequence[TurnInput], schema: type[R
     ``validation_context`` is passed to the schema validation, so a rule that
     needs caller data, such as the ids a phase actually offered, can reject an
     answer inside the repair loop. Invalid output gets repair turns (see
-    ``complete_json``). The loop has no attempt limit: it stops at the first
-    answer that fits, and every rejection is logged with its attempt number.
+    ``complete_json``). The model configuration supplies the validation attempt limit.
+    Each rejected sample is logged with its attempt number.
     ``cancel`` comes from the model session, so stopping the run ends the loop
-    between attempts. ``ModelFormatError`` covers the format failures the loop
-    itself reports. Transport errors and cancellation propagate.
+    between attempts. ``AnswerAttemptsExhausted`` retains the final rejected sample. Transport errors and cancellation propagate.
     """
     turns = normalize_turns(messages)
     session = role_model(context.runtime)
@@ -99,15 +99,15 @@ def complete_prose(context: RoleContext, messages: Sequence[TurnInput]) -> str:
     session = role_model(context.runtime)
     turns = tuple(normalize_turns(messages))
     require_rendered_prompt("main cognition prose", turns, session.render_settings())
-    attempt = 0
-    while True:
-        attempt += 1
+    for attempt in range(1, session.validation_attempts + 1):
         session.check_cancelled()
-        raw = session.complete(turns, settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
+        raw = session.complete(turns, settings=GenerationSettings(temperature=Sampler.TempInstruct,
+            enable_thinking=False, fresh_sample=attempt > 1))
         if raw.strip():
             return raw.strip()
         context.runtime.environment.write_text(f"scratch/model-output-empty-{attempt:02}.txt", raw)
         logging.getLogger(__name__).warning("Empty cognition prose, resampling attempt=%s", attempt)
+    raise AnswerAttemptsExhausted("", "Cognition prose stayed empty throughout the validation budget.")
 
 
 
