@@ -1,5 +1,5 @@
 {
-  "next_id": 14,
+  "next_id": 15,
   "cards": [
     {
       "id": 13,
@@ -60,6 +60,12 @@
       "title": "Expand codelets and wire missing mental-state behavior",
       "description": "After K009, audit producers and consumers. Add evidence-bound updates only for uncovered needs. Test behavioral impact and existing persona continuation.",
       "status": "todo"
+    },
+    {
+      "id": 14,
+      "title": "Memory latency: pinned records, incremental persistence, no full re-export",
+      "description": "Emmy web chat froze after a user message: no cognition, no model call. Root cause is commit 204fe72, which made knoxel collections lazy weakref-backed SQLite reads, so every scan re-read and re-validates the whole character while holding the store lock, and MemoryBashTarget.open() materializes all 8k knoxels per module. Measured: single record load 3.2-7.3 s under contention, snapshot lock wait 7.1 s, bash open 8.7 s cold, tick_id frozen at 288 for six minutes, while the model call for the same work took 1.16 s. Soaks on 11k-12k knoxel characters already showed worst main_cog turns of 138-1951 s. Fix per dev/work_items/mem-sqlite-01-perf.md: keep vectors on disk (53 KB of the 56 KB per record is the Python float list; 2.7 GB at 50k knoxels), pin record bodies with strong references, one reader connection per membership, deserialize outside the store lock, make the bash environment lazy, replace backup() full re-export with the existing SQLite online backup, and index the commit family guards and the entity-content lookup. PROGRESS 2026-11-28: step 1 shipped in 66f1e60 and verified live on a copy of Emmy's home (port 8791, real qwen, real body): two chat messages got replies in 899 s and 1,166 s, tick advanced, idle 633-member scans went from 632 loads/0.4-0.9 s to 0 loads/0.002 s, snapshot lock wait 7.1 s to 0.000 s, bash open 8.7 s to 0.6-1.9 s, memory is 3.4% of wall time in a message round. Remaining latency is the model: server reports total_slots 1 while model.yaml allows max_concurrent_requests 4, prompts reached 97,891 tokens (21 s prefill each). PM working set is now 1.1 GB because each pinned body still carries a 1,024-float embedding. Persistence already commits incrementally via append_commit and no full re-export fired in 60 minutes. Owner decisions open: embedding contract shape, MEMORY_PINNED_RECORDS value, model concurrency. Evidence .runtime/mem-sqlite-01/MORNING-REPORT.md.",
+      "status": "doing"
     }
   ]
 }
