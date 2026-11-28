@@ -16,7 +16,7 @@ import json
 import tiktoken
 
 from pm.context_render.budget import RequiredContextTooLarge
-from pm.memory.dependencies import SourceDependency, capture_source, source_fingerprint
+from pm.memory.dependencies import SourceDependency, capture_source, changed_dependencies
 from pm.memory.entity_history import claim_meaning_id, claim_views
 from pm.memory.snapshot import Snapshot
 from pm.memory.store import MemoryStore
@@ -24,7 +24,7 @@ from pm.memory.write_batch import WriteBatch
 from pm.records.memory_records import Entity
 from workflows.entity_context.owner import model_state
 from workflows.entity_context.schemas import (
-    EntityClaimView, EntityContextView, EntityProjectionQuery,
+    EntityClaimView, EntityContextClaim, EntityContextView, EntityProjectionQuery,
 )
 
 
@@ -92,8 +92,15 @@ def project_entity_context(view: Snapshot, *, query: EntityProjectionQuery,
         raise ValueError("Entity projection requires subject and observer identity anchors.")
     state = model_state(view, query.key)
     equivalent: dict[str, EntityClaimView] = {}
-    candidates = [claim for claim in state.claims.values()
-                  if claim.claim_key in query.claim_keys or (query.include_interaction and claim.interaction is not None)]
+    candidates: list[EntityContextClaim] = []
+    for claim in state.claims.values():
+        if claim.claim_key not in query.claim_keys and not (query.include_interaction and claim.interaction is not None):
+            continue
+        # A historical receipt keeps its original evidence. Only claims whose
+        # support still validates can guide a new choice or contest another claim.
+        if changed_dependencies(view, (item.source for item in claim.evidence)):
+            continue
+        candidates.append(claim)
     for item in claim_views(view, candidates, state.challenged_claim_ids, as_of_utc):
         meaning_id = claim_meaning_id(item)
         previous = equivalent.get(meaning_id)
@@ -171,11 +178,9 @@ def validate_entity_context(store: MemoryStore, captured: EntityContextView, *, 
         if captured.next_applicability_change_utc is not None and as_of_utc >= captured.next_applicability_change_utc:
             raise EntityContextChanged("The captured entity estimate reached its review or applicability boundary.")
         current = store.snapshot(capture=False)
-        for source in [captured.identity_source, *captured.source_dependencies]:
-            record = current.get_knoxel_by_id(source.record_id)
-            if (record is None or source.current_head and source.record_id not in current.all_knoxels
-                    or source_fingerprint(record) != source.fingerprint):
-                raise EntityContextChanged("An original entity-context source changed or lost required current authority.")
+        changed = changed_dependencies(current, [captured.identity_source, *captured.source_dependencies])
+        if changed:
+            raise EntityContextChanged(f"Entity-context evidence changed or lost required current authority: {changed}.")
         projection = project_entity_context(current, query=captured.query, as_of_utc=as_of_utc)
         if projection.projected_meaning_fingerprint != captured.projected_meaning_fingerprint:
             raise EntityContextChanged("The relevant projected entity meaning changed during calculation.")

@@ -24,7 +24,9 @@ from pm.records.base import Provenance, RecordScope
 from pm.records.cycle_state import PersonaConfig
 from pm.records.enums import EntityClass, FeatureType, FrameEnum, InterlocusType, SourceKind
 from pm.records.global_workspace import GwtTurnRecord
+from pm.records.media import RecordImage, attach_images, image_from_bytes
 from pm.records.memory_records import Entity, Feature, SemanticRecord
+from tests.unit.pm.records.test_media import png
 from workflows.entity_context.owner import EntityContextOwner, active_claims, claim_identity
 from workflows.entity_context.projection import (
     EntityContextChanged, expect_entity_context, project_entity_context,
@@ -56,7 +58,8 @@ class EntityContextStoreTests(unittest.TestCase):
             observer_entity_id=self.observer.id, scope=RecordScope())
 
     def report(self, text: str, *, when: datetime | None = None,
-               scope: RecordScope = RecordScope(), speaker: Entity | None = None) -> Feature:
+               scope: RecordScope = RecordScope(), speaker: Entity | None = None,
+               image: RecordImage | None = None) -> Feature:
         """Commit an attributed external utterance through the production store."""
         entity = speaker if speaker is not None else self.partner
         moment = when if when is not None else self.now
@@ -65,6 +68,8 @@ class EntityContextStoreTests(unittest.TestCase):
             entity_id=entity.id, addressee_entity_id=self.observer.id, interlocus=InterlocusType.Public,
             scope=scope, timestamp_world_begin=moment, timestamp_world_end=moment,
             provenance=Provenance(source_kind=SourceKind.User if entity is self.partner else SourceKind.Agent)))
+        if image is not None:
+            attach_images(record.metadata, [image])
         batch.preserve_on_recovery()
         self.store.commit(batch)
         return record
@@ -225,6 +230,48 @@ class EntityContextStoreTests(unittest.TestCase):
         validate_entity_context(self.store, captured, as_of_utc=self.now)
         empty = self.context(claim_keys=[])
         self.assertNotIn("bicycle", render_entity_context(empty))
+
+    def test_fresh_projection_uses_valid_support_after_original_source_changes(self) -> None:
+        original = self.report("I cannot answer right now.")
+        self.accept(self.proposal(original, "original-report"))
+        captured = self.context()
+        replacement = self.store.begin_batch("correct-source", new_tick=True, embed=False)
+        corrected = original.copy_for_edit()
+        corrected.content = "The original report was a mistake."
+        successor = replacement.replace(corrected)
+        replacement.set_gwt(GwtTurnRecord(tick_id=replacement.tick_id, knoxel_ids=[successor.id]))
+        self.store.commit(replacement)
+
+        with self.assertRaises(EntityContextChanged):
+            validate_entity_context(self.store, captured, as_of_utc=self.now)
+        refreshed = self.context()
+        self.assertEqual(refreshed.claims, [])
+        validate_entity_context(self.store, refreshed, as_of_utc=self.now)
+
+        new_report = self.report("I can answer now.")
+        self.accept(self.proposal(new_report, "current-report", ability="can"))
+        current = self.context()
+        self.assertEqual([item.claim.statement for item in current.claims], [new_report.content])
+        self.assertIn("Current ability to respond: can", render_entity_context(current))
+        validate_entity_context(self.store, current, as_of_utc=self.now)
+
+    def test_reopened_photo_with_changed_fingerprint_cannot_block_new_context(self) -> None:
+        image = image_from_bytes(png(8, 8))
+        source = self.report(image.tag, image=image)
+        self.accept(self.proposal(source, "photo-report"))
+        captured = self.context()
+        self.assertEqual([item.claim.statement for item in captured.claims], [image.tag])
+        self.store.annotate_alt_text(image.id, "A gray square.", "user")
+        self.store.save()
+        reopened = MemoryStore.from_checkpoint(self.path)
+        view = reopened.recovery_snapshot(capture=False)
+        self.assertIn(source.id, view.all_knoxels)
+        self.assertEqual(len(active_claims(view, key=self.key)), 1)
+        with self.assertRaises(EntityContextChanged):
+            validate_entity_context(reopened, captured, as_of_utc=self.now)
+        refreshed = project_entity_context(view, query=captured.query, as_of_utc=self.now)
+        self.assertEqual(refreshed.claims, [])
+        validate_entity_context(reopened, refreshed, as_of_utc=self.now)
 
     def test_stale_entity_proposal_does_not_poison_main_appraisal_batch(self) -> None:
         source = self.report("I cannot answer for a while.")
