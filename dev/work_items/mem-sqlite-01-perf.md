@@ -179,6 +179,43 @@ Two more measured levers in the same window, neither about memory:
    `completion_token_limit: 8192` let a small role spend 182 s of one round on
    free-form output.
 
+## The 80 percent context ceiling is not what the server sees
+
+`pm/context_render/tokens.py:15` counts with tiktoken `o200k_base` and its docstring
+claims that is "the one the local model servers use". The server hosts
+`Qwen3.5-Coder-480B-A36B`, which uses its own vocabulary. Measured directly by
+sending controlled text to `POST /v1/chat/completions` with `max_tokens: 1` and
+reading `usage.prompt_tokens`:
+
+| Sample content | `o200k_base` count | server `prompt_tokens` | ratio |
+| --- | --- | --- | --- |
+| repeated prose | 1,153 | 1,228 | 1.07x |
+| repeated JSON-like records | 864 | 1,072 | 1.24x |
+
+So a prompt PM fits to the 68,800 token ceiling (0.8 of `override_context: 86000`) is
+served as roughly 74,000 to 85,000 tokens. That is a real defect: the ceiling the
+owner set is 80 percent of the window measured in the server's units, and PM measures
+in the wrong units for this model.
+
+It does not explain everything. The server also served requests of 96,116 to 105,569
+prompt tokens, and across the two sessions there were zero `Context reduced` events and
+zero `ContextWindowExceeded` errors. Something above the ceiling was therefore never
+seen as over-ceiling by the fitter. Open candidates, in the order I would test them:
+
+1. prompt parts added after fitting (instructions, tool schemas, chat template) are
+   not counted in the estimate;
+2. some request path does not go through `pm/llm/context_window.py:fit_context_to_budget`
+   at all — `workflows/main_cognition` never calls it directly, so it relies on the
+   `pm/llm` layer doing it for every role;
+3. the fitter's per-shard bookkeeping works from `context_bytes` as well as tokens and
+   may accept a total above the limit when only byte budgets are consulted.
+
+Fixing the unit mismatch is small: count with the served model's tokenizer, or keep
+`o200k_base` and divide the limit by the measured per-endpoint ratio, and log the
+estimate next to the served `prompt_tokens` for each request so the gap is visible
+instead of inferred. At 480B on one slot, a 42.3 s prefill for a 105,569 token prompt
+is about 14 s of pure extra waiting against a 68,800 token budget.
+
 ## Bash laziness is not the next job
 
 `.runtime/mem-sqlite-01/bench_bash_open.py` splits one `MemoryBashTarget.open()` into
@@ -215,3 +252,11 @@ downgraded: rounds used about five bash environments, so this is 3 to 4 seconds 
    `emmy-fresh` config still says 4.
 4. Should `main_cognition` still call `backup()` per cycle? No backup event appeared
    tonight, so the caller may be dormant; confirm before deleting the branch.
+5. Context ceiling units: `pm/context_render/tokens.py` counts with tiktoken
+   `o200k_base` while the served model is Qwen, measured 1.07x on prose and 1.24x on
+   JSON-like content. Choose the source of truth: the served model's tokenizer, a
+   measured per-endpoint correction factor, or server-reported `prompt_tokens` fed back
+   as calibration. A second gap remains open: requests of 96k to 105k served tokens
+   produced no `Context reduced` and no `ContextWindowExceeded` event, so either prompt
+   parts are added after fitting, or a path bypasses `fit_context_to_budget`, or only
+   byte budgets are consulted.
