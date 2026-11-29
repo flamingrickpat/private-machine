@@ -67,6 +67,7 @@ class MinecraftCapabilityState(BaseModel):
     model_config = ConfigDict(extra="forbid")
     status: Literal["unknown", "disconnected", "connected"] = "unknown"
     endpoint: str = ""
+    username: str | None = None
     tools: tuple[str, ...] = ()
     visual_interpretation: bool = False
     observed_at: datetime | None = None
@@ -111,6 +112,7 @@ class CapabilitySnapshot(BaseModel):
 
 
 class BodyConnection(BaseModel):
+    username: str | None = None
     connected: bool = False
     spawned: bool = False
     reason: str | None = None
@@ -123,6 +125,7 @@ async def inspect_body(endpoint: str) -> MinecraftCapabilityState:
         state.tools = tuple(tool.name for tool in await client.list_tools())
         info = await client.call_tool("minecraft_info", {}, raise_on_error=False)
         connection = BodyConnection.model_validate(info.structured_content)
+        state.username = connection.username
         if connection.reason == "not_connected" or not info.is_error:
             state.status = "connected" if connection.connected and connection.spawned else "disconnected"
         else:
@@ -176,6 +179,8 @@ class CapabilitySnapshotOwner:
     def orientation(self, snapshot: CapabilitySnapshot, active: tuple[str, ...]) -> str:
         from pm.introspection.runtime_state import RuntimeSelfState, machine_identity
         body = snapshot.minecraft.status if self.endpoint else "no assigned body"
+        if snapshot.minecraft.username is not None:
+            body += f". Your Minecraft username is {snapshot.minecraft.username}"
         if snapshot.minecraft.observation_summary:
             body += ". " + snapshot.minecraft.observation_summary
         return RuntimeSelfState(machine_identity(), snapshot.configured,
@@ -196,11 +201,13 @@ class CapabilitySnapshotOwner:
             with self.transport.read_lock:
                 reading = self.transport.latest
                 connected = self.transport.connected
+                avatar = self.transport.avatar_identity
                 play_observation = ""
                 if reading is not None and body_work:
                     play_observation = (f"Observed at {reading.observed_at.isoformat()}\n"
                                         + render_world_observation(reading.observation))
                 snapshot.minecraft = MinecraftCapabilityState(endpoint=self.endpoint, tools=self.transport.tools,
+                    username=avatar.username if avatar is not None else None,
                     status="unknown" if connected is None else ("connected" if connected else "disconnected"),
                     observed_at=reading.observed_at if reading else None,
                     observation_summary=reading.summary() if reading else "", play_observation=play_observation,

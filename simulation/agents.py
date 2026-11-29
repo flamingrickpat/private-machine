@@ -84,6 +84,7 @@ class ActorContext(BaseModel):
     """Public grounding and current circumstances; no future plot or rubric."""
 
     identity: ActorIdentity
+    minecraft_recipient: str | None = Field(default=None, description="Public username of the Minecraft player who alone receives this chat message.")
     at: datetime
     scene: str
     intent: str
@@ -367,6 +368,9 @@ class Agents:
             "Reject logbook reports, checklist recitation, evaluator language, robotic commitments, or addressing PM "
             "as a name when the companion has another name. They are user and AI companion; do not invent physical "
             "co-presence. Names are context.identity.speaker_name and context.identity.companion_name. Natural unnamed address is fine. "
+            "When a Minecraft recipient is specified, use identity_correct=false if the draft addresses another "
+            "player directly or divides instructions between addressees. Mentioning teammates or asking the "
+            "recipient to coordinate with them is appropriate. "
             "Facts are semantic constraints, not required wording. A commitment can be a choice or stance, not an oath. "
             "Time is established by context.at; the speaker need not announce the date or exact clock time. "
             "Facts may emerge across several turns. Missing facts in this one draft are not a reason to reject. "

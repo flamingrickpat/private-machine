@@ -40,6 +40,7 @@ from simulation.actors import ActorProfile, ConversationTurn, DeliveryEvidence, 
 from simulation.client import PMProcess
 from pm.memory.store import MemoryStore
 from simulation.evidence import capture_participant
+from simulation.local_world import ServiceReceipt
 
 #: How often virtual time is pushed to the participants. One push per second
 #: keeps the clock within a second of real time without flooding the controls.
@@ -504,7 +505,7 @@ class RunEngine:
                     continue
                 profile = ActorProfile.model_validate_json(
                     (self.root / "actors" / f"{target_id}.json").read_text(encoding="utf-8"))
-                context = ActorContext(identity=identity(profile), at=now,
+                context = ActorContext(identity=identity(profile), at=now, minecraft_recipient=self.minecraft_recipient(target_id),
                     scene="Between scheduled events, the companion has sent a message.",
                     intent="React naturally to the latest message in light of the conversation so far.",
                     current_facts=[fact for fact in self.plan.facts if fact.id in self.state["facts"]],
@@ -579,6 +580,19 @@ class RunEngine:
         """Identify an open-play invitation across controller restarts."""
         return f"{self.root.name}:free-play:{turn}"
 
+    def minecraft_recipient(self, target: str) -> str | None:
+        """Use the local server's public avatar name to disambiguate multiplayer chat."""
+        if len(self.state["participants"]) < 2:
+            return None
+        setup = self.root / "minecraft-setup" / "services.json"
+        if not setup.is_file():
+            return None
+        services = ServiceReceipt.model_validate_json(setup.read_bytes())
+        for player in services.players:
+            if player.participant == target:
+                return player.username
+        return None
+
     def _stage(self, agents: Agents) -> None:
         """Run one conversational turn and review actual recorded responses."""
         turn = self.state["turn"]
@@ -600,7 +614,8 @@ class RunEngine:
                 conversation.append(ConversationTurn(speaker=evidence.speaker,
                     at=evidence.timestamp.isoformat(), text=evidence.content))
         turn_time = datetime.fromisoformat(self.state["clock"])
-        context = ActorContext(identity=identity(profile), at=turn_time, scene=step.instruction, intent=step.actor_intent,
+        context = ActorContext(identity=identity(profile), at=turn_time, minecraft_recipient=self.minecraft_recipient(step.target),
+            scene=step.instruction, intent=step.actor_intent,
             current_facts=facts_for_scene(self.plan, step),
             conversation=conversation, guidance=self.plan.director.actor_guidance)
         pending = self.state["pending_input"]

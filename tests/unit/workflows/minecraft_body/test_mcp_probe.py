@@ -2,27 +2,22 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import patch
-
+from pm.host.mcp_listeners import ScopedMcpRegistry
+from pm.memory.store import MemoryStore
+from pm.memory.store_tools import build_mcp
+from pm.paths import REPO_ROOT
 from pm.runs.errors import TaskServiceError
-from workflows.minecraft_body import mcp_client
+from workflows.dialogue_story.standalone import make_environment
+from workflows.minecraft_body.mcp_client import probe_body
 
 
 class ProbeBodyTests(unittest.TestCase):
-    def probe(self, names):
-        tools = {"minecraft_list_tools": lambda: names}
-        with patch.object(mcp_client, "build_minecraft_tools", return_value=tools):
-            return mcp_client.probe_body("http://127.0.0.1:6767/mcp")
-
-    def test_a_body_offers_the_direct_observe_tool(self):
-        # The remote server exposes real action names. "minecraft_call" is
-        # only the local wrapper, so it must not be the startup requirement.
-        names = ["minecraft_observe", "minecraft_mine_block"]
-        self.assertEqual(self.probe(names), names)
-
-    def test_another_mcp_server_does_not_pass(self):
-        with self.assertRaisesRegex(TaskServiceError, "minecraft_observe"):
-            self.probe(["unrelated_tool"])
+    def test_memory_mcp_does_not_pass_as_a_minecraft_body(self) -> None:
+        ghost = MemoryStore.from_yaml(REPO_ROOT / "test_data/personas/spamuel/canon.yaml")
+        with ScopedMcpRegistry() as registry:
+            services = registry.serve({"ghost": build_mcp(make_environment(ghost))})
+            with self.assertRaisesRegex(TaskServiceError, "minecraft_observe"):
+                probe_body(services["ghost"]["url"])
 
 
 if __name__ == "__main__":

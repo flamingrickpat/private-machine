@@ -193,6 +193,9 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                 + "\nObserved world: " + render_world_observation(initial)
                 + "\nUncertain actions: " + json.dumps(uncertainty)
             )
+            avatar = runtime.minecraft_transport.avatar_identity
+            if avatar is not None:
+                instructions += f"\nYou control the Minecraft player {avatar.username}."
             checkpoint = environment._path("scratch/body-checkpoint.json")
             if checkpoint.exists():
                 prior = GoalCheckpoint.model_validate_json(checkpoint.read_bytes())

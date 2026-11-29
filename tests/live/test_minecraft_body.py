@@ -33,7 +33,7 @@ from pm.llm.config import load_config, resolve_connection
 from workflows.memory_consolidation.artifact_consolidation import Consolidator
 from pm.runs.supervisor import ManagedRunSupervisor
 from pm.runs.workflow_spec import WorkflowSpec
-from workflows.minecraft_body.mcp_client import DEFAULT_MCP_URL, MinecraftTransport, MinecraftTransportSettings
+from workflows.minecraft_body.mcp_client import DEFAULT_MCP_URL, MinecraftAvatarIdentity, MinecraftTransport, MinecraftTransportSettings
 from tests.live.minecraft_stack import MinecraftStack, autostart_enabled
 from pm.runs.workflow_module import PROJECT_ROOT
 from workflows.minecraft.host import MinecraftContextOwner, MinecraftRuntimeOwner
@@ -88,6 +88,14 @@ class LiveMinecraftBodyTests(unittest.TestCase):
 
         self.transport = MinecraftTransport(MinecraftTransportSettings(endpoint=self.mcp_url), self.model)
         self.assertIn("minecraft_observe", self.transport.list_tools())
+
+    def test_probe_reads_assigned_avatar(self) -> None:
+        tools = self.transport.probe(timeout_seconds=5.0)
+        self.assertIn("minecraft_observe", tools)
+        info = self.transport.call("minecraft_info", {})
+        self.assertTrue(info["ok"], info)
+        assigned_avatar = MinecraftAvatarIdentity.model_validate(info["result"])
+        self.assertEqual(self.transport.avatar_identity, assigned_avatar)
 
     def _target(self) -> dict:
         observation = self.transport.call("minecraft_observe", {"include_image": False})

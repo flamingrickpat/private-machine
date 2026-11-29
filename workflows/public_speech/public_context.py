@@ -634,6 +634,8 @@ def ability_lines(context: PublicContext) -> list[str]:
     if capabilities.runtime_orientation:
         lines.append(capabilities.runtime_orientation)
     minecraft = capabilities.minecraft
+    if minecraft.username is not None and not capabilities.runtime_orientation:
+        lines.append(f"- Your Minecraft username is {minecraft.username}.")
     lines.append(f"- Minecraft connection right now: {minecraft.status}.")
     if minecraft.status == "connected":
         lines.append(f"- {context.companion_name} can act inside Minecraft through connected game tools.")

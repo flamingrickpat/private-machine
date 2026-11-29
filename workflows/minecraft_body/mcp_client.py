@@ -18,7 +18,7 @@ from workflows.minecraft_body.lease import BodyEpoch, BODY_LEASES, BodyLeases
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from mcp.types import ContentBlock, ImageContent
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 from workflows.minecraft_body.planning_prompt import MinecraftActionTool
 
 import httpx
@@ -101,6 +101,10 @@ class BodyCallSettings(BaseModel):
     epoch: BodyEpoch | None = None
 
 
+class MinecraftAvatarIdentity(BaseModel):
+    username: str = Field(min_length=1, description="Minecraft username assigned to this MCP body.")
+
+
 class MinecraftTransport:
     def __init__(self, settings: MinecraftTransportSettings, model: LazyStageModel | None,
                  *, leases: BodyLeases = BODY_LEASES) -> None:
@@ -112,6 +116,7 @@ class MinecraftTransport:
         self.latest: BodyReading | None = None
         self.connected: bool | None = None
         self.tools: tuple[str, ...] = ()
+        self.avatar_identity: MinecraftAvatarIdentity | None = None
 
 
     async def call_async(self, name: str, arguments: dict[str, JsonValue], settings: BodyCallSettings = BodyCallSettings()) -> MinecraftToolReply:
@@ -165,12 +170,24 @@ class MinecraftTransport:
 
     def probe(self, timeout_seconds: float) -> tuple[str, ...]:
         try:
-            self.tools = tuple(asyncio.run(self.list_tools_async(timeout_seconds)))
+            return asyncio.run(self.probe_endpoint(timeout_seconds))
         except TaskServiceError as error:
-            raise TaskServiceError(f"No Minecraft body answers at {self.settings.endpoint}.") from error
-        if BODY_TOOL not in self.tools:
-            raise TaskServiceError(f"{self.settings.endpoint} offers no {BODY_TOOL} tool.")
-        return self.tools
+            raise TaskServiceError(f"Could not probe Minecraft body at {self.settings.endpoint}: {error}") from error
+
+    async def probe_endpoint(self, timeout_seconds: float) -> tuple[str, ...]:
+        """Read the assigned player name and tools together on the startup MCP connection."""
+        async with _client(self.settings.endpoint, headers=self.headers, timeout=timeout_seconds) as client:
+            names = tuple(tool.name for tool in await client.list_tools())
+            if BODY_TOOL not in names:
+                raise TaskServiceError(f"{self.settings.endpoint} offers no {BODY_TOOL} tool.")
+            avatar = None
+            if "minecraft_info" in names:
+                info = await client.call_tool("minecraft_info", {})
+                avatar = MinecraftAvatarIdentity.model_validate(info.structured_content)
+            with self.read_lock:
+                self.avatar_identity = avatar
+                self.tools = names
+            return names
 
     async def list_tools_async(self, timeout_seconds: float | None = None) -> list[str]:
         timeout = self.settings.request_timeout_seconds if timeout_seconds is None else timeout_seconds

@@ -132,7 +132,11 @@ def relevance(text: str, focus: str) -> float:
 
 
 def actor_required(context: ActorContext) -> str:
-    return (f"Speaker: {context.identity.speaker_name}\nAI companion: {context.identity.companion_name}\n"
+    destination = ""
+    if context.minecraft_recipient is not None:
+        destination = (f"Minecraft recipient: {context.minecraft_recipient}. Only this player receives your message. "
+                       "Address this player alone. You can ask them to pass a request to a teammate.\n")
+    return (f"Speaker: {context.identity.speaker_name}\nAI companion: {context.identity.companion_name}\n{destination}"
             f"Relationship: {context.identity.relationship}\nCurrent time: {context.at.isoformat(timespec='minutes')}\n"
             f"Current scene: {context.scene}\nPrivate intent: {context.intent}\nVoice guidance: {context.guidance}\n"
             "Current scenario constraints:\n" + "\n".join(fact_text(fact) for fact in context.current_facts))
