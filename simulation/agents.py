@@ -175,8 +175,9 @@ class Agents:
         configuration = load_config(config)
         self.capture_options = settings.renderer_capture if settings.renderer_capture is not None else configuration.renderer_capture
         connection = resolve_connection(configuration, preset=settings.preset)
-        io = connection.io.model_copy(update={"completion_cache": False})
-        connection = connection.model_copy(update={"io": io})
+        # A simulated human, director, or evaluator runs outside the companion.
+        io = connection.io.model_copy(update={"completion_cache": False, "single_slot_lock": None})
+        connection = connection.model_copy(update={"io": io, "max_concurrent_requests": 0})
         self.model: LazyStageModel = LazyStageModel(connection, ModelActivation(evidence / "simulation.db"), capture_options=self.capture_options)
         self.evidence: Path = evidence
         self.cancel: threading.Event | None = cancel

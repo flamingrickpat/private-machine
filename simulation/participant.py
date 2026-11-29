@@ -244,12 +244,13 @@ class Participant:
                 self.record_lifecycle = record_lifecycle
                 base_url = self._text_option(body, "base_url")
                 minecraft_mcp_url = self._text_option(body, "minecraft_mcp_url")
-                if base_url is not None or minecraft_mcp_url is not None:
-                    from simulation.source import SimulationConfigOverrides, copy_simulation_config
-                    selected = self.home / "runtime" / "model-config.yaml"
-                    overrides = SimulationConfigOverrides(model_url=base_url, body_url=minecraft_mcp_url)
-                    copy_simulation_config(Path(self.config), selected, overrides)
-                    self.config = str(selected)
+                from simulation.source import SimulationConfigOverrides, copy_simulation_config
+                runtime_directory = self.home / "runtime"
+                selected = runtime_directory / "model-config.yaml"
+                overrides = SimulationConfigOverrides(model_url=base_url, body_url=minecraft_mcp_url,
+                                                       participant_runtime=runtime_directory)
+                copy_simulation_config(Path(self.config), selected, overrides)
+                self.config = str(selected)
                 self.minecraft_mcp_url = minecraft_mcp_url
                 self.starting = True
                 threading.Thread(target=self._start, args=(clock_start,), name="participant-start", daemon=False).start()

@@ -19,8 +19,10 @@ With one slot, an active request holds the slot until it finishes or is cancelle
 Priority decides who gets the next slot. A single cognitive cycle can make many consecutive requests.
 Restart the process to raise a previously applied endpoint limit.
 
-For concurrent single-slot simulations, give each simulation its own lock file.
-Its controller and companions use the same file. Embedding requests run independently.
+In a simulation, each PM persona gets its own configured chat capacity. With one slot,
+the persona's cognition, speech, and task workers share the lock in its runtime directory.
+Other personas can make requests at the same time. Simulated human messages, direction,
+and evaluation use the provider independently of the personas. Embedding requests run independently.
 
 Structured generation and its output repairs share the same sample count. A valid answer ends the decision immediately.
 After exhaustion, ordinary interaction can retain a usable decision and choose a sample from the most frequent executable route.

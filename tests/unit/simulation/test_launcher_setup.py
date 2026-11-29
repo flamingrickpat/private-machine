@@ -5,6 +5,7 @@ import unittest
 
 from pm.paths import REPO_ROOT
 from pm.llm.config import load_config, LlmPreset
+from simulation.agents import Agents, SimulationAgentSettings
 from simulation.baseline_minecraft import MinecraftSetup
 from simulation.local_world import LocalWorld, SetupError, seed_file
 from simulation.simulation_launcher import launch
@@ -12,7 +13,7 @@ from simulation.source import SimulationConfigOverrides, copy_simulation_config
 
 
 class LauncherSetupTests(unittest.TestCase):
-    def test_overnight_keeps_model_and_lock_across_config_copies(self) -> None:
+    def test_frozen_config_keeps_model_and_participants_own_their_slots(self) -> None:
         with TemporaryDirectory() as folder:
             root = Path(folder)
             source = root / "operator.yaml"
@@ -21,8 +22,8 @@ class LauncherSetupTests(unittest.TestCase):
                     "    require_reasoning: false\n    override_context: 86000\n")
             source.write_text(
                 f"chat:\n  Default:\n{chat}  UnitTestEvaluator:\n{chat}"
-                "embedding:\n  base_url: https://openrouter.ai/api/v1\n  model: encoder\n  dimensions: 1024\n"
-                "inference_io:\n  single_slot_lock: chat.lock\n", encoding="utf-8")
+                "embedding:\n  base_url: https://openrouter.ai/api/v1\n  model: encoder\n  dimensions: 1024\n",
+                encoding="utf-8")
             launch_config = root / "launch" / "model.yaml"
             frozen = root / "attempt" / "model.yaml"
             copy_simulation_config(source, launch_config, SimulationConfigOverrides(overnight=True))
@@ -34,7 +35,29 @@ class LauncherSetupTests(unittest.TestCase):
                 self.assertEqual(connection.override_context, 86000)
                 self.assertEqual(connection.max_concurrent_requests, 1)
                 self.assertFalse(connection.require_reasoning)
-                self.assertEqual(connection.io.single_slot_lock, root / "chat.lock")
+                self.assertIsNone(connection.io.single_slot_lock)
+            for participant in ("spamuel-1", "spamuel-alpha"):
+                runtime = root / participant / "runtime"
+                config = runtime / "model-config.yaml"
+                copy_simulation_config(frozen, config, SimulationConfigOverrides(participant_runtime=runtime))
+                for connection_config in load_config(config).chat.values():
+                    connection = connection_config.resolve()
+                    self.assertEqual(connection.max_concurrent_requests, 1)
+                    self.assertEqual(connection.io.single_slot_lock, runtime / "chat.lock")
+            for preset in LlmPreset:
+                agents = Agents(str(frozen), root / "review", settings=SimulationAgentSettings(preset=preset))
+                self.assertEqual(agents.model.connection.max_concurrent_requests, 0)
+                self.assertIsNone(agents.model.connection.io.single_slot_lock)
+            # Existing campaigns may supply an explicit process lock in the operator config.
+            with source.open("a", encoding="utf-8") as config_file:
+                config_file.write("inference_io:\n  single_slot_lock: old-campaign.lock\n")
+            copy_simulation_config(source, frozen)
+            self.assertEqual(load_config(frozen).inference_io.single_slot_lock, root / "old-campaign.lock")
+            runtime = root / "replacement" / "runtime"
+            personal = runtime / "model-config.yaml"
+            copy_simulation_config(frozen, personal, SimulationConfigOverrides(participant_runtime=runtime))
+            self.assertEqual(load_config(personal).inference_io.single_slot_lock, runtime / "chat.lock")
+            self.assertIsNone(Agents(str(frozen), root / "review").model.connection.io.single_slot_lock)
 
     def test_missing_installation_config_names_the_example(self) -> None:
         with TemporaryDirectory() as folder:

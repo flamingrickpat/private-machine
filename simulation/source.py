@@ -37,6 +37,7 @@ class SimulationConfigOverrides:
     body_url: str | None = None
     prompt_directory: Path | None = None
     overnight: bool = False
+    participant_runtime: Path | None = None
 
 
 def copy_simulation_config(source: Path, destination: Path,
@@ -52,8 +53,13 @@ def copy_simulation_config(source: Path, destination: Path,
     prompt_directory = io.prompt_log_directory
     if overrides.prompt_directory is not None:
         prompt_directory = overrides.prompt_directory.resolve()
+    slot_lock = io.single_slot_lock
+    if overrides.participant_runtime is not None and (
+        io.single_slot_lock is not None or settings.chat[LlmPreset.Default].max_concurrent_requests == 1
+    ):
+        slot_lock = overrides.participant_runtime.resolve() / "chat.lock"
     settings.inference_io = io.model_copy(update={
-        "completion_cache": False, "prompt_log_directory": prompt_directory,
+        "completion_cache": False, "prompt_log_directory": prompt_directory, "single_slot_lock": slot_lock,
     })
     if overrides.profile:
         settings.profile_cognition = True

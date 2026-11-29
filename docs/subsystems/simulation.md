@@ -48,7 +48,11 @@ morning, then starts the three-night run after the gate passes. Use
 `-SmokeOnly` for the single-night gate. Use `-Interactive` to run under an
 existing Windows login if Windows denies registration for a separate logon.
 The run uses the synthetic Spamuel canon and a 6× online clock.
-The selected model configuration controls the OpenRouter chat models, context limits, request slots, and embedding route.
+The selected model configuration controls the chat models, context limits, and embedding route.
+Each PM persona gets the configured chat request limit, as it would with a human user.
+With two companions configured for one slot each, both can think at once. Each waits for
+its own in-flight request before starting another. The harness generates user messages,
+directs scenes, and evaluates replies outside those slots.
 
 Open `.runtime/simulation/overnight/overnight-01/` for the current stage and
 its chat. Each verified night captures the exit code, shutdown checkpoint,
