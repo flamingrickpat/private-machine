@@ -212,6 +212,7 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                 attempt = 1
                 while True:
                     runtime.check_cancelled()
+                    turn_revision = gateway.revision
                     result = driver.run_session(run_id=context.task_id + "-body", attempt=attempt,
                         skill="", prompt=instructions, work_dir=context.workspace, runtime=actor_runtime,
                         mcp_config=config, trace_file=context.kernel_data / "body-agent-trace.jsonl")
@@ -231,6 +232,15 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                             "uncertain effects before taking further action. If the goal already holds, return the "
                             "completion JSON now. For a real blocker, report the observed obstacle.\n"
                             f"Report errors: {error.errors(include_input=False, include_url=False)}"
+                        )
+                        continue
+                    if ending["revision"] == turn_revision and outcome.revision != turn_revision:
+                        instructions = (
+                            f"Your report names instruction revision {outcome.revision}. The player's instruction "
+                            f"stayed at revision {turn_revision}: {request.goal}\n"
+                            "The host has not run the world checks. Compare your report with this instruction and "
+                            "your existing tool receipts. If it describes this goal, correct the revision and return "
+                            "the report now. Inspect uncertain effects before acting again."
                         )
                         continue
                     reads: list[RecordedRead] = []

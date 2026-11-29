@@ -37,9 +37,9 @@ class Condition(Contract):
     kind: Literal["inventory", "block", "region", "position", "alive", "food", "health", "accepted"]
     node_id: str = ""
     names: list[str] = Field(default_factory=list[str], description="Exact MCP block names or inventory globs. The vanilla minecraft: prefix is optional.")
-    minimum: int = Field(default=1, ge=0, description="Inclusive count, food, or health threshold. Food and health use the observed 0..20 scale. A block condition requires every specified cell.")
+    minimum: int = Field(default=1, ge=0, description="Inclusive count, food, or health threshold. Food and health use the observed 0..20 scale. For kind=block omit minimum or leave it at 1, even when checking several cells.")
     position: Point | None = None
-    positions: list[Point] = Field(default_factory=list[Point])
+    positions: list[Point] = Field(default_factory=list[Point], description="For kind=block, list the exact cells to inspect. Every listed cell must match one of the names.")
     end: Point | None = Field(default=None, description="Inclusive opposite corner for region only. For exact blocks, use positions instead.")
     radius: float = Field(default=2.0, ge=0)
     dimension: str = "overworld"
@@ -62,7 +62,7 @@ class Condition(Contract):
         if self.kind == "block" and (self.position is None) == (not self.positions):
             raise ValueError("A block condition needs one position or a nonempty position list.")
         if self.kind == "block" and (self.end is not None or self.minimum != 1):
-            raise ValueError("A block condition requires exact cells. Use positions, not end or a count threshold.")
+            raise ValueError("For a block condition, omit end and leave minimum at 1. The host checks every listed cell.")
         duplicates = sorted(cell for cell, count in Counter((point.x, point.y, point.z) for point in self.positions).items() if count > 1)
         if duplicates:
             raise ValueError(f"A block condition cannot repeat a position. Condition {self.id}, repeated cells: {duplicates}. List each cell once.")
