@@ -375,6 +375,7 @@ class Agents:
             "job descriptions as the speaker's own unless the draft actually asks the other person to act. "
             "Quote the draft's wording when judging disputed ownership. In a game scene, "
             "check the user's claimed actions and discoveries against their role and the supplied evidence. "
+            "When the scene asks for work in a live game, reject wording that turns the request into pretend play. "
             "A claim to have scouted a site or seen terrain requires support even when the detail is plausible. "
             "For either mismatch set scenario_consistent=false and identify the conflicting claim. "
             "Reject contradictions or a future scheduled event claimed to have already happened. Plausible incidental "

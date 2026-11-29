@@ -13,11 +13,11 @@ from pm.memory.evidence import EvidenceItem as MemoryCandidate
 from pm.memory.reconsolidation.coordination import ReconsolidationMode
 
 from enum import StrEnum
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 from workflows.public_speech.task_receipts import TaskReceipt, read_optional_task_receipt
 
 from pydantic import (
-    AliasChoices, AliasPath, BaseModel, ConfigDict, Field, JsonValue, SerializerFunctionWrapHandler, ValidationInfo, model_serializer, model_validator, field_validator,
+    AliasChoices, AliasPath, BaseModel, ConfigDict, Field, JsonValue, SerializerFunctionWrapHandler, StringConstraints, ValidationInfo, model_serializer, model_validator, field_validator,
 )
 
 from pm.constants import CODELET_BUDGET_DEFAULT, CODELET_BUDGET_MAX, DECISION_VARIANTS, EXPECTATION_COUNT
@@ -700,7 +700,7 @@ class AgentCodeletAnswer(BaseModel):
     each cited memory record, so the CSM can hold it.
     """
 
-    recommendation: str = Field(default="", min_length=1)
+    recommendation: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     evidence_ids: list[int] = Field(default_factory=list[int])
     records: list[RecordView] = Field(default_factory=list[RecordView])
     session_ref: str = ""

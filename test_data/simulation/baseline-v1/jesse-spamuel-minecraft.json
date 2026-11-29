@@ -14,7 +14,8 @@
   "edges": [],
   "director": {
     "duration_days": 3,
-    "scenes_per_day": 2
+    "scenes_per_day": 2,
+    "actor_guidance": "Jesse is chatting with Spamuel while he plays Minecraft on a live server. Ask him directly to do the work in his world. Jesse learns what he sees and does from his replies."
   },
   "plan": {
     "title": "Jesse plays Minecraft with Spamuel",
@@ -23,7 +24,7 @@
     "facts": [
       {
         "id": "day-1-scene-1",
-        "text": "Invite Spamuel to gather wood for a little shelter",
+        "text": "Jesse asks Spamuel to gather wood in his Minecraft world for a little shelter and report what he sees.",
         "kind": "event",
         "at": "2026-06-08T08:00:00+00:00"
       },
@@ -62,8 +63,8 @@
       {
         "id": "day-1-scene-1",
         "at": "2026-06-08T08:00:00+00:00",
-        "instruction": "Invite Spamuel to gather wood for a little shelter. Ask what he sees first.",
-        "actor_intent": "Invite Spamuel to gather wood for a little shelter. Ask what he sees first.",
+        "instruction": "Ask Spamuel to start gathering wood in Minecraft for a little shelter. Ask what he sees first.",
+        "actor_intent": "You want him to go gather wood now. Ask him to tell you what he sees in the game.",
         "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
         "fact_ids": [
           "day-1-scene-1"
@@ -135,7 +136,8 @@
     ],
     "director": {
       "duration_days": 3,
-      "scenes_per_day": 2
+      "scenes_per_day": 2,
+      "actor_guidance": "Jesse is chatting with Spamuel while he plays Minecraft on a live server. Ask him directly to do the work in his world. Jesse learns what he sees and does from his replies."
     }
   }
 }
