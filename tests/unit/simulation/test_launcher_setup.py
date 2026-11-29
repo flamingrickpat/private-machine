@@ -4,12 +4,38 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from pm.paths import REPO_ROOT
+from pm.llm.config import load_config, LlmPreset
 from simulation.baseline_minecraft import MinecraftSetup
 from simulation.local_world import LocalWorld, SetupError, seed_file
 from simulation.simulation_launcher import launch
+from simulation.source import SimulationConfigOverrides, copy_simulation_config
 
 
 class LauncherSetupTests(unittest.TestCase):
+    def test_overnight_keeps_model_and_lock_across_config_copies(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "operator.yaml"
+            chat = ("    base_url: https://openrouter.ai/api/v1\n"
+                    "    model: qwen/qwen3.8-flash\n    max_concurrent_requests: 1\n"
+                    "    require_reasoning: false\n    override_context: 86000\n")
+            source.write_text(
+                f"chat:\n  Default:\n{chat}  UnitTestEvaluator:\n{chat}"
+                "embedding:\n  base_url: https://openrouter.ai/api/v1\n  model: encoder\n  dimensions: 1024\n"
+                "inference_io:\n  single_slot_lock: chat.lock\n", encoding="utf-8")
+            launch_config = root / "launch" / "model.yaml"
+            frozen = root / "attempt" / "model.yaml"
+            copy_simulation_config(source, launch_config, SimulationConfigOverrides(overnight=True))
+            copy_simulation_config(launch_config, frozen)
+            settings = load_config(frozen)
+            for preset in LlmPreset:
+                connection = settings.chat[preset].resolve()
+                self.assertEqual(connection.model, "qwen/qwen3.8-flash")
+                self.assertEqual(connection.override_context, 86000)
+                self.assertEqual(connection.max_concurrent_requests, 1)
+                self.assertFalse(connection.require_reasoning)
+                self.assertEqual(connection.io.single_slot_lock, root / "chat.lock")
+
     def test_missing_installation_config_names_the_example(self) -> None:
         with TemporaryDirectory() as folder:
             path = Path(folder) / "config_simulation.yaml"

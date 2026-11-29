@@ -38,6 +38,8 @@ class InferenceIO(BaseModel):
     prompt_log: bool = Field(default=True, description="Write request and response evidence.")
     prompt_log_directory: Path | None = Field(default=None,
         description="Override the persona prompt directory. Paths are relative to this YAML.")
+    single_slot_lock: Path | None = Field(default=None,
+        description="Share one chat slot across processes using this lock file. Relative paths start beside this YAML.")
 
 
 class Connection(BaseModel):
@@ -203,8 +205,11 @@ def load_config(path: str | Path) -> ModelConfig:
     prompt_directory = config.inference_io.prompt_log_directory
     if prompt_directory is not None:
         prompt_directory = (path.parent / prompt_directory.expanduser()).resolve()
+    single_slot_lock = config.inference_io.single_slot_lock
+    if single_slot_lock is not None:
+        single_slot_lock = (path.parent / single_slot_lock.expanduser()).resolve()
     config.inference_io = config.inference_io.model_copy(update={
-        "cache_directory": cache_directory, "prompt_log_directory": prompt_directory,
+        "cache_directory": cache_directory, "prompt_log_directory": prompt_directory, "single_slot_lock": single_slot_lock,
     })
     for preset, connection in config.chat.items():
         script = connection.startup_script

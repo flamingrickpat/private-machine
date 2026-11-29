@@ -33,7 +33,7 @@ from pm.llm.config import Connection
 from pm.llm.prompt_log import ConversationCache, conversation_cache
 from pm.llm.cache import completion_hash
 from pm.llm.prompt_images import store_prompt_images
-from pm.llm.concurrency import inference_admission
+from pm.llm.concurrency import connection_admission
 
 #: A value returned by one awaited endpoint operation.
 T = TypeVar("T")
@@ -253,8 +253,7 @@ class JsonClient:
                 failure = None
                 try:
                     if chat:
-                        async with inference_admission(self.connection.base_url,
-                                max_concurrent_requests=self.connection.max_concurrent_requests).slot(cancel):
+                        async with connection_admission(self.connection).slot(cancel):
                             if request_hash is None and self.database is not None:
                                 assert payload is not None
                                 request_hash = completion_hash(self.connection.base_url, payload)

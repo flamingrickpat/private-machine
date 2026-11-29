@@ -30,7 +30,7 @@ from pm.llm.config import Connection
 from pm.llm.completion import AnswerAttemptsExhausted, Completion, SampleBudget
 from pm.context_render.prompt import RendererCaptureOptions
 from pm.llm.prompt_encoding import TurnInput
-from pm.llm.concurrency import inference_admission
+from pm.llm.concurrency import connection_admission
 
 
 async def complete_chat_with_retry(
@@ -109,7 +109,7 @@ class LazyStageModel:
         self.owner = owner
         self.live_test = live_test
         self.capture_options = capture_options if capture_options is not None else RendererCaptureOptions()
-        self.admission = inference_admission(connection.base_url, max_concurrent_requests=connection.max_concurrent_requests)
+        self.admission = connection_admission(connection)
         self._lock = Lock()
         self._client: ChatClient | None = None
 

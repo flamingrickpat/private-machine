@@ -8,6 +8,7 @@ The inference queue admits work according to priority.
 | --- | --- |
 | `inference_io.validation_attempts` | Maximum samples for one validation decision, including the first. Defaults to 10. |
 | `max_concurrent_requests` | Caps simultaneous chat requests admitted by PM to the same endpoint URL. Presets that share the URL use the lowest finite limit. |
+| `inference_io.single_slot_lock` | Processes that use the same lock file share one chat slot. Relative paths start beside the model YAML. |
 | `request_timeout_seconds` | Includes time queued at the model server. |
 | `context_window` and `override_context` | Supply and cap the serving context. |
 | `context_input_fraction` | Reserves part of the window for response and framing. |
@@ -17,6 +18,9 @@ The inference queue admits work according to priority.
 With one slot, an active request holds the slot until it finishes or is cancelled.
 Priority decides who gets the next slot. A single cognitive cycle can make many consecutive requests.
 Restart the process to raise a previously applied endpoint limit.
+
+For concurrent single-slot simulations, give each simulation its own lock file.
+Its controller and companions use the same file. Embedding requests run independently.
 
 Structured generation and its output repairs share the same sample count. A valid answer ends the decision immediately.
 After exhaustion, ordinary interaction can retain a usable decision and choose a sample from the most frequent executable route.

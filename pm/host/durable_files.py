@@ -112,11 +112,14 @@ class ProcessLock:
                 OperatingSystem.lock_file(stream)
                 self.stream = stream
                 return self
-            except OSError as error:
+            except (PermissionError, BlockingIOError) as error:
                 if not wait:
                     stream.close()
                     raise BodyBusy(f"Resource is owned: {self.path}.") from error
                 time.sleep(0.05)
+            except OSError:
+                stream.close()
+                raise
 
     def close(self) -> None:
         """Release this handle after external cleanup."""

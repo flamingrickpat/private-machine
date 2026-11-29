@@ -14,11 +14,14 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
 import logging
+from pathlib import Path
 from time import monotonic
 from threading import Event, Lock
 from typing import TypeVar
 from contextlib import asynccontextmanager, contextmanager
 import asyncio
+from pm.host.durable_files import BodyBusy, ProcessLock
+from pm.llm.config import Connection
 
 class InferenceRole(StrEnum):
     """Identify a call's scheduling purpose without granting memory authority."""
@@ -33,7 +36,7 @@ class InferenceRole(StrEnum):
 
 
 _ROLE: ContextVar[InferenceRole] = ContextVar("inference_role", default=InferenceRole.Cognition)
-_ADMISSIONS: dict[str, "InferenceAdmission"] = {}
+_ADMISSIONS: dict[tuple[str, Path | None], "InferenceAdmission"] = {}  # pm-lint: allow PM004 -- endpoint and lock identify one admission queue
 _ADMISSIONS_LOCK = Lock()
 _LOGGER = logging.getLogger(__name__)
 
@@ -67,10 +70,11 @@ class InferenceAdmission:
 
     Triage, critical, interaction, then ordinary work receive the next free
     slot before memory reconsolidation. In-flight requests keep their slots
-    until they finish or cancel. Capacity is process-local.
+    until they finish or cancel. An optional file lock serializes requests across processes.
     """
 
-    def __init__(self, max_concurrent_requests: int | None = None) -> None:
+    def __init__(self, max_concurrent_requests: int | None = None, single_slot_lock: Path | None = None) -> None:
+        self.single_slot_lock: Path | None = single_slot_lock
         self._lock: Lock = Lock()
         self._waiting: list[AdmissionTicket] = []
         self._active: set[AdmissionTicket] = set()
@@ -108,6 +112,7 @@ class InferenceAdmission:
         queued_at = monotonic()
         admitted_at: float | None = None
         ticket = AdmissionTicket(role=_ROLE.get())
+        shared_slot = ProcessLock(self.single_slot_lock) if self.single_slot_lock is not None else None
         with self._lock:
             self._waiting.append(ticket)
         try:
@@ -118,15 +123,23 @@ class InferenceAdmission:
                     limit = self.max_concurrent_requests
                     unlimited = limit <= 0 or limit >= 9999
                     if unlimited or (len(self._active) < limit and self._next_ticket() is ticket):
-                        self._waiting.remove(ticket)
-                        self._active.add(ticket)
-                        admitted_at = monotonic()
-                        break
-                await asyncio.sleep(0.01)
+                        try:
+                            if shared_slot is not None:
+                                shared_slot.acquire()
+                        except BodyBusy:
+                            pass  # Another participant or the simulation controller owns the chat slot.
+                        else:
+                            self._waiting.remove(ticket)
+                            self._active.add(ticket)
+                            admitted_at = monotonic()
+                            break
+                await asyncio.sleep(0.05 if shared_slot is not None else 0.01)
             _LOGGER.info("Inference admitted role=%s queue_seconds=%.3f limit=%s",
                          ticket.role.value, admitted_at - queued_at, limit)
             yield
         finally:
+            if shared_slot is not None:
+                shared_slot.close()
             with self._lock:
                 if admitted_at is None:
                     self._waiting.remove(ticket)
@@ -137,13 +150,20 @@ class InferenceAdmission:
                              ticket.role.value, monotonic() - admitted_at)
 
 
-def inference_admission(endpoint: str, *, max_concurrent_requests: int | None = None) -> InferenceAdmission:
+def connection_admission(connection: Connection) -> InferenceAdmission:
+    return inference_admission(connection.base_url, max_concurrent_requests=connection.max_concurrent_requests,
+                               single_slot_lock=connection.io.single_slot_lock)
+
+
+def inference_admission(endpoint: str, *, max_concurrent_requests: int | None = None,
+                        single_slot_lock: Path | None = None) -> InferenceAdmission:
     """Share configured capacity across clients using the same endpoint."""
     with _ADMISSIONS_LOCK:
-        if endpoint not in _ADMISSIONS:
-            _ADMISSIONS[endpoint] = InferenceAdmission(max_concurrent_requests)
-            return _ADMISSIONS[endpoint]
-        admission = _ADMISSIONS[endpoint]
+        key = (endpoint, single_slot_lock)
+        if key not in _ADMISSIONS:
+            _ADMISSIONS[key] = InferenceAdmission(max_concurrent_requests, single_slot_lock)
+            return _ADMISSIONS[key]
+        admission = _ADMISSIONS[key]
         if max_concurrent_requests is not None:
             admission.apply_endpoint_limit(max_concurrent_requests)
         return admission

@@ -63,7 +63,7 @@ def prepare(root: Path, config: Path) -> RunEngine:
     director = DirectorSettings(duration_days=6, scenes_per_day=2, minimum_turns_per_scene=5,
                                 actor_guidance=voice)
     scenes = [
-        "You've downloaded PM from GitHub on your Windows laptop, configured DeepSeek via OpenRouter and created Iona. Send a tentative hello before work. You wonder what she knows about you already.",
+        "You've downloaded PM from GitHub on your Windows laptop, configured your model via OpenRouter and created Iona. Send a tentative hello before work. You wonder what she knows about you already.",
         "During the quiet end of your shift, describe the lopsided blackbird somebody drew on the chalkboard. You'd like company while counting trays.",
         "Your boss wants a tidy printed menu. You offered to erase the bird and now regret volunteering. Find out whether Iona even likes it from your description.",
         "You blamed Kit for the bird. Your sister Sal drew it while collecting a spare key. Tell Iona how you found out; let the conversation wander.",

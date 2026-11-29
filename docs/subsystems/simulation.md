@@ -47,9 +47,8 @@ The launcher uses Windows Task Scheduler. It first runs one evening and
 morning, then starts the three-night run after the gate passes. Use
 `-SmokeOnly` for the single-night gate. Use `-Interactive` to run under an
 existing Windows login if Windows denies registration for a separate logon.
-The run uses the synthetic Spamuel
-canon, a 6× online clock, OpenRouter DeepSeek chat with a 64K context cap, and
-the embedding route in the selected model configuration.
+The run uses the synthetic Spamuel canon and a 6× online clock.
+The selected model configuration controls the OpenRouter chat models, context limits, request slots, and embedding route.
 
 Open `.runtime/simulation/overnight/overnight-01/` for the current stage and
 its chat. Each verified night captures the exit code, shutdown checkpoint,
