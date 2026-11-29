@@ -45,6 +45,7 @@ from pm.records.lineage import RecordLineage
 from pm.records.memory_records import ActionSchemaRecord, Feature
 from pm.runs.workflow_module import CognitiveWorkflow
 from workflows.input_triage.host import build_input_request
+from workflows.input_triage.workflow_requests import is_public_player_dialogue
 from workflows.input_triage.schemas import InputSourcePayload
 from workflows.interaction.records import interaction_owned_sources, interaction_receipts
 from workflows.interaction.schemas import InteractionMetadata, InteractionOutcome, InteractionReceipt, InteractionRequest
@@ -369,15 +370,21 @@ class Interaction(CognitiveWorkflow):
                 if action_state.dispatch_status == "pending" and action_state.public_reply_id is None:
                     retired_actions.add(prior_id)
             receipt = receipt.model_copy(update={"replaced_reply_ids": tuple(sorted(retired_actions))})
-            scope = view.get(receipt.source_ids[0]).scope
+            source_record = view.get(receipt.source_ids[0])
+            scope = source_record.scope
             if receipt.outcome == InteractionOutcome.WorkflowAction:
                 dispatch = receipt.dispatch
                 if dispatch is None:
                     raise ValueError("A routine workflow action lost its dispatch.")
-                if (dispatch.correlation_id != request.correlation_id
+                source_matches = True
+                if receipt.classified_minecraft_source_id is not None:
+                    source_matches = (isinstance(source_record, Feature) and is_public_player_dialogue(source_record)
+                                      and source_record.content == dispatch.arguments.instructions)
+                if (not source_matches or dispatch.correlation_id != request.correlation_id
                         or not self.main_cognition.can_admit_routine_workflow(
                             dispatch, receipt.dependencies.partner_entity_id, scope)):
-                    receipt = receipt.model_copy(update={"outcome": InteractionOutcome.Reconsider, "dispatch": None})
+                    receipt = receipt.model_copy(update={"outcome": InteractionOutcome.Reconsider, "dispatch": None,
+                                                         "classified_minecraft_source_id": None})
             if (receipt.outcome == InteractionOutcome.Reconsider and receipt.route is not None
                     and receipt.route.action_type == "ToolCallAndReply"):
                 group = prepare_work(self._request).state.stimulus_groups[0]

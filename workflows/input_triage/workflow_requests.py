@@ -17,6 +17,13 @@ from workflows.main_cognition.schemas import ActionArguments, ActionRequest, Rec
 from workflows.public_speech.dependencies import latest_partner_input
 
 
+def is_public_player_dialogue(source: Feature) -> bool:
+    """Whether this feature records an actual public utterance from a user."""
+    return (source.feature_type == FeatureType.Dialogue and source.causal
+            and source.interlocus == InterlocusType.Public and source.provenance is not None
+            and source.provenance.source_kind == SourceKind.User)
+
+
 def stage_workflow_requests(ghost: MemoryStore, view: Snapshot, batch: WriteBatch,
                             assessment: EarlyTriageAssessment,
                             catalogue: WorkflowCatalogue, *, allow_start: bool = True) -> dict[int, int]:  # pm-lint: allow PM004 -- action IDs indexed by source knoxel ID
@@ -47,8 +54,7 @@ def stage_workflow_requests(ghost: MemoryStore, view: Snapshot, batch: WriteBatc
         source = view.get(item.knoxel_id)
         if not isinstance(source, Feature) or source.feature_type != FeatureType.Dialogue:
             raise TypeError(f"Workflow request {item.knoxel_id} requires a dialogue input.")
-        if (source.provenance is None or source.provenance.source_kind != SourceKind.User
-                or source.interlocus != InterlocusType.Public or not source.causal):
+        if not is_public_player_dialogue(source):
             continue
         if RecordMetadataView.model_validate(source.metadata).exchange_status != "pending":
             continue

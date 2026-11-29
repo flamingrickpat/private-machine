@@ -66,6 +66,8 @@ class InteractionReceipt(BaseModel):
     dispatch: ActionDispatch | None = None
     dependencies: WorkDependencies
     action_request: ActionRequest | None = None
+    classified_minecraft_source_id: int | None = Field(default=None,
+        description="Original player message that early triage classified as an explicit Minecraft start.")
     reconsider_after_reply: bool = Field(default=False, description="Main cognition still owns the proposed work while Story owns the conversational answer.")
     replaced_reply_ids: tuple[int, ...] = Field(default=(), description="Older reply actions displaced by this selection.")
 
@@ -77,6 +79,14 @@ class InteractionReceipt(BaseModel):
     @model_validator(mode="after")
     def coherent_outcome(self) -> Self:
         """Reject contradictory internal results before the host writes them."""
+        classified_start = self.classified_minecraft_source_id is not None
+        if classified_start and (
+            self.outcome != InteractionOutcome.WorkflowAction or self.source_ids != [self.classified_minecraft_source_id]
+            or self.decision.guidance_disposition != GuidanceDisposition.Follow
+            or self.route is None or self.route.workflow_name != "minecraft" or self.route.action_type != "ToolCallAndReply"
+            or self.dispatch is None or self.dispatch.workflow_name != "minecraft"
+        ):
+            raise ValueError("A classified Minecraft start must dispatch the task for its original player message.")
         if self.reconsider_after_reply and (self.outcome != InteractionOutcome.Reply or self.route is None
                                             or self.route.action_type != "ToolCallAndReply"):
             raise ValueError("A deferred task needs a local reply and the original combined route.")
@@ -95,7 +105,8 @@ class InteractionReceipt(BaseModel):
             if self.dispatch is None or self.route is None:
                 raise ValueError("A routine workflow action requires a selected dispatch and explicit partner request.")
             private = self.dispatch.workflow_name == "assistant" and self.dispatch.action_type == "ToolCall"
-            if not private and (not self.decision.explicit_workflow_request or self.dispatch.action_type != "ToolCallAndReply" or not self.dispatch.workflow_name):
+            explicit_request = self.decision.explicit_workflow_request or classified_start
+            if not private and (not explicit_request or self.dispatch.action_type != "ToolCallAndReply" or not self.dispatch.workflow_name):
                 raise ValueError("A routine workflow action requires a named managed action with public reporting.")
             if self.inhibition is None or self.inhibition.verdict is InhibitionVerdict.SILENCE:
                 raise ValueError("A routine workflow action requires an allowed move.")

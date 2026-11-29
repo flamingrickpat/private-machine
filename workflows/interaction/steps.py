@@ -17,8 +17,8 @@ from workflows.interaction.schemas import (
 )
 from workflows.public_speech.situational_guidance import GuidanceDisposition
 from workflows.main_cognition.affect import describe_mental_state, regulation_mode
-from workflows.main_cognition.cycle_work import CycleWork
-from workflows.main_cognition.schemas import InhibitionVerdict
+from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
+from workflows.main_cognition.schemas import ActionArguments, InhibitionVerdict, RouteChoice
 from pm.runs.role_io import write_report
 from workflows.main_cognition.phases import decide, intake, route, triage
 from workflows.main_cognition.phases.model import complete, phase_prompts
@@ -50,6 +50,24 @@ def prepare_work(request: InteractionRequest) -> CycleWork:
         regulation=regulation_mode(state.mental_state, state.mental_state),
     )
     return work
+
+
+def classified_minecraft_start(cycle: CycleRequest, choice: RouteChoice) -> ActionArguments | None:
+    """Recover the player's exact task when a triaged start reaches ordinary selection."""
+    if choice.workflow_name != "minecraft" or choice.action_type != "ToolCallAndReply":
+        return None
+    if choice.arguments.operation not in {"", "start"} or choice.arguments.run_id or choice.arguments.workflow_name:
+        return None
+    if len(cycle.stimuli) != 1 or cycle.early_triage is None or len(cycle.early_triage.items) != 1:
+        return None
+    source = cycle.stimuli[0]
+    item = cycle.early_triage.items[0]
+    if source.entity_id is None or source.entity_id != cycle.user_entity_id or item.knoxel_id != source.knoxel_id:
+        return None
+    task = item.workflow_task
+    if item.category == "Critical" or item.body_operation is not None or task is None or task.workflow_name != "minecraft":
+        return None
+    return ActionArguments(instructions=source.text, constraints=list(task.constraints))
 
 
 def select_interaction(context: RoleContext, request: InteractionRequest) -> InteractionReceipt:
@@ -99,6 +117,9 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
         variants=list(answer.variants), stimulus_ids=source_ids)]
     work = route.select_routes(context, work)
     choice = work.routes[0].route
+    classified_start = classified_minecraft_start(request.cycle, choice)
+    explicit_request = answer.explicit_workflow_request or classified_start is not None
+    classified_source_id: int | None = None
     # One ordinary decision has one primary route. An optional parallel assistant inquiry
     # cannot delay a partner's admissible request to start or update a worker.
     local_reply = choice.action_type == "Reply" and choice.workflow_name == "dialogue_story"
@@ -112,13 +133,17 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
         dispatch = work.dispatches[0]
         dispatch.action_id = request.selection_id + ":assistant"
         outcome = InteractionOutcome.WorkflowAction
-    elif (answer.explicit_workflow_request and answer.guidance_disposition == GuidanceDisposition.Follow
+    elif (explicit_request and answer.guidance_disposition == GuidanceDisposition.Follow
           and choice.action_type == "ToolCallAndReply" and work.dispatches
           and work.dispatches[0].status == "dispatched"
           and (choice.workflow_name == "self_management" and choice.arguments.operation in {"status", "update", "terminate"}
                or any(option.name == choice.workflow_name and option.routine_start
                       for option in decide.available_workflows(work)))):
         dispatch = work.dispatches[0]
+        if classified_start is not None:
+            classified_source_id = source_ids[0]
+            dispatch.arguments = classified_start
+            dispatch.content = classified_start.instructions
         dispatch.action_id = request.selection_id + ":workflow"
         outcome = InteractionOutcome.WorkflowAction
     elif choice.action_type in {"Idle", "Ignore"} and answer.guidance_disposition == GuidanceDisposition.Follow:
@@ -127,7 +152,7 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
         outcome = InteractionOutcome.Reconsider
     return InteractionReceipt(selection_id=request.selection_id, source_ids=source_ids,
         outcome=outcome, decision=answer, inhibition=inhibition, route=choice, dispatch=dispatch,
-        dependencies=request.dependencies)
+        dependencies=request.dependencies, classified_minecraft_source_id=classified_source_id)
 
 
 def run(context: RoleContext) -> dict[str, str]:
