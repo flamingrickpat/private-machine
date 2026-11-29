@@ -60,6 +60,7 @@ class NearbyEntity(BaseModel):
     entity_id: int
     entity_type: str
     username: str | None = None
+    dropped_item: WorldItem | None = None
     position: WorldPosition
     distance: float
     health: float | None = None
@@ -194,6 +195,8 @@ def render_world_observation(observation: WorldObservation) -> str:
         identity = entity.entity_type
         if identity == "player":
             identity = f"player {entity.username}" if entity.username else "player (username unknown)"
+        elif entity.dropped_item is not None:
+            identity = f"dropped {item_text(entity.dropped_item)}"
         lines.append(f"Entity {entity.entity_id} {identity}: {coordinates(entity.position)}; distance {entity.distance:.2f}; health {entity.health}")
     if len(ranked_blocks) > 12 or len(ranked_entities) > 8:
         lines.append(f"Other distant observations omitted: {max(0, len(ranked_blocks)-12)} block groups, {max(0, len(ranked_entities)-8)} entities. Original observation remains in its receipt.")
