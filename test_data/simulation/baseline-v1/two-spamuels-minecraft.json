@@ -29,7 +29,8 @@
   ],
   "director": {
     "duration_days": 3,
-    "scenes_per_day": 2
+    "scenes_per_day": 2,
+    "actor_guidance": "Jesse chats with Spamuel 1 and Spamuel Alpha, who control the two Minecraft players. Give requests to the player addressed in the scene. Ask what they see or did. Jesse learns about terrain, materials and construction from their messages."
   },
   "plan": {
     "title": "Spamuel Alpha and Spamuel 1 share a survival world",
@@ -38,7 +39,7 @@
     "facts": [
       {
         "id": "day-1-scene-1",
-        "text": "Introduce the shared survival job: find a spot for a shelter and coordinate with the other player.",
+        "text": "Jesse asks Spamuel 1 to find a shelter site and coordinate with Spamuel Alpha.",
         "kind": "event",
         "at": "2026-06-08T08:00:00+00:00"
       },
@@ -77,9 +78,9 @@
       {
         "id": "day-1-scene-1",
         "at": "2026-06-08T08:00:00+00:00",
-        "instruction": "Introduce the shared survival job: find a spot for a shelter and coordinate with the other player.",
-        "actor_intent": "Introduce the shared survival job: find a spot for a shelter and coordinate with the other player.",
-        "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
+        "instruction": "Jesse wants the two Minecraft players to find a shelter site together.",
+        "actor_intent": "Ask Spamuel 1 to scout for a shelter site in Minecraft and coordinate with Spamuel Alpha.",
+        "completion": "Jesse has asked Spamuel 1 to scout and coordinate with Alpha, and allowed the exchange to develop.",
         "fact_ids": [
           "day-1-scene-1"
         ],
@@ -149,7 +150,8 @@
     ],
     "director": {
       "duration_days": 3,
-      "scenes_per_day": 2
+      "scenes_per_day": 2,
+      "actor_guidance": "Jesse chats with Spamuel 1 and Spamuel Alpha, who control the two Minecraft players. Give requests to the player addressed in the scene. Ask what they see or did. Jesse learns about terrain, materials and construction from their messages."
     }
   }
 }
