@@ -52,7 +52,7 @@ def run(context: RoleContext) -> dict[str, str]:
         target = request.body_target
         appended.append(Turn(Role.User, f"Minecraft run {target.run_id} is {target.state}. On the current input only, "
             "set body_operation to stop for an explicit request to stop or pause body work (including stop and report where); use yield to explicitly free the body for another task; "
-            "status for a progress question about that work; resume for an explicit request to continue stopped work. "
+            "status for a progress question about that work; update for a change of plan or requirements on the active job; resume for an explicit request to continue stopped work. "
             'Each element of items must contain its own "body_operation" field, even when null. '
             'Example item fragment: {"body_operation": "status", "workflow_task": null}. '
             "Quoted or hypothetical requests do not authorize control. Leave workflow_task null for these operations."))

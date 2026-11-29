@@ -297,7 +297,7 @@ class TriageItem(BaseModel):
     relevance: float = 0.0
     reasoning: str = ""
     evidence_ids: list[int] = Field(default_factory=list[int])
-    body_operation: Literal['stop', 'status', 'resume', 'yield'] | None = None
+    body_operation: Literal['stop', 'status', 'update', 'resume', 'yield'] | None = None
     workflow_task: WorkflowTaskRequest | None = None
 
 
@@ -340,7 +340,7 @@ class TriageResult(BaseModel):
                 raise ValueError(f"Classify exactly these event IDs once each: {expected_ids}.")
             for item in self.items:
                 if info.context.classify_body_operation and "body_operation" not in item.model_fields_set:
-                    raise ValueError(f"Add body_operation inside items for knoxel_id {item.knoxel_id}: status, stop, resume, yield, or null.")
+                    raise ValueError(f"Add body_operation inside items for knoxel_id {item.knoxel_id}: status, update, stop, resume, yield, or null.")
                 if item.body_operation and item.workflow_task:
                     raise ValueError("An existing body operation and a new workflow task cannot share a triage item.")
                 unknown_sources = sorted(set(item.evidence_ids) - info.context.shown_evidence_ids)
@@ -1038,6 +1038,7 @@ class RouteCheck(BaseModel):
     allow_imperfect: bool = False
     updatable_run_ids: frozenset[str] = frozenset()
     pending_revision_run_ids: frozenset[str] = frozenset()
+    player_body_requests: dict[str, int] = Field(default_factory=dict[str, int])
     partner_sources: frozenset[int] = frozenset()
     change_sources: frozenset[int] = frozenset()
 
@@ -1110,11 +1111,27 @@ class RouteAnswer(RouteChoice):
             raise ValueError("Choose a named self-management operation.")
         if self.action_type not in QUIET_ACTIONS and (args.operation == "update" or
                 (args.run_id and not args.operation and self.workflow_name != "self_management")):
+            original_player_input = check.player_body_requests.get(args.run_id)
+            if original_player_input is not None:
+                player_changes = check.partner_sources.intersection(check.change_sources)
+                if not any(source > original_player_input for source in player_changes):
+                    # Resampling this decision cannot produce a new player instruction.
+                    # Keep the reason in the cycle and dispatch no update or parallel work.
+                    self.reasoning = f"Skipped the proposed update to {args.run_id}. This decision has no new player instruction."
+                    self.action_type = "Ignore"
+                    self.workflow_name = ""
+                    self.arguments = ActionArguments()
+                    self.parallel_inquiry = ""
+                    return self
             if args.run_id not in check.updatable_run_ids:
                 raise ValueError("The target run must be open for instruction changes.")
-            if args.change_source_id not in check.change_sources or (not check.allow_imperfect and not args.change_reason.strip()):
+            if args.change_source_id is None or args.change_source_id not in check.change_sources or (not check.allow_imperfect and not args.change_reason.strip()):
                 raise ValueError("An update needs a current change_source_id and a concrete change_reason. "
                                  "If the goal is unchanged, let the worker continue.")
+            if original_player_input is not None and (args.change_source_id not in check.partner_sources
+                    or args.change_source_id <= original_player_input):
+                raise ValueError("The body worker owns this player goal. Only a new player instruction changes it. "
+                                 "Use a milestone to report progress or let gameplay continue.")
             if args.run_id in check.pending_revision_run_ids and args.change_source_id not in check.partner_sources:
                 raise ValueError("The worker has not consumed its last revision. Let it reach its boundary "
                                  "unless a new partner instruction supersedes that revision.")
@@ -1264,6 +1281,8 @@ class ManagedRunView(BaseModel):
     instructions: str | None = None
     parent_correlation: str | None = None
     singleton_key: str = ""
+    original_player_input_id: int | None = Field(default=None, validation_alias=AliasChoices(
+        "original_player_input_id", AliasPath("arguments", "_public_original_request_id")))
     original_instructions: str = Field(default="", validation_alias=AliasChoices("original_instructions",
         AliasPath("events", 0, "message", "receipt", "instructions"), AliasPath("arguments", "instructions")))
     revision: int = 0

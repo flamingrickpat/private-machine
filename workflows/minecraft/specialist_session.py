@@ -19,7 +19,7 @@ from pm_workflows.drivers import PmCoderDriver
 
 from workflows.minecraft_body.gateway import BodyGateway, READ_TOOLS
 from pm.host.mcp_listeners import serve_services
-from workflows.minecraft.schemas import MinecraftRequest
+from workflows.minecraft.schemas import BodyRoleResult, MinecraftRequest
 from workflows.minecraft.execution_contracts import ActorAcceptance, LeafSpecification
 from workflows.minecraft.rendering import (LeafRenderInput, SpecialistRenderInput, ReconciliationEvidence, render_leaf_specification, render_specialist, render_reconciliation)
 from workflows.minecraft_project.planning.context_contracts import RecoveryFacts
@@ -83,7 +83,7 @@ def leaf_execution_context(request: MinecraftRequest) -> LeafSpecification:
         project=request.acceptance.project)
 
 
-def run_specialist_session(context: RoleContext) -> dict[str, Any]:
+def run_specialist_session(context: RoleContext) -> BodyRoleResult:
     """Hold one body lease through the native session and external cleanup.
 
     The configured model session preserves pm-coder context discovery and

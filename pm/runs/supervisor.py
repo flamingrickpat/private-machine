@@ -799,12 +799,15 @@ class ManagedRunSupervisor:
         """Return the latest durable receipt of one run."""
         return ManagedRunReceipt.from_dict(self.get(run_id)).to_dict()
 
-    def update(self, run_id: str, instructions: str, *, request_id: str = "") -> dict:
+    def update(self, run_id: str, instructions: str, *, request_id: str = "",
+               expected_epoch: int | None = None, amend: bool = False) -> ManagedRunData:
         """Queue one instruction revision. Duplicate request IDs are idempotent."""
         with self._lock:
             current = ManagedRunReceipt.from_dict(self.get(run_id))
             if request_id and request_id in current.request_ids:
                 return current.to_dict()
+            if expected_epoch is not None and current.execution_epoch != expected_epoch:
+                raise ManagedRunError(f"Run {run_id} changed epoch before the instruction could be updated.")
             if current.state not in ACTIVE_STATES:
                 raise ManagedRunError(
                     f"Run {run_id!r} is {current.state} and cannot accept an update."
@@ -818,6 +821,8 @@ class ManagedRunSupervisor:
                     current.request_ids.append(request_id)
                     return self._persist(current)
                 return current.to_dict()
+            if amend:
+                instructions = f"{current.instructions}\nLatest player instruction (supersedes earlier directions where they conflict): {instructions}"
             current.instructions = instructions
             current.revision += 1
             current.latest_event = f"instruction revision {current.revision} queued"
@@ -832,7 +837,7 @@ class ManagedRunSupervisor:
             return receipt
 
     def instructions_at_boundary(self, run_id: str, *, wait: bool = False, close: bool = False,
-                                 epoch: int | None = None) -> BoundaryInstructions:
+                                 epoch: int | None = None, expected_revision: int | None = None) -> BoundaryInstructions:
         """Consume the latest revision on the worker thread, or wait for one.
 
         Closing the final boundary rejects subsequent updates. The receipt
@@ -855,7 +860,8 @@ class ManagedRunSupervisor:
             if current.state == "cancelled" or (epoch is not None and current.execution_epoch != epoch):
                 self._cancels[run_id].set()
                 raise WorkflowTerminated()
-            updates_open = current.updates_open and not close
+            close_revision = close and (expected_revision is None or expected_revision == current.revision)
+            updates_open = current.updates_open and not close_revision
             if current.applied_revision == current.revision and current.updates_open == updates_open:
                 # Checking an unchanged boundary must not rewrite the full
                 # companion checkpoint before every Minecraft tool call.

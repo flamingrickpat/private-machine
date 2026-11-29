@@ -22,8 +22,7 @@ phases:
 
 # Minecraft body
 
-The default role runs one sustained pm-coder specialist through a scoped MCP
-gateway. The session retains one body lease and checks instructions before
-each tool call. It writes an actor journal, screenshots, a world record, and
-a task handoff. The configured text model cannot interpret screenshot pixels.
-Explicit W8 actions retain the narrow boundary-check path. The MCP must be running.
+The default role plays the whole accepted goal through a scoped Minecraft MCP gateway.
+The gateway journals body actions and checks the current player instruction before each mutation.
+The worker can publish milestones and propose completion conditions for fresh world checks.
+Explicit project leaves use the specialist contract. Explicit body actions use the boundary-check path.

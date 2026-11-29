@@ -99,7 +99,7 @@ class BaselineCampaign:
         endpoints: set[str] = set()
         for run in self.runs:
             plan = run.template.plan
-            if plan is None or len({step.at.date() for step in plan.steps}) != 3:
+            if plan is None or (not plan.open_ended_minecraft and len({step.at.date() for step in plan.steps}) != 3):
                 raise ValueError(f"{run.scenario} needs a fixed three-day plan.")
             for participant in run.template.participants:
                 home = Path(participant.home).expanduser()
@@ -200,6 +200,10 @@ class BaselineCampaign:
             for engine in ready:
                 engine.start()
             while any(engine.thread is not None and engine.thread.is_alive() for engine in engines):
+                for engine in ready:
+                    if (engine.root / "STOP").exists() and not engine.request.is_set():
+                        if engine.view()["status"] in {"starting", "running"}:
+                            engine.pause(stop=True)
                 if services is not None:
                     services.check_processes()
                 time.sleep(2)
@@ -207,7 +211,10 @@ class BaselineCampaign:
                 if engine.thread is None:
                     raise RuntimeError(f"Missing controller thread for {engine.root}.")
                 engine.thread.join()
-                if engine.view()["status"] != "completed":
+                status = engine.view()["status"]
+                if status == "stopped" and (engine.root / "STOP").exists():
+                    continue
+                if status != "completed":
                     raise RuntimeError(f"Inspect {engine.root}: {engine.view()['status']}")
         finally:
             for engine in engines:

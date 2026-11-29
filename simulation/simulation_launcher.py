@@ -19,11 +19,13 @@ from simulation.baseline import BaselineCampaign, Scenario
 from simulation.baseline_minecraft import MinecraftSetup
 from simulation.local_world import LocalWorld, Settings, SetupError
 from simulation.personas import CANON, DEFAULT_RUNS, canon_home, write_home
+from simulation.plans import ScenarioPlan
 from simulation.source import SimulationConfigOverrides, copy_simulation_config
 
 
 class Installation(Settings):
     model_config_path: Path
+    open_ended_minecraft: bool = False
     base_checkpoint: Path | None
     mcp_checkout: Path
     server_installation: Path
@@ -83,6 +85,17 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
         raise SetupError(f"Select one of the four versioned scenario files in {suite}.")
     campaign = BaselineCampaign(run_id, config, scenario)
     run = campaign.runs[0]
+    if installation.open_ended_minecraft:
+        plan = run.template.plan
+        if scenario not in (Scenario.Coplay, Scenario.Multiplayer) or plan is None:
+            raise SetupError("Open-ended play requires a versioned Minecraft scenario.")
+        openings = [next(step for step in plan.steps if step.target == member.id)
+                    for member in run.template.participants]
+        steps = [step.model_copy(update={"at": plan.start_time}) for step in openings]
+        opening_facts = {key for step in steps for key in step.fact_ids}
+        facts = [fact.model_copy(update={"at": plan.start_time}) for fact in plan.facts if fact.id in opening_facts]
+        run.template.plan = ScenarioPlan(title=plan.title, brief="Ongoing survival play with Jesse.",
+            start_time=plan.start_time, facts=facts, steps=steps, director=plan.director, open_ended_minecraft=True)
     if installation.time_multiplier is not None:
         run.template.time_multiplier = installation.time_multiplier
     root = DEFAULT_RUNS / "instances" / run.root.name
@@ -134,7 +147,7 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
             from simulation.current import append_current
             append_current(f"{run.root.name} · starting scenario · evidence in {run.root}")
             campaign.launch(resume=False, layout=layout, services=world)
-            append_current(f"{run.root.name} · completed")
+            append_current(f"{run.root.name} · {run.progress().status}")
         finally:
             if world is not None:
                 world.close()

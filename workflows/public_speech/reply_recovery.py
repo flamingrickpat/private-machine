@@ -112,6 +112,11 @@ def task_evidence(receipt: TaskReceipt) -> TaskReceipt:
     if not header.verified:
         return result
     match header.schema_name:
+        case "pm.minecraft-goal-report.v1":
+            from workflows.minecraft_project.acceptance import GoalEvidence
+            facts = GoalEvidence.model_validate_json((root / "outbox/goal-evidence.json").read_bytes())
+            result.task_verified = receipt.state == "completed" and facts.goal == header.goal and facts.verified()
+            result.minecraft_verification = TaskVerificationEvidence(verified=result.task_verified, checks=facts.checks())
         case "pm.minecraft-project-report.v1":
             from workflows.minecraft_project.acceptance import verified_project
             verification = TaskVerificationEvidence.model_validate(verified_project(root))

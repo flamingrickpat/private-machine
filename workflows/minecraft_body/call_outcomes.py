@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from pydantic import JsonValue
 
 
 SERVICE_REASONS = frozenset({"not_connected", "body_unavailable", "connection_error", "service_unavailable"})
@@ -24,7 +25,7 @@ def safe_landing(floor: dict, feet: dict, head: dict) -> bool:
                     and cell["block_name"] not in DANGEROUS_CELLS for cell in (feet, head)))
 
 
-def signature(tool: str, arguments: dict) -> str:
+def signature(tool: str, arguments: dict[str, JsonValue]) -> str:
     """Identify a method by its actual operands, excluding presentation limits."""
     operands = {key: value for key, value in arguments.items() if key not in {"include_image", "limit"}}
     return hashlib.sha256(json.dumps([tool, operands], sort_keys=True).encode()).hexdigest()
@@ -162,6 +163,8 @@ class GameplayEvidence:
         self.permit: dict | None = None
         self.diagnoses: list[dict] = []
         self.stable_observations = 0
+        self.resume_after_respawn: bool = False
+        self.reconciled_death_seq: int = 0
         self.epoch_started_at = 0.0
         self._source = ""
         self.position: dict | None = None
@@ -171,13 +174,19 @@ class GameplayEvidence:
         self.life: dict | None = None
         self.failed_recoveries: list[dict] = []
 
-    def method_key(self, tool: str, arguments: dict) -> str:
+    def method_key(self, tool: str, arguments: dict[str, JsonValue]) -> str:
         """Compare action operands with defaults from the actual tool schema.
 
         An explicit default and its omission name the same method. A changed
         nondefault value stays distinct. Original receipts remain unchanged.
         """
-        return signature(tool, {**self.argument_defaults.get(tool, {}), **arguments})
+        operands = {**self.argument_defaults.get(tool, {}), **arguments}
+        if tool == "minecraft_find_block" and self.position is not None:
+            # A local search samples the cells around the avatar. After travel the
+            # same pattern queries different terrain, even when it failed earlier.
+            operands["search_origin"] = [math.floor(self.position[axis]) for axis in ("x", "y", "z")]
+            operands["search_dimension"] = self.observation.get("player", {}).get("dimension")
+        return signature(tool, operands)
 
     def consume(self, row: dict, source: str) -> None:
         """Apply one original journal event in source order.
@@ -252,6 +261,11 @@ class GameplayEvidence:
                 # Reconcile the new life with fresh geometry and retain that limit.
                 self.recovery.update(life=life, started_at=row["time"], prior_life_unverified=True)
                 self.stable_observations = 0
+            if self.resume_after_respawn and self.failed_recoveries and life and "inventory" in data:
+                death = self.failed_recoveries[-1]
+                if (death["source"] == source and death["current_life"] == life
+                        and row["seq"] >= death["seq"] and data["player"]["health"] > 0):
+                    self.reconciled_death_seq = death["seq"]
             previous = self.observation.get("player", {})
             self.observation = data
             player = data.get("player", {})
@@ -275,6 +289,11 @@ class GameplayEvidence:
                     and player.get("in_water") is False and player.get("food", 0) > 6
                     and player.get("health", 0) >= previous.get("health", 0))
             self.stable_observations = self.stable_observations + 1 if safe else 0
+            if (self.resume_after_respawn and safe and self.recovery and self.life is not None
+                    and self.recovery["causes"] == ["respawn_reconciliation"]
+                    and self.reconciled_death_seq and not self.current_failed_recovery()
+                    and player.get("in_lava") is not True):
+                self.recovery = None
         diagnostics = data.get("diagnostics") or {}
         if diagnostics.get("head_block") in {"water", "lava"} or diagnostics.get("feet_block") == "lava":
             self.start_recovery(["liquid"], row, source)
@@ -403,7 +422,8 @@ class GameplayEvidence:
     def current_failed_recovery(self) -> dict | None:
         """Return an observed death in this actor epoch, without inferring survival."""
         return next((row for row in reversed(self.failed_recoveries)
-                     if row["source"] == self._source and row["time"] >= self.epoch_started_at), None)
+                     if row["source"] == self._source and row["time"] >= self.epoch_started_at
+                     and row["seq"] > self.reconciled_death_seq), None)
 
     def guard(self, tool: str, arguments: dict) -> dict | None:
         """Reject another unchanged failed method or optional hazardous work.
@@ -417,6 +437,9 @@ class GameplayEvidence:
         from workflows.minecraft_body.gateway import READ_TOOLS
         failure = self.current_failed_recovery()
         if failure and tool not in READ_TOOLS and tool != "minecraft_stop":
+            if self.resume_after_respawn:
+                return {"ok": False, "reason": "observe_current_life",
+                        "message": "Read minecraft_observe to reconcile position, inventory, and health after respawn."}
             return {"ok": False, "reason": "death_requires_replan", "failed_recovery": failure,
                     "message": "No mutation was sent. The player died in this actor epoch. Return replan; respawn cannot prove escape or food recovery. Reconcile lost inventory and revise the leaf in a new attempt."}
         route = self.ready_route() if self.recovery else None

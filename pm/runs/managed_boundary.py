@@ -25,6 +25,7 @@ class BoundaryInstructions(TypedDict):
 class BoundaryReadSettings:
     wait: bool = False
     close: bool = False
+    expected_revision: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +43,8 @@ class ManagedRunBoundary:
     leaf: LeafBoundarySettings | None = None
 
     def read(self, settings: BoundaryReadSettings = BoundaryReadSettings()) -> BoundaryInstructions:
-        current = self.supervisor.instructions_at_boundary(self.run_id, wait=settings.wait, close=settings.close, epoch=self.epoch)
+        current = self.supervisor.instructions_at_boundary(self.run_id, wait=settings.wait, close=settings.close, epoch=self.epoch,
+                                                            expected_revision=settings.expected_revision)
         if self.leaf is not None:
             if current["revision"] != self.leaf.expected_revision:
                 raise InstructionRevisionChanged("The project instruction changed. Replan from retained world effects.")

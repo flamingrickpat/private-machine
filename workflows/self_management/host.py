@@ -61,13 +61,18 @@ class SelfManagement(CognitiveWorkflow):
         for envelope in batch:
             selected = ManagementAction.model_validate(envelope.payload)
             operation = selected.arguments.operation
-            if self.steward is None or envelope.target != self.module_id or operation not in {"status", "terminate"}:
+            body_update = operation == "update" and selected.arguments.expected_epoch is not None
+            if self.steward is None or envelope.target != self.module_id or (operation not in {"status", "terminate"} and not body_update):
                 super().handle_batch([envelope])
                 continue
             supervisor = self.steward.supervisor
             run_id = selected.arguments.run_id
             try:
-                receipt = supervisor.status(run_id)
+                if body_update:
+                    receipt = supervisor.update(run_id, selected.arguments.instructions, request_id=selected.action_id,
+                                                expected_epoch=selected.arguments.expected_epoch, amend=True)
+                else:
+                    receipt = supervisor.status(run_id)
             except ManagedRunError as error:
                 rejected = SelfManagementReport(operation=operation, accepted=False, summary=str(error))
                 self.publish_output(rejected.model_dump(mode="json"), [envelope])

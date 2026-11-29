@@ -110,6 +110,7 @@ class ScenarioPlan(BaseModel):
     facts: list[Fact] = Field(min_length=1)
     steps: list[Step] = Field(min_length=1)
     director: DirectorSettings = Field(default_factory=DirectorSettings)
+    open_ended_minecraft: bool = Field(default=False, description="Keep playing in the same world after each participant's opening invitation.")
 
     @model_validator(mode="after")
     def complete_chronology(self) -> Self:

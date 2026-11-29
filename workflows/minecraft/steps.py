@@ -24,7 +24,7 @@ from pm_workflows.working_target import WorkingEnvironment
 
 from pm.utils import yaml_util
 
-from workflows.minecraft.schemas import MinecraftReport, MinecraftRequest
+from workflows.minecraft.schemas import BodyRoleResult, MinecraftReport, MinecraftRequest
 
 WORKFLOW_DIR = Path(__file__).resolve().parent
 
@@ -157,7 +157,7 @@ def build_world(
     }
 
 
-def _run_boundary_check(context: RoleContext) -> dict[str, Any]:
+def _run_boundary_check(context: RoleContext) -> BodyRoleResult:
     """Run the narrow explicit observation/action boundary check.
 
     The observation is published before the optional instruction wait, so a
@@ -252,7 +252,7 @@ def _run_boundary_check(context: RoleContext) -> dict[str, Any]:
     return {"status": "done", "summary": "minecraft body finished with recorded tool evidence"}
 
 
-def run(context: RoleContext) -> dict[str, Any]:
+def run(context: RoleContext) -> BodyRoleResult:
     """Select sustained work or the retained explicit W8 boundary check."""
     payload = yaml_util.safe_load(context.runtime.environment.read_text("inbox/request.yaml"))
     # Existing explicit actions and wait fixtures retain their narrow contract.
@@ -266,6 +266,11 @@ def run(context: RoleContext) -> dict[str, Any]:
                 if runtime.body_lease.ownership is None:
                     token = runtime.minecraft_transport.leases.token(runtime.minecraft_transport.settings.endpoint, runtime.body_lease.owner)
                     runtime.minecraft_transport.release(token)
+    from workflows.minecraft.execution_contracts import ActorAcceptance
+    request = MinecraftRequest.model_validate(payload)
+    if request.mode == "whole_goal" and request.task_reference is None and request.acceptance == ActorAcceptance():
+        from workflows.minecraft.whole_goal import play_goal
+        return play_goal(context, request)
     from workflows.minecraft.specialist_session import run_specialist_session
     return run_specialist_session(context)
 

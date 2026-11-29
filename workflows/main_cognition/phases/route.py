@@ -159,6 +159,8 @@ def route(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix: 
         updatable_run_ids=frozenset(run.run_id for run in runs if run.run_id and run.updates_open
             and run.state in {"running", "accepted", "waiting_for_input"}),
         pending_revision_run_ids=frozenset(run.run_id for run in runs if run.run_id and run.revision > run.applied_revision),
+        player_body_requests={run.run_id: run.original_player_input_id for run in runs
+                              if run.workflow_name == "minecraft" and run.run_id and run.original_player_input_id is not None},
         partner_sources=frozenset(item.knoxel_id for item in work.request.stimuli if item.kind == "user.input"),
         change_sources=frozenset(change_sources))
     try:

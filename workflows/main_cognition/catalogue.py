@@ -74,8 +74,8 @@ class WorkflowCatalogue:
             'local_task': 'Control worker. Writes task telemetry; cannot execute arbitrary instructions or create a requested note.',
             'note_task': 'Exact UTF-8 note writer with independent byte verification. Optional arguments.note_spec has path and text; path stays in outbox/.',
             'memory_reconsolidation': 'Sort through past experiences while awake (background), or sleep while sorting them (sleep). Choose reconsolidation_mode on the memory ToolCall. During sleep an incoming message or the end of the memory work wakes the character.',
-            'minecraft': 'One sustained survival specialist leaf. Standalone completion requires an explicit supported verifier, currently wood_return. Use minecraft_project for other goals that need verified completion.',
-            'minecraft_project': 'Generic Minecraft project planner. Durable subtasks, verified prerequisites, fresh specialists, and independent world verification. Use for multi-step goals.',
+            'minecraft': 'Use one body worker for the entire accepted Minecraft goal, from a single dig to a house.',
+            'minecraft_project': 'Generic Minecraft project planner. Durable subtasks, verified prerequisites, fresh specialists, and independent world verification. Use only for an explicitly requested audited project.',
         }
         for name in sorted(self.supervisor.workflows):
             spec = self.supervisor.workflows[name]

@@ -119,7 +119,7 @@ def act(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
             scope="Past work; current specification and fresh observations take precedence.")
     actor_identity = DecisionIdentity.model_validate(selected)
     actor_identity.actor_attempt = attempt_id
-    payload = MinecraftRequest(goal=node.instruction, instruction=node.instruction, body_id=req.body_id,
+    payload = MinecraftRequest(mode="actor", goal=node.instruction, instruction=node.instruction, body_id=req.body_id,
         project_intent=decision_intent(context, store), specialist=node.specialist,
         persona_context=req.persona_context, include_image=req.include_image,
         acceptance=acceptance, task_reference=actor_identity).model_dump(mode="json")

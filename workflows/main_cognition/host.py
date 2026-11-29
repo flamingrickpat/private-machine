@@ -1050,7 +1050,9 @@ class MainCogLoop(CognitiveWorkflow):
             # Keep progress detail and evidence so the cycle can judge the task.
             detail = (event.detail or event.message).strip()
             artifact = event.artifact_path.strip()
-            if artifact:
+            # The Minecraft worker journals live progress. Its terminal hook
+            # owns artifact consolidation after the final body checkpoint.
+            if artifact and event.workflow_name != "minecraft":
                 self.consolidator.consolidate(run_id, artifact)
             text = f"Managed run {run_id} {state}"
             if detail:

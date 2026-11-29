@@ -72,7 +72,7 @@ def replied_after(rows: Sequence[Mapping[str, JsonValue]], delivery_id: str, sou
             return True
     return False
 from simulation.personas import fork_home
-from simulation.plans import ActorPacing, ScenarioPlan, SimulationTiming, facts_for_scene
+from simulation.plans import ActorPacing, ScenarioPlan, SimulationTiming, Step, facts_for_scene
 from simulation.source import FrozenSource, freeze_source
 from simulation.analysis import AnalysisSettings, analyze_run
 
@@ -560,9 +560,34 @@ class RunEngine:
                 return
             time.sleep(ADVANCE_TICK_SECONDS)
 
+    def minecraft_player_turn(self, turn: int) -> Step:
+        """Invite each player on entry, then revisit play every half hour of story time."""
+        openings = self.plan.steps
+        opening = openings[turn % len(openings)]
+        if turn < len(openings):
+            return opening
+        previous = next(DeliveryEvidence.model_validate(row) for row in reversed(self.state["timeline"])
+                        if row.get("delivery_id") == self.minecraft_turn_id(turn - 1))
+        return Step(id=f"free-play-{turn}", at=previous.timestamp + timedelta(minutes=30),
+                    target=opening.target, speaker=opening.speaker,
+                    instruction="You are playing Minecraft together. Pick up where your conversation left off.",
+                    actor_intent="Use what the player told you to suggest a concrete next survival goal. "
+                                 "Give work in progress room to finish. Ask what happened if you haven't heard.",
+                    completion="Deliver one player message.")
+
+    def minecraft_turn_id(self, turn: int) -> str:
+        """Identify an open-play invitation across controller restarts."""
+        return f"{self.root.name}:free-play:{turn}"
+
     def _stage(self, agents: Agents) -> None:
         """Run one conversational turn and review actual recorded responses."""
-        step = self.plan.steps[self.state["step_index"]]
+        turn = self.state["turn"]
+        if self.plan.open_ended_minecraft:
+            step = self.minecraft_player_turn(turn)
+            delivery_id = self.minecraft_turn_id(turn)
+        else:
+            step = self.plan.steps[self.state["step_index"]]
+            delivery_id = f"{self.root.name}:stage:{step.id}:turn:{turn}"
         self.advance(step.at, agents)
         if self.request.is_set():
             return
@@ -585,7 +610,7 @@ class RunEngine:
             actor = agents.actor(context, [fact for fact in self.plan.facts if fact.at is not None and fact.at > step.at],
                                  profile=profile, home=home)
             pending = {"content": actor.content, "target": step.target, "speaker": step.speaker,
-                       "delivery_id": f"{self.root.name}:stage:{step.id}:turn:{self.state['turn']}"}
+                       "delivery_id": delivery_id}
             self.state["pending_input"] = pending
             self.save()
         process = self.processes[pending["target"]]
@@ -598,6 +623,12 @@ class RunEngine:
         if not any(item.get("delivery_id") == pending["delivery_id"] for item in self.state["timeline"]):
             self.state["timeline"].append({**pending, "kind": "actor", "wall_at": datetime.now(timezone.utc).isoformat(), "timestamp": self.state["clock"]})
             self.save()
+        if self.plan.open_ended_minecraft:
+            # The next advance pumps both public speech routes while gameplay continues.
+            self.state["turn"] += 1
+            self.state["pending_input"] = None
+            self.save()
+            return
         self.wait_actor_turn(pending["delivery_id"], step.target)
         delivered = process.post("/control/delivery", {"delivery_id": pending["delivery_id"]})
         if not delivered["accepted"]:
@@ -653,7 +684,7 @@ class RunEngine:
                 self.state["status"] = "running"
                 self.save()
                 agents = Agents(str(source.config), attempt, cancel=self.request)
-                while self.state["step_index"] < len(self.plan.steps) and not self.request.is_set():
+                while not self.request.is_set() and (self.plan.open_ended_minecraft or self.state["step_index"] < len(self.plan.steps)):
                     try:
                         self._stage(agents)
                     except CancelledError:

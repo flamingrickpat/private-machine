@@ -141,9 +141,14 @@ class VectorIndex:
         if not visible or not vector:
             return []
         with self.lock, closing(sqlite3.connect(self.uri, uri=True)) as db:
+            # The extension writes metadata during registration. Acquire the SQLite
+            # writer reservation first so a concurrent checkpoint gets the normal
+            # busy timeout instead of an opaque DLL initialization error.
+            db.execute("begin immediate")
             db.enable_load_extension(True)
             db.load_extension(str(Path(sqlite_vector.__file__).parent / "binaries" / "vector.dll"))
             db.enable_load_extension(False)
+            db.commit()
             db.execute("select vector_init('knoxels','embedding',?)",
                        (f"type=FLOAT16,dimension={len(vector)},distance=COSINE",))
             query = np.asarray(vector, dtype="<f2").tobytes()

@@ -62,6 +62,9 @@ class Steward:
         detail = receipt["latest_event"]
         for event in reversed(receipt["events"]):
             message = event["message"]
+            if message.get("event") == "gameplay_progress" and str(message.get("evidence", "")).startswith("scratch/actor-journal.jsonl#"):
+                detail = f"{message['detail']} ({message['evidence']})"
+                break
             if str(message.get("evidence", "")).startswith("verification/"):
                 detail = f"verified at {message.get('observed_at') or 'unknown time'}: {message['detail']}"
                 break

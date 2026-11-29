@@ -15,6 +15,7 @@ from pm.host.cognition_profiler import SpanEvidence, SpanKind
 from workflows.minecraft.runtime import MinecraftWorkflowRuntime, require_minecraft_runtime
 from pm.runs.managed_boundary import BoundaryInstructions, BoundaryReadSettings
 from dataclasses import dataclass
+from pathlib import Path
 from pm_workflows.working_target import WorkingEnvironment
 
 from fastmcp import FastMCP
@@ -29,7 +30,7 @@ from workflows.minecraft_body.journal import read_actor_journal
 
 READ_TOOLS = frozenset({
     "minecraft_observe", "minecraft_count_inventory", "minecraft_inspect_block",
-    "minecraft_find_block", "minecraft_find_interactables", "minecraft_raytrace",
+    "minecraft_find_block", "minecraft_find_interactables", "minecraft_raytrace", "minecraft_scan_horizon",
     "minecraft_recipe_search", "minecraft_info", "minecraft_list_capabilities",
     "minecraft_list_waypoints", "minecraft_relative", "minecraft_distance",
     "minecraft_status", "minecraft_screenshot", "minecraft_analyze_area", "minecraft_find_path",
@@ -142,12 +143,15 @@ class BodyGateway:
             self.gameplay.consume(row, self.journal_source)
         self.receipts = [row for row in self.previous if row.get("event") == "result"]
         self.sequence = max((row.get("seq", 0) for row in self.previous), default=0)
-        self.revision = runtime.instructions()["revision"]
+        current = runtime.instructions()
+        self.instruction: str = current["instruction"]
+        self.revision: int = current["revision"]
 
     def boundary(self) -> ActorBoundary:
         """Return the current instruction and revision without a world call."""
         self.runtime.check_cancelled()
         current = self.runtime.instructions()
+        self.instruction = current["instruction"]
         self.revision = current["revision"]
         return ActorBoundary(instruction=current["instruction"], revision=current["revision"],
                              body_owner=self.transport.leases.owner(self.endpoint))
@@ -197,6 +201,7 @@ class BodyGateway:
                           "session": self.token.session, "owner": self.owner, "time": time.time()})
         current = self.runtime.instructions(BoundaryReadSettings(close=close))
         if current["revision"] != self.revision:
+            self.instruction = current["instruction"]
             self.revision = current["revision"]
             self._append({"event": "instruction_changed", "tool": name, "arguments": arguments,
                           "revision": self.revision, "instruction": current["instruction"], "time": time.time()})
@@ -211,6 +216,14 @@ class BodyGateway:
             return {"ok": False, "reason": "invalid_arguments", "errors": errors,
                     "message": "No action was sent. Correct the operands using the live tool schema."}
         if name not in READ_TOOLS:
+            if self.gameplay.resume_after_respawn and self.gameplay.life is not None:
+                with self.transport.read_lock:
+                    latest = self.transport.latest
+                    life = self.gameplay.life
+                    if (latest is None or latest.observation.death_count != life["death_count"]
+                            or latest.observation.body_session != life["body_session"]):
+                        return {"ok": False, "reason": "observe_current_life",
+                                "message": "Observe the current position, inventory, and health before acting again."}
             if self.token is None:
                 raise StaleEpoch("This session does not own the Minecraft body.")
             if not self.observed_epoch:
@@ -234,6 +247,7 @@ class BodyGateway:
                     self._append(start)
             if not authorized:
                 current = managed.read()
+                self.instruction = current["instruction"]
                 self.revision = current["revision"]
                 return {"ok": False, "reason": "instruction_changed", **current,
                         "message": "No action was sent. Choose again from the new instruction."}
@@ -322,7 +336,8 @@ class BodyGateway:
             stream.flush()
             OperatingSystem.sync_file(stream.fileno())
 
-    def reconcile(self, sources: list, *, history_sources: list | None = None) -> dict:
+    def reconcile(self, sources: list[Path], *, history_sources: list[Path] | None = None,
+                  uncertain_only: bool = False) -> dict:
         """Read uncertain target cells after the new epoch's body observation.
 
         Original dispatches and results remain separate evidence. A current
@@ -351,6 +366,8 @@ class BodyGateway:
                 result = results.get(row["seq"])
                 pending.append({"source": source["source"], "dispatch": row,
                                 "result": result, "outcome": "recorded" if result else "uncertain"})
+                if uncertain_only and result is not None:
+                    continue
                 for key in ("position", "target", "base", "chest"):
                     point = row.get("arguments", {}).get(key)
                     if isinstance(point, dict) and set(point) >= {"x", "y", "z"}:

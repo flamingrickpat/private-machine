@@ -15,8 +15,8 @@ Plan and result judgments use [workflow review modes](workflow-reviews.md), with
 
 ## Place in the system
 
-[`workflows.companion._managed_workflows`][] registers the project beside the existing single-leaf `minecraft` workflow.
-The cognitive action catalog recommends the project for goals with several dependent outcomes.
+[`workflows.companion._managed_workflows`][] registers the project beside the [whole-goal Minecraft body](minecraft-actor.md).
+The action catalogue offers this project when the player explicitly requests an audited plan with independently checked prerequisites.
 User appraisal can select its ordinary managed-start path.
 Any future private-loop caller can use that same path.
 A11 does not activate the private loop.
@@ -24,7 +24,7 @@ A11 does not activate the private loop.
 The supervisor adds the current companion identity, character card, and accepted public context.
 Specialists remain private parts of that companion.
 Only the existing public-dialogue pathway speaks to the user.
-A direct Assistant observation stays available when a caller invokes it explicitly.
+World observations for the assigned avatar go through the body workflow.
 
 ## Input and result
 

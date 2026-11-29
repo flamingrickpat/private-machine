@@ -9,10 +9,46 @@ import math
 import time
 from pathlib import Path
 from pm_workflows.python_role import RoleContext
-from pydantic import JsonValue
+from pydantic import BaseModel, Field, JsonValue, model_validator
+from typing import Literal
+
+from workflows.minecraft_project.planning.context_contracts import RecordedRead
 
 from workflows.minecraft_project.schemas import Condition, Node
 from workflows.minecraft_project.tree_store import TreeStore
+
+
+class GoalOutcome(BaseModel):
+    status: Literal["complete", "blocked"]
+    summary: str = Field(min_length=1)
+    blocker: str = Field(default="", description="When blocked, name the exact obstacle in one sentence.")
+    revision: int
+    conditions: list[Condition] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_checks(self) -> GoalOutcome:
+        if self.status == "complete" and not self.conditions:
+            raise ValueError("Completion requires observable conditions for the player's goal.")
+        if len({item.id for item in self.conditions}) != len(self.conditions):
+            raise ValueError("Each condition needs its own id.")
+        if any(item.kind == "accepted" for item in self.conditions):
+            raise ValueError("A body goal checks the world directly.")
+        return self
+
+
+class GoalEvidence(BaseModel):
+    goal: str
+    outcome: GoalOutcome
+    reads: list[RecordedRead]
+    revision: int
+
+    def checks(self) -> dict[str, bool]:
+        return evaluate(self.outcome.conditions, [read.model_dump() for read in self.reads])
+
+    def verified(self) -> bool:
+        checks = self.checks()
+        return (self.revision == self.outcome.revision and self.outcome.status == "complete"
+                and bool(checks) and all(checks.values()))
 
 
 def observe_conditions(context: RoleContext, conditions: list[Condition]) -> list[dict]:

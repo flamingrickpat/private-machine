@@ -207,7 +207,8 @@ def _managed_workflows(
     from workflows.minecraft_body.ownership import BodyOwnership
     from workflows.minecraft_body.lease import body_key
     body_runtime = build_minecraft_module_tools(stage_model, mcp_url=minecraft_endpoint, configuration=minecraft_config)
-    body_suite = next((server for server in tool_call.mcp_servers if server.name == "minecraft"), None) if tool_call else None
+    body_suite = next((server for server in tool_call.mcp_servers if server.name == "minecraft"
+                       or minecraft_endpoint and body_key(server.url) == body_key(minecraft_endpoint)), None) if tool_call else None
     if body_suite is not None and minecraft_endpoint and body_key(body_suite.url) != body_key(minecraft_endpoint):
         raise ValueError("tool_call.minecraft and minecraft.mcp_url must name the same body.")
     if body_suite is not None and minecraft_endpoint is None:
@@ -226,13 +227,20 @@ def _managed_workflows(
     optional: dict[str, WorkflowSpec] = {}
     if tool_call is not None and tool_call.mcp_servers:
         from workflows.tool_call.host import WORKFLOW_NAME, build_workflow_spec
-        optional[WORKFLOW_NAME] = build_workflow_spec(tool_call)
-        optional["assistant"] = build_workflow_spec(tool_call, private=True)
-        if body_suite is not None or (minecraft_endpoint and any(body_key(server.url) == body_key(minecraft_endpoint) for server in tool_call.mcp_servers)):
-            for name, spec in optional.items():
-                suites = frozenset(server.name for server in tool_call.mcp_servers
-                                  if body_key(server.url) == body_key(ownership.endpoint))
-                optional[name] = replace(spec, runtime_owner=body_runtime, dispatch_reservation=ownership, reserved_suites=suites)
+        available = tool_call
+        if enable_minecraft:
+            general_servers = [server for server in tool_call.mcp_servers
+                               if body_key(server.url) != body_key(ownership.endpoint)]
+            available = tool_call.model_copy(update={"mcp_servers": general_servers})
+        if available.mcp_servers:
+            optional[WORKFLOW_NAME] = build_workflow_spec(available)
+            optional["assistant"] = build_workflow_spec(available, private=True)
+            if not enable_minecraft and body_suite is not None:
+                suites = frozenset(server.name for server in available.mcp_servers
+                                   if body_key(server.url) == body_key(ownership.endpoint))
+                for name, spec in optional.items():
+                    optional[name] = replace(spec, runtime_owner=body_runtime, dispatch_reservation=ownership,
+                                             reserved_suites=suites)
     result = {**optional,
         "local_task": WorkflowSpec(base / "local_task.workflow.md", namespace="local_task"),
         "local_task_question": WorkflowSpec(
@@ -253,6 +261,7 @@ def _managed_workflows(
         "minecraft": WorkflowSpec(
             PROJECT_ROOT / "workflows" / "minecraft" / "minecraft.workflow.md",
             namespace="minecraft",
+            direct_request="Carry out the accepted goal in Minecraft, including gathering, exploring, or building.",
             resumable=True,
             singleton=True, singleton_key="minecraft_body", routine_start=True,
             request_context_owner=MinecraftContextOwner(),
@@ -263,8 +272,6 @@ def _managed_workflows(
             namespace="minecraft_project",
             resumable=True,
             singleton=True, singleton_key="minecraft_body", routine_start=True,
-            direct_request=("Perform a concrete multi-step task in the live Minecraft world, "
-                            "such as gathering, exploring, or building, with independent verification."),
             request_context_owner=MinecraftContextOwner(),
             runtime_owner=body_runtime, reservation=ownership,
             memory_config_owner=ProjectMemoryOwner(embeddings) if stage_model is not None else None,
@@ -587,7 +594,8 @@ def build_app(
         """
         if event.get("event") == "gameplay_progress":
             run = supervisor.status(event["run_id"])
-            consolidator.consolidate(event["run_id"], run["artifact_path"])
+            if run["workflow_name"] != "minecraft":
+                consolidator.consolidate(event["run_id"], run["artifact_path"])
         try:
             run = supervisor.status(event["run_id"])
             parent = run.get("parent_correlation", "")
@@ -775,7 +783,9 @@ def build_app(
             # The tool list is discovered at route time and cached, so a
             # server that starts later becomes visible without a restart.
             from workflows.tool_call.catalogue import ToolCatalogue
-            catalogue = ToolCatalogue(tool_call)
+            general_tools = supervisor.workflows["tool_call"].tool_call_config
+            assert general_tools is not None
+            catalogue = ToolCatalogue(general_tools)
             main_cog.workflow_catalogue_owner = WorkflowCatalogue(supervisor, catalogue)
         else:
             main_cog.workflow_catalogue_owner = control.workflow_catalogue

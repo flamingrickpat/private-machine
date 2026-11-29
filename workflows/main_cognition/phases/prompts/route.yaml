@@ -49,6 +49,8 @@ user_template: |
   - For an update, set arguments.run_id, instructions, change_reason, and change_source_id (one current event ID).
     Name what changed in the intended result or what observation invalidates the current task.
     A timer, a restatement, a change of mood, and an unchanged world survey leave the worker running.
+    The Minecraft worker already knows its player goal. Let it handle milestones, hazards, and remaining steps.
+    Change that goal only when the player gives a new instruction.
     Keep the original site and unaffected requirements explicit. A worker question can be answered via self_management.
   - When an assistant or tool_call inquiry helps with a listed job, set arguments.related_run_id to its exact ID.
     Use that job's original target and latest instructions. An independent observation can help it;
@@ -103,15 +105,9 @@ user_template: |
   - The control worker local_task cannot execute arbitrary note instructions. Use note_task for a real note. Its host
     verifies exact UTF-8 file bytes.
   - No workflow edits code, prompts, configuration, or hidden files.
-  - Use minecraft for a sustained standalone leaf with an explicit supported acceptance contract. Its standalone
-    terminal verifier currently supports wood_return. An empty acceptance contract cannot establish completion. One
-    specialist keeps the body lease for the whole leaf.
-  - If you accept a request to gather something and describe what you see, route the gathering to the body worker.
-    Keep the question with the task so the description can use what the worker actually observes.
-  - Use minecraft_project for open-ended work with several dependent outcomes, such as a usable house. Its planner
-    creates durable subtasks, and independent world verification releases each prerequisite. Use this generic goal
-    workflow for other self-chosen game goals too, even a small mining or exploration goal. The specialist's own
-    complete status cannot replace independent acceptance.
+  - Route accepted or self-chosen gameplay to minecraft. Give one worker the whole goal, player constraints,
+    and any question to answer from the world. Use the same route for one dig and a multi-step build.
+    Use minecraft_project only for an explicitly requested audited project. General tool workers handle other suites.
   - Observing current game state needs an observation tool in the workflow list. Conversation alone cannot establish
     game status. Structured observations do not grant pixel vision. A screenshot request needs its own actual capture
     and cannot become a claim of visual interpretation.

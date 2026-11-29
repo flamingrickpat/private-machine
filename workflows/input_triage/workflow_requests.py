@@ -33,7 +33,7 @@ def stage_workflow_requests(ghost: MemoryStore, view: Snapshot, batch: WriteBatc
         if item.body_operation and target:
             if item.body_operation == "resume" and target.state != "cancelled":
                 continue
-            if item.body_operation == "stop" and target.state == "cancelled":
+            if item.body_operation in {"stop", "update"} and target.state == "cancelled":
                 continue
             name = "self_management"
             operation = "terminate" if item.body_operation in {"stop", "yield"} else item.body_operation

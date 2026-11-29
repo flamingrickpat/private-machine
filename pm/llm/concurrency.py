@@ -29,6 +29,7 @@ class InferenceRole(StrEnum):
     Triage = "triage"
     Critical = "critical"
     Interaction = "interaction"
+    ActiveGameplay = "active_gameplay"
     Cognition = "cognition"
     Planner = "planner"
     Private = "private"
@@ -68,8 +69,9 @@ class AdmissionTicket:
 class InferenceAdmission:
     """Fill configured endpoint slots in queued role priority order.
 
-    Triage, critical, interaction, then ordinary work receive the next free
-    slot before memory reconsolidation. In-flight requests keep their slots
+    Triage, critical requests, interaction, and active gameplay receive the
+    next free slot in that order. Ordinary work precedes memory reconsolidation.
+    In-flight requests keep their slots
     until they finish or cancel. An optional file lock serializes requests across processes.
     """
 
@@ -97,7 +99,7 @@ class InferenceAdmission:
 
     def _next_ticket(self) -> AdmissionTicket | None:
         """Choose FIFO within each role, with triage first."""
-        for role in (InferenceRole.Triage, InferenceRole.Critical, InferenceRole.Interaction):
+        for role in (InferenceRole.Triage, InferenceRole.Critical, InferenceRole.Interaction, InferenceRole.ActiveGameplay):
             for ticket in self._waiting:
                 if ticket.role == role:
                     return ticket
@@ -127,7 +129,7 @@ class InferenceAdmission:
                             if shared_slot is not None:
                                 shared_slot.acquire()
                         except BodyBusy:
-                            pass  # Another participant or the simulation controller owns the chat slot.
+                            pass  # Another process using this lock owns the slot.
                         else:
                             self._waiting.remove(ticket)
                             self._active.add(ticket)

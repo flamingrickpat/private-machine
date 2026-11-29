@@ -2,7 +2,7 @@
 
 ## Summary
 
-One pm-coder session performs a meaningful Minecraft leaf through many real tool calls.
+The companion gives an accepted gameplay goal to one pm-coder session. The worker can gather, craft, travel, and build under the same instruction.
 A scoped gateway holds the avatar lease and records every dispatched call.
 Instruction updates invalidate the next planned call.
 The configured text model uses numeric observations and retains screenshots as separate evidence.
@@ -23,7 +23,19 @@ Nested scopes retain the agent model and MCP descriptors beneath their parent di
 Child scope validation rejects paths outside the task directory.
 Trusted Python roles retain their existing MCP configuration.
 
-[`workflows.minecraft.schemas.MinecraftRequest`][] defaults to `mode: actor` and `specialist: gatherer`.
+### Playing a whole goal
+
+The default request mode is `whole_goal`. The worker receives the player's instruction, constraints, current companion context, and a fresh body observation. Each model request uses the active gameplay priority on the persona's configured inference slots. A queued player interaction takes precedence. While the Minecraft server executes a tool call, the worker releases its inference slot.
+
+The gateway records each command and its result. For a milestone, the worker selects receipts from the current instruction revision. Cognition receives their measured facts as a workflow event. A mining receipt can show the block, its coordinates, and the inventory change. An area survey includes the number of unseen cells. After the run ends, its terminal hook reads the artifacts and commits their memories.
+
+The player can redirect or stop the active job. An instruction change applies before the next mutation. A companion thought can guide play within the accepted goal. Changing a player-assigned goal requires a new player instruction. On restart the worker reads the current world and checks earlier commands with uncertain effects.
+
+At completion the worker describes observable conditions for the goal. The host obtains fresh world reads and evaluates those conditions. Public speech can recheck the saved evidence. The choice of conditions comes from the worker, so coverage of a broad request such as a usable shelter still depends on the checks it selects.
+
+### Audited project specialists
+
+[`workflows.minecraft.schemas.MinecraftRequest`][] uses `mode: actor` for an explicitly selected project leaf. The default specialist is `gatherer`.
 The other specialist values are `navigator`, `recovery`, `builder`, and `miner`.
 The request contains `instruction`, `goal`, `body_id`, `allowed_tools`, `include_image`, `persona_context`, and `acceptance`.
 Project children also carry `task_reference` with the selected leaf, specification revision, and actor attempt.
