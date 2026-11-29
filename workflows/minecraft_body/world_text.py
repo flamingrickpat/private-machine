@@ -59,6 +59,7 @@ class NearbyEntity(BaseModel):
     model_config = ConfigDict(extra="ignore")
     entity_id: int
     entity_type: str
+    username: str | None = None
     position: WorldPosition
     distance: float
     health: float | None = None
@@ -190,7 +191,10 @@ def render_world_observation(observation: WorldObservation) -> str:
     ranked_entities = sorted(NearbyOrder(entity.distance, index) for index, entity in enumerate(observation.nearby_entities))
     for order in ranked_entities[:8]:
         entity = observation.nearby_entities[order.index]
-        lines.append(f"Entity {entity.entity_id} {entity.entity_type}: {coordinates(entity.position)}; distance {entity.distance:.2f}; health {entity.health}")
+        identity = entity.entity_type
+        if identity == "player":
+            identity = f"player {entity.username}" if entity.username else "player (username unknown)"
+        lines.append(f"Entity {entity.entity_id} {identity}: {coordinates(entity.position)}; distance {entity.distance:.2f}; health {entity.health}")
     if len(ranked_blocks) > 12 or len(ranked_entities) > 8:
         lines.append(f"Other distant observations omitted: {max(0, len(ranked_blocks)-12)} block groups, {max(0, len(ranked_entities)-8)} entities. Original observation remains in its receipt.")
     lines.extend(observation.warnings)

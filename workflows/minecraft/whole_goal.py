@@ -188,7 +188,8 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                 "or the body's position at the landing. "
                 "For a shelter verify walls, roof, usable entrance and interior. If blocked, describe the concrete blocker.\n"
                 + json.dumps(GoalOutcome.model_json_schema()) + "\nGoal: " + request.goal
-                + f"\nInstruction revision: {gateway.revision}\nPlayer: {request.persona_context.user_name}"
+                + f"\nInstruction revision: {gateway.revision}\nChat partner: {request.persona_context.user_name}"
+                + "\nIdentify nearby players by their observed Minecraft usernames. A chat partner can be outside the world."
                 + "\nConstraints: " + json.dumps(request.constraints)
                 + "\nCompanion: " + request.persona_context.companion_name
                 + "\nCurrent companion context: " + request.persona_context.workspace
