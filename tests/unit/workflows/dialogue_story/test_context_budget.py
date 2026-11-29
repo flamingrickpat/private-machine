@@ -48,6 +48,44 @@ class StoryContextBudgetTests(unittest.TestCase):
         self.assertIn("Observed inventory: one sand.", turns[-1].content.text)
         self.assertIn("Player request (running): Build a hut.", turns[-1].content.text)
 
+    def test_idle_body_reading_follows_old_survival_dialogue(self) -> None:
+        story = self.request([])
+        story.current_user_message = "Is the spider still attacking you?"
+        assert story.public_context is not None
+        body = story.public_context.capabilities.minecraft
+        body.status = "connected"
+        body.observation_summary = "Deaths this body session: 1. Nearby entities in this observation: none."
+        prompts = load_prompts()
+        guidance = StoryGuidance(tick_id=1, through_record_id=19,
+            observed_at_utc=datetime(2026, 6, 8, tzinfo=UTC), shard_story="", workspace="",
+            feelings="", regulation="reflective", goals=(), selected_action="Describe the spider.", sources=())
+        for current_guidance in (None, guidance):
+            story.guidance = current_guidance
+            turns = build_story_messages(story, prompts)
+            self.assertEqual(turns[-1].role, Role.User)
+            self.assertIn(body.observation_summary, turns[-1].content.text)
+            self.assertIn("No Minecraft job is active", turns[-1].content.text)
+        body.status = "disconnected"
+        turns = build_story_messages(story, prompts)
+        self.assertNotIn("No Minecraft job is active", turns[-1].content.text)
+
+    def test_post_death_correction_keeps_the_player_question_and_observation(self) -> None:
+        story = self.request([])
+        story.current_user_message = "Did the spider get you?"
+        story.minecraft_death_record_id = 25
+        assert story.public_context is not None
+        story.public_context.capabilities.minecraft.observation_summary = "Full health, empty inventory."
+        packet = StoryRenderInput(story, load_prompts(), "No cause was observed.", "The spider killed me.")
+        settings = RenderSettings(context_window=32000, input_fraction=0.8, reserved_output_tokens=8192)
+        repaired = render_story(packet, settings)
+        self.assertEqual(repaired.required_source_ids, (20, 25))
+        self.assertIn(story.current_user_message, repaired.turns[1].content.text)
+        self.assertIn("Full health, empty inventory.", repaired.turns[1].content.text)
+        self.assertIn(packet.problem, repaired.turns[-1].content.text)
+        story.minecraft_death_record_id = None
+        ordinary = render_story(packet, settings)
+        self.assertNotIn("post-death reply correction", ordinary.selected_groups)
+
     def test_optional_memory_competes_after_required_story_context(self) -> None:
         required = EvidenceItem(knoxel_id=1, text="A required shard observation.", lane="shard:Jesse")
         strong = EvidenceItem(knoxel_id=2, text="Relevant cat history. " * 30, lane="facts", score=0.9)

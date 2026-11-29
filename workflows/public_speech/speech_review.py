@@ -352,13 +352,14 @@ async def review_speech(complete: ModelSession, candidate: str, context: PublicC
                         receipts: Sequence[ToolEvidence] = (),
                         prompts: ReviewPrompts | None = None,
                         prepared_messages: Sequence[Turn] | None = None,
-                        images: tuple[RecordImage, ...] = ()) -> SpeechReview:
+                        images: tuple[RecordImage, ...] = (),
+                        minecraft_death_record_id: int | None = None) -> SpeechReview:
     body = context.capabilities.minecraft
     task = context.task_receipt
     managing_body = task is not None and any(work.run_id == task.run_id for work in body.active_work)
     spontaneous = context.action_origin == "main" and not context.stimulus_user_ids
     body_receipt_reply = context.action_origin == "task_reply" and task is not None and task.workflow_name == "minecraft"
-    if not (body_receipt_reply or managing_body or (spontaneous and body.active_work)):
+    if not (body_receipt_reply or managing_body or (spontaneous and body.active_work) or minecraft_death_record_id is not None):
         return SpeechReview(judgment="accept", reason="Dialogue review bypassed.")
     from pm.llm.completion import AnswerAttemptsExhausted
     # An unsolicited update can follow a mental move that imagined a finished build.
@@ -381,7 +382,28 @@ async def review_speech(complete: ModelSession, candidate: str, context: PublicC
         "judgment (accept or block), and reason. For a block name the unsupported claim and the actual "
         "progress the speaker can report.")
     facts = "\n".join([*body.progress_lines(), *task_lines(context, receipts)])
-    draft = Turn(Role.User, f"Recorded game evidence\n{facts}\n\nDraft chat message\n{candidate}")
+    question = ""
+    if minecraft_death_record_id is not None:
+        instruction = Turn(Role.System, instruction.content.text
+            + " For this post-death reply, check denials as carefully as assertions: the cause of death is unknown "
+            "unless the evidence names it. If only part of the draft is accurate, you can accept a verbatim "
+            "contiguous passage of complete sentences that answers the speaker's question and contains only supported "
+            "claims. Put that exact passage in spoken_text. If no such answer exists, block the draft. "
+            "A question or something said in chat is not a game observation.")
+        if conversation and conversation[-1].speaker == context.partner_name:
+            question = f"\n\nPlayer's message\n{conversation[-1].text}"
+        facts += (f"\nWorld event {minecraft_death_record_id} recorded a death after the speaker's earlier guidance. "
+                  "That guidance predates the death. The speaker can say they died. "
+                  "Full health after a death supports saying health is back to full. When the reading says alive, "
+                  "a claim to be dead now is contradicted, even if the avatar died earlier. "
+                  "An empty nearby-entity scan supports saying a mob is gone from view. "
+                  "It cannot establish a kill. An empty inventory or a new position cannot establish "
+                  "the destruction of a building or the fate of dropped gear at the old location. "
+                  "Use the latest observation for present health, inventory and nearby entities. "
+                  "A death counter alone does not establish the cause of death.")
+        if not body.active_work:
+            facts += " No Minecraft job is active."
+    draft = Turn(Role.User, f"Recorded game evidence\n{facts}{question}\n\nDraft chat message\n{candidate}")
     turns = (instruction, draft)
     for attempt in range(1, complete.validation_attempts + 1):
         rendered = require_rendered_prompt("Minecraft progress update", turns, complete.settings)
@@ -390,6 +412,12 @@ async def review_speech(complete: ModelSession, candidate: str, context: PublicC
         try:
             result = parse_review(raw)
             result.reviewed_evidence_ids = rendered.visible_source_ids
+            if minecraft_death_record_id is not None:
+                if result.spoken_text is not None and not result.false_task_result:
+                    passage = result.spoken_text.strip()
+                    if not passage or passage not in candidate:
+                        raise ValueError("An accepted spoken_text must be a nonempty verbatim passage from the draft.")
+                result.reviewed_evidence_ids = (*result.reviewed_evidence_ids, minecraft_death_record_id)
             return result
         except ValueError as error:
             problem = str(error)

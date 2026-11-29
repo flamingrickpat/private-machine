@@ -291,16 +291,25 @@ def build_directive_text(request: StoryRequest, prompts: StoryPrompts, *, avoid:
     """Final user turn: shards + goals + tasks + inner state + continue directive."""
     names = PromptNames(request.companion_name, request.partner_name)
     context = request.public_context
-    if request.guidance is not None:
-        directive: list[str] = []
-        if context is not None and context.capabilities.minecraft.active_work:
+    directive: list[str] = []
+    if context is not None:
+        body = context.capabilities.minecraft
+        if body.active_work:
             # A mental move can describe an imagined result in the past tense.
             # Put the frozen server reading and work status after that move.
-            directive.append(_section("Minecraft at the time of this reply",
-                                       context.capabilities.minecraft.progress_lines()))
+            directive.append(_section("Minecraft at the time of this reply", body.progress_lines()))
             directive.append("Speak from the recorded game results above. If the job is running, "
                          "describe only its observed progress. If a private thought imagines "
                          "more, leave that part open until the worker confirms it.")
+        elif body.status == "connected" and body.observation_summary:
+            directive.append(_section("Latest Minecraft observation", [body.observation_summary]))
+            directive.append("No Minecraft job is active. If you mention the game, use this dated reading for your current situation.")
+        if request.minecraft_death_record_id is not None:
+            directive.append("Your character in Minecraft died after the scene in your earlier thoughts. "
+                             "Give the player a brief update in your own voice from the latest reading. "
+                             "Report what you can see and do now. The cause of death and the fate of structures, "
+                             "creatures, and dropped gear at the old location require separate observations.")
+    if request.guidance is not None:
         if avoid:
             directive.append(_section(prompts["regeneration_title"], [avoid]))
         return "\n\n".join(directive)
@@ -318,6 +327,7 @@ def build_directive_text(request: StoryRequest, prompts: StoryPrompts, *, avoid:
     parts.append(_section(prompts["goals_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), [f"- {goal}" for goal in request.goals]))
     parts.append(_section(prompts["tasks_title"], tasks))
     parts.append(_section(prompts["inner_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), _inner_lines(request, prompts, names)))
+    parts.extend(directive)
     if avoid:
         parts.append(_section(prompts["regeneration_title"], [avoid]))
     parts.append(prompts["continue_directive"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip())
@@ -636,7 +646,8 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
             rejected_answer = "" if classifier_only else raw
         # The gameplay check reads the frozen body state. Dialogue history cannot prove a world effect.
         review = asyncio.run(review_speech(review_complete, candidate, context, conversation=conversation,
-                                           prompts=review_prompts, images=request.images))
+                                           prompts=review_prompts, images=request.images,
+                                           minecraft_death_record_id=request.minecraft_death_record_id))
         candidate = select_spoken_text(candidate, review)
         attempt.candidate = candidate
         attempt.review = review

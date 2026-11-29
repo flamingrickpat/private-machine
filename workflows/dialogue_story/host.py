@@ -26,7 +26,7 @@ from pydantic import JsonValue
 
 from pm.bus.envelopes import Envelope
 from workflows.dialogue_story.schemas import DialogueTurn, StoryGuidance, StoryReport, StoryRequest
-from workflows.dialogue_story.guidance import accepted_story_guidance, retain_following_dialogue
+from workflows.dialogue_story.guidance import accepted_story_guidance, death_after_guidance, retain_following_dialogue
 from workflows.public_speech.context_planning import PlannedContext
 from workflows.main_cognition.schemas import ActionRequest
 from workflows.public_speech.public_dialogue import PublicDialogue
@@ -69,8 +69,17 @@ class StoryDialogue(PublicDialogue):
                   if action_request.knoxel_id is not None else None)
         intent = str(action.content) if action is not None else action_request.content
         spoken, planned, public = self.prepare_reply(action_request)
+        death_record_id: int | None = None
         if self._story_guidance is not None:
             public.historical_sources = list(self._story_guidance.sources)
+            if public.capabilities.minecraft.status == "connected":
+                frontier = self._story_guidance.through_record_id
+                scope_source_id = frontier
+                if spoken:
+                    scope_source_id = spoken[-1].knoxel_id
+                elif action is not None:
+                    scope_source_id = action.id
+                death_record_id = death_after_guidance(self.ghost, frontier, scope_source_id)
         spoken_ids = {item.knoxel_id for item in spoken}
         prior_dialogue = [turn for turn in planned.dialogue if turn.knoxel_id not in spoken_ids]
         # Coalesced inputs keep their own identities and timestamps. Joining
@@ -101,6 +110,7 @@ class StoryDialogue(PublicDialogue):
             selected_action=intent,
             workflow_deferred=action_request.workflow_deferred,
             guidance=self._story_guidance,
+            minecraft_death_record_id=death_record_id,
             public_context=public,
             input_budget_tokens=self.context_budget,
         )

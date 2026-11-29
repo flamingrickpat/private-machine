@@ -236,8 +236,16 @@ class BodyReading(BaseModel):
         if player.alive is False or player.health <= 0:
             return f"Body observed dead at {self.observed_at.isoformat()}."
         inventory = ", ".join(f"{item.count} {item.name}" for item in world.inventory) or "empty"
-        return (f"At {self.observed_at.isoformat()} the body was at {coordinates(world.camera.feet_position)}, "
-                f"health {player.health}/{player.max_health}, hunger {player.food}/20, inventory {inventory}.")
+        lines = [f"At {self.observed_at.isoformat()} the body was alive at {coordinates(world.camera.feet_position)}, "
+                 f"health {player.health}/{player.max_health}, hunger {player.food}/20, inventory {inventory}."]
+        if player.biome:
+            lines.append(f"Biome: {player.biome}.")
+        if "death_count" in world.model_fields_set:
+            lines.append(f"Deaths this body session: {world.death_count}.")
+        if "nearby_entities" in world.model_fields_set:
+            kinds = sorted({entity.entity_type for entity in world.nearby_entities})
+            lines.append(f"Nearby entities in this observation: {', '.join(kinds) or 'none'}.")
+        return " ".join(lines)
 
 
 class StopObservation(BaseModel):

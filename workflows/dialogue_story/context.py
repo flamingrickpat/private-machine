@@ -65,6 +65,22 @@ def render_story(input: StoryRenderInput, settings: RenderSettings) -> RenderedP
         feedback = render_regeneration_feedback("story generation", input.problem, settings)
         feedback_turns = (Turn(Role.User, feedback.text),)
         settings = settings.without_correction_reserve()
+        story = input.request
+        public = story.public_context
+        if (story.minecraft_death_record_id is not None and input.rejected_answer and story.current_message_id is not None
+                and public is not None and public.task_receipt is None and not public.capabilities.minecraft.active_work
+                and not story.images and not story.required_evidence_ids):
+            system = Turn(Role.System, f"Revise {story.companion_name}'s reply to {story.partner_name} after a Minecraft death. "
+                "Keep the character's voice and answer the player's actual question in one or two spoken sentences. "
+                "The draft and the player's question may assume an old scene. Only the observed game facts support "
+                "claims about the world. Say when the cause of death, cursor target or fate of the old site is unknown.")
+            message = Turn(Role.User, f"Character\n{story.character_card_story}\n\nPlayer's message\n{story.current_user_message}\n\n"
+                f"Draft to correct\n{input.rejected_answer}\n\nLatest observation\n{public.capabilities.minecraft.observation_summary}\n"
+                "A death was recorded. No Minecraft job is active.")
+            corrected = require_rendered_prompt("Story reply after a Minecraft death", (system, message, *feedback_turns),
+                                                settings, selected_groups=("post-death reply correction",))
+            sources = (story.current_message_id, story.minecraft_death_record_id)
+            return replace(corrected, visible_source_ids=sources, required_source_ids=sources)
     request = input.request.model_copy()
     request.input_budget_tokens = settings.input_ceiling
     planned = select_story_prompt(request, input.prompts, feedback_turns, settings=settings)

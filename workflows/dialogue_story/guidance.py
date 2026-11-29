@@ -14,6 +14,7 @@ from pm.memory.store import MemoryStore
 from pm.memory.dependencies import capture_source
 from pm.memory.retrieval import candidate
 from pm.records.base import RecordBase
+from pydantic import AliasPath, BaseModel, Field
 from pm.records.cognitive_records import Intention
 from pm.records.enums import FeatureType, InterlocusType, SourceKind
 from pm.records.memory_records import ActionSchemaRecord, Feature
@@ -25,6 +26,30 @@ from workflows.main_cognition.schemas import ActionRequest, PendingDispatch
 from workflows.public_speech.context_planning import PlannedContext
 from workflows.public_speech.public_context import DialogueTurn, EvidenceItem, feelings_in_words, order_dialogue
 from workflows.public_speech.shard_context import shard_context
+
+
+class MinecraftLifeTransition(BaseModel):
+    previous_session: str | None = Field(default=None, validation_alias=AliasPath("previous_conditions", "life", "body_session"))
+    previous_deaths: int | None = Field(default=None, validation_alias=AliasPath("previous_conditions", "life", "death_count"))
+    observed_session: str | None = Field(default=None, validation_alias=AliasPath("evidence", "body_session"))
+    observed_deaths: int | None = Field(default=None, validation_alias=AliasPath("evidence", "death_count"))
+
+
+def death_after_guidance(ghost: MemoryStore, frontier: int, scope_source_id: int) -> int | None:
+    with ghost.lock:
+        scope = ghost.snapshot({scope_source_id}).get(scope_source_id).scope
+        for record_id in range(ghost.current_knoxel_id, frontier, -1):
+            record = ghost.get_knoxel_by_id(record_id)
+            if not isinstance(record, Feature) or record.feature_type != FeatureType.WorldEvent or record.scope != scope:
+                continue
+            if record.metadata.get("origin") != "minecraft.world":
+                continue
+            life = MinecraftLifeTransition.model_validate(record.metadata)
+            if (life.previous_session and life.previous_session == life.observed_session
+                    and life.previous_deaths is not None and life.observed_deaths is not None
+                    and life.observed_deaths > life.previous_deaths):
+                return record.id
+    return None
 
 
 def accepted_story_guidance(ghost: MemoryStore, request: ActionRequest) -> StoryGuidance | None:

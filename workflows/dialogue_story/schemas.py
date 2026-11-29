@@ -122,6 +122,7 @@ class StoryRequest(BaseModel):
     workflow_deferred: bool = False
     guidance: StoryGuidance | None = Field(default=None,
         description="Historical main context, rendered once before subsequent conversation.")
+    minecraft_death_record_id: int | None = Field(default=None, description="World event that recorded a death after the guiding main cycle.")
     public_context: PublicContext | None = None
     input_budget_tokens: int | None = Field(default=None, gt=0, description="Conservative ceiling for the complete rendered prompt, when supplied by the runtime.")
     required_evidence_ids: tuple[int, ...] = Field(default=(), description="Evidence the reviewer must retain because it was supplied to speech generation.")
