@@ -78,7 +78,11 @@ def recent_body_effects(root: Path) -> tuple[str, ...]:
     """Recover individual server returns even when the project stopped before writing its final report."""
     effects: deque[str] = deque(maxlen=8)
     count = 0
-    for journal in sorted(root.glob("attempts/actor-*/scratch/actor-journal.jsonl")):
+    journals = sorted(root.glob("attempts/actor-*/scratch/actor-journal.jsonl"))
+    goal_journal = root / "scratch" / "actor-journal.jsonl"
+    if goal_journal.is_file():
+        journals.append(goal_journal)
+    for journal in journals:
         if not journal.resolve().is_relative_to(root):
             raise ValueError(f"Actor journal escapes its task folder: {journal}")
         with journal.open(encoding="utf-8") as stream:
@@ -86,7 +90,8 @@ def recent_body_effects(root: Path) -> tuple[str, ...]:
                 if BodyJournalEntry.model_validate_json(line).event != "result":
                     continue
                 entry = BodyJournalReturn.model_validate_json(line)
-                if entry.tool not in {"minecraft_mine_block", "minecraft_drop_item", "minecraft_build"}:
+                if entry.tool not in {"minecraft_mine_block", "minecraft_mine_vein", "minecraft_drop_item",
+                                      "minecraft_build", "minecraft_craft_item"}:
                     continue
                 try:
                     facts = MinecraftToolResult.model_validate(entry.result).facts()
@@ -95,7 +100,7 @@ def recent_body_effects(root: Path) -> tuple[str, ...]:
                 count += 1
                 effects.append(f"Server return {journal.parent.parent.name} #{entry.seq} {entry.tool}: {facts}")
     if count > len(effects):
-        effects_summary = f"Showing the latest {len(effects)} of {count} mining, dropping or building returns. Earlier returns remain in the actor journals."
+        effects_summary = f"Showing the latest {len(effects)} of {count} mining, crafting, dropping or building returns. Earlier returns remain in the actor journals."
         return (effects_summary, *effects)
     return tuple(effects)
 
@@ -210,7 +215,10 @@ def render_task_receipt(receipt: TaskReceipt) -> str:
             lines.append("Original request: " + report.original_request)
         if report.goal:
             lines.append("Goal: " + report.goal)
-        lines.append(f"Worker report verified={report.verified}; plan only={report.plan_only}.")
+        if report.schema_name == "pm.minecraft-goal-report.v1":
+            lines.append("The worker interprets the job below. The independent checks establish only their listed world conditions.")
+        else:
+            lines.append(f"Worker report verified={report.verified}; plan only={report.plan_only}.")
         if report.summary:
             lines.append("Worker report: " + report.summary)
         if report.note_spec is not None:

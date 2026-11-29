@@ -357,7 +357,8 @@ async def review_speech(complete: ModelSession, candidate: str, context: PublicC
     task = context.task_receipt
     managing_body = task is not None and any(work.run_id == task.run_id for work in body.active_work)
     spontaneous = context.action_origin == "main" and not context.stimulus_user_ids
-    if not body.active_work or not (spontaneous or managing_body):
+    body_receipt_reply = context.action_origin == "task_reply" and task is not None and task.workflow_name == "minecraft"
+    if not (body_receipt_reply or managing_body or (spontaneous and body.active_work)):
         return SpeechReview(judgment="accept", reason="Dialogue review bypassed.")
     from pm.llm.completion import AnswerAttemptsExhausted
     # An unsolicited update can follow a mental move that imagined a finished build.
@@ -367,7 +368,12 @@ async def review_speech(complete: ModelSession, candidate: str, context: PublicC
         "actions, inventory, terrain or completed work beyond the supplied game evidence. A player request "
         "states a goal. A management acknowledgment records a change to that request. Only a recorded "
         "observation or game action supports a physical result. Missing evidence leaves a past event "
-        "unknown. An empty inventory alone cannot prove an item was never harvested. Allow plans, questions, "
+        "unknown. Admission confirms that the worker received instructions. For a finished job, check "
+        "the reported action against the scope of the world checks and recorded results. Inspecting a "
+        "remote block does not establish that the player reached it, mined it or entered a cave. "
+        "A dated admission observation describes that earlier moment. Nearby air can be open sky. "
+        "It cannot establish a cave or make a cave likely without evidence of an underground opening. "
+        "An empty inventory alone cannot prove an item was never harvested. Allow plans, questions, "
         "uncertainty, unrelated conversation and jokes. Check each factual clause, including the last one. "
         "A correct progress report can still invent a nearby block, distance or landmark. "
         "Block a claim of having seen, gathered or built "

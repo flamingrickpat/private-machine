@@ -96,8 +96,8 @@ def task_evidence(receipt: TaskReceipt) -> TaskReceipt:
     if not receipt.artifact_path:
         return result
     root = Path(receipt.artifact_path).resolve()
-    if receipt.workflow_name == "minecraft_project" and receipt.state in TERMINAL:
-        result.evidence = (*recent_body_effects(root), *result.evidence)
+    if receipt.workflow_name in {"minecraft", "minecraft_project"} and receipt.state in TERMINAL:
+        result.evidence = tuple(dict.fromkeys((*recent_body_effects(root), *result.evidence)))
     report_path = root / "outbox" / "report.yaml"
     if not report_path.is_file():
         return result
@@ -116,7 +116,13 @@ def task_evidence(receipt: TaskReceipt) -> TaskReceipt:
             from workflows.minecraft_project.acceptance import GoalEvidence
             facts = GoalEvidence.model_validate_json((root / "outbox/goal-evidence.json").read_bytes())
             result.task_verified = receipt.state == "completed" and facts.goal == header.goal and facts.verified()
-            result.minecraft_verification = TaskVerificationEvidence(verified=result.task_verified, checks=facts.checks())
+            checks = facts.checks()
+            predicates = [
+                condition.model_dump_json(exclude={"id", "description", "node_id"}, exclude_none=True)
+                for condition in facts.outcome.conditions if checks[condition.id]
+            ]
+            result.minecraft_verification = TaskVerificationEvidence(verified=result.task_verified, checks=checks,
+                scope="Passing world checks establish these facts at verification time:\n" + "\n".join(predicates))
         case "pm.minecraft-project-report.v1":
             from workflows.minecraft_project.acceptance import verified_project
             verification = TaskVerificationEvidence.model_validate(verified_project(root))
@@ -277,6 +283,10 @@ class ReplyRecovery(BusModule):
             identity = f"task-reply:{evidence.run_id}:{receipt['revision']}:{source.id}"
             instruction = "Answer the original request using this terminal task receipt. Explain verified work, failure, or uncertainty accurately."
             workspace = "The selected task reached a terminal boundary. Its receipt does not imply unverified instruction execution."
+            if evidence.workflow_name == "minecraft":
+                instruction = "Answer the player's latest instructions in the Minecraft receipt using the recorded results."
+                workspace = ("A player can redirect a running body. Report the final requested work first. "
+                             "A block inspection locates material. Describe reaching or mining it only with evidence of that action.")
         with self.ghost.lock:
             prior = next((item for item in self.ghost.all_knoxels.values()
                           if isinstance(item, ActionSchemaRecord) and item.metadata.get("action_id") == identity), None)

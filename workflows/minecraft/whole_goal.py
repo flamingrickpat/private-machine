@@ -184,6 +184,8 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                 "Leave bonus harvesting, extra exploration and journal writing for a later goal. "
                 "The host checks the world and sends the result to the companion for the player. "
                 "Choose checks covering every promised world outcome. "
+                "A block inspection locates material. To claim you dug down to it, verify the open descent "
+                "or the body's position at the landing. "
                 "For a shelter verify walls, roof, usable entrance and interior. If blocked, describe the concrete blocker.\n"
                 + json.dumps(GoalOutcome.model_json_schema()) + "\nGoal: " + request.goal
                 + f"\nInstruction revision: {gateway.revision}\nPlayer: {request.persona_context.user_name}"
