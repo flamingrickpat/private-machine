@@ -12,7 +12,8 @@ from pm.context_render.budget import RequiredContextTooLarge, TokenEstimator
 from pm.context_render.prompt import RenderSettings
 from pm.context_render.turns import Role, Turn
 from workflows.dialogue_story.context import StoryRenderInput, render_story, select_story_prompt
-from workflows.dialogue_story.schemas import StoryRequest
+from workflows.dialogue_story.schemas import StoryGuidance, StoryRequest
+from workflows.minecraft_body.capabilities import ActiveMinecraftWork
 from workflows.dialogue_story.steps import build_story_messages, load_prompts
 from workflows.public_speech.public_context import DialogueTurn, EvidenceItem, PublicContext, ToolEvidence
 from workflows.public_speech.situational_guidance import EntitySituationEvidence, SituationSource, SituationalGuidance
@@ -32,6 +33,20 @@ class StoryContextBudgetTests(unittest.TestCase):
             public_context=PublicContext(companion_name="Spamuel", user_name="Jesse", partner_name="Jesse",
                                          shard_story="The accepted shard state.", evidence=evidence),
         )
+
+    def test_running_body_evidence_follows_a_speculative_mental_move(self) -> None:
+        request = self.request([])
+        request.guidance = StoryGuidance(tick_id=1, through_record_id=19,
+            observed_at_utc=datetime(2026, 6, 8, tzinfo=UTC), shard_story="", workspace="",
+            feelings="", regulation="reflective", goals=(), selected_action="Describe the finished hut.", sources=())
+        assert request.public_context is not None
+        body = request.public_context.capabilities.minecraft
+        body.active_work = (ActiveMinecraftWork(run_id="scout", state="running", instruction="Build a hut."),)
+        body.play_observation = "Observed inventory: one sand."
+        turns = build_story_messages(request, load_prompts())
+        self.assertEqual(turns[-1].role, Role.User)
+        self.assertIn("Observed inventory: one sand.", turns[-1].content.text)
+        self.assertIn("Player request (running): Build a hut.", turns[-1].content.text)
 
     def test_optional_memory_competes_after_required_story_context(self) -> None:
         required = EvidenceItem(knoxel_id=1, text="A required shard observation.", lane="shard:Jesse")

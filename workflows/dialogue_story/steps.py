@@ -71,7 +71,6 @@ from workflows.public_speech.situational_guidance import render_situational_guid
 from workflows.public_speech.story_rendering import (
     ArtifactLine, DialogueLine, dialogue_lines, render_interleaved_story,
 )
-from workflows.dialogue_story.history_rendering import history_review_context
 from workflows.minecraft_body.capabilities import CapabilitySnapshot
 from workflows.public_speech.speech_text import (
     CLASSIFIER_OUTPUT_ERROR, contains_tool_protocol, strip_classifier_report, strip_narrator_setup,
@@ -291,9 +290,20 @@ def build_opening_text(request: StoryRequest, prompts: StoryPrompts) -> str:
 def build_directive_text(request: StoryRequest, prompts: StoryPrompts, *, avoid: str = "") -> str:
     """Final user turn: shards + goals + tasks + inner state + continue directive."""
     names = PromptNames(request.companion_name, request.partner_name)
-    if request.guidance is not None:
-        return _section(prompts["regeneration_title"], [avoid]) if avoid else ""
     context = request.public_context
+    if request.guidance is not None:
+        directive: list[str] = []
+        if context is not None and context.capabilities.minecraft.active_work:
+            # A mental move can describe an imagined result in the past tense.
+            # Put the frozen server reading and work status after that move.
+            directive.append(_section("Minecraft at the time of this reply",
+                                       context.capabilities.minecraft.progress_lines()))
+            directive.append("Speak from the recorded game results above. If the job is running, "
+                         "describe only its observed progress. If a private thought imagines "
+                         "more, leave that part open until the worker confirms it.")
+        if avoid:
+            directive.append(_section(prompts["regeneration_title"], [avoid]))
+        return "\n\n".join(directive)
     shard_story = context.shard_story.strip() if context is not None else ""
     parts: list[str] = []
     if shard_story:
@@ -624,15 +634,8 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
             problem = prompts["empty_completion_recovery"].format(
                 companion_name=request.companion_name, partner_name=request.partner_name)
             rejected_answer = "" if classifier_only else raw
-        review_grounding = context.model_copy()
-        visible_sources = frozenset(rendered.visible_source_ids)
-        review_grounding.evidence = [item for item in context.evidence if item.knoxel_id in visible_sources]
-        review_grounding.memories = []
-        review_dialogue = [turn for turn in conversation if turn.knoxel_id is None or turn.knoxel_id in visible_sources]
-        if rendered.temporal_history is not None:
-            review_grounding = history_review_context(review_grounding, tuple(
-                item for item in rendered.temporal_history.items if item.record_id in visible_sources))
-        review = asyncio.run(review_speech(review_complete, candidate, review_grounding, conversation=review_dialogue,
+        # The gameplay check reads the frozen body state. Dialogue history cannot prove a world effect.
+        review = asyncio.run(review_speech(review_complete, candidate, context, conversation=conversation,
                                            prompts=review_prompts, images=request.images))
         candidate = select_spoken_text(candidate, review)
         attempt.candidate = candidate

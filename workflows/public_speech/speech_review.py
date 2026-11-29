@@ -353,15 +353,32 @@ async def review_speech(complete: ModelSession, candidate: str, context: PublicC
                         prompts: ReviewPrompts | None = None,
                         prepared_messages: Sequence[Turn] | None = None,
                         images: tuple[RecordImage, ...] = ()) -> SpeechReview:
-    return SpeechReview(judgment="accept", reason="Dialogue review bypassed.")
+    body = context.capabilities.minecraft
+    task = context.task_receipt
+    managing_body = task is not None and any(work.run_id == task.run_id for work in body.active_work)
+    spontaneous = context.action_origin == "main" and not context.stimulus_user_ids
+    if not body.active_work or not (spontaneous or managing_body):
+        return SpeechReview(judgment="accept", reason="Dialogue review bypassed.")
     from pm.llm.completion import AnswerAttemptsExhausted
-    selected_prompts = prompts if prompts is not None else load_prompts()
-    problem = ""
-    rejected_answer = ""
+    # An unsolicited update can follow a mental move that imagined a finished build.
+    # Only the avatar observation and recorded progress can corroborate world effects.
+    instruction = Turn(Role.System,
+        "Check one Minecraft chat update. Decide whether the draft claims concrete game "
+        "actions, inventory, terrain or completed work beyond the supplied game evidence. A player request "
+        "states a goal. A management acknowledgment records a change to that request. Only a recorded "
+        "observation or game action supports a physical result. Missing evidence leaves a past event "
+        "unknown. An empty inventory alone cannot prove an item was never harvested. Allow plans, questions, "
+        "uncertainty, unrelated conversation and jokes. Check each factual clause, including the last one. "
+        "A correct progress report can still invent a nearby block, distance or landmark. "
+        "Block a claim of having seen, gathered or built "
+        "something without supporting evidence. Respond with JSON fields false_task_result (boolean), "
+        "judgment (accept or block), and reason. For a block name the unsupported claim and the actual "
+        "progress the speaker can report.")
+    facts = "\n".join([*body.progress_lines(), *task_lines(context, receipts)])
+    draft = Turn(Role.User, f"Recorded game evidence\n{facts}\n\nDraft chat message\n{candidate}")
+    turns = (instruction, draft)
     for attempt in range(1, complete.validation_attempts + 1):
-        input = SpeechReviewRenderInput(candidate, context, selected_prompts, tuple(conversation),
-                                       tuple(receipts), problem, rejected_answer, images)
-        rendered = render_speech_review(input, complete.settings)
+        rendered = require_rendered_prompt("Minecraft progress update", turns, complete.settings)
         generation = GenerationSettings(temperature=REVIEW_TEMPERATURE, enable_thinking=False, fresh_sample=attempt > 1)
         raw = await complete.complete_async(rendered.turns, settings=generation)
         try:
@@ -370,7 +387,8 @@ async def review_speech(complete: ModelSession, candidate: str, context: PublicC
             return result
         except ValueError as error:
             problem = str(error)
-            rejected_answer = raw
+            correction = render_regeneration_feedback("Minecraft progress check", problem, complete.settings)
+            turns = (instruction, draft, Turn(Role.User, correction.text))
             logging.getLogger(__name__).warning("Speech review rejected on attempt %s/%s: %s",
                                                 attempt, complete.validation_attempts, problem)
             if attempt == complete.validation_attempts:

@@ -4,6 +4,7 @@ from __future__ import annotations
 from pm import vclock
 from workflows.minecraft_body.lease import BODY_LEASES
 from workflows.minecraft_body.mcp_client import MinecraftTransport
+from workflows.minecraft_body.world_text import render_world_observation
 
 import asyncio
 
@@ -12,7 +13,7 @@ from typing import TYPE_CHECKING, Literal, cast
 from dataclasses import dataclass
 from pydantic import BaseModel, ConfigDict, Field
 from pm.records.mental_state import StateEmotions
-from pm.runs.run_receipt import ACTIVE_STATES
+from pm.runs.run_receipt import ACTIVE_STATES, ManagedRunReceipt
 from workflows.inner_thought.request_views import CapabilityInspection
 
 import anyio
@@ -38,6 +39,30 @@ def _transport_failure(error: BaseException) -> bool:
     return isinstance(error, RuntimeError) and error.__cause__ is not None and _transport_failure(error.__cause__)
 
 
+class GameplayMilestoneEvidence(BaseModel):
+    observed_at: datetime
+    detail: str
+    evidence: str
+    execution_epoch: int
+
+
+class ActiveMinecraftWork(BaseModel):
+    run_id: str
+    state: str
+    instruction: str
+    milestone: GameplayMilestoneEvidence | None = None
+
+    @classmethod
+    def from_receipt(cls, receipt: ManagedRunReceipt) -> ActiveMinecraftWork:
+        result = cls(run_id=receipt.run_id, state=receipt.state, instruction=receipt.instructions)
+        for event in reversed(receipt.events):
+            message = event["message"]
+            if message["event"] == "gameplay_progress" and message["execution_epoch"] == receipt.execution_epoch:
+                result.milestone = GameplayMilestoneEvidence.model_validate(message)
+                break
+        return result
+
+
 class MinecraftCapabilityState(BaseModel):
     model_config = ConfigDict(extra="forbid")
     status: Literal["unknown", "disconnected", "connected"] = "unknown"
@@ -46,6 +71,18 @@ class MinecraftCapabilityState(BaseModel):
     visual_interpretation: bool = False
     observed_at: datetime | None = None
     error_type: str = ""
+    observation_summary: str = ""
+    play_observation: str = ""
+    active_work: tuple[ActiveMinecraftWork, ...] = ()
+
+    def progress_lines(self) -> list[str]:
+        observation = self.play_observation or self.observation_summary
+        lines = [observation] if observation else []
+        for work in self.active_work:
+            lines.append(f"Player request ({work.state}): {work.instruction}")
+            if work.milestone is not None:
+                lines.append(f"Recorded step at {work.milestone.observed_at.isoformat()}: {work.milestone.detail}")
+        return lines
 
 
 class CapabilityEvidenceLimit(BaseModel):
@@ -136,15 +173,11 @@ class CapabilitySnapshotOwner:
                 return f"{name} busy with {owner} (status, wait, yield or terminate)"
         return f"{name} available"
 
-    def orientation(self, snapshot: CapabilitySnapshot) -> str:
+    def orientation(self, snapshot: CapabilitySnapshot, active: tuple[str, ...]) -> str:
         from pm.introspection.runtime_state import RuntimeSelfState, machine_identity
-        active = tuple(f"{run['workflow_name']} {run['run_id']} ({run['state']})"
-                       for run in self.store.read_run_receipts().values() if run["state"] in ACTIVE_STATES)
         body = snapshot.minecraft.status if self.endpoint else "no assigned body"
-        if self.transport is not None and self.endpoint:
-            with self.transport.read_lock:
-                if self.transport.latest is not None:
-                    body += ". " + self.transport.latest.summary()
+        if snapshot.minecraft.observation_summary:
+            body += ". " + snapshot.minecraft.observation_summary
         return RuntimeSelfState(machine_identity(), snapshot.configured,
             ("dialogue_story", "self_management", "focus_management", "theory_of_mind", *snapshot.managed_workflows),
             tuple(self.suite_status(name) for name in self.suites), body, active).render()
@@ -152,15 +185,28 @@ class CapabilitySnapshotOwner:
     def snapshot(self) -> CapabilitySnapshot:
         from workflows.introspection.inspection_owner import capability_inspection
         snapshot = capability_snapshot(self.store, self.supervisor.workflows)
+        active: list[str] = []
+        body_work: list[ActiveMinecraftWork] = []
+        for row in self.store.read_run_receipts().values():
+            if row["state"] in ACTIVE_STATES:
+                active.append(f"{row['workflow_name']} {row['run_id']} ({row['state']})")
+                if self.endpoint and row["workflow_name"] in {"minecraft", "minecraft_project"}:
+                    body_work.append(ActiveMinecraftWork.from_receipt(ManagedRunReceipt.from_dict(row)))
         if self.transport is not None and self.endpoint:
             with self.transport.read_lock:
                 reading = self.transport.latest
                 connected = self.transport.connected
+                play_observation = ""
+                if reading is not None and body_work:
+                    play_observation = (f"Observed at {reading.observed_at.isoformat()}\n"
+                                        + render_world_observation(reading.observation))
                 snapshot.minecraft = MinecraftCapabilityState(endpoint=self.endpoint, tools=self.transport.tools,
                     status="unknown" if connected is None else ("connected" if connected else "disconnected"),
-                    observed_at=reading.observed_at if reading else None)
+                    observed_at=reading.observed_at if reading else None,
+                    observation_summary=reading.summary() if reading else "", play_observation=play_observation,
+                    active_work=tuple(body_work))
 
-        snapshot.runtime_orientation = self.orientation(snapshot)
+        snapshot.runtime_orientation = self.orientation(snapshot, tuple(active))
         snapshot.self_model = capability_inspection(self.application.capability_overlay)
         return snapshot
 

@@ -38,6 +38,12 @@ system_prompt: |
   teases, or admits. Never explain the material, never summarize it, never
   quote it like a document.
   Current abilities describe now. Task results describe their recorded observation times.
+  When you talk about ongoing Minecraft work, ground each concrete update in
+  the avatar observation, a recorded game action, or the worker's result.
+  A private thought can picture a finished build in detail while the avatar
+  is still scouting. A selected move describes intent. If the thought and
+  the game disagree, speak from the game. Report the steps you can confirm
+  and leave the rest open. Use your own voice when you say how far you got.
   Earlier spoken lines can describe a different situation. When a connection or capability changes,
   follow the current abilities instead of repeating an older limitation.
   Keep past achievements separate from current state. A later empty inventory
@@ -96,9 +102,9 @@ system_prompt: |
     person who remembers, not like a machine that looks things up.
 
 context_start: |
-  Background material for the next line of {companion_name}. Everything here
-  is true in the story world. Use it to decide what {companion_name} says and
-  how. Never quote it or describe it as material.
+  Background for the next line of {companion_name}. Observations record
+  events. Memories, plans and feelings show the character's perspective.
+  Use them to decide what {companion_name} says and how.
 
 character_title: "## Character card"
 
@@ -198,10 +204,10 @@ story_instruction: |
   Write only what {companion_name} says to {partner_name} now.
   The assistant turns contain earlier dialogue from everyone in the scene.
   Each speaker label identifies whose words you are reading. The user turns
-  between them hold background material that is true in the story world but
-  is never speech: memories, facts, feelings, and what {companion_name}
-  was aware of at that point. Continue from the latest spoken exchange.
-  Earlier private guidance explains the move the companion made at that time.
+  between them describe memories, observations, feelings and intentions at
+  the time. Continue from the latest spoken exchange. Earlier private
+  guidance explains the move the companion wanted to make. Use recorded
+  outcomes to establish which actions actually happened.
 
 regeneration_title: "## Avoid this"
 
