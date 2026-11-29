@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastmcp.tools import Tool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from pm_workflows.drivers import PmCoderDriver
 from pm_workflows.python_role import RoleContext
 
@@ -17,7 +17,6 @@ from pm.host.durable_files import atomic_json
 from pm.host.mcp_listeners import serve_services
 from pm.llm.concurrency import InferenceRole, inference_role
 from pm.llm.prompt_log import log_directory
-from pm.llm.structured import repair_agent_result
 from pm.runs.managed_boundary import BoundaryReadSettings
 from pm.utils import yaml_util
 from workflows.minecraft.runtime import require_minecraft_runtime
@@ -210,18 +209,30 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                 config.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
                 actor_runtime = replace(runtime, agent_model=replace(model, enable_thinking=True), mcp_servers=servers)
                 driver = PmCoderDriver(log_root=log_directory() / "agents")
-                attempt = 0
+                attempt = 1
                 while True:
                     runtime.check_cancelled()
-                    attempt += 1
                     result = driver.run_session(run_id=context.task_id + "-body", attempt=attempt,
                         skill="", prompt=instructions, work_dir=context.workspace, runtime=actor_runtime,
                         mcp_config=config, trace_file=context.kernel_data / "body-agent-trace.jsonl")
                     if result.exit_code:
                         raise RuntimeError(f"Minecraft body session failed: {result.error}")
-                    outcome = repair_agent_result(result, GoalOutcome, model, instruction=request.goal, cancel=runtime.stop_event)
                     ending = runtime.instructions()
                     request.goal = ending["instruction"] or request.goal
+                    try:
+                        outcome = GoalOutcome.model_validate(result.result_json)
+                    except ValidationError as error:
+                        current = progress.observe_current_body()
+                        request.goal = gateway.instruction or request.goal
+                        instructions = (
+                            f"Continue your existing Minecraft session at instruction revision {gateway.revision}. "
+                            f"The player goal is {request.goal}\nCurrent body: {render_world_observation(current)}\n"
+                            "Your last message had no valid final goal report. Use your tool receipts and inspect "
+                            "uncertain effects before taking further action. If the goal already holds, return the "
+                            "completion JSON now. For a real blocker, report the observed obstacle.\n"
+                            f"Report errors: {error.errors(include_input=False, include_url=False)}"
+                        )
+                        continue
                     reads: list[RecordedRead] = []
                     if outcome.status == "complete" and ending["revision"] == outcome.revision:
                         reads = [RecordedRead.model_validate(row) for row in observe_conditions(context, outcome.conditions)]
@@ -240,6 +251,7 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                                     + "\nLatest world: " + render_world_observation(current)
                                     + "\nPrevious attempt: " + outcome.summary + "\nWorld checks: "
                                     + json.dumps(evidence.checks()) + "\nContinue from the actual world.")
+                    attempt += 1
             accepted = evidence.verified()
             summary = outcome.summary
             gateway.instruction = request.goal
