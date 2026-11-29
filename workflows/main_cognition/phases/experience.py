@@ -30,6 +30,10 @@ from __future__ import annotations
 from workflows.main_cognition.experience_rendering import ExperienceRenderInput, render_experience
 
 from pm.llm.role_model import role_model
+from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.prompt_encoding import TurnInput
+from collections.abc import Sequence
+import logging
 
 from pm_workflows.python_role import RoleContext
 from pydantic import BaseModel, ConfigDict, Field
@@ -296,12 +300,21 @@ def experience_groups(work: CycleWork) -> list[ShardKey]:
     return keys if len(keys) > 1 else []
 
 
+def experience_continuation(context: RoleContext, messages: Sequence[TurnInput]) -> str:
+    """Retain the grounded feeling seed when generation supplies no continuation."""
+    try:
+        return complete_prose(context, messages)
+    except AnswerAttemptsExhausted as error:
+        logging.getLogger(__name__).warning("Using the experience seed without a continuation: %s", error)
+        return ""
+
+
 def run(context: RoleContext, work: CycleWork) -> CycleWork:
     prompts = load_experience_prompts()
     seed = seed_text(seed_phrases(work.state.mental_state, prompts.seed_phrases), prompts)
     prefix = StoryPrefix(work, settings=role_model(context.runtime).render_settings(),
             capture_settings=role_model(context.runtime).capture_settings("main-cognition"))
-    raw = complete_prose(context, build_messages(work, prompts, prefix, seed))
+    raw = experience_continuation(context, build_messages(work, prompts, prefix, seed))
     text = f"{seed}{continuation(raw, seed)}{focus_phrase(work, prompts)}".strip()
     record_id = _record(work, text)
     enter_self_tail(work, record_id)
@@ -316,11 +329,12 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
             capture_settings=role_model(context.runtime).capture_settings("main-cognition")) for key in keys]
     session = role_model(context.runtime)
     if session.model.connection.disable_threading:
-        texts = [complete_prose(context, build_messages(work, prompts, prefixes[index], seed, keys[index]))
+        texts = [experience_continuation(context, build_messages(work, prompts, prefixes[index], seed, keys[index]))
             for index in range(len(keys))]
     else:
         with ThreadPoolExecutor(max_workers=DECISION_WORKERS) as executor:
-            futures = [executor.submit(copy_context().run, complete_prose, context, build_messages(work, prompts, prefixes[index], seed, keys[index]))
+            futures = [executor.submit(copy_context().run, experience_continuation, context,  # pm-lint: allow PM003 -- executor starts the worker with the current inference role
+                                       build_messages(work, prompts, prefixes[index], seed, keys[index]))
                        for index in range(len(keys))]
             texts = wait_model_futures(futures, session.cancel)
     for item, raw_group in zip(work.experience.groups, texts, strict=True):

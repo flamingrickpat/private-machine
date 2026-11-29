@@ -39,7 +39,7 @@ from workflows.main_cognition.rendering import render_appraisal, render_reflecti
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.expectations import csm_expectation_ids
 from workflows.main_cognition.prompt_config import PhasePrompts
-from workflows.main_cognition.phases.model import complete, phase_prompts
+from workflows.main_cognition.phases.model import optional_answer, phase_prompts
 from workflows.main_cognition.schemas import ContextResult, MemoryCandidate, RecallValidationContext
 from workflows.main_cognition.story_prefix import StoryPrefix
 
@@ -87,7 +87,7 @@ def select(context: RoleContext, work: CycleWork, prompts: PhasePrompts) -> Cont
     shown.request = request
     messages = build_messages(shown, prompts, prefix)
     offered = RecallValidationContext(candidate_ids=frozenset(item.knoxel_id for item in selected_candidates))
-    return complete(context, messages, ContextResult, validation_context=offered)
+    return optional_answer(context, messages, ContextResult, validation_context=offered) or ContextResult()
 
 
 def run(context: RoleContext, work: CycleWork) -> CycleWork:

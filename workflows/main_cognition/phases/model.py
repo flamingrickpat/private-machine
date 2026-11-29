@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import TypeVar
 
 from pm_workflows.python_role import RoleContext
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from pm.constants import Sampler
 from pm.context_render.turns import Role, Turn
@@ -27,8 +27,8 @@ from pm.llm.prompt_encoding import TurnInput, normalize_turns
 
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.prompt_config import PhasePrompts, load_prompts
-from pm.llm.structured import complete_json
-from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.structured import JsonOutputError, complete_json, extract_json
+from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
 from pm.llm.generation import GenerationSettings
 from pm.llm.role_model import role_model
 from pm.context_render.prompt import require_rendered_prompt
@@ -89,6 +89,35 @@ def complete(context: RoleContext, messages: Sequence[TurnInput], schema: type[R
 
 
 
+def optional_answer(context: RoleContext, messages: Sequence[TurnInput], schema: type[Result], *,
+                    validation_context: BaseModel | None = None) -> Result | None:
+    """Exhausting an advisory judgment leaves its owner free to use existing evidence."""
+    try:
+        return complete(context, messages, schema, validation_context=validation_context)
+    except AnswerAttemptsExhausted as error:
+        logger = logging.getLogger(__name__)
+        for sample in reversed(error.samples):
+            try:
+                fields = extract_json(sample)
+            except JsonOutputError:
+                continue
+            # Try omitting one optional field. The original validator still checks the rest together.
+            for name, field in schema.model_fields.items():
+                if name not in fields or field.is_required():
+                    continue
+                remaining = {key: value for key, value in fields.items() if key != name and key in schema.model_fields}
+                if not remaining:
+                    continue
+                try:
+                    retained = schema.model_validate(remaining, context=validation_context)  # pm-lint: allow PM005 -- revalidate the retained external JSON
+                except ValidationError:
+                    continue
+                logger.warning("Retained %s after omitting optional field %s: %s", schema.__name__, name, error)
+                return retained
+        logger.warning("Omitting %s for phase %s after validation: %s", schema.__name__, context.phase, error)
+        return None
+
+
 def complete_prose(context: RoleContext, messages: Sequence[TurnInput]) -> str:
     """Call the model for prose and return the non-empty answer.
 
@@ -99,16 +128,17 @@ def complete_prose(context: RoleContext, messages: Sequence[TurnInput]) -> str:
     session = role_model(context.runtime)
     turns = tuple(normalize_turns(messages))
     require_rendered_prompt("main cognition prose", turns, session.render_settings())
-    for attempt in range(1, session.validation_attempts + 1):
+    budget = SampleBudget(session.validation_attempts)
+    while not budget.exhausted:
         session.check_cancelled()
         raw = session.complete(turns, settings=GenerationSettings(temperature=Sampler.TempInstruct,
-            enable_thinking=False, fresh_sample=attempt > 1))
+            enable_thinking=False, fresh_sample=budget.used > 0), budget=budget)
         if raw.strip():
             return raw.strip()
-        context.runtime.environment.write_text(f"scratch/model-output-empty-{attempt:02}.txt", raw)
-        logging.getLogger(__name__).warning("Empty cognition prose, resampling attempt=%s", attempt)
+        context.runtime.environment.write_text(f"scratch/model-output-empty-{budget.used:02}.txt", raw)
+        logging.getLogger(__name__).warning("Empty cognition prose, resampling attempt=%s", budget.used)
     raise AnswerAttemptsExhausted("", "Cognition prose stayed empty throughout the validation budget.")
 
 
 
-__all__ = ["PROMPTS_DIR", "complete", "complete_prose", "grounding_turn", "phase_prompts"]
+__all__ = ["PROMPTS_DIR", "complete", "complete_prose", "grounding_turn", "optional_answer", "phase_prompts"]

@@ -10,7 +10,7 @@ from uuid import uuid4
 from pm.context_render.prompt import RenderSettings, RendererCaptureSettings, require_rendered_prompt
 from pm.context_render.budget import TokenEstimator, evidence_excerpt
 from pm.context_render.turns import Role, Turn
-from pm.llm.completion import AnswerAttemptsExhausted, Completion
+from pm.llm.completion import AnswerAttemptsExhausted, Completion, SampleBudget
 from pm.llm.generation import GenerationSettings, ToolSchema
 from pm.llm.prompt_encoding import TurnInput
 from pm.llm.stage_model import LazyStageModel
@@ -64,24 +64,26 @@ class ModelSession:
             raise RuntimeError("Resolve renderer settings on the owning thread before entering async execution.")
         return self._settings
 
-    def complete(self, turns: Sequence[TurnInput], settings: GenerationSettings = GenerationSettings()) -> str:
+    def complete(self, turns: Sequence[TurnInput], settings: GenerationSettings = GenerationSettings(),
+                 budget: SampleBudget | None = None) -> str:
         self.check_cancelled()
-        result = self.model.complete(turns, settings=settings, cancel=self.cancel)
+        result = self.model.complete(turns, settings=settings, cancel=self.cancel, budget=budget)
         self.check_cancelled()
         return result
 
-    async def complete_async(self, turns: Sequence[TurnInput], settings: GenerationSettings = GenerationSettings()) -> str:
+    async def complete_async(self, turns: Sequence[TurnInput], settings: GenerationSettings = GenerationSettings(),
+                             budget: SampleBudget | None = None) -> str:
         self.check_cancelled()
-        result = await self.model.complete_chat_async(turns, settings=settings, cancel=self.cancel)
+        result = await self.model.complete_chat_async(turns, settings=settings, cancel=self.cancel, budget=budget)
         self.check_cancelled()
         return result.text
 
     async def complete_tools_async(self, turns: Sequence[TurnInput], *, tools: tuple[ToolSchema, ...] = (),
-                                   settings: GenerationSettings = GenerationSettings()) -> Completion:
+                                   settings: GenerationSettings = GenerationSettings(), budget: SampleBudget | None = None) -> Completion:
         self.check_cancelled()
         if tools != settings.tools:
             settings = settings.for_request(tools=tools)
-        result = await self.model.complete_chat_async(turns, settings=settings, cancel=self.cancel)
+        result = await self.model.complete_chat_async(turns, settings=settings, cancel=self.cancel, budget=budget)
         self.check_cancelled()
         return result.completion()
 
@@ -114,9 +116,10 @@ class ModelSession:
                 if width == 0:
                     raise ValueError(f"The source-summary frame for {source_label} leaves no room for a source character.")
             fitted = require_rendered_prompt("source summary", turns, limits)
-            for attempt in range(self.validation_attempts):
+            budget = SampleBudget(self.validation_attempts)
+            while not budget.exhausted:
                 try:
-                    notes = self.complete(fitted.turns, generation.for_request(fresh_sample=attempt > 0)).strip()
+                    notes = self.complete(fitted.turns, generation.for_request(fresh_sample=budget.used > 0), budget=budget).strip()
                 except AnswerAttemptsExhausted as error:
                     notes = ""
                     logging.getLogger(__name__).warning("Summary generation exhausted for %s: %s", source_label, error)

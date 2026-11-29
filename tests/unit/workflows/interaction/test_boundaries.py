@@ -168,6 +168,24 @@ class InteractionBoundaryTests(unittest.TestCase):
         self.assertEqual(work.phases, [])
         self.assertEqual(work.request.stimuli[0].text, "Current actual event.")
 
+    def test_pending_work_keeps_one_speech_action_and_one_reconsideration_record(self) -> None:
+        source = self.submit("Build a bench later. What colour cushion would you choose?")
+        request = self.request([source])
+        receipt = InteractionReceipt(selection_id=request.selection_id,
+            source_ids=[item.knoxel_id for item in request.cycle.stimuli], outcome=InteractionOutcome.Reconsider,
+            decision=InteractionDecision(variants=["Respond to the question while the work is pending."]), dependencies=request.dependencies,
+            route=RouteChoice(action_type="ToolCallAndReply", workflow_name="minecraft_project"))
+        first = self.module.accept_selection(receipt)
+        replay = self.module.accept_selection(receipt)
+        self.assertEqual(first.added_ids, replay.added_ids)
+        self.assertEqual(len(first.added_ids), 2)
+        accepted = interaction_receipts(self.store.snapshot())[receipt.source_ids[0]]
+        self.assertTrue(accepted.reconsider_after_reply)
+        self.assertEqual(accepted.route.workflow_name, "minecraft_project")
+        self.assertEqual(accepted.action_request.workflow_name, "dialogue_story")
+        self.assertTrue(accepted.action_request.workflow_deferred)
+        self.assertFalse(self.store.read_run_receipts())
+
     def test_new_exchange_coalesces_selected_but_unsent_reply(self) -> None:
         first = self.submit("First input still needs a reply.")
         request = self.request([first])

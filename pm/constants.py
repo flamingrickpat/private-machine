@@ -193,6 +193,7 @@ WITHDRAWAL_REFLECTIVE_THRESHOLD = 0.55  # Disengage-and-silence pressure that ma
 # The delay starts here and doubles after each failed cycle, up to the cap. Seconds.
 CYCLE_RETRY_DELAY_SECONDS = 5.0
 CYCLE_RETRY_MAX_DELAY_SECONDS = 300.0
+REPLY_WAIT_WARNING_SECONDS = 10.0
 
 # Feelings in words (workflows.main_cognition.affect.describe_mental_state).
 # Intensity words: a value at or above a threshold gets that word.

@@ -162,11 +162,14 @@ class CodeletAgent:
         if runtime.classification_session is None:
             raise RuntimeError("Agent codelets need workflow models for their pm-coder sessions.")
         from pm.llm.role_model import role_model
-        from pm.llm.completion import AnswerAttemptsExhausted
+        from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
         model_session = role_model(runtime)
         problems: list[str] = []
+        budget = SampleBudget(model_session.validation_attempts)
         with self.turn:
-            for attempt in range(1, model_session.validation_attempts + 1):
+            while not budget.exhausted:
+                budget.take()
+                attempt = budget.used
                 runtime.check_cancelled()
                 if problems:
                     logging.getLogger(__name__).warning("Codelet %s retry %d: %s", job.codelet, attempt, problems[-1])
@@ -208,8 +211,10 @@ class CodeletAgent:
                         continue
                     runtime.check_cancelled()
                     from pm.llm.structured import repair_agent_result
+                    if result.exit_code != 0:
+                        raise AnswerAttemptsExhausted(result.stdout, result.error or "The native codelet returned no answer.")
                     answer = repair_agent_result(result, AgentCodeletAnswer, model,
-                        instruction=rendered.turns[1].content.text, cancel=self.cancel)
+                        instruction=rendered.turns[1].content.text, cancel=self.cancel, budget=budget)
                     permitted = set(memory.accessed) | set(rendered.visible_source_ids)
                     if mind_view.inspected:
                         permitted.update(job.view_ids)

@@ -54,9 +54,7 @@ class CheckedCodeletRatings(CodeletRatings):
         check = info.context
         if not isinstance(check, CodeletRatingCheck):
             raise TypeError("Codelet ratings require CodeletRatingCheck.")
-        unknown = sorted(set(self.ratings) - check.names)
-        if unknown:
-            raise ValueError(f"Unknown mechanism names {', '.join(unknown)}. Use only: {', '.join(sorted(check.names))}.")
+        self.ratings = {name: rating for name, rating in self.ratings.items() if name in check.names}
         return self
 
 

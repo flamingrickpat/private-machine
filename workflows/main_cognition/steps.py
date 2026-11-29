@@ -14,6 +14,7 @@ from pm_workflows.python_role import RoleContext
 from collections.abc import Sequence
 from dataclasses import replace
 import logging
+from time import monotonic
 
 from pm.utils import yaml_util
 
@@ -44,9 +45,11 @@ def run_selected_phases(context: RoleContext, work: CycleWork, names: Sequence[s
     assert runtime is not None
     for name in names:
         runtime.check_cancelled()
+        started = monotonic()
         logging.getLogger(__name__).info("Cognitive phase start run=%s phase=%s", context.run_id, name)
         work = PHASES[name].run(replace(context, phase=name), work)
-        logging.getLogger(__name__).info("Cognitive phase end run=%s phase=%s", context.run_id, name)
+        logging.getLogger(__name__).info("Cognitive phase end run=%s phase=%s elapsed_seconds=%.3f",
+                                         context.run_id, name, monotonic() - started)
     return work
 
 

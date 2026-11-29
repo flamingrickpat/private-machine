@@ -22,6 +22,7 @@ from fastmcp import FastMCP
 from pathlib import Path
 from pydantic import BaseModel, ConfigDict, JsonValue
 
+from pm.memory.dependencies import SourceDependency, capture_source
 from pm.memory.references import referenced_ids
 from pm.memory.retrieval import GRAPH_TYPES, MEMORY_TYPES, memory_kind, retrieve, utc_time
 from pm.memory.snapshot import GhostCancelled, GhostConflict, Snapshot
@@ -50,6 +51,19 @@ def guard_revisions(store: MemoryStore, revisions: dict[int, int], cancel: Event
             raise GhostCancelled("The memory decision is cancelled.")
         changed = [key for key, revision in revisions.items() if store.revisions.get(key) != revision
                    or key in heads and key not in store.all_knoxels]
+        if changed:
+            raise GhostConflict(f"Inspected memory changed: {changed}. Refresh memory and reconsider the draft.")
+        yield
+
+
+@contextmanager
+def guard_source_meanings(store: MemoryStore, sources: tuple[SourceDependency, ...],
+                         cancel: Event | None) -> Generator[None]:
+    """Validate inspected meanings and keep them stable until the caller finishes its commit."""
+    with store.lock:
+        if cancel is not None and cancel.is_set():
+            raise GhostCancelled("The memory decision is cancelled.")
+        changed = [source.record_id for source in sources if not store.source_matches(source)]
         if changed:
             raise GhostConflict(f"Inspected memory changed: {changed}. Refresh memory and reconsider the draft.")
         yield
@@ -385,6 +399,11 @@ class MemoryReadSession:
             self.accessed.clear()
             return self.view()
 
+    def inspected_sources(self) -> tuple[SourceDependency, ...]:
+        with self._lock:
+            return tuple(capture_source(self.snapshot, key, current_head=key in self.head_ids)
+                         for key in sorted(self.accessed))
+
     @contextmanager
     def guard(self) -> Generator[None]:
         """Hold the accepted owner lock through the caller's local commit.
@@ -395,8 +414,7 @@ class MemoryReadSession:
         """
         with self._lock:
             self.check_cancelled()
-            with guard_revisions(self.config.store, self.accessed, self.config.cancel,
-                                 heads=self.head_ids.intersection(self.accessed)):
+            with guard_source_meanings(self.config.store, self.inspected_sources(), self.config.cancel):
                 yield
 
     def close(self) -> None:

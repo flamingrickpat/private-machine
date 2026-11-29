@@ -20,7 +20,7 @@ from pydantic import BaseModel, ValidationError
 from pm.constants import RECONSOLIDATION_TEMPERATURE
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.session import ModelSession
-from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
 from pm.context_render.prompt import RenderedPrompt
 from pm.context_render.correction import CorrectionHistory, JsonCorrectionInput, render_json_correction
 from pm.llm.structured import parse_response, JsonOutputError, extract_json as extract_object, ModelFormatError as ReconsolidationOutputError
@@ -59,16 +59,17 @@ class ModelCalls:
         original = rendered.turns
         operation = rendered.operation
         corrections = CorrectionHistory()
+        budget = SampleBudget(self.session.validation_attempts)
         settings = self.session.renderer_settings_for(self.generation)
         while True:
             self.calls += 1
             generation = self.generation.for_request(fresh_sample=corrections.rejected_answers > 0)
-            raw = self.session.complete(rendered.turns, settings=generation)
+            raw = self.session.complete(rendered.turns, settings=generation, budget=budget)
             try:
                 return parse_response(raw, schema, validation_context=context)
             except (JsonOutputError, ValidationError) as error:
                 diagnostic = corrections.record_rejection(operation, str(error))
-                if corrections.rejected_answers >= self.session.validation_attempts:
+                if budget.exhausted:
                     raise AnswerAttemptsExhausted(raw, diagnostic) from error
                 input = JsonCorrectionInput(operation, original, raw, diagnostic)
                 rendered = render_json_correction(input, settings)

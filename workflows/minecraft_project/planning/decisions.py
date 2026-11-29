@@ -5,6 +5,7 @@ import hashlib
 from pm_workflows.python_role import RoleContext
 from pydantic import ValidationError, TypeAdapter, JsonValue
 from pm.constants import Sampler
+from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
 from pm.llm.role_model import role_model
 from pm.llm.generation import GenerationSettings, ResponseFormat, ResponseSchema
 from pm.llm.structured import parse_response, JsonOutputError
@@ -27,10 +28,11 @@ def decision_schema(contract: type[EvidenceDecision]) -> dict[str, JsonValue]:
 
 
 def reason[T: EvidenceDecision](context: RoleContext, store: TreeStore, role: DecisionRole,
-                               contract: type[T], payload: DecisionContext) -> T:
+                               contract: type[T], payload: DecisionContext, budget: SampleBudget | None = None) -> T:
     runtime = context.runtime
     if runtime is None:
         raise RuntimeError("Project reasoning requires its workflow runtime.")
+    budget = budget if budget is not None else SampleBudget(role_model(runtime).validation_attempts)
     selected = payload.model_copy(deep=True)
     archive = f"planning/context/{len(store.state['decisions']) + 1:04d}-full-input.json"
     store.write(archive, payload)
@@ -52,14 +54,16 @@ def reason[T: EvidenceDecision](context: RoleContext, store: TreeStore, role: De
     selected.evidence_catalog_receipt = ArchiveReference(original_receipt=relative, original_digest=digest(source_catalog))
     seen: set[str] = set()
     while True:
-        result = reason_once(context, store, role, contract, selected)
+        result = reason_once(context, store, role, contract, selected, budget)
         if not result.evidence_requests:
             return result
+        if budget.exhausted:
+            raise AnswerAttemptsExhausted(result.model_dump_json(), "The decision requested more evidence on its last attempt.")  # pm-lint: allow PM007 -- retain the actual response in the failure receipt
         reads: list[SourceRead] = []
         for query in result.evidence_requests:
             key = digest(query)
             if key in seen:
-                raise ValueError("The decision repeated an identical evidence request without progress.")
+                continue  # The earlier read remains in retrieved_evidence.
             seen.add(key)
             reads.append(read_source(sources, query))
         relative = store.state["decisions"][-1]["path"] + "/retrieved.json"
@@ -69,7 +73,7 @@ def reason[T: EvidenceDecision](context: RoleContext, store: TreeStore, role: De
 
 
 def reason_once[T: EvidenceDecision](context: RoleContext, store: TreeStore, role: DecisionRole,
-                                    contract: type[T], payload: DecisionContext) -> T:
+                                    contract: type[T], payload: DecisionContext, budget: SampleBudget) -> T:
     runtime = context.runtime
     if runtime is None:
         raise RuntimeError("Project reasoning requires its workflow runtime.")
@@ -101,7 +105,7 @@ def reason_once[T: EvidenceDecision](context: RoleContext, store: TreeStore, rol
         validation_context = None
         if isinstance(payload, ReviewContext):
             validation_context = ReviewValidationContext(node_ids=frozenset(prompt.selected_groups))
-        text = session.complete(prompt.turns, settings=generation)
+        text = session.complete(prompt.turns, settings=generation.for_request(fresh_sample=budget.used > 0), budget=budget)
         store.write(name + "/raw.json", RawDecision(text=text))
         runtime.check_cancelled()
         try:
@@ -110,6 +114,8 @@ def reason_once[T: EvidenceDecision](context: RoleContext, store: TreeStore, rol
         except (JsonOutputError, ValidationError) as error:
             attempt += 1
             store.write(name + f"/rejection-{attempt:02d}.json", RejectedDecision(text=text, error=str(error)))
+            if budget.exhausted:
+                raise AnswerAttemptsExhausted(text, str(error)) from error
             input = replace(input, rejected_answer=text, problem=str(error))
             prompt = render_project_decision(input, settings)
     store.write(name + "/output.json", result)

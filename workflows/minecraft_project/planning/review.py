@@ -5,6 +5,8 @@ from workflows.minecraft.runtime import require_minecraft_runtime
 from pm.runs.managed_boundary import BoundaryReadSettings
 
 import json
+from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
+from pm.llm.role_model import role_model
 
 from pm_workflows.python_role import RoleContext
 from pm.runs.review import ReviewMode, PASSING_REVIEWS, review_passes, review_policy
@@ -32,11 +34,19 @@ def review(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
         return ProjectPhaseResult(status="refine", summary="Project instructions changed before plan review.")
     tree = store.load()
     mode = request(context).review_mode
-    result = record_plan_constraints(context, store)
-    if result is not None:
-        if result.errors:
+    revision = store.state["instruction_revision"]
+    if store.state.get("review_instruction_revision") != revision:
+        store.state.update(review_instruction_revision=revision, review_rejections=0)
+    limit = role_model(context.runtime).validation_attempts
+    constraints = record_plan_constraints(context, store)
+    if constraints is not None:
+        if constraints.errors:
             store.state.pop("reviewed_revision", None)
-            rejected = PlanReview(status="revise", summary="The configured project contract requires repair: " + " ".join(result.errors))
+            rejected = PlanReview(status="revise", summary="The configured project contract requires repair: " + " ".join(constraints.errors))
+            store.state["review_rejections"] += 1
+            if store.state["review_rejections"] >= limit:
+                store.save()
+                return ProjectPhaseResult(status="blocked", summary=rejected.summary)
             record_review(store, rejected, mode=mode)
             return ProjectPhaseResult(status=rejected.status, summary=rejected.summary)
         store.save()
@@ -87,7 +97,18 @@ def review(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
             review_scope=ReviewScope(node_id=node.id, kind=node.kind),
             dependency_specifications=tuple(row for row in tree.nodes if row.id in selected and row.id != node.id and row.kind == "leaf" and not store.valid(row.id)),
             accepted_dependencies=accepted, preceding_reviews=tuple(reviews))
-        result = reason(context, store, DecisionRole.Reviewer, PlanReview, scoped)
+        budget = SampleBudget(limit, used=store.state["review_rejections"])
+        previous_used = budget.used
+        try:
+            result = reason(context, store, DecisionRole.Reviewer, PlanReview, scoped, budget)
+        except AnswerAttemptsExhausted as error:
+            if mode == "strict":
+                store.state.update(feedback=str(error), review_rejections=budget.used)
+                store.save()
+                return ProjectPhaseResult(status="blocked", summary=f"Strict plan review exhausted: {error}")
+            result = PlanReview(status="good_enough", summary=f"Using the validated plan after review exhaustion: {error}")
+            store.write(store.state["decisions"][-1]["path"] + "/review-fallback.json", result)
+            break
         if not boundary(context, store):
             return ProjectPhaseResult(status="refine", summary="Project instructions changed during scoped plan review.")
         reviews.append(PrecedingReview(node_id=node.id, status=result.status, summary=result.summary, target_id=result.target_id,
@@ -98,6 +119,16 @@ def review(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
                     summary=f"The {mode} review mode requires an accepted judgment. Received {result.status}: {result.summary}")
             if not result.target_id:
                 result.target_id = node.id
+            if result.status in {"refine", "revise"}:
+                store.state["review_rejections"] += budget.used - previous_used
+                if store.state["review_rejections"] >= limit:
+                    if mode == "strict":
+                        store.state["feedback"] = result.summary
+                        store.save()
+                        return ProjectPhaseResult(status="blocked", summary=f"Strict plan review exhausted: {result.summary}")
+                    result = PlanReview(status="good_enough", summary=f"Using the validated plan after review exhaustion: {result.summary}")
+                    store.write(store.state["decisions"][-1]["path"] + "/review-fallback.json", result)
+                    break
             store.state["review_target"] = result.target_id
             break
     if not boundary(context, store):
@@ -117,6 +148,7 @@ def record_review(store: TreeStore, result: PlanReview, *, mode: ReviewMode = "f
         store.state.update(reviewed_revision=store.state["revision"], feedback="", refinement_target="",
                            review_judgment=result.status, review_mode=mode)
         store.state.pop("review_target", None)
+        store.state["review_rejections"] = 0
     else:
         store.state.pop("reviewed_revision", None)
         store.state.update(feedback=result.summary, refinement_target="")

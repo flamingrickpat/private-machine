@@ -57,7 +57,7 @@ from workflows.main_cognition.csm_view import Embedder
 from workflows.main_cognition.cycle_work import CycleWork, primary_group
 from workflows.main_cognition.interval_review import render_interval_review
 from workflows.main_cognition.prompt_config import PhasePrompts
-from workflows.main_cognition.phases.model import complete, phase_prompts
+from workflows.main_cognition.phases.model import optional_answer, phase_prompts
 from workflows.main_cognition.schemas import AppraisalAffect, AppraisalResult, ExpectationOutcome
 from workflows.main_cognition.story_prefix import StoryPrefix
 
@@ -201,7 +201,7 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
             capture_settings=role_model(context.runtime).capture_settings("main-cognition"))
     relevant = expectations.relevant_expectations(work, Embedder(context, work.records))
     work.expectations = expectations.check(context, work, prefix, prompts, relevant)
-    result = complete(context, build_messages(work, prompts, prefix), AppraisalResult)
+    result = optional_answer(context, build_messages(work, prompts, prefix), AppraisalResult) or AppraisalResult()
     result = merge_expectations(result, work.expectations)
     work.appraisal = result
     work.affect = update_affect(work, result)

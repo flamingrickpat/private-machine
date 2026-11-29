@@ -28,7 +28,7 @@ from pydantic import BaseModel, SecretStr, ValidationError, JsonValue, TypeAdapt
 
 from pm.llm.prompt_encoding import TurnInput
 from pm.llm.session import ModelSession
-from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
 from pm.llm.workflow_sessions import ConfiguredAgentModel
 from pm.llm.generation import GenerationSettings
 from pm.context_render.prompt import require_rendered_prompt
@@ -268,11 +268,15 @@ def parse_response(raw: str, schema: type[T], *, validation_context: BaseModel |
 def complete_json(session: ModelSession, messages: Sequence[TurnInput], schema: type[T], *,
                   validation_context: BaseModel | None = None,
                   initial: InitialResponse | None = None, initial_problem: str = "", cancel: Event | None = None,
-                  settings: GenerationSettings = GenerationSettings()) -> T:
+                  settings: GenerationSettings = GenerationSettings(), budget: SampleBudget | None = None) -> T:
+    """Validate samples against one decision budget. A caller-supplied budget includes its initial sample."""
     original = tuple(normalize_turns(messages))
     render_settings = session.renderer_settings_for(settings)
     prompt = require_rendered_prompt(schema.__name__, original, render_settings)
     corrections = CorrectionHistory()
+    if budget is None:
+        budget = SampleBudget(session.validation_attempts, used=int(initial is not None))
+    rejected: list[str] = []
     if initial_problem:
         correction = JsonCorrectionInput(schema.__name__, original, "", initial_problem)
         prompt = render_json_correction(correction, render_settings)
@@ -280,14 +284,18 @@ def complete_json(session: ModelSession, messages: Sequence[TurnInput], schema: 
         if cancel is not None and cancel.is_set():
             raise asyncio.CancelledError
         generation = settings.for_request(fresh_sample=corrections.rejected_answers > 0)
-        raw = initial.raw_text if initial is not None else session.complete(prompt.turns, settings=generation)
+        try:
+            raw = initial.raw_text if initial is not None else session.complete(prompt.turns, settings=generation, budget=budget)
+        except AnswerAttemptsExhausted as error:
+            raise AnswerAttemptsExhausted(error.raw_answer, str(error), samples=rejected) from error
         initial = None
         try:
             return parse_response(raw, schema, validation_context=validation_context)
         except (JsonOutputError, ValidationError) as error:
             diagnostic = corrections.record_rejection(schema.__name__, str(error))
-            if corrections.rejected_answers >= session.validation_attempts:
-                raise AnswerAttemptsExhausted(raw, diagnostic) from error
+            rejected.append(raw)
+            if budget.exhausted:
+                raise AnswerAttemptsExhausted(raw, diagnostic, samples=rejected) from error
             correction = JsonCorrectionInput(schema.__name__, original, raw, diagnostic)
             prompt = render_json_correction(correction, render_settings)
 
@@ -295,29 +303,35 @@ def complete_json(session: ModelSession, messages: Sequence[TurnInput], schema: 
 async def complete_json_async(session: ModelSession, messages: Sequence[TurnInput], schema: type[T], *,
                               validation_context: BaseModel | None = None,
                               initial: InitialResponse | None = None, cancel: Event | None = None,
-                  settings: GenerationSettings = GenerationSettings()) -> T:
+                              settings: GenerationSettings = GenerationSettings()) -> T:
     original = tuple(normalize_turns(messages))
     render_settings = session.resolved_renderer_settings_for(settings)
     prompt = require_rendered_prompt(schema.__name__, original, render_settings)
     corrections = CorrectionHistory()
+    budget = SampleBudget(session.validation_attempts, used=int(initial is not None))
+    rejected: list[str] = []
     while True:
         if cancel is not None and cancel.is_set():
             raise asyncio.CancelledError
         generation = settings.for_request(fresh_sample=corrections.rejected_answers > 0)
-        raw = initial.raw_text if initial is not None else await session.complete_async(prompt.turns, settings=generation)
+        try:
+            raw = initial.raw_text if initial is not None else await session.complete_async(prompt.turns, settings=generation, budget=budget)
+        except AnswerAttemptsExhausted as error:
+            raise AnswerAttemptsExhausted(error.raw_answer, str(error), samples=rejected) from error
         initial = None
         try:
             return parse_response(raw, schema, validation_context=validation_context)
         except (JsonOutputError, ValidationError) as error:
             diagnostic = corrections.record_rejection(schema.__name__, str(error))
-            if corrections.rejected_answers >= session.validation_attempts:
-                raise AnswerAttemptsExhausted(raw, diagnostic) from error
+            rejected.append(raw)
+            if budget.exhausted:
+                raise AnswerAttemptsExhausted(raw, diagnostic, samples=rejected) from error
             correction = JsonCorrectionInput(schema.__name__, original, raw, diagnostic)
             prompt = render_json_correction(correction, render_settings)
 
 
 def repair_agent_result(result: AgentResult, schema: type[T], model: AgentModel, *, instruction: str,
-                        cancel: Event | None = None) -> T:
+                        cancel: Event | None = None, budget: SampleBudget | None = None) -> T:
     """Validate an agent's final answer without replay of its tool actions.
 
     A correction uses the same endpoint and the agent's final text. It has no
@@ -356,4 +370,4 @@ def repair_agent_result(result: AgentResult, schema: type[T], model: AgentModel,
         json.dumps(schema.model_json_schema(), ensure_ascii=False), raw, initial_problem)
     prompt = render_agent_report_correction(input, render_settings)
     return complete_json(session, prompt.turns, schema, initial=InitialResponse(raw), cancel=cancel,
-                         settings=generation)
+                         settings=generation, budget=budget)

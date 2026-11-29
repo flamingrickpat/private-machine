@@ -25,7 +25,7 @@ from workflows.main_cognition.rendering import render_managed_runs
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.interval_review import render_interval_review
 from workflows.main_cognition.prompt_config import PhasePrompts
-from workflows.main_cognition.phases.model import complete, phase_prompts
+from workflows.main_cognition.phases.model import optional_answer, phase_prompts
 from workflows.main_cognition.schemas import GoalsResult, MentalProposal
 from workflows.main_cognition.story_prefix import StoryPrefix, conscious_percepts
 
@@ -101,7 +101,7 @@ def validate_changes(result: GoalsResult) -> GoalsResult:
 def run(context: RoleContext, work: CycleWork) -> CycleWork:
     prefix = StoryPrefix(work, settings=role_model(context.runtime).render_settings(),
             capture_settings=role_model(context.runtime).capture_settings("main-cognition"))
-    answer = complete(context, build_messages(work, phase_prompts("goals"), prefix), CheckedGoals)
+    answer = optional_answer(context, build_messages(work, phase_prompts("goals"), prefix), CheckedGoals) or GoalsResult()
     result = GoalsResult(changes=list(answer.changes))
     work.goals = result
     work.receipt("goals", f"proposed {len(result.changes)} goal changes")

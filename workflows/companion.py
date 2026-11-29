@@ -39,10 +39,10 @@ Reading map: ``_managed_workflows`` (managed run specifications),
 """
 from __future__ import annotations
 
-
 from pm import vclock
 
 from datetime import datetime
+import logging
 import time
 from pathlib import Path
 from collections.abc import Callable, Mapping
@@ -203,7 +203,6 @@ def _managed_workflows(
     factories then report the missing model when a run actually needs one.
     """
     from dataclasses import replace
-    import logging
     from workflows.minecraft.host import build_minecraft_module_tools, MinecraftContextOwner, ProjectMemoryOwner
     from workflows.minecraft_body.ownership import BodyOwnership
     from workflows.minecraft_body.lease import body_key
@@ -492,6 +491,9 @@ def build_app(
         stage_model = LazyStageModel(resolve_connection(model_config), model_owner, capture_options=model_config.renderer_capture)
         if workflow_models is None:
             workflow_models = WorkflowModels(model_config, model_owner)
+        logging.getLogger(__name__).info("Chat admission config=%s endpoint=%s max_concurrent_requests=%d",
+                                         Path(resolved_config).resolve(), stage_model.connection.base_url,
+                                         stage_model.admission.max_concurrent_requests)
 
     if ghost is None:
         checkpoint = Path(checkpoint_path) if checkpoint_path is not None else None

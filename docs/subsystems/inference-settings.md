@@ -6,12 +6,22 @@ The inference queue admits work according to priority.
 
 | YAML field | Purpose |
 | --- | --- |
-| `max_concurrent_requests` | Controls concurrent requests to one endpoint. |
+| `inference_io.validation_attempts` | Maximum samples for one validation decision, including the first. Defaults to 10. |
+| `max_concurrent_requests` | Caps simultaneous chat requests admitted by PM to the same endpoint URL. Presets that share the URL use the lowest finite limit. |
 | `request_timeout_seconds` | Includes time queued at the model server. |
 | `context_window` and `override_context` | Supply and cap the serving context. |
 | `context_input_fraction` | Reserves part of the window for response and framing. |
 | `completion_token_limit` | Caps ordinary completions. |
 | `retry_completion_token_limit` | Permits a larger completion after output truncation. |
+
+With one slot, an active request holds the slot until it finishes or is cancelled.
+Priority decides who gets the next slot. A single cognitive cycle can make many consecutive requests.
+Restart the process to raise a previously applied endpoint limit.
+
+Structured generation and its output repairs share the same sample count. A valid answer ends the decision immediately.
+After exhaustion, ordinary interaction can retain a usable decision and choose a sample from the most frequent executable route.
+Triage can keep attributable categories without authorizing an operation. Flexible Minecraft plan review can release a structurally valid plan.
+The worker still needs evidence of the result before it reports success.
 
 A workflow can select reasoning settings appropriate to its task. The client
 translates those settings for the provider. During a live run, use the

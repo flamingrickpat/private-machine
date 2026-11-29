@@ -9,10 +9,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
+import logging
 from threading import Condition, Event
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from pm.bus.envelopes import Envelope, new_envelope, new_id
+from pm.constants import REPLY_WAIT_WARNING_SECONDS
 from pm.host.application import Application, BusModule
 from pm.memory.snapshot import GhostCancelled, GhostConflict
 from pm.memory.checkpoint import CommitReceipt
@@ -244,6 +247,7 @@ class CognitiveControl(BusModule):
 
     def wait_for_triage(self, source_ids: Sequence[int], cancel: Event) -> bool:
         """Wait for early classification without holding a store or model slot."""
+        warn_at: float | None = monotonic() + REPLY_WAIT_WARNING_SECONDS
         while not cancel.is_set():
             with self.ghost.lock:
                 if not self.input_triage_enabled:
@@ -251,6 +255,9 @@ class CognitiveControl(BusModule):
                 missing_sources = set(source_ids).difference(self._assessments)
                 if not missing_sources:
                     return True
+                if warn_at is not None and monotonic() >= warn_at:
+                    logging.getLogger(__name__).warning("Waiting for input triage: source_ids=%s", sorted(missing_sources))
+                    warn_at = None
                 if self.application.draining.is_set() and not self.application.shutdown_can_finish_cognition(
                     missing_sources
                 ):
@@ -287,10 +294,15 @@ class CognitiveControl(BusModule):
 
     def wait_for_reconsideration(self, cancel: Event, stop_source: int | None = None) -> bool:
         """Defer ordinary work until required cognition is accepted or stopped."""
+        warn_at: float | None = monotonic() + REPLY_WAIT_WARNING_SECONDS
         while not cancel.is_set():
             with self.ghost.lock:
                 if not self.reconsideration_required(stop_source):
                     return True
+                if warn_at is not None and monotonic() >= warn_at:
+                    logging.getLogger(__name__).warning("Waiting for reconsideration: unclassified=%s critical=%s",
+                                                       sorted(self._pending_triage), sorted(self._critical_sources))
+                    warn_at = None
                 if self.application.draining.is_set() and not self.application.shutdown_can_finish_cognition(
                     self._pending_triage
                 ):

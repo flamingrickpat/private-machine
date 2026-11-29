@@ -20,6 +20,7 @@ from pm.records.memory_records import ActionSchemaRecord, Entity
 from workflows.main_cognition.schemas import ActionRequest, Stimulus
 from workflows.cognitive_control.host import CognitiveControl
 from pm.memory.dependencies import capture_source
+from pm.memory.agent_tools import MemoryReadSession, MemoryToolConfig, MemoryView
 from workflows.entity_context.owner import EntityContextOwner
 from workflows.entity_context.projection import project_entity_context
 from workflows.entity_context.schemas import (
@@ -73,6 +74,26 @@ class InteractionDependencyTests(unittest.TestCase):
         validate_dependencies(self.store, dependencies, current_partner_input=False)
         with self.assertRaises(GhostConflict):
             validate_dependencies(self.store, dependencies, current_partner_input=True)
+
+    def test_planner_keeps_read_evidence_through_reply_and_detects_successor(self) -> None:
+        correlation = self.proxy.submit("Please collect birch wood.")
+        source = exchange_record(self.store, correlation)
+        assert source is not None
+        grant = MemoryView(frozenset(self.store.revisions), frozenset({(source.scope.reality_id, source.scope.frame.value)}))
+        with MemoryReadSession(MemoryToolConfig(self.store, grant)) as memory:
+            memory.get(source.id)
+            previous_revision = self.store.revisions[source.id]
+            commit_public_reply(self.store, "I heard you.", correlation, commit_id="reply-during-planning")
+            self.assertGreater(self.store.revisions[source.id], previous_revision)
+            with memory.guard():
+                self.assertIn(source.id, {item.record_id for item in memory.inspected_sources()})
+            changed = self.store.begin_batch("material-correction", embed=False)
+            edited = self.store.snapshot().get(source.id).copy_for_edit()
+            edited.content = "Please collect oak."
+            changed.replace(edited)
+            self.store.commit(changed)
+            with self.assertRaises(GhostConflict), memory.guard():
+                self.fail("A successor invalidates a plan that required the current head.")
 
     def test_another_partner_does_not_invalidate_this_exchange(self) -> None:
         correlation = self.proxy.submit("A message to this conversation.")

@@ -386,6 +386,8 @@ class PrivateThoughtLoop(CognitiveWorkflow):
                     return
                 self._control_generation = control.generation
         self._end_expired_episode()
+        if control is not None and control.reconsideration_required():
+            return
         self.resume()
         try:
             with background_inference():

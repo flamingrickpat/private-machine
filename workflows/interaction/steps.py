@@ -82,7 +82,9 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
         answer = complete(context, messages, InteractionDecision, validation_context=check)
     except AnswerAttemptsExhausted as error:
         context.kernel_data.joinpath("interaction-decision-rejected.txt").write_text(str(error), encoding="utf-8")
-        answer = InteractionDecision(variants=[], guidance_reason="No valid interaction decision before the attempt limit.")
+        answer = decide.retained_decision(InteractionDecision, error, check)
+        if not answer.variants:
+            answer = InteractionDecision(variants=["Answer the partner's latest message from the available evidence."])
     source_ids = [item.knoxel_id for item in request.cycle.stimuli]
     inhibition: DecisionInhibition | None = None
     if answer.variants:
@@ -97,10 +99,8 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
         variants=list(answer.variants), stimulus_ids=source_ids)]
     work = route.select_routes(context, work)
     choice = work.routes[0].route
-    if len(work.routes) > 1:
-        return InteractionReceipt(selection_id=request.selection_id, source_ids=source_ids,
-            outcome=InteractionOutcome.Reconsider, decision=answer, inhibition=inhibition, route=choice,
-            dependencies=request.dependencies)
+    # One ordinary decision has one primary route. An optional parallel assistant inquiry
+    # cannot delay a partner's admissible request to start or update a worker.
     local_reply = choice.action_type == "Reply" and choice.workflow_name == "dialogue_story"
     dispatch = None
     if local_reply:

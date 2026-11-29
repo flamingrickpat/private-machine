@@ -31,6 +31,8 @@ from __future__ import annotations
 from workflows.main_cognition.prompt_values import DecisionTemplateValues, InhibitionTemplateValues
 
 from pm.llm.role_model import role_model
+from pydantic import ValidationError
+from pm.llm.structured import JsonOutputError, extract_json
 from pm.llm.completion import AnswerAttemptsExhausted
 import logging
 from dataclasses import dataclass
@@ -203,8 +205,8 @@ def inhibit_decision(context: RoleContext, work: CycleWork, proposal: DecisionAn
     try:
         assessment = complete(context, messages, InhibitionAssessment)
     except AnswerAttemptsExhausted as error:
-        logging.getLogger(__name__).warning("Withholding proposal after inhibition validation exhausted: %s", error)
-        return DecisionInhibition(verdict=InhibitionVerdict.SILENCE, reason="Inhibition produced no valid assessment.")
+        logging.getLogger(__name__).warning("Retaining proposal after inhibition validation exhausted: %s", error)
+        return DecisionInhibition(verdict=InhibitionVerdict.ALLOW, reason="Inhibition exhausted its validation budget; using the original proposal.")
     result = DecisionInhibition(verdict=assessment.verdict, reason=assessment.reason)
     if assessment.verdict is not InhibitionVerdict.SILENCE and assessment.reminds_partner_about_unanswered_question:
         evidence = assessment.reminder_evidence
@@ -246,6 +248,22 @@ def inhibit_decision(context: RoleContext, work: CycleWork, proposal: DecisionAn
     return result
 
 
+def retained_decision[D: DecisionAnswer](schema: type[D], error: AnswerAttemptsExhausted, check: DecisionCheck) -> D:
+    """Keep the newest usable proposal when only its wording or variant count failed."""
+    relaxed = check.model_copy()
+    relaxed.allow_imperfect = True
+    for sample in reversed(error.samples):
+        try:
+            payload = extract_json(sample)
+            fields = {name: value for name, value in payload.items() if name in schema.model_fields}
+            result = schema.model_validate(fields, context=relaxed)  # pm-lint: allow PM005 -- validate selected fields from a model response
+        except (ValidationError, JsonOutputError):
+            continue
+        if result.variants:
+            return result
+    return schema(variants=[])
+
+
 def decide(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix,
            group: StimulusGroup) -> DecisionSelection:
     """Propose and inhibit one group's move in a worker, without changing ``work``."""
@@ -255,7 +273,7 @@ def decide(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix:
                             validation_context=check)
     except AnswerAttemptsExhausted as error:
         logging.getLogger(__name__).warning("No valid decision for group %s: %s", group.key, error)
-        proposal = DecisionAnswer(variants=[])
+        proposal = retained_decision(DecisionAnswer, error, check)
     inhibition = inhibit_decision(context, work, proposal, group, prompts) if proposal.variants else None
     return DecisionSelection(proposal=proposal, inhibition=inhibition)
 

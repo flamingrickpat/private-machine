@@ -37,6 +37,8 @@ from pm.context_render.budget import evidence_excerpt, ContextBudget, ContextGro
 from pm.context_render.images import ImageCatalog, resolve_media
 from pm.context_render.story import fill_story_names
 from pm.context_render.turns import Content, Role, Turn, format_content
+from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.structured import JsonOutputError, extract_json
 from pm.llm.role_model import role_model
 from pm.context_render.prompt import RenderSettings,  require_rendered_prompt
 from pm.records.workspace import WorkspaceShard
@@ -455,6 +457,34 @@ def fit_triage_evidence(work: CycleWork, budget: ContextBudget, settings: Render
     return TriagePrompt(turns=turns, selection=selection, input_ceiling=budget.input_ceiling)
 
 
+def retained_triage(samples: tuple[str, ...], check: TriageCheck) -> TriageResult:
+    """Keep attributable categories when optional extraction or tool fields failed."""
+    categories: dict[int, list[str]] = {key: [] for key in check.stimulus_ids}  # pm-lint: allow PM004 -- votes per stimulus record ID
+    for sample in samples:
+        try:
+            rows = extract_json(sample).get("items")
+        except JsonOutputError:
+            continue
+        if not isinstance(rows, list):
+            continue
+        seen: set[int] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            key, category = row.get("knoxel_id"), row.get("category")
+            if type(key) is not int or key not in categories or key in seen:
+                continue
+            if isinstance(category, str) and category in TRIAGE_CATEGORIES:
+                categories[key].append(category)
+                seen.add(key)
+    items: list[TriageItem] = []
+    for key, votes in categories.items():
+        category = max(reversed(votes), key=votes.count) if votes else "Moderate"
+        items.append(TriageItem(knoxel_id=key, category=category, body_operation=None,
+            reasoning="Classification budget exhausted. Continue with the original input and no direct tool dispatch."))
+    return TriageResult(items=items)
+
+
 def run(context: RoleContext, work: CycleWork) -> CycleWork:
     """Reuse accepted input triage and classify only the remaining stimuli."""
     early = work.request.early_triage
@@ -470,9 +500,13 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
         pending.state.stimulus_groups = group_stimuli(pending.request)
         prompt = fit_messages(context, pending)
         work.receipt("triage-context", prompt.summary())
-        batch_result = complete(context, prompt.turns, TriageResult,
-            validation_context=TriageCheck(stimulus_ids=tuple(item.knoxel_id for item in pending.request.stimuli),
-                shown_evidence_ids=frozenset(prompt.selection.source_ids)))
+        check = TriageCheck(stimulus_ids=tuple(item.knoxel_id for item in pending.request.stimuli),
+                            shown_evidence_ids=frozenset(prompt.selection.source_ids))
+        try:
+            batch_result = complete(context, prompt.turns, TriageResult, validation_context=check)
+        except AnswerAttemptsExhausted as error:
+            work.receipt("triage-validation", str(error))
+            batch_result = retained_triage(error.samples, check)
         items.extend(batch_result.items)
         codelet_budget = max(codelet_budget, batch_result.codelet_budget)
     result = TriageResult(items=items, codelet_budget=codelet_budget)

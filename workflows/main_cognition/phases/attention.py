@@ -71,7 +71,7 @@ from workflows.main_cognition.csm_view import (
 )
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.prompt_config import PhasePrompts
-from workflows.main_cognition.phases.model import complete, phase_prompts
+from workflows.main_cognition.phases.model import optional_answer, phase_prompts
 from workflows.main_cognition.schemas import (
     AttentionResult, RatedStructure, ShardRatings, StructureDraft, StructureRatings,
 )
@@ -243,13 +243,13 @@ def shard_job(work: CycleWork, prefix: StoryPrefix, prompts: PhasePrompts, shard
         tuple(item.structure_id for item in rendered.selection.structures), rendered.prompt, render_input)
 
 
-def rate(context: RoleContext, work: CycleWork, prefix: StoryPrefix, job: ShardJob) -> StructureRatings:
+def rate(context: RoleContext, work: CycleWork, prefix: StoryPrefix, job: ShardJob) -> StructureRatings | None:
     """Run one rating call. Runs in a worker thread and does not change ``work``.
 
     A missing, repeated, or unknown label is invalid output and gets a
     repair turn.
     """
-    return complete(context, job.prompt.turns, CheckedStructureRatings,
+    return optional_answer(context, job.prompt.turns, CheckedStructureRatings,
                     validation_context=StructureRatingCheck(labels=tuple(job.labels)))
 
 
@@ -436,7 +436,7 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
         with ThreadPoolExecutor(max_workers=ATTENTION_WORKERS) as executor:
             futures = [executor.submit(copy_context().run, rate, context, work, prefix, job) for job in jobs]
             answers = wait_model_futures(futures, session.cancel)
-    ratings = [scored(work, job, answer, structures) for job, answer in zip(jobs, answers, strict=True)]
+    ratings = [scored(work, job, answer, structures) for job, answer in zip(jobs, answers, strict=True) if answer is not None]
     result = AttentionResult(ratings=ratings, focus=focus, calls=len(jobs),
                              focus_ids=sorted(record_id for record_id, value in bonus.items() if value > 0.0))
     result.changes = select(work, ratings, bonus)

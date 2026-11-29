@@ -250,7 +250,8 @@ class ReplyRecovery(BusModule):
             evidence.admission_only = True
             identity = f"task-admission:{evidence.run_id}:{source.id}"
             instruction = ("Briefly acknowledge the accepted background task in your own voice. If asked what you "
-                           "see, answer from the dated body observation if available, or say you will look.")
+                           "see, use the dated body observation if available. Answer any independent conversational "
+                           "question from the original message now, using the evidence already available.")
             workspace = ("This receipt confirms admission. Describe its actual state in one brief acknowledgment. "
                          "Any observation, work done, or result requires separate evidence. "
                          "The terminal outcome will be reported separately.")

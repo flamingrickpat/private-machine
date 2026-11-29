@@ -217,6 +217,7 @@ class ActionRequest(BaseModel):
     task_receipt: TaskReceipt | None = None
     recovery_outcome: str = ""
     action_origin: ActionOrigin = "main"
+    workflow_deferred: bool = False
     interaction_selection_id: str = ""
     interaction_dependencies: WorkDependencies | None = None
     entity_contexts: list[EntityContextView] = Field(default_factory=list[EntityContextView])
@@ -985,6 +986,7 @@ class DecisionCheck(BaseModel):
     """
 
     workflow_names: list[str] = Field(default_factory=list[str])
+    allow_imperfect: bool = False
 
 
 class DecisionAnswer(BaseModel):
@@ -1003,11 +1005,17 @@ class DecisionAnswer(BaseModel):
 
     @model_validator(mode="after")
     def _story_words(self, info: ValidationInfo) -> Self:
-        if len(self.variants) not in (0, DECISION_VARIANTS):
-            raise ValueError(f"Write exactly {DECISION_VARIANTS} decision variants, or an empty list.")
-        check = info.context if info.context is not None else DecisionCheck()
+        if info.context is None:
+            # A stored decision may have been retained after generation exhausted its wording checks.
+            return self
+        check = info.context
         if not isinstance(check, DecisionCheck):
             raise TypeError("Decision validation requires DecisionCheck.")
+        if check.allow_imperfect:
+            self.variants = [text.strip() for text in self.variants if text.strip()][:DECISION_VARIANTS]
+            return self
+        if len(self.variants) not in (0, DECISION_VARIANTS):
+            raise ValueError(f"Write exactly {DECISION_VARIANTS} decision variants, or an empty list.")
         for text in self.variants:
             words = text.strip()
             if not words:
@@ -1027,6 +1035,7 @@ class RouteCheck(BaseModel):
 
     workflow_names: list[str] = Field(default_factory=list[str])
     visible_run_ids: frozenset[str] = frozenset()
+    allow_imperfect: bool = False
     updatable_run_ids: frozenset[str] = frozenset()
     pending_revision_run_ids: frozenset[str] = frozenset()
     partner_sources: frozenset[int] = frozenset()
@@ -1072,6 +1081,19 @@ class RouteAnswer(RouteChoice):
         if not isinstance(check, RouteCheck):
             raise TypeError("Route validation requires RouteCheck.")
         args = self.arguments
+        if (self.action_type == "Reply" and not self.workflow_name and not args.model_fields_set
+                and "dialogue_story" in check.workflow_names):
+            self.workflow_name = "dialogue_story"
+        if check.allow_imperfect:
+            if self.action_type == "Reply" and self.workflow_name not in {"dialogue_story", "dialogue_assistant"}:
+                raise ValueError("A spoken reply requires a dialogue workflow.")
+            if self.workflow_name == "self_management" and args.operation in {"terminate", "answer", "status", "resume"} and args.run_id not in check.visible_run_ids:
+                raise ValueError("The management target must be a visible run.")
+            if self.workflow_name == "self_management" and args.operation == "start" and args.workflow_name not in check.workflow_names:
+                raise ValueError("The managed workflow must be available.")
+            self.parallel_inquiry = ""
+            if self.action_type == "Reply" and self.workflow_name == "dialogue_story":
+                self.arguments = args = ActionArguments()
         if "reconsolidation_mode" in args.model_fields_set:
             if self.workflow_name != "memory_reconsolidation" or args.operation not in {"", "start"} or args.run_id:
                 if args.reconsolidation_mode is not ReconsolidationMode.Background:
@@ -1090,7 +1112,7 @@ class RouteAnswer(RouteChoice):
                 (args.run_id and not args.operation and self.workflow_name != "self_management")):
             if args.run_id not in check.updatable_run_ids:
                 raise ValueError("The target run must be open for instruction changes.")
-            if args.change_source_id not in check.change_sources or not args.change_reason.strip():
+            if args.change_source_id not in check.change_sources or (not check.allow_imperfect and not args.change_reason.strip()):
                 raise ValueError("An update needs a current change_source_id and a concrete change_reason. "
                                  "If the goal is unchanged, let the worker continue.")
             if args.run_id in check.pending_revision_run_ids and args.change_source_id not in check.partner_sources:

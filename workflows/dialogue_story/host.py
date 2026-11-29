@@ -99,6 +99,7 @@ class StoryDialogue(PublicDialogue):
             memories=public.memories,
             workspace=public.workspace,
             selected_action=intent,
+            workflow_deferred=action_request.workflow_deferred,
             guidance=self._story_guidance,
             public_context=public,
             input_budget_tokens=self.context_budget,

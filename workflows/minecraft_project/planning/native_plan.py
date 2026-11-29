@@ -7,6 +7,8 @@ from contextlib import nullcontext
 from dataclasses import replace, dataclass
 from pydantic import BaseModel, JsonValue, TypeAdapter
 from pm.llm.session import ModelSession
+from pm.llm.completion import SampleBudget
+from pm.llm.concurrency import InferenceRole, inference_role
 from pm.context_render.prompt import RenderSettings
 from workflows.minecraft_project.planning.context_contracts import PlanningContext, ArchiveReference, SourceBinding, SourceRead, DecisionIdentity
 import json
@@ -14,6 +16,7 @@ import json
 from pm.runs.draft_session import run_draft_session
 from pm.runs.role_runtime import PMWorkflowRuntime
 from pm.memory.agent_tools import MemoryReadSession, MemoryTraceFile
+from pm.memory.dependencies import SourceDependency
 from workflows.minecraft_body.gateway import READ_TOOLS
 from workflows.minecraft_project.evidence_selection import catalog, read_source
 from pm_workflows.python_role import RoleContext
@@ -80,8 +83,14 @@ class NativePlanningTools:
             raise ValueError("Unknown source. Read evidence_list for its exact name.")
         return read_source(self.sources, request)
 
+@dataclass(frozen=True, slots=True)
+class InspectedPlan:
+    proposal: PlanProposal
+    sources: tuple[SourceDependency, ...]
+
+
 def plan_session(context: RoleContext, store: TreeStore, payload: PlanningContext,
-                 *, scope: set[str] | None = None) -> PlanProposal:
+                 *, scope: set[str] | None = None, budget: SampleBudget | None = None) -> InspectedPlan:
     """Edit a retained draft through MCP and validate each completed turn.
 
     This group owns plan meaning, evidence access, and its validator. The shared
@@ -170,16 +179,18 @@ def plan_session(context: RoleContext, store: TreeStore, payload: PlanningContex
             trace=MemoryTraceFile(store.path_for(name + "/memory.jsonl"))))
     # Each group receives a fresh grant. Native child processes receive only
     # its read listener. Cleanup revokes access before another group starts.
-    with (memory if memory is not None else nullcontext()), session as model:
+    with (memory if memory is not None else nullcontext()), session as model, inference_role(InferenceRole.Planner):
         result = run_draft_session(replace(runtime, agent_model=replace(model, enable_thinking=True)),
             run_id=context.task_id + "-" + name.replace("/", "-"), prompt=prompt, servers={"project_plan": server},
-            validator=draft, artifact_dir=store.path_for(name + "/native"), memory=memory)
-        revisions = dict(memory.accessed) if memory is not None else {}
+            validator=draft, artifact_dir=store.path_for(name + "/native"), memory=memory, budget=budget)
+        dependencies = memory.inspected_sources() if memory is not None else ()
     boundary.check_current()
+    if result.value is None:
+        raise ValueError("An accepted plan draft must contain a proposal.")
     store.write(name + "/output.json", result.value.model_dump(mode="json"))
     store.write(name + "/session.json", {"session_ref": result.session_ref,
         "validation_attempts": result.validation_attempts, "mode": "native_mcp_draft"})
-    store.state["planning_memory_revisions"] = revisions
     store.write(name + "/memory-revisions.json", {"snapshot_id": memory.snapshot_id if memory is not None else None,
-                                               "revisions": revisions})
-    return result.value
+                                               "revisions": {source.record_id: source.revision for source in dependencies},
+                                               "sources": [source.model_dump(mode="json") for source in dependencies]})  # pm-lint: allow PM007 -- on-disk record of the guarded sources
+    return InspectedPlan(result.value, dependencies)

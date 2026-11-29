@@ -11,7 +11,7 @@ chat:
   Default:
     disable_threading: false
     require_reasoning: false
-    max_concurrent_requests: 8
+    max_concurrent_requests: 1
     request_timeout_seconds: 99999
     override_context: 65536
     base_url: http://127.0.0.1:8080/v1
@@ -26,7 +26,7 @@ chat:
   UnitTestEvaluator:
     disable_threading: false
     require_reasoning: false
-    max_concurrent_requests: 8
+    max_concurrent_requests: 1
     request_timeout_seconds: 99999
     override_context: 65536
     base_url: http://127.0.0.1:8080/v1
@@ -55,7 +55,7 @@ embedding:
   max_concurrent_requests: 8
   request_timeout_seconds: null
   response_model: null
-thought_delay: 60
+thought_delay: 180
 profile_cognition: false
 tool_call:
   model_connection: Default

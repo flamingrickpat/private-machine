@@ -144,9 +144,12 @@ class TaskDraft:
                 for y in range(min(start.y, end.y), max(start.y, end.y) + 1):
                     for z in range(min(start.z, end.z), max(start.z, end.z) + 1):
                         positions.append(Point(x=x, y=y, z=z))
+        position = value.position
+        if value.kind == "position" and position is None and len(positions) == 1:
+            position = positions.pop()
         checked = Condition(id=value.id or f"condition_{len(current) + 1}",
             description=value.description or f"{value.kind} outcome for {request.node_id}.", kind=value.kind,
-            node_id=value.node_id, names=list(value.names), minimum=value.minimum, position=value.position,
+            node_id=value.node_id, names=list(value.names), minimum=value.minimum, position=position,
             positions=positions, end=value.end, radius=value.radius, dimension=value.dimension)
         remaining = [condition for condition in current if condition.id != checked.id]
         remaining.append(checked)

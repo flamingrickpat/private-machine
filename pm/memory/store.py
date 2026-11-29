@@ -33,7 +33,7 @@ from pydantic import JsonValue
 
 from pm.memory.membership import RecordMembership, RecordSequence, StoredRecord
 from pm.memory.snapshot import GhostCancelled, GhostConflict, Snapshot
-from pm.memory.dependencies import source_fingerprint
+from pm.memory.dependencies import SourceDependency, source_fingerprint
 from pm.memory.write_batch import WriteBatch
 from pm.memory.record_index import RecordIndex
 from pm.memory.references import check_references
@@ -991,10 +991,7 @@ class MemoryStore(RecordIndex):
             source_conflicts: list[int] = []
             for dependency in batch._source_dependencies:
                 record_id = dependency.record_id
-                current_source = self._all_knoxels.get(record_id) or self._visible_history.get(record_id)
-                if (current_source is None
-                        or dependency.current_head and record_id not in self._all_knoxels
-                        or source_fingerprint(current_source) != dependency.fingerprint):
+                if not self.source_matches(dependency):
                     source_conflicts.append(record_id)
                     continue
                 # Compare the captured meaning first. Never refresh an explicit
@@ -1278,6 +1275,17 @@ class MemoryStore(RecordIndex):
         record = batch.create(knoxel)
         self.commit(batch)
         return self.get_knoxel_by_id(record.id)
+
+    def source_matches(self, dependency: SourceDependency) -> bool:
+        """Compare one inspected source to its current meaning under the commit lock."""
+        with self.lock:
+            key = dependency.record_id
+            current = self._all_knoxels.get(key)
+            if current is None:
+                if dependency.current_head:
+                    return False
+                current = self._visible_history.get(key)
+            return current is not None and source_fingerprint(current) == dependency.fingerprint
 
     def get_knoxel_by_id(self, knoxel_id: int) -> RecordBase | None:
         """Return a live head or an exact historical record, and guard the read."""

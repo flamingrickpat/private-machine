@@ -5,7 +5,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from threading import Event
 from typing import TYPE_CHECKING, Generator, TypedDict
-from pm.memory.agent_tools import guard_revisions
+from pm.memory.agent_tools import guard_source_meanings
+from pm.memory.dependencies import SourceDependency
 
 if TYPE_CHECKING:
     from pm.runs.supervisor import ManagedRunSupervisor
@@ -66,8 +67,8 @@ class ManagedRunBoundary:
             yield accepted
 
     @contextmanager
-    def memory_guard(self, revisions: dict[int, int]) -> Generator[None, None, None]:
-        with guard_revisions(self.supervisor.ghost, revisions, self.cancel):
+    def memory_guard(self, sources: tuple[SourceDependency, ...]) -> Generator[None, None, None]:
+        with guard_source_meanings(self.supervisor.ghost, sources, self.cancel):
             yield
 
     def for_leaf(self, settings: LeafBoundarySettings) -> ManagedRunBoundary:

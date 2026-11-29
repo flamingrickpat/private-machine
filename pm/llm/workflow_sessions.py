@@ -21,6 +21,9 @@ from typing import Iterator
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+from pm_coder import ModelOutputExhausted, ModelRequestPolicy
+from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.concurrency import inference_admission
 from pm_workflows.inputs import InputError
 from pm_workflows.runtime import AgentModel, WorkflowRuntime, WorkflowTerminated
 
@@ -135,6 +138,8 @@ class WorkflowModels:
         recovery_preset: LlmPreset = LlmPreset.Default, live_test: bool = False,
     ) -> None:
         self.connections = {str(name): resolve_connection(config, preset=name) for name in config.chat}
+        for connection in self.connections.values():
+            inference_admission(connection.base_url, max_concurrent_requests=connection.max_concurrent_requests)
         self.owner = owner
         self.recovery_preset = recovery_preset
         self.live_test = live_test
@@ -232,7 +237,12 @@ class WorkflowModels:
                                        "readiness_ms": (time.monotonic() - started) * 1000})
             yield ConfiguredAgentModel(connection.base_url, connection.model, connection.api_key.get_secret_value(),
                                        context, enable_thinking=connection.require_reasoning, live_test=self.live_test,
-                                       connection=connection, activation=self.owner)
+                                       connection=connection, activation=self.owner,
+                                       request_policy=ModelRequestPolicy(inference_admission(connection.base_url,
+                                           max_concurrent_requests=connection.max_concurrent_requests), cancel,
+                                           connection.io.validation_attempts))
+        except ModelOutputExhausted as error:
+            raise AnswerAttemptsExhausted("", str(error)) from error
         except (asyncio.CancelledError, WorkflowTerminated):
             self._record(receipt_path, {**event, "event": "cancelled"})
             raise WorkflowTerminated() from None

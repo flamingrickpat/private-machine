@@ -66,11 +66,20 @@ class InteractionReceipt(BaseModel):
     dispatch: ActionDispatch | None = None
     dependencies: WorkDependencies
     action_request: ActionRequest | None = None
+    reconsider_after_reply: bool = Field(default=False, description="Main cognition still owns the proposed work while Story owns the conversational answer.")
     replaced_reply_ids: tuple[int, ...] = Field(default=(), description="Older reply actions displaced by this selection.")
+
+    @property
+    def needs_reconsideration(self) -> bool:
+        return (self.reconsider_after_reply or self.outcome == InteractionOutcome.Reconsider
+                or self.decision.guidance_disposition != GuidanceDisposition.Follow)
 
     @model_validator(mode="after")
     def coherent_outcome(self) -> Self:
         """Reject contradictory internal results before the host writes them."""
+        if self.reconsider_after_reply and (self.outcome != InteractionOutcome.Reply or self.route is None
+                                            or self.route.action_type != "ToolCallAndReply"):
+            raise ValueError("A deferred task needs a local reply and the original combined route.")
         if self.inhibition is not None:
             if not self.decision.variants:
                 raise ValueError("An inhibition judgment requires its original nonempty proposal.")

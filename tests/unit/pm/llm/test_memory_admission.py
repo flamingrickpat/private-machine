@@ -2,10 +2,25 @@
 import asyncio
 import unittest
 
-from pm.llm.concurrency import InferenceAdmission, InferenceRole, inference_role
+from pm.llm.concurrency import InferenceAdmission, InferenceRole, inference_admission, inference_role
 
 
 class MemoryAdmissionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_second_client_cannot_reopen_an_occupied_single_slot(self) -> None:
+        endpoint = "http://admission.test/v1"
+        admission = inference_admission(endpoint, max_concurrent_requests=1)
+        order: list[InferenceRole] = []
+        async with admission.slot():
+            for limit in (8, 9999, 0, None):
+                shared = inference_admission(endpoint, max_concurrent_requests=limit)
+                self.assertIs(shared, admission)
+                self.assertEqual(shared.max_concurrent_requests, 1)
+            waiting = asyncio.create_task(self.take_slot(shared, InferenceRole.Interaction, order))
+            await asyncio.sleep(0)
+            self.assertFalse(waiting.done())
+        await asyncio.wait_for(waiting, timeout=2)
+        self.assertEqual(order, [InferenceRole.Interaction])
+
     async def take_slot(self, admission: InferenceAdmission, role: InferenceRole,
                         order: list[InferenceRole]) -> None:
         with inference_role(role):

@@ -27,6 +27,7 @@ class InferenceRole(StrEnum):
     Critical = "critical"
     Interaction = "interaction"
     Cognition = "cognition"
+    Planner = "planner"
     Private = "private"
     Reconsolidation = "reconsolidation"
 
@@ -69,11 +70,20 @@ class InferenceAdmission:
     until they finish or cancel. Capacity is process-local.
     """
 
-    def __init__(self, max_concurrent_requests: int = 8) -> None:
+    def __init__(self, max_concurrent_requests: int | None = None) -> None:
         self._lock: Lock = Lock()
         self._waiting: list[AdmissionTicket] = []
         self._active: set[AdmissionTicket] = set()
-        self.max_concurrent_requests: int = max_concurrent_requests
+        self.max_concurrent_requests: int = 8 if max_concurrent_requests is None else max_concurrent_requests
+        self._has_configured_limit: bool = max_concurrent_requests is not None
+
+    def apply_endpoint_limit(self, requested: int) -> None:
+        """Honor the tightest configured capacity on this shared endpoint."""
+        with self._lock:
+            current = self.max_concurrent_requests
+            if not self._has_configured_limit or current <= 0 or current >= 9999 or 0 < requested < current:
+                self.max_concurrent_requests = requested
+                self._has_configured_limit = True
 
     @property
     def background_active(self) -> bool:
@@ -101,7 +111,7 @@ class InferenceAdmission:
         with self._lock:
             self._waiting.append(ticket)
         try:
-            while admitted_at is None:
+            while True:
                 if cancel is not None and cancel.is_set():
                     raise asyncio.CancelledError
                 with self._lock:
@@ -111,10 +121,10 @@ class InferenceAdmission:
                         self._waiting.remove(ticket)
                         self._active.add(ticket)
                         admitted_at = monotonic()
-                if admitted_at is None:
-                    await asyncio.sleep(0.01)
+                        break
+                await asyncio.sleep(0.01)
             _LOGGER.info("Inference admitted role=%s queue_seconds=%.3f limit=%s",
-                         ticket.role.value, admitted_at - queued_at, self.max_concurrent_requests)
+                         ticket.role.value, admitted_at - queued_at, limit)
             yield
         finally:
             with self._lock:
@@ -127,13 +137,15 @@ class InferenceAdmission:
                              ticket.role.value, monotonic() - admitted_at)
 
 
-def inference_admission(endpoint: str, *, max_concurrent_requests: int = 8) -> InferenceAdmission:
+def inference_admission(endpoint: str, *, max_concurrent_requests: int | None = None) -> InferenceAdmission:
     """Share configured capacity across clients using the same endpoint."""
     with _ADMISSIONS_LOCK:
         if endpoint not in _ADMISSIONS:
             _ADMISSIONS[endpoint] = InferenceAdmission(max_concurrent_requests)
+            return _ADMISSIONS[endpoint]
         admission = _ADMISSIONS[endpoint]
-        admission.max_concurrent_requests = max_concurrent_requests
+        if max_concurrent_requests is not None:
+            admission.apply_endpoint_limit(max_concurrent_requests)
         return admission
 
 

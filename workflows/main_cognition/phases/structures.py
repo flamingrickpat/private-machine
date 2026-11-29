@@ -50,7 +50,7 @@ from pm.records.workspace import SELF_SHARD, ShardKey
 from workflows.main_cognition.csm_view import Embedder, record_tokens, render_story
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.prompt_config import PhasePrompts
-from workflows.main_cognition.phases.model import complete, phase_prompts
+from workflows.main_cognition.phases.model import optional_answer, phase_prompts
 from workflows.main_cognition.schemas import RecordView, StructureDraft, StructuresResult
 from workflows.main_cognition.story_prefix import StoryPrefix, resolve_target
 
@@ -234,8 +234,10 @@ class StructureBinder:
         """Run the call and return one draft for each bound structure."""
         if not view_ids:
             return []
-        answer = complete(context, self.prefix.ask(self.instruction(view_ids)), CheckedBinderAnswer,
+        answer = optional_answer(context, self.prefix.ask(self.instruction(view_ids)), CheckedBinderAnswer,
                           validation_context=BinderCheck(allowed_ids=frozenset(view_ids)))
+        if answer is None:
+            return []
         csm = self.work.state.csm
         drafts: list[StructureDraft] = []
         for structure in answer.structures:

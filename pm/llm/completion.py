@@ -14,9 +14,27 @@ from pm.context_render.turns import Turn
 class AnswerAttemptsExhausted(RuntimeError):
     """A repeatable model operation used its validation budget without an acceptable answer."""
 
-    def __init__(self, raw_answer: str, problem: str) -> None:
+    def __init__(self, raw_answer: str, problem: str, *, samples: Sequence[str] = ()) -> None:
+        self.samples: tuple[str, ...] = tuple(samples)
         self.raw_answer: str = raw_answer
         super().__init__(problem)
+
+
+@dataclass(slots=True)
+class SampleBudget:
+    """Count samples for one decision across transport and output repair."""
+
+    limit: int
+    used: int = 0
+
+    @property
+    def exhausted(self) -> bool:
+        return self.used >= self.limit
+
+    def take(self) -> None:
+        if self.exhausted:
+            raise AnswerAttemptsExhausted("", "No samples remain for this decision.")
+        self.used += 1
 
 
 @dataclass(frozen=True)

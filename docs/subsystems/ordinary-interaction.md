@@ -28,6 +28,9 @@ Its request combines accepted main guidance with current partner input and the s
 The kernel reuses decision and routing without running appraisal, retrieval, attention, or goal revision for that local choice.
 Prior experience remains labeled as prior context; an unexecuted phase supplies no fabricated result.
 Before any accepted main guidance exists, the full main path handles ordinary conversation.
+If a wait lasts ten seconds, the runtime logs the blocking stage and source IDs once for that wait.
+The stages distinguish early input classification, reconsideration, and the first accepted main guidance.
+The input stays pending while its owner works.
 
 The route sees the available action space.
 A reply uses the existing speech owner.
@@ -35,7 +38,7 @@ A quiet choice records a local outcome for its input.
 Each managed workflow can opt into routine admission.
 When a partner directly requests an opted-in task, main cognition can check and accept the selected route at the ordinary interaction commit.
 The acceptance retains the source exchange, chosen workflow, and action identity.
-Other consequential proposals still go through full reconsideration.
+For a combined work-and-reply route that needs reconsideration, the same commit creates a Story reply and records the pending work. Story can answer the partner while main cognition considers the work. An admitted task can answer an independent question in its admission reply and report verified results later.
 Quiet selection creates no permanent silence rule or replacement intention.
 Partner availability remains an inference from evidence, without a conversational permission agent.
 
@@ -73,18 +76,11 @@ The atomic critical epoch and source guards still reject a late result if cancel
 An already committed utterance remains an event.
 
 [`pm.llm.concurrency.InferenceAdmission`][] schedules individual calls for each endpoint.
-The initial policy retains one active stage-client call per endpoint in the PM process.
-Triage has priority within the urgent lane, followed by interaction.
-After four urgent grants, a waiting normal call receives a turn.
-Ordinary cognition and private work share the normal lane.
-Critical reservations admit triage and required cognition while unrelated work waits.
-
-The quota limits admission starvation outside critical reconsideration.
-It does not guarantee wall-clock latency from an active provider call.
-OpenRouter owns the inference hardware; a Python thread alone does not prove responsiveness.
-Admission logs record roles, queue time, and active time.
-Native pm-coder sessions use separate transports and are not covered by a global provider-wide reservation.
-Their workload and cost remain part of live verification.
+Stage clients and native pm-coder sessions share the configured endpoint slots. Each planner turn, tool-use generation, and conversation summary acquires a slot for its own model request.
+When one slot is available, queued triage, critical cognition, and ordinary interaction have priority in that order.
+The active generation can finish. A waiting reply can take the slot before the planner starts its next generation.
+MCP tool execution and local draft checks take place outside the slot.
+Admission logs include the role, queue time, and active time for each admitted request.
 
 ## Evidence and acceptance
 

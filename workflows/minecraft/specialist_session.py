@@ -2,6 +2,8 @@
 from __future__ import annotations
 from workflows.minecraft.runtime import require_minecraft_runtime
 from pm.runs.managed_boundary import BoundaryReadSettings
+from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.structured import repair_agent_result
 
 from dataclasses import replace
 import json
@@ -282,10 +284,15 @@ def run_specialist_session(context: RoleContext) -> dict[str, Any]:
                     work_dir=context.workspace, runtime=agent_runtime, mcp_config=config,
                     trace_file=context.kernel_data / "actor-agent-trace.jsonl")
             runtime.check_cancelled()
-            from pm.llm.structured import repair_agent_result
-            outcome = repair_agent_result(result, ActorOutcome, model,
-                instruction="Report the completed Minecraft leaf: " + leaf_prompt.turns[1].content.text,
-                cancel=runtime.stop_event)
+            try:
+                if result.exit_code != 0:
+                    raise AnswerAttemptsExhausted(result.stdout, result.error or "The actor returned no outcome.")
+                outcome = repair_agent_result(result, ActorOutcome, model,
+                    instruction="Report the completed Minecraft leaf: " + leaf_prompt.turns[1].content.text,
+                    cancel=runtime.stop_event)
+            except AnswerAttemptsExhausted as error:
+                outcome = ActorOutcome(status="blocked", summary="The actor could not confirm its outcome.",
+                    handoff=f"Reconcile the retained observations and tool receipts before resuming. {error}")
             final_instruction = require_minecraft_runtime(runtime).instructions(BoundaryReadSettings(close=True))
             if final_instruction["revision"] != gateway.revision:
                 outcome.status = "yield"

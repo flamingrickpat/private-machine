@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 import asyncio
 import logging
-from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
 from collections.abc import Sequence
 from pathlib import Path
 from threading import Event, Lock
@@ -111,18 +111,19 @@ def describe_image(image: RecordImage, complete: LazyStageModel, *, cancel: Even
     settings = session.render_settings()
     problem = ""
     rejected_output = ""
-    for attempt in range(1, session.validation_attempts + 1):
+    budget = SampleBudget(session.validation_attempts)
+    while not budget.exhausted:
         input = AltTextRenderInput(prompts.system_prompt, prompts.instruction, image_bytes,
             prompts.repair, problem, rejected_output)
         rendered = render_alt_text(input, settings)
         raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=ALT_TEXT_TEMPERATURE,
-            enable_thinking=False, fresh_sample=attempt > 1))
+            enable_thinking=False, fresh_sample=budget.used > 0), budget=budget)
         try:
             return clean_alt_text(raw)
         except ValueError as error:
             problem = str(error)
             rejected_output = raw
-            if attempt == session.validation_attempts:
+            if budget.exhausted:
                 raise AnswerAttemptsExhausted(raw, problem) from error
     raise AssertionError("Image description requires at least one attempt.")
 

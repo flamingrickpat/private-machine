@@ -37,6 +37,9 @@ updates at commit.
 """
 from __future__ import annotations
 
+import logging
+from pm.llm.completion import AnswerAttemptsExhausted
+
 from workflows.main_cognition.prompt_values import ExpectationCheckTemplateValues, AnticipationTemplateValues
 
 from pm.context_render.turns import Role, Turn
@@ -279,9 +282,14 @@ def check(context: RoleContext, work: CycleWork, prefix: StoryPrefix, prompts: P
         group_stimuli[key] = stimuli
     outcomes: dict[int, ExpectationOutcome] = {}
     for key, members in groups.items():
-        for outcome in _check_group(context, work, prefix, prompts, members, group_stimuli[key]):
+        try:
+            checked = _check_group(context, work, prefix, prompts, members, group_stimuli[key])
+        except AnswerAttemptsExhausted as error:
+            work.receipt("expectation-validation", f"Leaving expectations open: {error}")
+            continue
+        for outcome in checked:
             outcomes[outcome.record_id] = outcome
-    return [outcomes[item.record_id] for item in expectations]
+    return [outcomes[item.record_id] for item in expectations if item.record_id in outcomes]
 
 
 class ExpectationCheckContext(BaseModel):
@@ -380,7 +388,11 @@ def anticipate(context: RoleContext, work: CycleWork, prefix: StoryPrefix, promp
         action=action,
         target=target,
         count=count)).text
-    answer = complete(context, prefix.ask(instruction), ExpectationAnswer)
+    try:
+        answer = complete(context, prefix.ask(instruction), ExpectationAnswer)
+    except AnswerAttemptsExhausted as error:
+        logging.getLogger(__name__).warning("Omitting expectations for %s: %s", target, error)
+        return []
     open_items = recent_expectations(work)
     vectors = embedder.prefetch([*(item.content for item in answer.expectations), *(item.content for item in open_items)])
     drafts: list[ExpectationDraft] = []

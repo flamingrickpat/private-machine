@@ -37,6 +37,11 @@ from pm_workflows.python_role import RoleContext
 
 from copy import deepcopy
 
+import logging
+import random
+from dataclasses import dataclass
+from pydantic import ValidationError
+from pm.llm.structured import JsonOutputError, extract_json
 import hashlib
 import json
 
@@ -164,7 +169,48 @@ def route(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix: 
         decision_key = hashlib.sha256(decision.model_dump_json().encode()).hexdigest()[:16]
         context.runtime.environment.write_text(f"scratch/route-rejected-{decision_key}.txt",
             f"{error}\n\n{error.raw_answer}")
-        return RouteAnswer(action_type="Idle", reasoning="Route validation exhausted. No action dispatched.")
+        fallback = retained_route(error.samples, check, partner_reply=bool(check.partner_sources.intersection(decision.stimulus_ids)))
+        logging.getLogger(__name__).warning("Route validation exhausted for %s: %s. Using %s %s.",
+                                             decision_key, error, fallback.action_type, fallback.workflow_name)
+        return fallback
+
+
+@dataclass(frozen=True, slots=True)
+class RouteTarget:
+    action_type: str
+    workflow_name: str
+    operation: str
+    managed_workflow: str
+    run_id: str
+
+
+def retained_route(samples: tuple[str, ...], check: RouteCheck, *, partner_reply: bool) -> RouteAnswer:
+    """Choose among samples that still name an executable route and an authorized target."""
+    relaxed = check.model_copy()
+    relaxed.allow_imperfect = True
+    choices: dict[RouteTarget, list[RouteAnswer]] = {}  # pm-lint: allow PM004 -- votes grouped by executable target
+    for sample in samples:
+        try:
+            payload = extract_json(sample)
+            if "action_type" not in payload:
+                continue
+            fields = {name: value for name, value in payload.items() if name in RouteAnswer.model_fields}
+            candidate = RouteAnswer.model_validate(fields, context=relaxed)  # pm-lint: allow PM005 -- validate selected fields from a model response
+        except (JsonOutputError, ValidationError):
+            continue
+        args = candidate.arguments
+        target = RouteTarget(candidate.action_type, candidate.workflow_name, args.operation, args.workflow_name, args.run_id)
+        choices.setdefault(target, []).append(candidate)
+    if choices:
+        most_votes = max(len(group) for group in choices.values())
+        tied = [group for group in choices.values() if len(group) == most_votes]
+        winners = random.choice(tied)
+        return random.choice(winners)
+    if partner_reply and "dialogue_story" in check.workflow_names:
+        reply = RouteChoice(action_type="Reply", workflow_name="dialogue_story",
+            reasoning="No executable route. Answer the partner without reporting a world action.")
+        return RouteAnswer.model_validate(reply, from_attributes=True, context=check)
+    return RouteAnswer(action_type="Idle", reasoning="No executable route within the validation budget.")
 
 
 def routed_decisions(work: CycleWork, answers: list[RouteAnswer]) -> list[RoutedDecision]:

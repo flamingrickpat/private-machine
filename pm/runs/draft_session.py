@@ -6,8 +6,8 @@ feedback into the same conversation. Tools, draft state, and the eventual
 commit stay with the workflow; this module only owns the turn loop.
 
 Each turn runs against a real MCP descriptor file, so the agent sees exactly
-the scoped services of this run. Only a validated draft ends the loop, and a
-cancelled run stops inference and closes the listeners before it returns.
+the scoped services of this run. A validated draft ends the loop. Exhausted validation returns the final rejection.
+Cancellation stops inference and closes the listeners before it returns.
 """
 from __future__ import annotations
 
@@ -22,6 +22,10 @@ from fastmcp import FastMCP
 from pm_workflows.runtime import WorkflowRuntime, AgentModel
 from pm_workflows.working_target import AgentTarget
 
+from pm.constants import DEFAULT_VALIDATION_ATTEMPTS
+from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
+from pm.llm.concurrency import inference_admission
+from pm.llm.workflow_sessions import ConfiguredAgentModel
 from pm.host.mcp_listeners import serve_services
 from pm.llm.prompt_log import log_directory
 from pm.memory.agent_tools import MemoryReadSession
@@ -83,6 +87,7 @@ def run_draft_session(
     timeout_seconds: float = 7200,
     enable_write: bool = False,
     memory: MemoryReadSession | None = None,
+    budget: SampleBudget | None = None,
 ) -> DraftSessionResult[T]:
     """Run scoped MCP tools and validate each completed native turn.
 
@@ -118,7 +123,7 @@ def run_draft_session(
         config = artifact_dir / "draft-mcp.json"
         config.write_text(json.dumps({"mcpServers": descriptors}, indent=2), encoding="utf-8")
         return asyncio.run(_run(runtime, runtime.agent_model, target, run_id, prompt, guarded_validator, config,
-                                artifact_dir, timeout_seconds, enable_write))
+                                artifact_dir, timeout_seconds, enable_write, budget))
 
 
 async def close_native_model(agent: Agent[None, str]) -> None:
@@ -135,21 +140,27 @@ async def close_native_model(agent: Agent[None, str]) -> None:
 
 async def _run(runtime: WorkflowRuntime, connection: AgentModel, target: AgentTarget, run_id: str, prompt: str,
                validator: DraftValidator[T], config: Path, artifact_dir: Path,
-               timeout_seconds: float, enable_write: bool) -> DraftSessionResult[T]:
+               timeout_seconds: float, enable_write: bool, budget: SampleBudget | None) -> DraftSessionResult[T]:
     """Watch cancellation and the deadline even while MCP is reconnecting."""
-    from pm_coder import SessionStore, build_agent, build_settings, discover_workspace
+    from pm_coder import ModelRequestPolicy, SessionStore, build_agent, build_settings, discover_workspace
 
+    policy = connection.request_policy
+    if policy is None:
+        capacity = connection.connection.max_concurrent_requests if isinstance(connection, ConfiguredAgentModel) else None
+        limit = connection.connection.io.validation_attempts if isinstance(connection, ConfiguredAgentModel) else DEFAULT_VALIDATION_ATTEMPTS
+        policy = ModelRequestPolicy(inference_admission(connection.base_url, max_concurrent_requests=capacity), runtime.stop_event, limit)
+    budget = budget if budget is not None else SampleBudget(policy.validation_attempts)
     settings = build_settings(cwd=target.cwd, base_url=connection.base_url,
         api_key=connection.api_key, model=connection.model, context_window=connection.context_window,
         enable_thinking=connection.enable_thinking, live_test=connection.live_test,
-        enable_write=enable_write, workspace_discovery=False, mcp_config=config)
+        enable_write=enable_write, workspace_discovery=False, mcp_config=config, request_policy=policy)
     discovery = discover_workspace(settings)
     session = SessionStore.open(settings.cwd, run_id, log_root=log_directory() / "agents")
     session.context_window = settings.context_window
     agent = build_agent(settings, discovery, session, bash_machine=target.bash_machine,
                         bash_machine_user=target.user, with_subagent_tool=False, capture_stream=True)
     deadline = time.monotonic() + timeout_seconds
-    task = asyncio.create_task(_draft_turns(runtime, agent, settings, session, prompt, validator, artifact_dir))
+    task = asyncio.create_task(_draft_turns(runtime, agent, settings, session, prompt, validator, artifact_dir, budget))
     try:
         while not task.done():
             runtime.check_cancelled()
@@ -166,15 +177,28 @@ async def _run(runtime: WorkflowRuntime, connection: AgentModel, target: AgentTa
 
 async def _draft_turns(runtime: WorkflowRuntime, agent: Agent[None, str], settings: Settings,
                        session: SessionStore, prompt: str, validator: DraftValidator[T],
-                       artifact_dir: Path) -> DraftSessionResult[T]:
+                       artifact_dir: Path, budget: SampleBudget) -> DraftSessionResult[T]:
     """Keep one native transcript through reconnects and workflow repair turns."""
-    from pm_coder import connected_agent, run_turn
+    from pm_coder import ModelOutputExhausted, connected_agent, run_turn
 
     attempts = 0
     async with connected_agent(agent, session):
         while True:
             runtime.check_cancelled()
-            turn = await run_turn(agent, settings, session, prompt)
+            budget.take()
+            try:
+                turn = await run_turn(agent, settings, session, prompt)
+            except ModelOutputExhausted as error:
+                # MCP edits are already on the draft. Its validator can accept them without another turn.
+                decision = validator.validate("")
+                runtime.check_cancelled()
+                with (artifact_dir / "draft-turns.jsonl").open("a", encoding="utf-8") as journal:
+                    journal.write(json.dumps(  # pm-lint: allow PM007 -- native failure receipt on disk
+                        {"attempt": attempts + 1, "session_ref": session.run_id,  # pm-lint: allow PM005 -- final JSONL wire record
+                         "error": str(error), "accepted": decision.accepted, "feedback": decision.feedback}) + "\n")
+                if decision.accepted:
+                    return DraftSessionResult(decision.value, session.run_id, attempts + 1)
+                raise AnswerAttemptsExhausted("", f"{error}. {decision.feedback}") from error
             runtime.check_cancelled()
             decision = validator.validate(turn.response)
             runtime.check_cancelled()
@@ -188,6 +212,8 @@ async def _draft_turns(runtime: WorkflowRuntime, agent: Agent[None, str], settin
                 return DraftSessionResult(decision.value, session.run_id, attempts)
             if not decision.feedback:
                 raise ValueError("A rejected draft needs workflow validation feedback.")
+            if budget.exhausted:
+                raise AnswerAttemptsExhausted(turn.response, decision.feedback)
             prompt = "The backend did not accept the draft. Retain your edits and repair these errors:\n" + decision.feedback
 
 

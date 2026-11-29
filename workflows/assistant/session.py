@@ -9,6 +9,8 @@ import pm_coder
 from pydantic_ai import Agent
 from pydantic_ai.toolsets import CombinedToolset
 from pm_workflows.runtime import AgentModel
+from pm.constants import DEFAULT_VALIDATION_ATTEMPTS
+from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
 from pm.llm.multimodal import ImageAttachment
 from pm.runs.role_runtime import PMWorkflowRuntime
 
@@ -45,17 +47,21 @@ async def private_session(model: AgentModel, config: Path, log_root: Path, sessi
     log_root = log_root.resolve()
     settings = pm_coder.build_settings(cwd=config.parent, model=model.model, api_key=model.api_key,
         base_url=model.base_url, context_window=model.context_window, mcp_config=config,
-        enable_write=False, workspace_discovery=False, enable_thinking=model.enable_thinking)
+        enable_write=False, workspace_discovery=False, enable_thinking=model.enable_thinking,
+        request_policy=model.request_policy)
+    attempts = model.request_policy.validation_attempts if model.request_policy else DEFAULT_VALIDATION_ATTEMPTS
+    budget = SampleBudget(attempts)
     store = pm_coder.SessionStore.open(config.parent, session_name, log_root=log_root)
     store.context_window = settings.context_window
     toolsets = pm_coder.load_timed_mcp_toolsets(config)
     native_model = pm_coder.make_model(settings, "agent", session=store)
     agent: Agent[None, str] = Agent(model=native_model, instructions=PRIVATE_INSTRUCTIONS,
         toolsets=[pm_coder.SnapshotToolset(CombinedToolset(toolsets), session=store)],
-        model_settings=pm_coder.OpenAIChatModelSettings(parallel_tool_calls=False, extra_body=pm_coder.thinking_body(settings)))
+        retries=attempts - 1, model_settings=pm_coder.OpenAIChatModelSettings(parallel_tool_calls=False, extra_body=pm_coder.thinking_body(settings)))
     from pm.runs.draft_session import close_native_model
     try:
         async with asyncio.timeout(timeout_seconds):
+            budget.take()
             conclusion = await read_private_conclusion(agent, settings, store, prompt.prompt, prompt.images, runtime)
             if conclusion:
                 return conclusion
@@ -63,6 +69,9 @@ async def private_session(model: AgentModel, config: Path, log_root: Path, sessi
                 instructions="Summarize the private session from the recorded evidence in one sentence.")
             while not conclusion:
                 runtime.check_cancelled()
+                if budget.exhausted:
+                    raise AnswerAttemptsExhausted("", "The private session produced no conclusion.")
+                budget.take()
                 conclusion = await read_private_conclusion(summary, settings, store, "What happened?", (), runtime)
     finally:
         await close_native_model(agent)

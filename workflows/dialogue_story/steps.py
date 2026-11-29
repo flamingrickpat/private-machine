@@ -52,7 +52,7 @@ from pm_workflows.python_role import RoleContext
 from pm.context_render.turns import Turn
 from pm import vclock
 from pm.llm.session import ModelSession
-from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
 from pm.llm.generation import GenerationSettings
 from pm.llm.role_model import role_model
 from pm_workflows.working_target import WorkingEnvironment
@@ -248,6 +248,9 @@ def build_system_text(request: StoryRequest, prompts: StoryPrompts) -> str:
     """System turn: story-writer instruction + architecture + abilities + ontology."""
     names = PromptNames(request.companion_name, request.partner_name)
     parts = [prompts["system_prompt"].strip()]
+    if request.workflow_deferred:
+        parts.append("Answer the conversational part of the latest message now. The requested work is pending a decision. "
+                     "There is no receipt for starting, updating, or completing it.")
     parts.append(_section(prompts["architecture_title"].format(companion_name=names.companion_name, partner_name=names.partner_name),
                           [prompts["architecture_text"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip()]))
     context = request.public_context
@@ -561,6 +564,7 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
     rejected_answer = ""
     prefill = ""  # The interleaved layout has no assistant prefill.
     recorder = review_deps.recorder
+    budget = SampleBudget(generate.validation_attempts)
     attempts: list[StoryAttempt] = []
     while True:
         while True:
@@ -580,7 +584,7 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
             error = ""
             try:
                 generation = prompts.get("generation", GenerationSettings()).for_request(fresh_sample=bool(attempts))
-                raw = asyncio.run(generate.complete_async(messages, settings=generation))
+                raw = asyncio.run(generate.complete_async(messages, settings=generation, budget=budget))
             except EmptyCompletionError as failure:
                 raw, error = "", str(failure)
             other_speakers = {context.user_name}
@@ -614,7 +618,7 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
                 recorder.record(len(attempts), attempt)
             if candidate:
                 break
-            if len(attempts) >= generate.validation_attempts:
+            if budget.exhausted:
                 raise AnswerAttemptsExhausted(raw, attempt.generation_error)
             print(f"[dialogue_story] Attempt {len(attempts)} returned no speech; asking again.", flush=True)
             problem = prompts["empty_completion_recovery"].format(
@@ -642,7 +646,7 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
             return attempts, attempt
         reason = block_reason(review)
         print(f"[dialogue_story] Reply rejected (attempt {len(attempts)}): {reason}", flush=True)
-        if len(attempts) >= generate.validation_attempts:
+        if budget.exhausted:
             raise AnswerAttemptsExhausted(raw, reason)
         problem = prompts["rejected_reply_recovery"].format(reason=reason)
         rejected_answer = raw

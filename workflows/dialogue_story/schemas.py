@@ -119,6 +119,7 @@ class StoryRequest(BaseModel):
     memories: list[str] = Field(default_factory=list)
     workspace: str = ""
     selected_action: str = ""
+    workflow_deferred: bool = False
     guidance: StoryGuidance | None = Field(default=None,
         description="Historical main context, rendered once before subsequent conversation.")
     public_context: PublicContext | None = None

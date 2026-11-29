@@ -24,7 +24,7 @@ from pm_workflows.python_role import RoleContext
 from pydantic import TypeAdapter, JsonValue
 from pm.llm.completion import Completion
 from pm.llm.session import ModelSession
-from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
 from pm.llm.generation import GenerationSettings, ToolSchema, ToolFunctionSchema
 from pm.llm.role_model import role_model
 from pm.context_render.turns import Turn, ToolCall, Role
@@ -304,7 +304,7 @@ def capture_assistant_continuation(session: ModelSession, input: AssistantContin
 def review_and_revise(request: AssistantRequest, candidate: str, messages: list[AssistantMessage],
                       receipts: list[ToolReceipt], prompts: AssistantPrompts,
                       complete: ModelSession,
-                      review_complete: ModelSession) -> tuple[str, SpeechReview | None, list[AssistantMessage]]:
+                      review_complete: ModelSession, budget: SampleBudget | None = None) -> tuple[str, SpeechReview | None, list[AssistantMessage]]:
     """Revise a blocked reply until one draft passes the evidence review.
 
     Two checks block a draft. The agentic review blocks a false task result.
@@ -329,6 +329,7 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
     retained = tuple(messages)
     trail: list[AssistantMessage] = []
     text = candidate
+    budget = budget if budget is not None else SampleBudget(complete.validation_attempts, used=1)
     attempts = 0
     while True:
         attempts += 1
@@ -350,7 +351,7 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
             else:
                 return text, review, trail
         print(f"[dialogue_assistant] Reply rejected (attempt {attempts}): {reason}", flush=True)
-        if attempts >= complete.validation_attempts:
+        if budget.exhausted:
             raise AnswerAttemptsExhausted(text, reason)
         problem = prompts["rejected_reply_recovery"].format(reason=reason)
         trail.append(AssistantMessage(role=Role.Assistant, content=text))
@@ -361,7 +362,7 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
             problem=problem, rejected_answer=text,
         )
         rendered = capture_assistant_continuation(complete, repair_input)
-        raw = asyncio.run(complete.complete_tools_async(rendered.turns, tools=(), settings=generation))
+        raw = asyncio.run(complete.complete_tools_async(rendered.turns, tools=(), settings=generation, budget=budget))
         text = parse_completion(raw).content.strip()
 
 
@@ -405,15 +406,18 @@ def run(context: RoleContext) -> AssistantRoleResult:
         messages.extend(observed.messages)
         schemas = ()
     turns = request.max_tool_turns
+    speech_budget = SampleBudget(completion.validation_attempts)
     for turn in range(turns):
         # On the last allowed turn, ban tools so the model must answer in text.
         allow_tools = schemas if turn < turns - 1 else ()
         payload = capture_assistant_continuation(completion, AssistantContinuationInput(tuple(messages), allow_tools, request.images, prompts.get("generation", GenerationSettings()))).turns
-        raw = asyncio.run(completion.complete_tools_async(payload, tools=allow_tools, settings=prompts.get("generation", GenerationSettings())))
+        raw = asyncio.run(completion.complete_tools_async(payload, tools=allow_tools,
+            settings=prompts.get("generation", GenerationSettings()), budget=speech_budget))
         message = parse_completion(raw)
         if message.tool_calls and allow_tools:
             messages.append(message)
             additions = asyncio.run(execute_tool_calls(context, message, request, servers))
+            speech_budget = SampleBudget(completion.validation_attempts)  # Tool results supply new evidence.
             messages.extend(additions.messages)
             receipts.extend(additions.receipts)
             environment.write_text("scratch/tool-receipts.json", json.dumps([item.model_dump(mode="json") for item in receipts]))
@@ -421,7 +425,7 @@ def run(context: RoleContext) -> AssistantRoleResult:
         final_text = message.content.strip()
         if final_text:
             break
-    final_text, review, trail = review_and_revise(request, final_text, messages, receipts, prompts, completion, completion)
+    final_text, review, trail = review_and_revise(request, final_text, messages, receipts, prompts, completion, completion, speech_budget)
     messages.extend(trail)
     messages.append(AssistantMessage(role=Role.Assistant, content=final_text))
     report = AssistantReport(

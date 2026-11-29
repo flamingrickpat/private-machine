@@ -1071,9 +1071,7 @@ class PerceptConversionBase(BaseModel):
         check = info.context
         if not isinstance(check, PerceptConversionCheck):
             raise TypeError("Percept conversion requires PerceptConversionCheck.")
-        unknown = sorted(set(self.about_ids) - check.allowed_ids)
-        if unknown:
-            raise ValueError(f"about_ids {unknown} are not in the MIND list. Use only ids from that list.")
+        self.about_ids = [key for key in self.about_ids if key in check.allowed_ids]
         filled = percept_items(self)
         if not filled:
             raise ValueError("Fill at least one of the offered percept types.")

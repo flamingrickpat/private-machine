@@ -114,11 +114,10 @@ def run(context: RoleContext) -> dict[str, str]:
                                                         producer="immediate")
     except AnswerAttemptsExhausted as error:
         # Main cognition reviews the original messages. No unvalidated tool or body operation is admitted.
-        reason = "Classification exhausted its validation budget. Refer to main cognition."
+        reason = "Classification exhausted its validation budget. Retaining usable categories."
         logging.getLogger(__name__).warning("%s %s", reason, error)
         context.runtime.environment.write_text("scratch/triage-rejected.txt", f"{error}\n\n{error.raw_answer}")
-        result = TriageResult(items=[TriageItem(knoxel_id=key, category="Critical", reasoning=reason, body_operation=None)
-                                     for key in validation.stimulus_ids])
+        result = triage.retained_triage(error.samples, validation)
         entity_proposals = [] if extraction_input is not None else None
     assessment = EarlyTriageAssessment(
         source_ids=[item.knoxel_id for item in request.cycle.stimuli],

@@ -23,7 +23,7 @@ roles:
     tools: []
     result_contract:
       schema:
-        status: {enum: [observed, replan]}
+        status: {enum: [observed, replan, blocked]}
         summary: string
   reviewer:
     skill: workflows/minecraft_project/steps.py
@@ -37,14 +37,14 @@ roles:
     tools: []
     result_contract:
       schema:
-        status: {enum: [selected, aggregate, complete, replan, waiting]}
+        status: {enum: [selected, aggregate, complete, replan, waiting, blocked]}
         summary: string
   specialist:
     skill: workflows/minecraft_project/steps.py
     tools: []
     result_contract:
       schema:
-        status: {enum: [candidate, progress, replan, waiting]}
+        status: {enum: [candidate, progress, replan, waiting, blocked]}
         summary: string
   verifier:
     skill: workflows/minecraft_project/steps.py
@@ -74,7 +74,7 @@ phases:
   - name: survey
     kind: role
     role: surveyor
-    on_status: {observed: replan, replan: replan}
+    on_status: {observed: replan, replan: replan, blocked: stop}
     on_invalid: {action: stop}
   - name: review
     kind: role
@@ -84,12 +84,12 @@ phases:
   - name: select
     kind: role
     role: selector
-    on_status: {selected: act, aggregate: verify, complete: finish, replan: replan, waiting: wait}
+    on_status: {selected: act, aggregate: verify, complete: finish, replan: replan, waiting: wait, blocked: stop}
     on_invalid: {action: stop}
   - name: act
     kind: role
     role: specialist
-    on_status: {candidate: verify, progress: select, replan: replan, waiting: wait}
+    on_status: {candidate: verify, progress: select, replan: replan, waiting: wait, blocked: stop}
     on_invalid: {action: stop}
   - name: verify
     kind: role

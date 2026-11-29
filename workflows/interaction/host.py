@@ -24,12 +24,13 @@ import hashlib
 import json
 import logging
 from dataclasses import dataclass
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from pydantic import JsonValue
 
 from pm.bus.envelopes import Envelope, new_envelope
-from pm.constants import CYCLE_RETRY_DELAY_SECONDS, CYCLE_RETRY_MAX_DELAY_SECONDS
+from pm.constants import CYCLE_RETRY_DELAY_SECONDS, CYCLE_RETRY_MAX_DELAY_SECONDS, REPLY_WAIT_WARNING_SECONDS
 from pm.llm.concurrency import InferenceRole, inference_role
 from pm.llm.http_client import ModelError
 from pm.llm.structured import ModelFormatError
@@ -47,11 +48,10 @@ from workflows.input_triage.host import build_input_request
 from workflows.input_triage.schemas import InputSourcePayload
 from workflows.interaction.records import interaction_owned_sources, interaction_receipts
 from workflows.interaction.schemas import InteractionMetadata, InteractionOutcome, InteractionReceipt, InteractionRequest
-from workflows.public_speech.situational_guidance import GuidanceDisposition
 from workflows.interaction.steps import prepare_work
 from workflows.main_cognition.action_request import partner_key, request_shards
 from workflows.main_cognition.cycle_commits import active_intentions
-from workflows.main_cognition.schemas import ActionMetadata, ActionRequest
+from workflows.main_cognition.schemas import ActionDispatch, ActionMetadata, ActionRequest
 from workflows.main_cognition.story_prefix import shard_label
 from workflows.public_speech.dependencies import InteractionContextChanged, capture_dependencies, validate_dependencies
 from workflows.public_speech.publication_control import ReplySuperseded
@@ -172,16 +172,22 @@ class Interaction(CognitiveWorkflow):
         batch = self.remaining_inputs(list(unique.values()))
         if not batch:
             return
+        warn_at: float | None = monotonic() + REPLY_WAIT_WARNING_SECONDS
         while not self.stop_event.is_set():
             with self.ghost.lock:
                 view = self.ghost.recovery_snapshot(capture=False)
                 has_guidance = any(turn.slot_id == "main" for turn in view.gwt_turns.values())
             if has_guidance:
                 break
+            if warn_at is not None and monotonic() >= warn_at:
+                logging.getLogger(__name__).warning("Waiting for first accepted main guidance: source_ids=%s", source_ids)
+                warn_at = None
             if self.application.draining.is_set() and not self.application.shutdown_can_finish_cognition(set()):
                 return
-            if self.stop_event.wait(0.05):
+            if self.stop_event.wait(0.5):
                 return
+        else:
+            return
         remaining = self.remaining_inputs(batch)
         if not remaining:
             return
@@ -312,7 +318,7 @@ class Interaction(CognitiveWorkflow):
             self.publish_cycle_action(new_envelope(self.module_id, "data", "action.request",
                 self._request.cycle.correlation_id, request.payload(), target=request.workflow_name,
                 causation_id=batch[0].id))
-        if receipt.outcome == InteractionOutcome.Reconsider or receipt.decision.guidance_disposition != GuidanceDisposition.Follow:
+        if receipt.needs_reconsideration:
             self.bus.put(new_envelope(self.module_id, "data", "interaction.reconsider",
                 self._request.cycle.correlation_id, {"knoxel_id": record.id}, causation_id=batch[0].id))
         self.bus.put(new_envelope(self.module_id, "telemetry", "interaction.accepted",
@@ -372,6 +378,16 @@ class Interaction(CognitiveWorkflow):
                         or not self.main_cognition.can_admit_routine_workflow(
                             dispatch, receipt.dependencies.partner_entity_id, scope)):
                     receipt = receipt.model_copy(update={"outcome": InteractionOutcome.Reconsider, "dispatch": None})
+            if (receipt.outcome == InteractionOutcome.Reconsider and receipt.route is not None
+                    and receipt.route.action_type == "ToolCallAndReply"):
+                group = prepare_work(self._request).state.stimulus_groups[0]
+                reply = ActionDispatch(action_id=receipt.selection_id + ":reply", workflow_name="dialogue_story",
+                    action_type="Reply", content="Answer the partner while the proposed work awaits a decision.",
+                    group=group.key, correlation_id=request.correlation_id, stimulus_ids=receipt.source_ids, status="dispatched")
+                receipt = receipt.model_copy()
+                receipt.outcome = InteractionOutcome.Reply
+                receipt.dispatch = reply
+                receipt.reconsider_after_reply = True
             lineage = RecordLineage(episode_id=receipt.selection_id, operation="ordinary_interaction",
                                     source_event_ids=receipt.source_ids, intention_ids=list(self._request.intention_ids))
             if receipt.dispatch is not None:
@@ -387,6 +403,7 @@ class Interaction(CognitiveWorkflow):
                     gwt_tick=receipt.dependencies.guidance_tick,
                     presentation=dispatch.presentation, workspace="\n".join((request.runtime_orientation, request.state_summary)),
                     action_origin="interaction", interaction_selection_id=receipt.selection_id,
+                    workflow_deferred=receipt.reconsider_after_reply,
                     interaction_dependencies=receipt.dependencies, entity_contexts=list(receipt.dependencies.entity_contexts))
                 action = batch.create(ActionSchemaRecord(content=dispatch.content, action_type=ActionType(dispatch.action_type),
                     scope=scope, intention_ids=list(self._request.intention_ids),
@@ -407,6 +424,8 @@ class Interaction(CognitiveWorkflow):
             if receipt.route is not None:
                 route_summary = (f"\nProposed action: {receipt.route.action_type}, {receipt.route.workflow_name}. "
                                  f"{receipt.route.reasoning}")
+            if receipt.reconsider_after_reply:
+                route_summary += "\nLocal speech owns the conversation. Reconsider only the pending work."
             if receipt.inhibition is not None:
                 route_summary += (f"\nAction inhibition: {receipt.inhibition.verdict.value}. "
                                   f"{receipt.inhibition.reason}")
@@ -451,7 +470,7 @@ class Interaction(CognitiveWorkflow):
                        and record.id not in claimed]
         for record in pending:
             receipt = InteractionMetadata.model_validate(record.metadata).interaction_receipt
-            if receipt.outcome == InteractionOutcome.Reconsider or receipt.decision.guidance_disposition != GuidanceDisposition.Follow:
+            if receipt.needs_reconsideration:
                 self.bus.put(new_envelope(self.module_id, "data", "interaction.reconsider",
                     str(record.metadata["exchange_correlation"]), {"knoxel_id": record.id}))
         # A local choice does not claim main appraisal. Restore that independent

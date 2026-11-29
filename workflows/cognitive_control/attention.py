@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict
 from pm.constants import Sampler
 from pm.context_render.turns import Turn
 from workflows.cognitive_control.schemas import FocusRejection, FocusState
+from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.structured import complete_json
 from pm.llm.generation import GenerationSettings
 from pm.llm.role_model import role_model
@@ -172,8 +173,11 @@ def resolve_focus(context: RoleContext, active: FocusState | None, proposals: li
         settings = session.render_settings()
         input = FocusRenderInput(tuple(prefix), FOCUS_INSTRUCTION, proposal, evidence)
         rendered = render_focus(input, settings)
-        result = complete_json(session, rendered.turns, FocusDecision,
-                               settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
+        try:
+            result = complete_json(session, rendered.turns, FocusDecision,
+                                   settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
+        except AnswerAttemptsExhausted as error:
+            result = FocusDecision(accept=False, reason=f"No usable focus judgment: {error}")
         if result.accept:
             effective = FocusState(instruction=proposal.instruction, promote_ids=list(proposal.promote_ids),
                 reduce_ids=list(proposal.reduce_ids), strength=proposal.strength, seconds=proposal.seconds,

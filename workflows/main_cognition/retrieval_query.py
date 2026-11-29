@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
+from pm.llm.completion import AnswerAttemptsExhausted
 from threading import Event
 from pm.constants import Sampler
 from pm.context_render.budget import TokenEstimator, evidence_excerpt
@@ -40,7 +42,12 @@ class QueryRewriter:
         input = QueryRenderInput(alt_text_view(text))
         settings = session.render_settings()
         prompt = render_retrieval_query(input, settings)
-        return complete_json(session, prompt.turns, QueryRewrite, settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
+        try:
+            return complete_json(session, prompt.turns, QueryRewrite,
+                                 settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
+        except AnswerAttemptsExhausted as error:
+            logging.getLogger(__name__).warning("Using the original retrieval query after validation: %s", error)
+            return QueryRewrite(query=input.text, status="original")
 
 
 SYSTEM_PROMPT = 'Rewrite this message as a short memory search query. Search for original user reports or concrete executed events, not earlier answers to recall requests. Remove boilerplate about remembering, recorded history, and supporting conversations. Retain actual topics, outcomes, corrections, and dates. For an unspecified failed method, search for a practical attempt that did not work and its reported outcome. Never invent a specific topic. Also choose evidence_use: event for factual recall, preferences, or past events; utterance for what someone said; general for other requests or uncertainty. A request to evaluate newly reported advice is general, even when it mentions a familiar topic. What do you actually know about that claim asks for supported knowledge, not a past conversation. Use event only when the user asks to recall an event, retained preference, name, or plan; use utterance when recalling what someone previously said. Return only JSON with query and evidence_use.'

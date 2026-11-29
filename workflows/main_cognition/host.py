@@ -544,7 +544,9 @@ class MainCogLoop(CognitiveWorkflow):
             request = PendingDispatch.model_validate(authority.metadata).dispatch_payload
             if request.partner_entity_id == partner_entity_id:
                 runs.append(ManagedRunView.model_validate(row))
-        return runs[-16:]
+        recent = runs[-16:]
+        active = [run for run in runs[:-16] if run.state in {"accepted", "running", "waiting_for_input"}]
+        return [*active, *recent]
 
     def can_admit_routine_workflow(self, dispatch: ActionDispatch, partner_entity_id: int | None,
                                    scope: RecordScope) -> bool:
@@ -566,9 +568,12 @@ class MainCogLoop(CognitiveWorkflow):
             if args.operation not in {"status", "update", "terminate"} or not args.run_id:
                 return False
             for run in self.partner_managed_runs(partner_entity_id, scope):
-                if run.run_id == args.run_id and run.workflow_name is not None:
-                    spec = catalogue.supervisor.workflows.get(run.workflow_name)
-                    return spec is not None and spec.routine_start
+                if run.run_id != args.run_id or run.workflow_name is None:
+                    continue
+                if args.operation == "update" and (not run.updates_open or run.state not in {"accepted", "running", "waiting_for_input"}):
+                    return False
+                spec = catalogue.supervisor.workflows.get(run.workflow_name)
+                return spec is not None and spec.routine_start
             return False
         spec = catalogue.supervisor.workflows.get(dispatch.workflow_name)
         return (spec is not None and spec.routine_start

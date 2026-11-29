@@ -44,6 +44,7 @@ from pm_workflows.drivers import PmCoderDriver
 from pm_workflows.inputs import InputError
 from pm_workflows.runtime import WorkflowTerminated
 
+from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.structured import repair_agent_result
 from pm.llm.multimodal import ImageAttachment
 from pm.constants import CYCLE_RETRY_DELAY_SECONDS, CYCLE_RETRY_MAX_DELAY_SECONDS
@@ -528,6 +529,12 @@ def execute_goal(context: RoleContext, *, private: bool) -> ToolRoleResult:
         report.rejection_reason = report.summary
         _write_report(context, report)
         raise
+    except AnswerAttemptsExhausted as error:
+        report.outcome = "uncertain"
+        report.accepted = False
+        report.error_type = type(error).__name__
+        report.summary = "The tool session could not confirm its outcome. Its recorded effects are available for inspection."
+        report.rejection_reason = str(error)
     except Exception as error:
         report.outcome = "uncertain"
         report.accepted = False

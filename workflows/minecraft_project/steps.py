@@ -1,5 +1,7 @@
 """Kernel entry of the minecraft_project roles: route each phase to its module in ``planning/``."""
 from __future__ import annotations
+
+from pm.llm.completion import AnswerAttemptsExhausted
 from enum import StrEnum
 from typing import TypedDict
 from workflows.minecraft_project.schemas import ProjectPhaseResult
@@ -79,6 +81,8 @@ def run(context: RoleContext) -> ProjectRoleWire:
     try:
         result = _run(context)
         return ProjectRoleWire(status=result.status, summary=result.summary)
+    except AnswerAttemptsExhausted as error:
+        return ProjectRoleWire(status="blocked", summary=f"{context.phase} exhausted validation: {error}")
     except PermissionError as error:
         raise RuntimeError(f"A11 file access failed in {context.phase}. Do not replay world work: {error}") from error
 

@@ -22,13 +22,32 @@ from workflows.dialogue_assistant.host import AssistantDialogue
 from workflows.dialogue_assistant.schemas import AssistantRequest
 from workflows.main_cognition.cycle_work import CycleRequest
 from workflows.main_cognition.phases.intake import group_stimuli
-from workflows.main_cognition.phases.route import body_lease
-from workflows.main_cognition.schemas import ActionArguments, ActionDispatch, PendingDispatch, Stimulus, WorkflowOption
+from workflows.main_cognition.phases.route import body_lease, retained_route
+from workflows.main_cognition.phases.triage import retained_triage
+from workflows.main_cognition.schemas import ActionArguments, ActionDispatch, PendingDispatch, RouteCheck, Stimulus, TriageCheck, WorkflowOption
 from workflows.public_speech.publication import commit_public_reply
 from workflows.public_speech.reply_recovery import ReplyRecovery
 
 
 class ManagedRoutingTests(unittest.TestCase):
+    def test_plurality_uses_whole_samples_and_discards_unknown_targets(self) -> None:
+        check = RouteCheck(workflow_names=["dialogue_story", "self_management"])
+        unknown = '{"action_type":"ToolCallAndReply","workflow_name":"self_management","arguments":{"operation":"terminate","run_id":"unknown"}}'
+        first = '{"action_type":"Reply","workflow_name":"dialogue_story","reasoning":"First","extra_note":"hi"}'
+        second = '{"action_type":"Reply","workflow_name":"dialogue_story","reasoning":"Second","extra_note":"hi"}'
+        idle = '{"action_type":"Idle","extra_note":"hi"}'
+        selected = retained_route((unknown, unknown, unknown, first, second, idle), check, partner_reply=True)
+        self.assertEqual(selected.workflow_name, "dialogue_story")
+        self.assertIn(selected.reasoning, ("First", "Second"))
+        self.assertFalse(selected.arguments.payload())
+
+    def test_triage_recovers_categories_without_releasing_unvalidated_tools(self) -> None:
+        sample = '{"items":[{"knoxel_id":5,"category":"Critical","body_operation":"invented"},{"knoxel_id":99,"category":"Critical"}]}'
+        check = TriageCheck(stimulus_ids=(5, 6), shown_evidence_ids=frozenset({5, 6}))
+        result = retained_triage((sample,), check)
+        self.assertEqual([(item.knoxel_id, item.category) for item in result.items], [(5, "Critical"), (6, "Moderate")])
+        self.assertTrue(all(item.body_operation is None and item.workflow_task is None for item in result.items))
+
     def test_internal_marker_keeps_the_latest_real_exchange(self) -> None:
         request = CycleRequest(stimuli=[
             Stimulus(knoxel_id=1, entity_id=20, correlation_id="earlier"),

@@ -11,9 +11,8 @@ by default) so a degenerate sample cannot run to the provider's whole output
 ceiling. Workflows can budget hidden reasoning separately, and an explicit
 ``max_tokens`` from the caller still wins. The application shares admission
 slots across module threads. Cancellation releases a slot after the request finishes
-cleanup. Unusable completions that can recover by resampling retry until
-cancellation. An endpoint that is down pauses activation and requests until
-it returns.
+cleanup. Unusable completions consume the current decision's sample budget.
+An endpoint that is down pauses activation and requests until it returns.
 """
 from __future__ import annotations
 
@@ -28,7 +27,7 @@ from pm.llm.activation import ChatClient, ChatResult, ModelActivation
 from pm.constants import CYCLE_RETRY_DELAY_SECONDS, CYCLE_RETRY_MAX_DELAY_SECONDS
 from pm.llm.http_client import RetryableCompletionError, TruncatedCompletionError, cancellable
 from pm.llm.config import Connection
-from pm.llm.completion import AnswerAttemptsExhausted, Completion
+from pm.llm.completion import AnswerAttemptsExhausted, Completion, SampleBudget
 from pm.context_render.prompt import RendererCaptureOptions
 from pm.llm.prompt_encoding import TurnInput
 from pm.llm.concurrency import inference_admission
@@ -39,12 +38,14 @@ async def complete_chat_with_retry(
     messages: Sequence[TurnInput],
     settings: GenerationSettings,
     cancel: Event | None = None,
+    budget: SampleBudget | None = None,
 ) -> ChatResult:
     """Resample unusable output with the original prompt, tools and schema.
 
     The provider retains a separate prompt receipt for each sample. The delay
     holds no inference slot. Only a complete result reaches the caller.
     """
+    budget = budget if budget is not None else SampleBudget(client.connection.io.validation_attempts)
     attempt = 1
     consecutive_truncations = 0
     reasoning_truncations = 0
@@ -53,9 +54,10 @@ async def complete_chat_with_retry(
     while True:
         try:
             generation = settings.for_request(fresh_sample=attempt > 1)
+            budget.take()
             return await client.complete(messages, settings=generation, cancel=cancel)
         except RetryableCompletionError as error:
-            if attempt >= client.connection.io.validation_attempts:
+            if budget.exhausted:
                 raise AnswerAttemptsExhausted("", str(error)) from error
             if isinstance(error, TruncatedCompletionError):
                 consecutive_truncations += 1
@@ -112,9 +114,9 @@ class LazyStageModel:
         self._client: ChatClient | None = None
 
     async def complete_chat_async(self, messages: Sequence[TurnInput], settings: GenerationSettings = GenerationSettings(),
-                                  cancel: Event | None = None) -> ChatResult:
+                                  cancel: Event | None = None, budget: SampleBudget | None = None) -> ChatResult:
         client = await self.ensure_client_async(cancel=cancel)
-        return await complete_chat_with_retry(client, messages, settings, cancel)
+        return await complete_chat_with_retry(client, messages, settings, cancel, budget)
 
     async def ensure_client_async(self, *, cancel: Event | None = None) -> ChatClient:
         if not self.owner.is_ready(self.connection):
@@ -156,12 +158,12 @@ class LazyStageModel:
             return self._client
 
     def complete(self, messages: Sequence[TurnInput], settings: GenerationSettings = GenerationSettings(),
-                 cancel: Event | None = None) -> str:
-        return self.complete_chat(messages, settings, cancel).text
+                 cancel: Event | None = None, budget: SampleBudget | None = None) -> str:
+        return self.complete_chat(messages, settings, cancel, budget).text
 
     def complete_chat(self, messages: Sequence[TurnInput], settings: GenerationSettings = GenerationSettings(),
-                      cancel: Event | None = None) -> ChatResult:
-        return asyncio.run(self.complete_chat_async(messages, settings, cancel))
+                      cancel: Event | None = None, budget: SampleBudget | None = None) -> ChatResult:
+        return asyncio.run(self.complete_chat_async(messages, settings, cancel, budget))
 
     def complete_result(self, messages: Sequence[TurnInput], settings: GenerationSettings = GenerationSettings(),
                         cancel: Event | None = None) -> Completion:

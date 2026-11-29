@@ -89,7 +89,7 @@ from workflows.main_cognition.csm_view import Embedder, csm_protected, render_st
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.appraise import partner_entity
-from workflows.main_cognition.phases.model import complete, complete_prose, phase_prompts
+from workflows.main_cognition.phases.model import complete, optional_answer, complete_prose, phase_prompts
 from workflows.main_cognition.schemas import (
     ActivationScore, AgentCodeletJob, CodeletOutput, CodeletRatings, CodeletRun, CodeletsResult, CodeletVariant,
     RecordView, VariantPercept,
@@ -296,7 +296,7 @@ def select(context: RoleContext, work: CycleWork, frame: CodeletFrame, candidate
     """Ask the selector to rate the candidates for this moment of the story.
 
     Port of ``AgentSelectCodelets``. A rating for a name outside the
-    candidates is invalid output and gets a repair turn. A candidate without
+    candidates is discarded. A candidate without
     a rating gets nothing. ``echo_ids`` are the earlier lines that echo the
     newest line (:func:`echoes`). The prompt lists them with their count.
     """
@@ -308,8 +308,8 @@ def select(context: RoleContext, work: CycleWork, frame: CodeletFrame, candidate
         candidates=listing,
         echoes=echo)).text.strip()
 
-    return complete(context, frame.story.ask_with_shared_evidence(text), CheckedCodeletRatings,
-                    validation_context=CodeletRatingCheck(names=frozenset(names)))
+    return optional_answer(context, frame.story.ask_with_shared_evidence(text), CheckedCodeletRatings,
+                           validation_context=CodeletRatingCheck(names=frozenset(names))) or CodeletRatings()
 
 
 def enter(work: CycleWork, embedder: Embedder, *, record_id: int, codelet: str, content: str, activation: float,

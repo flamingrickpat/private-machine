@@ -6,7 +6,10 @@ from pm.runs.managed_boundary import BoundaryReadSettings
 
 import json
 import time
+from pm.memory.dependencies import SourceDependency
 from pm.memory.snapshot import GhostConflict
+from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
+from pm.llm.role_model import role_model
 from pm.runs.role_runtime import PMWorkflowRuntime
 
 from pm_workflows.python_role import RoleContext
@@ -27,8 +30,12 @@ from workflows.minecraft_project.planning.constraints import caller_plan_constra
 def plan(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
     """Create or revise a retained tree from fresh observations and feedback."""
     req = request(context)
-    store.state.pop("planning_memory_revisions", None)
     current = require_minecraft_runtime(context.runtime).instructions()
+    if store.state.get("planning_attempt_revision") != current["revision"]:
+        store.state.update(planning_attempt_revision=current["revision"], planning_attempts=0)
+    budget = SampleBudget(role_model(context.runtime).validation_attempts, used=store.state["planning_attempts"])
+    if budget.exhausted:
+        return ProjectPhaseResult(status="blocked", summary=f"Planning exhausted repair attempts. {store.state['feedback']}")
     goal = current["instruction"] or req.goal or req.instruction
     body_runtime = require_minecraft_runtime(context.runtime)
     transport = body_runtime.minecraft_transport
@@ -52,6 +59,10 @@ def plan(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
     store.save()
     retention = retain(context, store, observation["result"])
     if retention.status != "unchanged":
+        if retention.status == "invalid":
+            budget.take()
+            store.state.update(planning_attempts=budget.used, feedback=retention.summary)
+            store.save()
         return retention
     # A resumed caller can revise its audit operands. Read the current
     # contract before planning instead of reusing an older review receipt.
@@ -176,8 +187,11 @@ def plan(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
                 depends_on=tuple(node.depends_on), kind=node.kind) for node in tree.nodes)
             payload.decision_scope = DecisionScope(target=target, node_ids=tuple(sorted(selected_scope)),
                 meaning="Evidence scope only. Omitted task nodes remain unchanged in the durable tree.")
+    sources: tuple[SourceDependency, ...] = ()
     restore_nodes = []
     if req.proposed_tree is not None and previous is None and not store.state.get("source_proposal_used"):
+        budget.take()
+        store.state["planning_attempts"] = budget.used
         store.state["source_proposal_used"] = True
         store.save()
         proposed = req.proposed_tree
@@ -188,12 +202,18 @@ def plan(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
                     parent=next(node.parent for node in store.load().nodes if node.id == payload.refinement_target),
                     conditions="Copy this node's original criteria from previous_tree exactly. Keep unrelated nodes omitted.")
             from workflows.minecraft_project.planning.native_plan import plan_session
-            proposal = plan_session(context, store, compact_plan_context(payload),
-                scope=selected_scope | ancestors if selected_scope is not None else None)
+            inspected = plan_session(context, store, compact_plan_context(payload),
+                scope=selected_scope | ancestors if selected_scope is not None else None, budget=budget)
+            proposal, sources = inspected.proposal, inspected.sources
+        except AnswerAttemptsExhausted as error:
+            return ProjectPhaseResult(status="blocked", summary=f"No executable plan within the attempt limit: {error}")
         except InstructionsChanged as error:
             store.state.update(feedback=str(error), rejected_proposal="")
             store.save()
             return ProjectPhaseResult(status="invalid", summary=str(error))
+        finally:
+            store.state["planning_attempts"] = budget.used
+            store.save()
         if proposal.status == "survey":
             store.state["pending_survey"] = {"instruction_revision": current["revision"],
                                               "queries": [row.model_dump(mode="json") for row in proposal.queries],
@@ -239,13 +259,12 @@ def plan(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
         runtime = context.runtime
         if not isinstance(runtime, PMWorkflowRuntime):
             raise TypeError("Minecraft plan commit requires PMWorkflowRuntime.")
-        revisions = store.state.get("planning_memory_revisions", {})
         managed = runtime.managed_boundary
         if managed is not None:
             with managed.authorize(current["revision"]) as accepted:
                 if not accepted:
                     raise InstructionsChanged("Project instructions changed before the plan commit.")
-                with managed.memory_guard(revisions):
+                with managed.memory_guard(sources):
                     runtime.check_cancelled()
                     store.revise(proposed, target=target)
         else:
@@ -261,7 +280,7 @@ def plan(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
                            rejected_proposal=relative, rejections=rejection)
         store.save()
         return ProjectPhaseResult(status="invalid", summary=store.state["feedback"])
-    store.state.update(instruction_revision=current["revision"], refinement_target="", goal=goal, rejected_proposal="")
+    store.state.update(instruction_revision=current["revision"], refinement_target="", goal=goal, rejected_proposal="", planning_attempts=0)
     store.state.pop("require_leaf_change", None)
     store.save()
     return ProjectPhaseResult(status="planned", summary=f"Retained specification revision {store.state['revision']}.")
