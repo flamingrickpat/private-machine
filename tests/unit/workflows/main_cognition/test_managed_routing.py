@@ -58,6 +58,17 @@ class ManagedRoutingTests(unittest.TestCase):
         self.assertEqual(group.stimulus_ids, [1, 2, 3])
         self.assertEqual(group.correlation_id, "latest")
 
+    def test_deferred_reply_keeps_its_exchange_only_without_a_current_exchange(self) -> None:
+        current = Stimulus(knoxel_id=13915, entity_id=1, kind="interaction.reconsider", correlation_id="current")
+        deferred = Stimulus(knoxel_id=13971, entity_id=1, kind="entity.action_reconsider", correlation_id="old")
+        for stimuli in ([current, deferred], [deferred, current]):
+            with self.subTest(order=[item.knoxel_id for item in stimuli]):
+                [group] = group_stimuli(CycleRequest(stimuli=stimuli))
+                self.assertEqual(group.correlation_id, "current")
+                self.assertEqual(group.stimulus_ids, [item.knoxel_id for item in stimuli])
+        [deferred_group] = group_stimuli(CycleRequest(stimuli=[deferred]))
+        self.assertEqual(deferred_group.correlation_id, "old")
+
     def test_custom_workflow_uses_registered_resource_for_start_only(self) -> None:
         options = [WorkflowOption(name="writing", exclusive_resource="editor")]
         start = ActionDispatch(workflow_name="writing", action_type="ToolCallAndReply")

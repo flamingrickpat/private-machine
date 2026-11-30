@@ -53,16 +53,24 @@ def group_key(stimulus: Stimulus, request: CycleRequest) -> ShardKey:
 def group_stimuli(request: CycleRequest) -> list[StimulusGroup]:
     """Put every stimulus into exactly one group, in order of first arrival.
 
-    The correlation follows the newest stimulus with an exchange identity.
-    An internal event without an exchange cannot erase that causal link.
+    A deferred action carries the exchange that originally selected it. Use
+    that exchange only when the group has no other correlated stimulus.
     """
     groups: dict[ShardKey, StimulusGroup] = {}
+    deferred_exchanges: dict[ShardKey, str] = {}
     for stimulus in request.stimuli:
         key = group_key(stimulus, request)
         group = groups.setdefault(key, StimulusGroup(key=key))
         group.stimulus_ids.append(stimulus.knoxel_id)
-        if stimulus.correlation_id:
+        if not stimulus.correlation_id:
+            continue
+        if stimulus.kind == "entity.action_reconsider":
+            deferred_exchanges[key] = stimulus.correlation_id
+        else:
             group.correlation_id = stimulus.correlation_id
+    for key, correlation in deferred_exchanges.items():
+        if not groups[key].correlation_id:
+            groups[key].correlation_id = correlation
     return list(groups.values())
 
 
