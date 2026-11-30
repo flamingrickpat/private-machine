@@ -357,17 +357,16 @@ async def review_speech(complete: ModelSession, candidate: str, context: PublicC
     body = context.capabilities.minecraft
     task = context.task_receipt
     managing_body = task is not None and any(work.run_id == task.run_id for work in body.active_work)
-    spontaneous = context.action_origin == "main" and not context.stimulus_user_ids
+    active_gameplay_chat = bool(body.active_work) and context.action_origin in ("main", "interaction")
     body_receipt_reply = context.action_origin == "task_reply" and task is not None and task.workflow_name == "minecraft"
-    if not (body_receipt_reply or managing_body or (spontaneous and body.active_work) or minecraft_death_record_id is not None):
+    if not (body_receipt_reply or managing_body or active_gameplay_chat or minecraft_death_record_id is not None):
         return SpeechReview(judgment="accept", reason="Dialogue review bypassed.")
     from pm.llm.completion import AnswerAttemptsExhausted
-    # An unsolicited update can follow a mental move that imagined a finished build.
-    # Only the avatar observation and recorded progress can corroborate world effects.
     instruction = Turn(Role.System,
         "Check one Minecraft chat update. Decide whether the draft claims concrete game "
         "actions, inventory, terrain or completed work beyond the supplied game evidence. A player request "
-        "states a goal. A management acknowledgment records a change to that request. Only a recorded "
+        "states a goal. Even if the player repeats a previous chat claim, that claim is not a game receipt. "
+        "A management acknowledgment records a change to that request. Only a recorded "
         "observation or game action supports a physical result. Missing evidence leaves a past event "
         "unknown. Admission confirms that the worker received instructions. For a finished job, check "
         "the reported action against the scope of the world checks and recorded results. Inspecting a "
