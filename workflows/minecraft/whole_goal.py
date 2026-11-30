@@ -170,7 +170,10 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
             server.add_tool(Tool.from_function(progress.guidance, name="actor_guidance"))
             server.add_tool(Tool.from_function(progress.milestone, name="actor_milestone"))
             instructions = (
-                "Play this entire goal as the companion's Minecraft body. Act now and keep playing. "
+                "Carry out the player's current request as the companion's Minecraft body. "
+                "Treat praise and descriptions of finished work as context. When asked to leave something "
+                "in place and watch, observe from the requested spot. Change the world only if the "
+                "current request calls for it or a player-specified condition for action occurs. "
                 "The host journals actions and handles reports. Use Minecraft tools for gameplay. "
                 "When a history question accompanies a world action, do the action first unless the player "
                 "asks otherwise or it depends on the answer. Use the supplied context, "
