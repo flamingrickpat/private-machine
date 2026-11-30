@@ -83,6 +83,10 @@ def render_assistant_prompt(input: AssistantRenderInput, settings: RenderSetting
             selected.feelings = ""
             if selected_context is not None:
                 selected_context.shard_story = ""
+                body = selected_context.capabilities.minecraft
+                if body.play_observation and body.observation_summary:
+                    body.play_observation = ""
+                    groups.append("compact Minecraft observation")
             turns = resolve_media(tuple(completion_turns(build_messages(selected, prompts))), images)
     retained = settings.input_ceiling
     while estimator.estimate(turns) > settings.input_ceiling and retained:

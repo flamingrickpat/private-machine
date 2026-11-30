@@ -176,7 +176,7 @@ def render_world_observation(observation: WorldObservation) -> str:
         f"Health {player.health}/{player.max_health}; food {player.food}/20; oxygen {player.oxygen}/20; grounded={player.on_ground}; in water={player.in_water}",
         f"Dimension {player.dimension}; biome {player.biome}; world time {player.time_of_day}; day={player.is_day}; raining={player.is_raining}",
         "Held: " + (item_text(observation.held_item) if observation.held_item is not None else "empty"),
-        "Owned inventory: " + "; ".join(item_text(item) for item in observation.inventory)]
+        "Owned inventory: " + ("; ".join(item_text(item) for item in observation.inventory) or "empty")]
     if player.in_lava is not None or player.alive is not None:
         lines.append(f"Alive={player.alive}; in lava={player.in_lava}; life ID={player.life_id}")
     if player.nutrition is not None:

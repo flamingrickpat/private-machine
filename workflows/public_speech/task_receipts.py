@@ -171,7 +171,7 @@ def read_optional_task_receipt(value: object) -> TaskReceipt | None:
     return TaskReceipt.model_validate(value)
 
 
-def render_task_receipt(receipt: TaskReceipt) -> str:
+def render_task_receipt(receipt: TaskReceipt, *, include_admission_observation: bool = True) -> str:
     identity = f" (run {receipt.run_id})" if receipt.run_id else ""
     if receipt.blocked_by_run_id:
         return (f"Task {receipt.workflow_name}{identity} did not start. Resource owner: {receipt.blocked_by_run_id}. "
@@ -180,10 +180,11 @@ def render_task_receipt(receipt: TaskReceipt) -> str:
         text = (f"Task {receipt.workflow_name}{identity}: worker state {receipt.state}. "
                 "This receipt confirms admission only. Original instructions: " + receipt.instructions)
         observation = receipt.admission_observation
-        if observation:
+        if include_admission_observation and observation:
             text += (f"\nEarlier body observation [{observation.source_id}, {observation.observed_at}]. "
                      "Coordinates, distance and compass bearings are relative to your own Minecraft body. "
-                     "Speak from that viewpoint.\n" + observation.text)
+                     "Describe this as a past sighting. Current inventory and surroundings are unverified.\n"
+                     + observation.text)
         return text
     verified = "verified" if receipt.task_verified else "not verified"
     lines = [f"Task {receipt.workflow_name}{identity}: worker state {receipt.state}; requested effect {verified}."]

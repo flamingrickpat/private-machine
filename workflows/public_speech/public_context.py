@@ -662,8 +662,16 @@ def task_lines(context: PublicContext, receipts: Sequence[ToolEvidence] = ()) ->
     cannot establish whether a claimed file or world fact was returned.
     """
     lines: list[str] = []
-    if context.task_receipt:
-        lines.append(render_task_receipt(context.task_receipt))
+    task = context.task_receipt
+    if task:
+        body = context.capabilities.minecraft
+        reading = body.play_observation or body.observation_summary
+        if (task.admission_only and task.workflow_name in {"minecraft", "minecraft_project"}
+                and body.status == "connected" and reading and not task.blocked_by_run_id):
+            lines.append(render_task_receipt(task, include_admission_observation=False))
+            lines.append(reading)
+        else:
+            lines.append(render_task_receipt(task))
     for receipt in receipts:
         outcome = "succeeded" if receipt.executed and not receipt.error else "failed"
         lines.append(f"- Tool {receipt.name} {outcome}: {receipt.error or receipt.result_text}")

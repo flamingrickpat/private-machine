@@ -380,7 +380,7 @@ async def review_speech(complete: ModelSession, candidate: str, context: PublicC
         "something without supporting evidence. Respond with JSON fields false_task_result (boolean), "
         "judgment (accept or block), and reason. For a block name the unsupported claim and the actual "
         "progress the speaker can report.")
-    facts = "\n".join([*body.progress_lines(), *task_lines(context, receipts)])
+    facts = "\n".join(dict.fromkeys([*body.progress_lines(), *task_lines(context, receipts)]))
     question = ""
     if minecraft_death_record_id is not None:
         instruction = Turn(Role.System, instruction.content.text
