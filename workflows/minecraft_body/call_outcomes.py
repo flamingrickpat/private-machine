@@ -475,7 +475,10 @@ class GameplayEvidence:
         method = self.methods.get(self.method_key(tool, arguments))
         paused = method is not None and method["ineffective"] >= 2
         stalled = motion_action(tool, arguments) and self.navigation["ineffective"] >= 2
-        recovery_action = self.recovery is not None and tool not in READ_TOOLS and tool != "minecraft_stop"
+        # Looking around changes the leased camera, but does not move the
+        # player or spend an item. It can supply evidence for the next action.
+        recovery_action = (self.recovery is not None and tool not in READ_TOOLS
+                           and tool not in {"minecraft_stop", "minecraft_look_at", "minecraft_rotate"})
         if paused or stalled or recovery_action:
             if (self.permit and self.permit["next_tool"] == tool
                     and self.method_key(tool, self.permit["next_arguments"]) == self.method_key(tool, arguments)):
