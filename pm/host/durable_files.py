@@ -1,6 +1,6 @@
 """Durable JSON files and cross-process locks.
 
-Managed runs and body leases both use these helpers. A write flushes and
+Managed runs and task receipts use these helpers. A write flushes and
 fsyncs a temporary file before replacing the target, so a reader sees the old
 receipt or the new one, never a partial one. A read retries only a brief
 Windows sharing violation during that replacement, and still raises for an
@@ -24,7 +24,7 @@ from pydantic import JsonValue
 
 
 class BodyBusy(RuntimeError):
-    """Another process owns the resource. No new action was sent."""
+    """Another owner holds the resource. No new action was sent."""
 
 
 def read_json(path: Path) -> dict[str, JsonValue]:

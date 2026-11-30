@@ -115,8 +115,8 @@ class MinecraftConfig(BaseModel):
     mcp_url: str = Field(min_length=1)
     request_timeout_seconds: int = Field(default=MINECRAFT_REQUEST_SECONDS, gt=0, strict=True)
     probe_timeout_seconds: float = Field(default=5.0, gt=0, le=120)
-    lease_directory: Path | None = Field(default=None,
-        description="Shared lease registry for clients of this body. Null uses the Windows local application data directory.")
+    lease_directory: Path | None = Field(default=None, exclude=True,
+        description="Obsolete option accepted in existing configuration files. PM keeps leases in memory.")
 
     @field_validator("mcp_url")
     @classmethod

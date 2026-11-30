@@ -217,9 +217,6 @@ def load_config(path: str | Path) -> ModelConfig:
             script = (path.parent / script.expanduser()).resolve()
         config.chat[preset] = connection.model_copy(update={"startup_script": script, "io": config.inference_io})
     config.embedding = config.embedding.model_copy(update={"io": config.inference_io})
-    if config.minecraft is not None and config.minecraft.lease_directory is not None:
-        lease_directory = (path.parent / config.minecraft.lease_directory.expanduser()).resolve()
-        config.minecraft = config.minecraft.model_copy(update={"lease_directory": lease_directory})
     return config
 
 

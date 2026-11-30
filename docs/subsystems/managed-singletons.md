@@ -78,7 +78,7 @@ It does not advance the rejected run's execution epoch.
 ## Other processes and late contention
 
 Singleton admission belongs to one supervisor and its managed-run table.
-It does not replace the operating-system [body fence](body-leases.md).
+The Minecraft MCP server enforces the [body fence](body-leases.md) at the command boundary.
 Another process can still own the configured Minecraft endpoint.
 A late `BodyBusy` ends only the requesting managed task and publishes its failure detail.
 The application remains available for the next cognitive choice.

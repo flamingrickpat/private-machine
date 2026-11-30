@@ -563,9 +563,7 @@ def build_app(
                          if isinstance(spec.runtime_owner, MinecraftRuntimeOwner)), None)
     body_transport = body_runtime.transport if body_runtime is not None else None
     if minecraft_endpoint and body_transport is not None:
-        assert body_runtime is not None and body_runtime.ownership is not None
         body_transport.probe(probe_timeout_seconds or body_transport.settings.request_timeout_seconds)
-        body_runtime.ownership.reconcile_at_startup(runtime_root / "managed_tasks")
         body_transport.call("minecraft_observe", {"include_image": False})
     supervisor = ManagedRunSupervisor(
         ghost,

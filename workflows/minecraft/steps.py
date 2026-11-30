@@ -12,10 +12,12 @@ from __future__ import annotations
 from workflows.minecraft.runtime import require_minecraft_runtime
 from workflows.minecraft_body.world_text import observation_text
 from pm.runs.managed_boundary import BoundaryReadSettings
+from pm.runs.errors import TaskServiceError
 
 import asyncio
 import base64
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -259,13 +261,15 @@ def run(context: RoleContext) -> BodyRoleResult:
     narrow = payload.get("mode") == "boundary_check" or payload.get("action_tool") or payload.get("wait_for_cancel") or payload.get("wait_for_update")
     if narrow:
         runtime = require_minecraft_runtime(context.runtime)
-        with runtime.body_lease.acquire():
+        with runtime.body_lease.acquire() as reservation:
             try:
                 return _run_boundary_check(context)
             finally:
-                if runtime.body_lease.ownership is None:
-                    token = runtime.minecraft_transport.leases.token(runtime.minecraft_transport.settings.endpoint, runtime.body_lease.owner)
-                    runtime.minecraft_transport.release(token)
+                if runtime.body_lease.ownership is None and reservation.token is not None:
+                    try:
+                        runtime.minecraft_transport.release(reservation.token)
+                    except TaskServiceError:
+                        logging.getLogger(__name__).exception("Minecraft release unconfirmed for %s", reservation.owner)
     from workflows.minecraft.execution_contracts import ActorAcceptance
     request = MinecraftRequest.model_validate(payload)
     if request.mode == "whole_goal" and request.task_reference is None and request.acceptance == ActorAcceptance():

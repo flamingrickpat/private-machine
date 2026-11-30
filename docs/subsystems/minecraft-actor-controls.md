@@ -44,7 +44,7 @@ The simulation review displays elapsed wall time and missing evidence for the st
 
 See [body leases](body-leases.md) and [explicit interruption recovery](body-recovery.md).
 The server retains its epoch and rejects stale commands after ownership changes.
-Use one configured endpoint per avatar and one shared local lease directory.
+Use one configured endpoint and one PM process per avatar.
 
 ## Updates between actions
 

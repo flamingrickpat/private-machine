@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import JsonValue
 from pathlib import Path
 from workflows.steward.gate import Steward
+from pm.runs.errors import TaskServiceError
 from pm.runs.run_receipt import ManagedRunError
 
 from pm.runs.management_api import build_management_tools
@@ -81,7 +82,7 @@ class SelfManagement(CognitiveWorkflow):
                                           receipt=dict(receipt))
             body = self.steward.body
             if operation == "terminate":
-                token = body.leases.token(body.endpoint, run_id) if body and body.leases.owner(body.endpoint) == run_id else None
+                token = body.active_token(run_id) if body is not None else None
                 expected = selected.arguments.expected_epoch
                 artifact = Path(receipt["artifact_path"])
                 epoch = token.epoch if token else None
@@ -113,11 +114,15 @@ class SelfManagement(CognitiveWorkflow):
                 if body and epoch is not None:
                     report.receipt["awaiting_stop_observation"] = True
                     self.publish_output(report.model_dump(mode="json"), [envelope])
-                    stopped = body.stop(run_id, epoch, artifact)
+                    try:
+                        stopped = body.stop(run_id, epoch, artifact)
+                    except TaskServiceError as error:
+                        report.summary = f"Stop requested. Minecraft stop unconfirmed: {error}"
+                    else:
+                        report.operation = "stop_observed"
+                        report.summary = "Stopped. " + stopped.reading.summary()
+                        report.receipt["stop_observation"] = stopped.model_dump(mode="json")
                     report.receipt["awaiting_stop_observation"] = False
-                    report.operation = "stop_observed"
-                    report.summary = "Stopped. " + stopped.reading.summary()
-                    report.receipt["stop_observation"] = stopped.model_dump(mode="json")
             if operation == "status" or report.operation == "stop_observed":
                 self.bus.put(new_envelope(self.module_id, "telemetry", "workflow.event", envelope.correlation_id,
                     {"run_id": run_id, "workflow_name": receipt["workflow_name"], "event": report.operation,

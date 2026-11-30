@@ -14,9 +14,10 @@ import asyncio
 from contextlib import asynccontextmanager
 from collections.abc import AsyncGenerator
 from typing import TypedDict
-from workflows.minecraft_body.lease import BodyEpoch, BODY_LEASES, BodyLeases
+from workflows.minecraft_body.lease import BodyEpoch, BodyReservation, BODY_LEASES, BodyLeases
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
+from fastmcp.exceptions import ToolError
 from mcp.types import ContentBlock, ImageContent
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 from workflows.minecraft_body.planning_prompt import MinecraftActionTool
@@ -34,6 +35,10 @@ MCP_REQUEST_TIMEOUT_SECONDS = MINECRAFT_REQUEST_SECONDS
 #: local wrapper, not a remote tool. Another MCP server on the same port does
 #: not pass the startup check.
 BODY_TOOL = "minecraft_observe"
+
+
+class BodyLeaseLost(TaskServiceError):
+    """The MCP server no longer recognizes the command's lease."""
 
 
 @asynccontextmanager
@@ -129,7 +134,13 @@ class MinecraftTransport:
                     dispatch_name = "minecraft_body_call"
                     dispatch_arguments = {"owner": token.owner, "epoch": token.epoch, "session": token.session,
                         "tool": name, "arguments": arguments}
-                result = await client.call_tool(dispatch_name, dispatch_arguments)
+                try:
+                    result = await client.call_tool(dispatch_name, dispatch_arguments)
+                except ToolError as error:
+                    if token is not None or name == "minecraft_body_release":
+                        if str(error).endswith("Stale Minecraft body epoch."):
+                            raise BodyLeaseLost(f"Minecraft rejected the lease during {name}: {error}") from error
+                    raise
                 data = TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_python(
                     result.data if result.data is not None else result.structured_content)
                 observed_at = datetime.now(timezone.utc)
@@ -162,11 +173,24 @@ class MinecraftTransport:
     def fenced_call(self, name: str, arguments: dict[str, JsonValue], token: BodyEpoch) -> MinecraftToolReply:
         return asyncio.run(self.call_async(name, arguments, BodyCallSettings(epoch=token)))
 
-    def claim(self, token: BodyEpoch) -> MinecraftToolReply:
-        return self.call("minecraft_body_claim", {"owner": token.owner, "epoch": token.epoch, "session": token.session})
+    def claim(self, reservation: BodyReservation) -> BodyEpoch:
+        """Ask the server to allocate an epoch after its active command finishes."""
+        try:
+            claim = self.call("minecraft_body_claim", {"owner": reservation.owner, "session": reservation.session})  # pm-lint: allow PM005 -- MCP tool arguments
+        except ToolError as error:
+            raise TaskServiceError(f"Minecraft body claim failed for {reservation.owner}: {error}") from error
+        if not claim["ok"]:
+            raise TaskServiceError(f"Minecraft body claim failed for {reservation.owner}: {claim['result']}")
+        token = BodyEpoch.model_validate(claim["result"])
+        if token.owner != reservation.owner or token.session != reservation.session:
+            raise ValueError(f"Minecraft returned a claim for a different session: {token}")
+        reservation.token = token
+        return token
 
-    def release(self, token: BodyEpoch) -> MinecraftToolReply:
-        return self.call("minecraft_body_release", {"owner": token.owner, "epoch": token.epoch, "session": token.session})
+    def release(self, token: BodyEpoch) -> None:
+        release = self.call("minecraft_body_release", {"owner": token.owner, "epoch": token.epoch, "session": token.session})  # pm-lint: allow PM005 -- MCP tool arguments
+        if not release["ok"]:
+            raise TaskServiceError(f"Minecraft release unconfirmed for {token.owner}: {release['result']}")
 
     def probe(self, timeout_seconds: float) -> tuple[str, ...]:
         try:

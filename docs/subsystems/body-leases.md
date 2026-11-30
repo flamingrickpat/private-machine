@@ -1,11 +1,10 @@
-# Durable body leases and epochs
+# Minecraft body leases and epochs
 
 ## Summary
 
-One operating-system lock owns each configured body endpoint.
-A durable counter issues a new body epoch after each acquisition.
-The Minecraft MCP independently rejects obsolete tokens.
-A replacement claim waits for the previous server command, including work from a dead client.
+A body lease gives one PM task control of a Minecraft avatar.
+An epoch is the number that the Minecraft MCP server assigns to that lease.
+The server rejects commands from old leases before they can change the world.
 
 Parent: [body recovery](body-recovery.md).
 Related: [Minecraft actor controls](minecraft-actor-controls.md) and [durable projects](minecraft-tasks.md).
@@ -17,28 +16,13 @@ It removes a trailing slash and normalizes `localhost` and `::1` to `127.0.0.1`.
 The request's `body_id` remains a label.
 Use one configured endpoint per avatar.
 
-`minecraft.lease_directory` selects the shared registry.
-The Windows default is `%LOCALAPPDATA%/pm-next-v2/body-leases`.
-The other-host default is `~/.local/share/pm-next-v2/body-leases`.
-All cooperating PM processes must use this same directory.
-Do not remove or replace lock files while a process holds a lease.
-
-Each endpoint has a hashed filename and these durable files:
-
-| File | Owner and meaning |
-| --- | --- |
-| `.owner.lock` | One actor owns its byte lock until cleanup or process exit |
-| `.command.lock` | Local reads and commands serialize at the dispatch boundary |
-| `.json` | Endpoint, owner, epoch, session UUID, PID, active status, and timestamps |
-
-[`pm.host.durable_files.ProcessLock`][] uses `msvcrt` on Windows and `flock` elsewhere.
+PM keeps the reservations, paused owners, and command locks in memory.
+The legacy `minecraft.lease_directory` setting has no effect.
+Use one PM process per avatar.
 A second owner receives `BodyBusy` immediately.
-A managed worker retains that expected contention as a failed task and publishes its detail without stopping the application.
+The managed worker records that contention in the task receipt and publishes the reason.
 [Singleton admission](managed-singletons.md) prevents overlapping starts within one supervisor before actor execution.
 A queued command checks cancellation while it waits.
-The operating system releases a dead process's lock.
-There is no elapsed-time takeover and no PID-only ownership test.
-[`pm.host.durable_files.atomic_json`][] synchronizes the new epoch before atomic publication.
 
 ## Server ownership
 
@@ -50,13 +34,13 @@ Three transport tools add the fencing boundary:
 
 | Tool | Inputs and behavior |
 | --- | --- |
-| `minecraft_body_claim` | `owner`, positive `epoch`, and nonempty `session`; waits for the old command and commits the higher epoch |
+| `minecraft_body_claim` | Takes `owner` and `session`. Waits for the old command, then allocates and returns the next epoch. |
 | `minecraft_body_call` | Token fields, original `tool`, and `arguments`; validates token and original tool arguments before dispatch |
 | `minecraft_body_release` | Token fields; waits for cleanup and retains an inactive high-water epoch |
 
-An equal active claim is idempotent only for the identical owner and session.
-An older epoch or changed session raises `PermissionError` before body access.
-An inactive equal epoch cannot reactivate an earlier session.
+A claim with the current active owner and session returns the same token.
+Legacy callers can also supply an explicit epoch.
+Each fenced command must present the exact active token.
 Direct read tools remain available.
 Direct mutations without the active token fail while an owner holds the body.
 Horizon scans require ownership because they rotate the camera.
@@ -70,18 +54,18 @@ This control path can complete while normal dispatch remains busy.
 
 ## Restart and deployment
 
-MCP startup retains the high-water epoch and invalidates an earlier active token.
-A test-controlled body disconnection also invalidates its active token.
-The replacement actor must obtain a higher local epoch and observe the new body.
-Keep the character directory during MCP restart.
-Keep the local registry during PM restart.
-A restored registry with an older counter receives an explicit server rejection.
-It cannot silently reuse an earlier token.
+MCP startup retains the last epoch and invalidates the old token.
+If PM restarts, its first body task requests a new epoch and observes the body before it acts.
+The server waits for any old command to finish before it grants that lease.
+PM discards paused reservations at process exit.
+[Explicit task resume](body-recovery.md) reads the retained action journal and reconciles uncertain effects.
+An old token can still fail during a task if the body restarts.
+PM reports the lease loss on that task and leaves earlier world effects in the journal for review.
 
 The live transport remains `http://127.0.0.1:6767/mcp`.
 The body HTTP service remains on port 6768 and the viewer remains on port 6769.
-Deploy the tested pm-minecraft checkout before enabling A12 clients.
-[`workflows.minecraft_body.mcp_client.MinecraftTransport`][] carries the fenced capabilities on the granted transport closure.
+Run pm-minecraft 0.4.4 or newer with this version of PM.
+[`workflows.minecraft_body.mcp_client.MinecraftTransport`][] requests the lease and attaches its token to each fenced command.
 The root dependency lock does not install pm-minecraft; its separate process uses that repository's own interpreter and checkout.
 
 The root client and native actor use a 660-second request timeout.

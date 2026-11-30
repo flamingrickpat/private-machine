@@ -110,7 +110,7 @@ nav:
       - Minecraft task evidence: subsystems/minecraft-task-evidence.md
       - Scoped project decisions: subsystems/gameplay-decision-scopes.md
       - Body interruption and recovery: subsystems/body-recovery.md
-      - Durable body leases: subsystems/body-leases.md
+      - Minecraft body leases: subsystems/body-leases.md
       - Intent and progress recovery: subsystems/recovery-publication.md
       - Expected gameplay failures: subsystems/gameplay-recovery.md
       - Gameplay history and cognition: subsystems/gameplay-evidence.md

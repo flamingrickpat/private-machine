@@ -10,7 +10,7 @@ from pm.runs.role_runtime import PMWorkflowRuntime
 from pm.runs.managed_boundary import BoundaryReadSettings, BoundaryInstructions
 from workflows.minecraft_body.ownership import BodyOwnership
 from workflows.minecraft_body.mcp_client import MinecraftTransport
-from workflows.minecraft_body.lease import BODY_LEASES, BodyLeaseEvidence, BodyLeases
+from workflows.minecraft_body.lease import BODY_LEASES, BodyLeases, BodyReservation
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,12 +21,12 @@ class MinecraftBodyLease:
     leases: BodyLeases = BODY_LEASES
 
     @contextmanager
-    def acquire(self) -> Generator[BodyLeaseEvidence, None, None]:
+    def acquire(self) -> Generator[BodyReservation, None, None]:
         if self.ownership is not None:
-            yield self.leases.token(self.endpoint, self.owner)
+            yield self.leases.reservation_for(self.endpoint, self.owner)
             return
-        with self.leases.acquire(self.endpoint, self.owner) as token:
-            yield token
+        with self.leases.acquire(self.endpoint, self.owner) as reservation:
+            yield reservation
 
 
 @dataclass(kw_only=True)

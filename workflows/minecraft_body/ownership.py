@@ -14,16 +14,15 @@ from workflows.minecraft_body.spatial import WorldPosition
 
 from pm.host.durable_files import BodyBusy, atomic_json
 from pm.runs.errors import TaskServiceError
-from workflows.minecraft_body.lease import BodyLeaseEvidence
-from workflows.minecraft_body.mcp_client import MinecraftToolReply, MinecraftTransport
+from workflows.minecraft_body.lease import BodyEpoch, BodyReservation
+from workflows.minecraft_body.mcp_client import BodyLeaseLost, MinecraftToolReply, MinecraftTransport
 from workflows.minecraft_body.world_text import BodyReading, WorldObservation, StopObservation
 
 
 @dataclass(slots=True)
 class ReservedBody:
-    lease: BodyLeaseEvidence
+    body: BodyReservation
     scope: ExitStack
-    claimed: bool = False
     observed: bool = False
 
 
@@ -59,75 +58,40 @@ class BodyOwnership:
         self.lock = RLock()
         self.reservation: ReservedBody | None = None
         self.resume_authorization: str | None = None
-        self.recovery_path = self.leases.path(self.endpoint, ".recovery.json")
-        self.pause_path = self.leases.path(self.endpoint, ".paused.json")
-
-    def reconcile_at_startup(self, task_root: Path) -> None:
-        path = self.leases.path(self.endpoint, ".json")
-        if self.leases.owner(self.endpoint) is not None:
-            return
-        record = self.recovery_path if self.recovery_path.is_file() else path
-        if not record.is_file():
-            return
-        previous = BodyLeaseEvidence.model_validate_json(record.read_bytes())
-        if not previous.active:
-            return
-        with self.leases.acquire(self.endpoint, previous.owner) as replacement:
-            # A second restart must still reconcile the original command if this recovery fails.
-            atomic_json(self.recovery_path, previous.model_dump())
-            status = self.transport.call("minecraft_status", {})
-            if not status["ok"]:
-                raise TaskServiceError("Cannot establish the state of the interrupted Minecraft command.")
-            if BodyCommandStatus.model_validate(status["result"]).active_command:
-                # The server waits for idle before it admits a replacement epoch.
-                self.interrupt_command(previous.owner, previous)
-            if not self.transport.claim(replacement)["ok"]:
-                raise TaskServiceError("Cannot fence the interrupted Minecraft epoch.")
-            try:
-                final = self.read_for_reconciliation("minecraft_observe", {"include_image": False}, replacement)
-                if not final["ok"]:
-                    raise TaskServiceError("Cannot observe the interrupted Minecraft body.")
-                facts = self.inspect_uncertain_effects(task_root / previous.owner, replacement)
-                atomic_json(task_root / previous.owner / "body-restart.json", {
-                    "previous_epoch": previous.epoch, "reconciled_epoch": replacement.epoch,
-                    "observed_at": final["observed_at"], "observation": final["result"], "uncertain_effects": list[JsonValue](facts)})
-            finally:
-                if not self.transport.release(replacement)["ok"]:
-                    raise TaskServiceError("Cannot confirm release of the recovered Minecraft epoch.")
-
-            self.recovery_path.unlink()
+        self.paused: PausedTask | None = None
 
     def owner(self) -> str | None:
         active = self.leases.owner(self.endpoint)
         if active is not None:
             return active
-        paused = self.paused_task()
-        return paused.run_id if paused else None
+        paused = self.paused
+        return paused.run_id if paused is not None else None
 
     def paused_task(self) -> PausedTask | None:
-        try:
-            return PausedTask.model_validate_json(self.pause_path.read_bytes())
-        except FileNotFoundError:
-            return None
+        with self.lock:
+            return self.paused
+
+    def active_token(self, run_id: str) -> BodyEpoch | None:
+        """Read the claim without waiting for an MCP request to finish."""
+        slot = self.reservation
+        if slot is not None and slot.body.owner == run_id:
+            return slot.body.token
+        return None
 
     def retain_for_resume(self, run_id: str, epoch: int, artifact: Path, execution_epoch: int) -> None:
         with self.lock:
-            token = self.leases.token(self.endpoint, run_id)
-            if token.epoch != epoch:
+            token = self.active_token(run_id)
+            if token is None or token.epoch != epoch:
                 raise BodyBusy("The body epoch changed before its stop could be admitted.")
             paused = PausedTask(run_id=run_id, epoch=epoch)
             atomic_json(artifact / f"body-stop-request-{execution_epoch}.json", paused.model_dump())
-            atomic_json(self.pause_path, paused.model_dump())
+            self.paused = paused
 
     def relinquish(self, run_id: str) -> None:
         with self.lock:
-            try:
-                pause = PausedTask.model_validate_json(self.pause_path.read_bytes())
-            except FileNotFoundError:
-                return
-            if pause.run_id == run_id:
-                self.pause_path.unlink()
-
+            if self.paused is not None and self.paused.run_id == run_id:
+                self.paused = None
+                self.resume_authorization = None
 
     def authorize_resume(self, run_id: str) -> None:
         with self.lock:
@@ -139,70 +103,59 @@ class BodyOwnership:
                 self.resume_authorization = run_id
 
     def reserve(self, run_id: str) -> None:
-        if self.recovery_path.is_file():
-            raise BodyBusy("Minecraft restart reconciliation is pending.")
-        current = self.owner()
-        if current and current != run_id:
-            raise BodyBusy(f"Minecraft body is busy with {current}. Check status, wait or terminate that run.")
         with self.lock:
-            if self.reservation is not None and self.reservation.lease.owner == run_id:
+            if self.reservation is not None and self.reservation.body.owner == run_id:
                 return
+            current = self.owner()
+            if current is not None and current != run_id:
+                raise BodyBusy(f"Minecraft body is busy with {current}. Check status, wait or terminate that run.")
+            if self.paused is not None and self.resume_authorization != run_id:
+                raise BodyBusy(f"Minecraft is paused for {run_id}. Resume or terminate the retained task.")
             scope = ExitStack()
-            try:
-                lease = scope.enter_context(self.leases.acquire(self.endpoint, run_id))
-            except BodyBusy as error:
-                raise BodyBusy(f"Minecraft body is busy with {self.owner()}. Check status, wait or terminate that run.") from error
-            try:
-                if self.pause_path.is_file():
-                    pause = PausedTask.model_validate_json(self.pause_path.read_bytes())
-                    if pause.run_id != run_id or self.resume_authorization != run_id:
-                        raise BodyBusy(f"Minecraft is paused for {pause.run_id}; resume or terminate the retained task.")
-            except BaseException:
-                scope.close()
-                raise
-            self.reservation = ReservedBody(lease, scope)
+            body = scope.enter_context(self.leases.acquire(self.endpoint, run_id))
+            self.reservation = ReservedBody(body, scope)
 
     def activate(self, run_id: str) -> None:
         with self.lock:
             slot = self.reservation
-            if slot is None or slot.lease.owner != run_id:
+            if slot is None or slot.body.owner != run_id:
                 raise BodyBusy(f"Minecraft body belongs to {self.owner()}.")
             if slot.observed:
                 return
-            if not slot.claimed:
-                if not self.transport.claim(slot.lease)["ok"]:
-                    raise TaskServiceError("Minecraft refused the replacement epoch.")
-                slot.claimed = True
-            observed = self.transport.fenced_call("minecraft_observe", {"include_image": False}, slot.lease)
-            if not observed["ok"]:
-                raise TaskServiceError("Minecraft body could not be observed after the epoch changed.")
+            with self.leases.command(self.endpoint):
+                token = slot.body.token
+                if token is None:
+                    token = self.transport.claim(slot.body)
+                observed = self.transport.fenced_call("minecraft_observe", {"include_image": False}, token)  # pm-lint: allow PM005 -- MCP tool arguments
+                if not observed["ok"]:
+                    raise TaskServiceError(f"Minecraft observation failed after claim: {observed['result']}")
             slot.observed = True
-            if self.pause_path.is_file():
-                paused = PausedTask.model_validate_json(self.pause_path.read_bytes())
-                if paused.run_id == run_id and paused.epoch < slot.lease.epoch:
-                    self.pause_path.unlink()
-                    self.resume_authorization = None
-
+            self.relinquish(run_id)
 
     def finish(self, run_id: str, interrupted: bool, artifact: Path) -> None:
         with self.lock:
             slot = self.reservation
-            if slot is None or slot.lease.owner != run_id:
+            if slot is None or slot.body.owner != run_id:
                 return
+            token = slot.body.token
             try:
-                if interrupted:
-                    self.stop(run_id, slot.lease.epoch, artifact)
-                if slot.claimed and not self.transport.release(slot.lease)["ok"]:
-                    raise TaskServiceError(f"Minecraft release unconfirmed for {run_id}.")
-            except Exception:
-                # The next startup must reconcile before another run can enter.
-                atomic_json(self.recovery_path, slot.lease.model_dump())
-                raise
+                if token is None:
+                    return
+                try:
+                    if interrupted:
+                        self.stop(run_id, token.epoch, artifact)
+                except TaskServiceError:
+                    logging.getLogger(__name__).exception("Minecraft stop unconfirmed for %s", run_id)
+                finally:
+                    try:
+                        self.transport.release(token)
+                    except TaskServiceError:
+                        logging.getLogger(__name__).exception("Minecraft release unconfirmed for %s", run_id)
             finally:
                 slot.scope.close()
                 self.reservation = None
 
-    def inspect_uncertain_effects(self, artifact: Path, lease: BodyLeaseEvidence) -> list[str]:
+    def inspect_uncertain_effects(self, artifact: Path, lease: BodyEpoch) -> list[str]:
         from workflows.minecraft_body.gateway import READ_TOOLS
         from math import floor
         facts: list[str] = []
@@ -226,7 +179,7 @@ class BodyOwnership:
                     facts.append(f"Cell {cell}: {block}")
         return facts
 
-    def read_for_reconciliation(self, name: str, arguments: dict[str, JsonValue], lease: BodyLeaseEvidence) -> MinecraftToolReply:
+    def read_for_reconciliation(self, name: str, arguments: dict[str, JsonValue], lease: BodyEpoch) -> MinecraftToolReply:  # pm-lint: allow PM004 -- validated read-only MCP tool arguments
         if name not in {"minecraft_status", "minecraft_inspect_block", "minecraft_observe"}:
             raise ValueError(f"Reconciliation requires a read-only body operation: {name}")
         attempt = 0
@@ -238,6 +191,8 @@ class BodyOwnership:
                 if reading["ok"] or not isinstance(result, dict) or result.get("reason") not in {"not_connected", "not_spawned"}:
                     return reading
                 reason = str(result["reason"])
+            except BodyLeaseLost:
+                raise
             except TaskServiceError as error:
                 if self.shutdown.is_set():
                     raise
@@ -246,12 +201,14 @@ class BodyOwnership:
             if self.shutdown.wait(min(8.0, float(attempt))):
                 raise TaskServiceError(f"Shutdown interrupted the {name} read for {lease.owner}: {reason}")
 
-    def interrupt_command(self, run_id: str, lease: BodyLeaseEvidence) -> None:
+    def interrupt_command(self, run_id: str, lease: BodyEpoch) -> None:
         try:
             stopped = self.transport.fenced_call("minecraft_stop", {"scope": "both"}, lease)
             if stopped["ok"]:
                 return
             result = stopped["result"]
+        except BodyLeaseLost:
+            raise
         except TaskServiceError:
             logging.getLogger(__name__).warning("Stop delivery uncertain for %s. Checking the worker.", run_id)
         else:
@@ -268,6 +225,8 @@ class BodyOwnership:
                 # The server confirmed an active command with no pending interrupt.
                 try:
                     self.transport.fenced_call("minecraft_stop", {"scope": "both"}, lease)
+                except BodyLeaseLost:
+                    raise
                 except TaskServiceError:
                     logging.getLogger(__name__).warning("Stop delivery uncertain for %s. Checking again.", run_id)
             logging.getLogger(__name__).info("Waiting for %s to stop for run %s", command.active_command, run_id)
@@ -279,15 +238,14 @@ class BodyOwnership:
         with self.lock:
             if path.is_file():
                 return StopObservation.model_validate_json(path.read_bytes())
-            slot = self.reservation
-            if slot is None or slot.lease.owner != run_id or slot.lease.epoch != epoch:
+            token = self.active_token(run_id)
+            if token is None or token.epoch != epoch:
                 raise TaskServiceError(f"Body epoch {epoch} ended without confirmed stop evidence.")
-            self.activate(run_id)
-            self.interrupt_command(run_id, slot.lease)
+            self.interrupt_command(run_id, token)
             with self.leases.command(self.endpoint):
                 acknowledged = datetime.now(timezone.utc)
-                reconciliation = self.inspect_uncertain_effects(artifact, slot.lease)
-                final = self.read_for_reconciliation("minecraft_observe", {"include_image": False}, slot.lease)
+                reconciliation = self.inspect_uncertain_effects(artifact, token)
+                final = self.read_for_reconciliation("minecraft_observe", {"include_image": False}, token)  # pm-lint: allow PM005 -- read-only MCP tool arguments
                 if not final["ok"]:
                     raise TaskServiceError(f"Final Minecraft observation unavailable for {run_id}.")
                 reading = BodyReading(observed_at=datetime.fromisoformat(final["observed_at"]),

@@ -193,10 +193,10 @@ class BodyGateway:
         if self.token is not None:
             self.transport.leases.validate(self.endpoint, self.token)
         elif self.transport.leases.owner(self.endpoint) == self.owner:
-            self.token = self.transport.leases.token(self.endpoint, self.owner)
-            claim = self.transport.claim(self.token)
-            if not claim["ok"]:
-                raise StaleEpoch("The Minecraft server refused this execution epoch.")
+            reservation = self.transport.leases.reservation_for(self.endpoint, self.owner)
+            self.token = reservation.token
+            if self.token is None:
+                self.token = self.transport.claim(reservation)
             self._append({"event": "epoch_acquired", "epoch": self.token.epoch,
                           "session": self.token.session, "owner": self.owner, "time": time.time()})
         current = self.runtime.instructions(BoundaryReadSettings(close=close))

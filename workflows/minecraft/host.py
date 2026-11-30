@@ -19,7 +19,6 @@ from threading import Event
 from typing import TYPE_CHECKING
 from pydantic import BaseModel
 from pm.llm.mcp_config import MinecraftConfig
-from workflows.minecraft_body.lease import BODY_LEASES, BodyLeases
 from pm.llm.stage_model import LazyStageModel
 from pm.runs.role_runtime import PMWorkflowRuntime
 from workflows.minecraft_body.mcp_client import DEFAULT_MCP_URL, MinecraftTransport, MinecraftTransportSettings
@@ -55,16 +54,13 @@ class MinecraftRuntimeOwner:
 def build_minecraft_module_tools(plan_model: LazyStageModel | None = None,
                                  mcp_url: str | None = None, *,
                                  configuration: MinecraftConfig | None = None) -> MinecraftRuntimeOwner:
-    """Build the transport and registry for this configured body."""
+    """Build the transport for this configured body."""
     if configuration is None:
         settings = MinecraftTransportSettings(endpoint=mcp_url or DEFAULT_MCP_URL)
-        leases = BODY_LEASES
     else:
         settings = MinecraftTransportSettings(endpoint=configuration.mcp_url,
                                               request_timeout_seconds=configuration.request_timeout_seconds)
-        directory = configuration.lease_directory
-        leases = BodyLeases(directory) if directory is not None else BODY_LEASES
-    return MinecraftRuntimeOwner(MinecraftTransport(settings, plan_model, leases=leases))
+    return MinecraftRuntimeOwner(MinecraftTransport(settings, plan_model))
 
 
 @dataclass(frozen=True, slots=True)

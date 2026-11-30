@@ -3,15 +3,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import sys
 from tempfile import TemporaryDirectory
 import threading
 import unittest
 
 from pm_workflows.runtime import WorkflowRuntime
-from pm.utils.operating_system import OperatingSystem
-from pm.host.durable_files import BodyBusy, ProcessLock, atomic_json
-from workflows.minecraft_body.lease import BodyLeases, StaleEpoch
+from pm.host.durable_files import ProcessLock, atomic_json
 from pm.runs.run_receipt import ManagedRunError, ManagedRunReceipt
 from pm.runs.supervisor import ManagedRunSupervisor
 from pm.runs.workflow_spec import WorkflowSpec
@@ -71,44 +68,6 @@ class RecoveryTests(unittest.TestCase):
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-
-    def test_a_different_process_cannot_take_the_same_endpoint_alias(self) -> None:
-        script = "from pathlib import Path; import sys; from workflows.minecraft_body.lease import BodyLeases; " \
-                 "lease=BodyLeases(Path(sys.argv[1])); " \
-                 "scope=lease.acquire('http://localhost:6767/mcp/','child'); " \
-                 "token=scope.__enter__(); print(token.epoch,flush=True); sys.stdin.readline(); scope.__exit__(None,None,None)"
-        process = OperatingSystem.start_text_process(
-            [sys.executable, "-c", script, str(self.root)],
-            stdin=OperatingSystem.pipe,
-            stdout=OperatingSystem.pipe,
-            stderr=OperatingSystem.pipe
-        )
-        try:
-            first_epoch = int(process.stdout.readline())
-            leases = BodyLeases(self.root)
-            with self.assertRaises(BodyBusy):
-                with leases.acquire("http://127.0.0.1:6767/mcp", "parent"):
-                    self.fail("The second process obtained the body.")
-            process.stdin.write("finish\n")
-            process.stdin.flush()
-            process.wait(10)
-            self.assertEqual(process.returncode, 0)
-            with leases.acquire("http://127.0.0.1:6767/mcp", "parent") as token:
-                self.assertGreater(token.epoch, first_epoch)
-        finally:
-            if process.poll() is None:
-                from dev.work_items.alpha_a12_recovery_gate import kill_worker
-                kill_worker(process)
-            for stream in (process.stdin, process.stdout, process.stderr):
-                stream.close()
-
-    def test_same_owner_name_cannot_reuse_an_earlier_token(self):
-        leases = BodyLeases(self.root)
-        with leases.acquire("avatar", "same") as old:
-            pass
-        with leases.acquire("avatar", "same"):
-            with self.assertRaises(StaleEpoch):
-                leases.validate("avatar", old)
 
     def test_two_resume_attempts_cannot_pass_the_live_worker_lock(self):
         ghost = small_ghost()
