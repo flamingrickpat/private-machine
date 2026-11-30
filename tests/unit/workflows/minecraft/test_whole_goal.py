@@ -6,6 +6,7 @@ from pydantic import ValidationError
 
 from pm.llm.concurrency import InferenceAdmission, InferenceRole, inference_role
 from workflows.minecraft_project.acceptance import GoalOutcome
+from workflows.minecraft_project.schemas import Condition
 from workflows.minecraft_body.call_outcomes import GameplayEvidence
 from workflows.main_cognition.schemas import ActionArguments, RouteAnswer, RouteCheck, RouteChoice
 
@@ -42,6 +43,17 @@ class WholeGoalContractTests(unittest.TestCase):
     def test_completion_requires_world_checks(self) -> None:
         with self.assertRaises(ValidationError):
             GoalOutcome(status="complete", revision=0, summary="Finished.")
+
+    def test_body_report_schema_excludes_project_certificates(self) -> None:
+        schema = GoalOutcome.model_json_schema()
+        item_ref = schema["properties"]["conditions"]["items"]["$ref"]
+        kinds = schema["$defs"][item_ref.split("/")[-1]]["properties"]["kind"]["enum"]
+        self.assertNotIn("accepted", kinds)
+        self.assertIn("position", kinds)
+        certificate = Condition(id="earlier", description="Previous task", kind="accepted", node_id="past")
+        with self.assertRaises(ValidationError):
+            GoalOutcome.model_validate({"status": "complete", "summary": "Finished.", "revision": 0,
+                                        "conditions": [certificate.model_dump()]})
 
     def test_world_milestone_cannot_rewrite_a_player_goal(self) -> None:
         route = RouteChoice(action_type="ToolCall", workflow_name="self_management",

@@ -7,6 +7,7 @@ import fnmatch
 import json
 import math
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from pm_workflows.python_role import RoleContext
 from pydantic import BaseModel, Field, JsonValue, model_validator
@@ -18,12 +19,19 @@ from workflows.minecraft_project.schemas import Condition, Node
 from workflows.minecraft_project.tree_store import TreeStore
 
 
+class WorldCondition(Condition):
+    """A body report can ask the host to check only facts observable in the world."""
+
+    kind: Literal["inventory", "block", "region", "position", "alive", "food", "health"]
+    node_id: Literal[""] = ""
+
+
 class GoalOutcome(BaseModel):
     status: Literal["complete", "blocked"]
     summary: str = Field(min_length=1)
     blocker: str = Field(default="", description="When blocked, name the exact obstacle in one sentence.")
     revision: int
-    conditions: list[Condition] = Field(default_factory=list)
+    conditions: list[WorldCondition] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_checks(self) -> GoalOutcome:
@@ -31,8 +39,6 @@ class GoalOutcome(BaseModel):
             raise ValueError("Completion requires observable conditions for the player's goal.")
         if len({item.id for item in self.conditions}) != len(self.conditions):
             raise ValueError("Each condition needs its own id.")
-        if any(item.kind == "accepted" for item in self.conditions):
-            raise ValueError("A body goal checks the world directly.")
         return self
 
 
@@ -51,7 +57,7 @@ class GoalEvidence(BaseModel):
                 and bool(checks) and all(checks.values()))
 
 
-def observe_conditions(context: RoleContext, conditions: list[Condition]) -> list[dict]:
+def observe_conditions(context: RoleContext, conditions: Sequence[Condition]) -> list[dict]:
     """Collect independent world reads and guarded prior leaf certificates.
 
     World reads use serialized body command boundaries. A verifier has no
@@ -115,7 +121,7 @@ def observe_conditions(context: RoleContext, conditions: list[Condition]) -> lis
     return reads
 
 
-def evaluate(conditions: list[Condition], reads: list[dict], *, certificates: dict | None = None) -> dict[str, bool]:
+def evaluate(conditions: Sequence[Condition], reads: list[dict], *, certificates: dict | None = None) -> dict[str, bool]:
     """Require a matching original read for every condition; fail closed."""
     checks = {}
     for condition in conditions:
