@@ -23,7 +23,7 @@ import time
 from typing import IO
 
 import httpx
-from pydantic import BaseModel, JsonValue, TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 
@@ -135,10 +135,21 @@ class PMProcess:
         """Send one JSON request. HTTP errors remain visible to the run."""
         try:
             response = self.http.post(self.url + path, json=body)
+            response.raise_for_status()
+        except httpx.HTTPStatusError as error:
+            if not path.startswith("/control/"):
+                raise
+            try:
+                failure = ParticipantFailure.model_validate_json(error.response.content)
+            except ValidationError:
+                raise error from None
+            raise httpx.HTTPStatusError(
+                f"Participant {self.id} rejected {path} (HTTP {error.response.status_code}): {failure.error}",
+                request=error.request, response=error.response,
+            ) from error
         except httpx.TransportError:
             self.raise_recorded_failure()
             raise
-        response.raise_for_status()
         return response.json()
 
     def state(self) -> dict[str, JsonValue]:
