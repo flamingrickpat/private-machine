@@ -172,6 +172,10 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
             instructions = (
                 "Play this entire goal as the companion's Minecraft body. Act now and keep playing. "
                 "The host journals actions and handles reports. Use Minecraft tools for gameplay. "
+                "When a history question accompanies a world action, do the action first unless the player "
+                "asks otherwise or it depends on the answer. Use the supplied context, "
+                "Minecraft memory and observed results. If those leave the event unexplained, say so. "
+                "Leave filesystem searches through past runs and chat logs to the host. "
                 "If a player redirects you, follow the new revision. Report meaningful changes through actor_milestone. "
                 "After a failed route or death observe your position, inventory and hazards and choose a reachable alternative. "
                 "Use actor_guidance for a specific survival problem. Use actor_diagnose when a guard requests it. "
