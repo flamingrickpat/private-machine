@@ -46,6 +46,10 @@ class WorldPlayer(BaseModel):
     is_day: bool = False
     is_raining: bool = False
 
+    def health_reading(self) -> str:
+        """Express the server's health points and their equivalent in hearts."""
+        return f"{self.health}/{self.max_health} HP ({self.health / 2}/{self.max_health / 2} hearts)"
+
 
 class NearbyBlock(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -173,7 +177,7 @@ def render_world_observation(observation: WorldObservation) -> str:
     camera, player = observation.camera, observation.player
     lines = [f"Body {observation.body_session}; deaths {observation.death_count}",
         f"Feet {coordinates(camera.feet_position)}; body cell {coordinates(camera.block_position)}; facing {camera.cardinal}; yaw {camera.yaw}; pitch {camera.pitch}",
-        f"Health {player.health}/{player.max_health}; food {player.food}/20; oxygen {player.oxygen}/20; grounded={player.on_ground}; in water={player.in_water}",
+        f"Health {player.health_reading()}; food {player.food}/20; oxygen {player.oxygen}/20; grounded={player.on_ground}; in water={player.in_water}",
         f"Dimension {player.dimension}; biome {player.biome}; world time {player.time_of_day}; day={player.is_day}; raining={player.is_raining}",
         "Held: " + (item_text(observation.held_item) if observation.held_item is not None else "empty"),
         "Owned inventory: " + ("; ".join(item_text(item) for item in observation.inventory) or "empty")]
@@ -237,7 +241,7 @@ class BodyReading(BaseModel):
             return f"Body observed dead at {self.observed_at.isoformat()}."
         inventory = ", ".join(f"{item.count} {item.name}" for item in world.inventory) or "empty"
         lines = [f"At {self.observed_at.isoformat()} the body was alive at {coordinates(world.camera.feet_position)}, "
-                 f"health {player.health}/{player.max_health}, hunger {player.food}/20, inventory {inventory}."]
+                 f"health {player.health_reading()}, hunger {player.food}/20, inventory {inventory}."]
         if player.biome:
             lines.append(f"Biome: {player.biome}.")
         if "death_count" in world.model_fields_set:

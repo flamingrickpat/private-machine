@@ -375,11 +375,13 @@ async def review_speech(complete: ModelSession, candidate: str, context: PublicC
         "It cannot establish a cave or make a cave likely without evidence of an underground opening. "
         "An empty inventory alone cannot prove an item was never harvested. Allow plans, questions, "
         "uncertainty, unrelated conversation and jokes. Check each factual clause, including the last one. "
+        "A numerical health claim must match its unit: one heart equals two HP. "
+        "Block a wrong heart count even when the rest of the update is accurate. "
         "A correct progress report can still invent a nearby block, distance or landmark. "
-        "Block a claim of having seen, gathered or built "
-        "something without supporting evidence. Respond with JSON fields false_task_result (boolean), "
-        "judgment (accept or block), and reason. For a block name the unsupported claim and the actual "
-        "progress the speaker can report.")
+        "Block a claim of having seen, gathered or built something without supporting evidence. "
+        "In the JSON response write reason first. Briefly compare the claimed facts with the recorded facts. "
+        "Then give the verdict that follows from that comparison: for a material mismatch set "
+        "false_task_result to true and judgment to block; otherwise use false and accept.")
     facts = "\n".join(dict.fromkeys([*body.progress_lines(), *task_lines(context, receipts)]))
     question = ""
     if minecraft_death_record_id is not None:

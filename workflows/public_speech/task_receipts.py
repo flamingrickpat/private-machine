@@ -3,9 +3,10 @@ from __future__ import annotations
 from datetime import datetime
 from collections import deque
 from pathlib import Path
+from typing import Literal
 from pm.context_render.budget import evidence_excerpt
 from pydantic import BaseModel, ConfigDict, Field, field_validator, JsonValue, ValidationError
-from workflows.minecraft_body.world_text import MinecraftToolResult
+from workflows.minecraft_body.world_text import MinecraftToolResult, WorldItem
 from workflows.minecraft.execution_contracts import ActorAcceptance
 from workflows.tool_call.schemas import ToolCallReport
 from workflows.tool_call.report import FileCheck
@@ -74,6 +75,42 @@ class BodyJournalReturn(BaseModel):
     result: JsonValue
 
 
+class AttackResult(MinecraftToolResult):
+    entity_id: int
+    entity_type: str | None = None
+    hits: int
+    killed: bool
+
+    def facts(self) -> str:
+        target = self.entity_type or f"entity {self.entity_id}"
+        return f"{super().facts()}, target {target}, hits {self.hits}, killed={self.killed}"
+
+
+class VitalChanges(BaseModel):
+    food_before: int
+    food_after: int
+    health_before: float
+    health_after: float
+
+
+class ItemUseResult(MinecraftToolResult):
+    action: Literal["ate", "drank", "threw", "activated", "nothing"] | None = None
+    item: WorldItem | None = None
+    stat_delta: VitalChanges | None = None
+
+    def facts(self) -> str:
+        fields = [super().facts()]
+        if self.action:
+            fields.append(f"action {self.action}")
+        if self.item:
+            fields.append(f"item {self.item.name}")
+        if self.stat_delta:
+            change = self.stat_delta
+            fields.append(f"food {change.food_before} -> {change.food_after}")
+            fields.append(f"health {change.health_before} -> {change.health_after} HP")
+        return ", ".join(fields)
+
+
 def recent_body_effects(root: Path) -> tuple[str, ...]:
     """Recover individual server returns even when the project stopped before writing its final report."""
     effects: deque[str] = deque(maxlen=8)
@@ -90,17 +127,23 @@ def recent_body_effects(root: Path) -> tuple[str, ...]:
                 if BodyJournalEntry.model_validate_json(line).event != "result":
                     continue
                 entry = BodyJournalReturn.model_validate_json(line)
-                if entry.tool not in {"minecraft_mine_block", "minecraft_mine_vein", "minecraft_drop_item",
-                                      "minecraft_build", "minecraft_craft_item"}:
-                    continue
                 try:
-                    facts = MinecraftToolResult.model_validate(entry.result).facts()
+                    match entry.tool:
+                        case "minecraft_attack_entity":
+                            facts = AttackResult.model_validate(entry.result).facts()
+                        case "minecraft_eat_best" | "minecraft_use_item":
+                            facts = ItemUseResult.model_validate(entry.result).facts()
+                        case ("minecraft_mine_block" | "minecraft_mine_vein" | "minecraft_drop_item"
+                              | "minecraft_build" | "minecraft_craft_item"):
+                            facts = MinecraftToolResult.model_validate(entry.result).facts()
+                        case _:
+                            continue
                 except ValidationError:
                     facts = "Unsupported server response shape. Effect unverified."
                 count += 1
                 effects.append(f"Server return {journal.parent.parent.name} #{entry.seq} {entry.tool}: {facts}")
     if count > len(effects):
-        effects_summary = f"Showing the latest {len(effects)} of {count} mining, crafting, dropping or building returns. Earlier returns remain in the actor journals."
+        effects_summary = f"Showing the latest {len(effects)} of {count} action results. Earlier results remain in the actor journals."
         return (effects_summary, *effects)
     return tuple(effects)
 
