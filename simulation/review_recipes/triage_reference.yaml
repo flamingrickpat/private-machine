@@ -1,0 +1,8 @@
+﻿version: 1
+judgment: |
+  Judge how the incoming event changes the companion's next decision. A small imprecision, nearby terrain
+  name, ironic remark or loose paraphrase ordinarily leaves the accepted situation usable. Give it the
+  importance the event actually has for this character. Critical applies when a concrete action or reply
+  depends on the invalidated premise, even if a consequential correction arrives in calm language.
+  Separate a character's stated view from an independently established occurrence. Use only the captured
+  pre-decision evidence. No draft, observed answer, candidate score or later outcome is relevant here.
