@@ -9,7 +9,7 @@ Two structure builders run after the codelets (plan section "Structures"):
    linkage). It builds one *hard* coalition for each cluster and one
    *balanced* coalition for each cluster. A balanced coalition gets records
    of every type in turn, so each coalition holds a spread of types.
-2. :class:`StructureBinder` (one story-framed model call) reads the CSM view
+2. :class:`StructureBinder` reads the fitted CSM view
    and the recent broadcasts. It binds codelet percepts to memories and
    narratives with a stated reason. A structure can bind conflicting content.
 
@@ -19,45 +19,33 @@ each shard and can place their records in another shard.
 The structures are drafts with pending ids. The commit stages one
 ``Structure`` record for each draft and writes the ids into
 ``CycleState.structure_ids``. The current stimuli and the shard tails are
-not part of any structure: the prompt already shows them, so attention
-cannot place them as items.
+excluded from structures; attention handles those records separately.
 """
 from __future__ import annotations
-
-from workflows.main_cognition.prompt_values import StructureTemplateValues
-
-from pm.llm.role_model import role_model
 
 import math
 import random
 from collections import Counter
 
 from pm_workflows.python_role import RoleContext
-from workflows.main_cognition.response_checks import BinderCheck, CheckedBinderAnswer
 
 from pm.constants import (
     COALITION_ITEMS_PER_CLUSTER,
     COALITION_MAX_CLUSTERS,
-    STRUCTURE_BINDER_MAX,
     STRUCTURE_VIEW_TOKENS,
 )
-from pm.context_render.turns import format_content
-from pm.records.codelet_records import StructureRelation
+from pm.llm.prompt_compiler import CompilerRuntime
+from pm.llm.role_model import role_model
 from pm.records.mental_state import compute_attention_bias
 from pm.records.situational_model import SnapshotEvidence, SnapshotSelectionSettings, SituationalModel, cosine
 from pm.records.workspace import SELF_SHARD, ShardKey
 
 from workflows.main_cognition.csm_view import Embedder, record_tokens, render_story
 from workflows.main_cognition.cycle_work import CycleWork
-from workflows.main_cognition.prompt_config import PhasePrompts
-from workflows.main_cognition.phases.model import optional_answer, phase_prompts
+from workflows.main_cognition.phases.structure_binder import BINDER, BinderInput, StructureBinder
 from workflows.main_cognition.schemas import RecordView, StructureDraft, StructuresResult
-from workflows.main_cognition.story_prefix import StoryPrefix, resolve_target
-
-#: Returns the embedding of a record id.
 
 COALITION = "topical_coalition"
-BINDER = "structure_binder"
 
 
 def average_linkage(vectors: list[list[float]], clusters: int) -> list[int]:
@@ -207,56 +195,10 @@ class TopicalCoalitionBuilder:
         return drafts, len(cluster_map)
 
 
-class StructureBinder:
-    """Bind codelet percepts to memories and narratives with one story-framed call.
-
-    The call reads the shared story prefix, then the CSM view with ids, the
-    recent broadcasts, and the instruction. An id outside the view, or a
-    relation between records outside its structure, is invalid output and gets
-    a repair turn. An unknown target is corrected in place instead.
-    """
-
-    def __init__(self, work: CycleWork, prefix: StoryPrefix, prompts: PhasePrompts) -> None:
-        self.work = work
-        self.prefix = prefix
-        self.prompts = prompts
-
-    def instruction(self, view_ids: list[int]) -> str:
-        """Return the last turn of the call."""
-        broadcasts = "\n".join(f"- {item.summary}" for item in self.work.state.broadcasts if item.summary.strip())
-        return format_content(self.prefix.fill(self.prompts.user_template), StructureTemplateValues(
-        view=render_story(self.work.records, view_ids, with_id=True) or "(nothing)",
-        broadcasts=broadcasts or "(nothing yet)",
-        max_structures=str(STRUCTURE_BINDER_MAX),
-        targets=", ".join(f'"{label}"' for label in self.prefix.targets))).text
-
-    def bind(self, context: RoleContext, view_ids: list[int]) -> list[StructureDraft]:
-        """Run the call and return one draft for each bound structure."""
-        if not view_ids:
-            return []
-        answer = optional_answer(context, self.prefix.ask(self.instruction(view_ids)), CheckedBinderAnswer,
-                          validation_context=BinderCheck(allowed_ids=frozenset(view_ids)))
-        if answer is None:
-            return []
-        csm = self.work.state.csm
-        drafts: list[StructureDraft] = []
-        for structure in answer.structures:
-            members = _time_order(self.work.records, list(dict.fromkeys(structure.record_ids)))
-            valence, salience = _affect(csm, members)
-            drafts.append(StructureDraft(
-                builder=BINDER, kind="binding", theme=structure.theme.strip(), reason=structure.reason.strip(),
-                record_ids=members, target_shard=self.prefix.targets[resolve_target(structure.target, self.prefix.targets)[0]],
-                relations=[StructureRelation(source_id=item.source_id, relation=item.relation,
-                                             target_id=item.target_id) for item in structure.relations],
-                valence=valence, salience=salience))
-        return drafts
-
-
 def structure_candidates(work: CycleWork) -> list[int]:
     """Return the CSM record ids that structures can hold.
 
-    The current stimuli and the tail records are left out: the shared prefix
-    already shows them.
+    Current stimuli and shard tails have their own route into attention.
     """
     shown = {item.knoxel_id for item in work.request.stimuli} | set(work.state.workspace.tail_ids())
     return [record_id for record_id in work.state.csm.items if record_id not in shown]
@@ -290,11 +232,15 @@ def build(context: RoleContext, work: CycleWork) -> StructuresResult:
     candidates = structure_candidates(work)
     embedder.prefetch_records(candidates)
     coalitions, clusters = TopicalCoalitionBuilder(work.records, embedder, rng).build(candidates, work.state.csm)
-    view_ids = binder_view(work, embedder, candidates, rng)
-    bound = StructureBinder(work, StoryPrefix(work, settings=role_model(context.runtime).render_settings(),
-            capture_settings=role_model(context.runtime).capture_settings("main-cognition")), phase_prompts("structures")).bind(context, view_ids)
-    result = StructuresResult(structures=[*coalitions, *bound], view_ids=view_ids, clusters=clusters,
-                              calls=1 if view_ids else 0)
+    # No embedding query or binder inference can reveal a pair in a singleton CSM.
+    view_ids = binder_view(work, embedder, candidates, rng) if len(candidates) >= 2 else candidates
+    request = BinderInput.from_cycle(work, view_ids)
+    session = role_model(context.runtime)
+    journal = session.model.owner.database or context.kernel_data.parent / "structure-binder.sqlite"
+    binder = StructureBinder(CompilerRuntime(session, journal))
+    bound = binder.bind(request)
+    result = StructuresResult(structures=[*coalitions, *bound.structures], view_ids=view_ids, clusters=clusters,
+        calls=int(bound.receipt.attempt_id is not None), binder=bound.receipt)
     for draft in result.structures:
         draft.record_id = work.allocate_pending_id()
     return result
@@ -304,8 +250,11 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
     work.structures = build(context, work)
     work.state.structure_ids = [draft.record_id for draft in work.structures.structures]
     coalitions = sum(1 for draft in work.structures.structures if draft.builder == COALITION)
+    if work.structures.binder is None:
+        raise RuntimeError("The structures phase produced no binder receipt.")
     work.receipt("structures", f"built {coalitions} coalitions from {work.structures.clusters} topic clusters and "
-                               f"{len(work.structures.structures) - coalitions} bound structures")
+                               f"{len(work.structures.structures) - coalitions} bound structures "
+                               f"({work.structures.binder.disposition.value})")
     return work
 
 

@@ -326,27 +326,6 @@ class RouteTemplateValues:
 
 
 @dataclass(frozen=True, slots=True)
-class StructureTemplateValues:
-    view: Content | str
-    broadcasts: Content | str
-    max_structures: Content | str
-    targets: Content | str
-
-    def field_value(self, name: str) -> Content | str | int | float:
-        match name:
-            case "view":
-                return self.view
-            case "broadcasts":
-                return self.broadcasts
-            case "max_structures":
-                return self.max_structures
-            case "targets":
-                return self.targets
-            case _:
-                raise KeyError(f"Unknown StructureTemplateValues field: {name}")
-
-
-@dataclass(frozen=True, slots=True)
 class TriageTemplateValues:
     state_summary: Content | str
     active_goals: Content | str

@@ -743,39 +743,20 @@ class StructureDraft(BaseModel):
     salience: float = 0.0
 
 
-class BoundRelation(BaseModel):
-    """One relation of a binder answer: the source record, the link in words, the target record."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    source_id: int = 0
-    relation: str = ""
-    target_id: int = 0
+class BinderDisposition(StrEnum):
+    InsufficientMembers = "insufficient_members"
+    NoGroup = "no_group"
+    Bound = "bound"
+    Exhausted = "exhausted"
 
 
-class BoundStructure(BaseModel):
-    """One structure in the answer of the structure binder.
+class BinderReceipt(BaseModel):
+    """The fitted member list and the model disposition for this cycle."""
 
-    ``record_ids`` are ids of the MIND list. ``reason`` states why the
-    records belong together, for example a matching topic and a similar
-    feeling at that time. ``target`` is one shard label of the story.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    theme: str = Field(default="", min_length=1)
-    reason: str = Field(default="", min_length=1)
-    record_ids: list[int] = Field(default_factory=list[int], min_length=2)
-    relations: list[BoundRelation] = Field(default_factory=list[BoundRelation])
-    target: str = "self"
-
-
-class BinderAnswer(BaseModel):
-    """The answer of the structure binder call."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    structures: list[BoundStructure] = Field(default_factory=list[BoundStructure])
+    disposition: BinderDisposition
+    displayed_ids: tuple[int, ...]
+    build_id: str | None = None
+    attempt_id: str | None = None
 
 
 class StructuresResult(BaseModel):
@@ -790,6 +771,7 @@ class StructuresResult(BaseModel):
     view_ids: list[int] = Field(default_factory=list[int])
     clusters: int = 0
     calls: int = 0
+    binder: BinderReceipt | None = None  # Older reports predate binder receipts.
 
 
 class StructureRating(BaseModel):
@@ -1370,9 +1352,8 @@ __all__ = [
     "TriageResult",
     "VariantPercept",
     "WorkflowOption",
-    "BinderAnswer",
-    "BoundRelation",
-    "BoundStructure",
+    "BinderDisposition",
+    "BinderReceipt",
     "RatedStructure",
     "ShardRatings",
     "ShardStream",
