@@ -35,7 +35,8 @@ from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from pm.host.durable_files import ProcessLock, atomic_json, runtime_status
 from pm.memory.checkpoint import copy_database, read_checkpoint
-from simulation.agents import ActorContext, Agents, StageContext
+from simulation.actor_writer import ActorWriterRecipe
+from simulation.agents import ActorContext, Agents, SimulationAgentSettings, StageContext
 from simulation.actors import ActorProfile, ConversationTurn, DeliveryEvidence, identity, load_profile
 from simulation.client import PMProcess
 from pm.memory.store import MemoryStore
@@ -801,7 +802,9 @@ class RunEngine:
                     process.listen(item["cursor"])
                 self.state["status"] = "running"
                 self.save()
-                agents = Agents(str(source.config), attempt, cancel=self.request)
+                recipe = self.plan.director.actor_writer_recipe or ActorWriterRecipe.load(source.source / "simulation/actor_writer.yaml")
+                agent_settings = SimulationAgentSettings(actor_writer_recipe=recipe)
+                agents = Agents(str(source.config), attempt, cancel=self.request, settings=agent_settings)
                 while not self.request.is_set() and (self.plan.open_ended_minecraft or self.state["step_index"] < len(self.plan.steps)):
                     try:
                         self._stage(agents)

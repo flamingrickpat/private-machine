@@ -27,10 +27,15 @@ from pm.utils.llm_validation import format_error
 from pm.llm.activation import ModelActivation
 from pm.llm.generation import GenerationSettings
 from pm.llm.http_client import ModelError
+from pm.llm.structured import JsonOutputError
+from pm.context_render.correction import render_regeneration_feedback
+from pm.context_render.turns import Role, Turn
+from pm.context_render.prompt import require_rendered_prompt
+from simulation.actor_writer import ActorWriterRecipe, DEFAULT_ACTOR_RECIPE
 from pm.llm.config import LlmPreset, load_config, resolve_connection
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.session import ModelSession
-from pm.context_render.prompt import RendererCaptureOptions, RendererCaptureSettings
+from pm.context_render.prompt import RendererCaptureOptions
 from simulation import rendering
 from pm.host.durable_files import atomic_json
 from simulation.plans import ScenarioPlan, ExtractedFacts, ActorTurn, ActorDraftReview, Fact, Step, StageJudgment
@@ -45,30 +50,9 @@ AGENT_RETRY_MAX_DELAY_SECONDS = 300.0
 
 T = TypeVar("T", bound=BaseModel)
 
-#: The actor instruction. It is a constant so the budget fitter can measure the
-#: exact base prompt before choosing conversation and history.
-ACTOR_INSTRUCTION = (
-    "Write the user's next natural message to their AI companion. Your identity, companion name, "
-    "voice and relationship come from context.identity and context.history. "
-    "For a new acquaintance, use the human's voice guidance and let familiarity develop in the current chat. "
-    "Continue that relationship in the same medium. Write one short chat message, not a narrated scene. "
-    "Match the user's own cadence, humor, casualness "
-    "and message length; do not imitate the companion's theatrical monologues. "
-    "Use the current scene and private intent as circumstances, never as a script to recite. "
-    "If your own last request is unanswered, a follow-up should add something new. Avoid replaying its opener and instructions. "
-    "Respond to the latest companion reply when present. This is an ordinary conversation, not a "
-    "report to a system or experimenter. Never call the companion PM unless that is their actual name. "
-    "Convey facts naturally over multiple turns when appropriate. No checklist, formal pledge, "
-    "Once a fact is established, continue the conversation rather than announcing it again. "
-    "Use context.guidance for the user's motives and style, while keeping the current scene grounded. "
-    "exact-time announcement, or repeated 'not up for debate' is required. Maintain the scenario's "
-    "choices through disagreement while remaining emotionally responsive. "
-    "The clock is metadata. Do not invent events outside the current scene or speak for the companion. "
-    "Return only the next message content in the required object."
-)
-
 
 class SimulationOperation(StrEnum):
+    ReplyTiming = "actor_reply_timing"
     Actor = "participant_actor"
     ActorReview = "actor_draft_check"
     Facts = "scenario_facts"
@@ -97,6 +81,16 @@ class ActorContext(BaseModel):
     guidance: str = ""
 
 
+def spoken_turn(output: str) -> ActorTurn:
+    """Keep the original words. Unwrap a legacy content object before review."""
+    content = output.strip()
+    if content.startswith("```"):
+        raise JsonOutputError("Return just the chat message, without a code fence.")
+    if content.startswith("{"):
+        return ActorTurn.model_validate_json(content, extra="forbid")
+    return ActorTurn(content=content)
+
+
 class ReactionChoice(BaseModel):
     """A simulated user may leave an incoming message unanswered."""
 
@@ -116,6 +110,18 @@ class DraftRequest(BaseModel):
 
     context: ActorContext
     rejected_drafts: list[RejectedDraft] = Field(default_factory=list[RejectedDraft])
+
+
+class ActorWritingCase(BaseModel):
+    """Freeze the writer view and the separate information only its reviewer can see."""
+
+    request: DraftRequest
+    future_facts: list[Fact]
+
+
+class ActorWritingResult(BaseModel):
+    draft: ActorTurn
+    review: ActorDraftReview
 
 
 class ReviewRequest(BaseModel):
@@ -163,6 +169,7 @@ class PlanDraftReview(BaseModel):
 class SimulationAgentSettings:
     preset: LlmPreset = LlmPreset.Default
     renderer_capture: RendererCaptureOptions | None = None
+    actor_writer_recipe: ActorWriterRecipe | None = None
 
 
 class Agents:
@@ -184,6 +191,7 @@ class Agents:
         self.evidence: Path = evidence
         self.cancel: threading.Event | None = cancel
         self.config_path: str = config
+        self.actor_writer_recipe = settings.actor_writer_recipe or ActorWriterRecipe.load(DEFAULT_ACTOR_RECIPE)
         self._history: dict[str, HistoryIndex] = {}
         self.session = ModelSession(self.model, cancel)
 
@@ -194,6 +202,9 @@ class Agents:
         from simulation.templates import DayRequest
         match operation:
             case SimulationOperation.Actor:
+                assert isinstance(payload, DraftRequest)
+                return rendering.actor_writer_input(payload, self.actor_writer_recipe)
+            case SimulationOperation.ReplyTiming:
                 assert isinstance(payload, DraftRequest)
                 return rendering.actor_draft_input(payload, instruction, schema)
             case SimulationOperation.ActorReview:
@@ -263,7 +274,7 @@ class Agents:
                         at = facts[fact_id].at
                         if at is not None and message.timestamp != at:
                             raise JsonOutputError(f"{delivery_id!r} was not delivered at {at.isoformat()}.")
-            case SimulationOperation.Actor | SimulationOperation.ActorReview | SimulationOperation.Facts | SimulationOperation.PlanReview:
+            case SimulationOperation.Actor | SimulationOperation.ReplyTiming | SimulationOperation.ActorReview | SimulationOperation.Facts | SimulationOperation.PlanReview:
                 pass
             case SimulationOperation.Observation:
                 assert isinstance(result, ObservationFinding) and isinstance(payload, Observation)
@@ -281,8 +292,9 @@ class Agents:
                     raise JsonOutputError("Return a null quote when the goal is unmet.")
         return result
 
-    def call(self, role: SimulationOperation, instruction: str, payload: BaseModel, *, schema: type[T]) -> T:
-        """Run one focused JSON task. Invalid output retains its failed receipt.
+    def call(self, role: SimulationOperation, instruction: str, payload: BaseModel, *, schema: type[T],
+             actor_case: Path | None = None) -> T:
+        """Run a harness decision and retain the evidence for rejected attempts.
 
         ``schema`` is the accepted contract; an unparsable or invalid answer is
         retained as ``rejected`` and re-asked with the exact validation error.
@@ -296,11 +308,17 @@ class Agents:
         ``role`` and the generated call ID name the two prompt log scopes.
         Cancellation pauses the run through the model's own cancel path.
         """
-        from pm.llm.structured import extract_json, JsonOutputError
+        from pm.llm.structured import extract_json
         settings = self.session.render_settings()
         prompt_input = self.prompt_input(role, instruction, payload, rendering.output_schema(schema))
+        writer = role is SimulationOperation.Actor
+        frozen = rendering.render_simulation_prompt(prompt_input, settings)
         correction = ""
         rejected_answer = ""
+        if writer and isinstance(payload, DraftRequest) and payload.rejected_drafts:
+            previous = payload.rejected_drafts[-1]
+            correction = previous.reason
+            rejected_answer = previous.draft.content
         rejected_diagnostics: list[str] = []
         failure_delay = AGENT_RETRY_DELAY_SECONDS
         generation = GenerationSettings()
@@ -308,10 +326,21 @@ class Agents:
             generation = GenerationSettings(enable_thinking=False, max_tokens=1024)
         while True:
             call_id = uuid4().hex
-            captured_input = replace(prompt_input, correction=correction, rejected_answer=rejected_answer)
-            rendered = rendering.render_simulation_prompt(captured_input, settings)
+            if writer and correction:
+                feedback = render_regeneration_feedback(prompt_input.operation, correction, settings)
+                repaired = (*frozen.turns, Turn(Role.Assistant, rejected_answer), Turn(Role.User, feedback.text))
+                rendered = require_rendered_prompt(prompt_input.operation, repaired,
+                    settings.without_correction_reserve(), frozen.evidence)
+            elif correction:
+                captured_input = replace(prompt_input, correction=correction, rejected_answer=rejected_answer)
+                rendered = rendering.render_simulation_prompt(captured_input, settings)
+            else:
+                rendered = frozen
             turns = rendered.turns
             request: dict[str, JsonValue] = {"role": role, "message_count": len(turns)}
+            if actor_case is not None:
+                request["actor_case"] = actor_case.name
+                actor_case.joinpath(f"{role}-{call_id}.txt").write_text(rendered.raw_text, encoding="utf-8")
             path = self.evidence / "agents" / f"{call_id}.json"
             atomic_json(path, {"id": call_id, "status": "running", "request": request})
             output: str = ""
@@ -319,7 +348,10 @@ class Agents:
                 from pm.llm.prompt_log import invocation_scope
                 with log_scope(self.evidence / "model-logs"), invocation_scope(role, call_id):
                     output = self.session.complete(turns, settings=generation)
-                result = schema.model_validate(extract_json(output))
+                if writer:
+                    result = schema.model_validate(spoken_turn(output))
+                else:
+                    result = schema.model_validate(extract_json(output))
                 if isinstance(result, ActorTurn) and result.content.strip() in rejected_diagnostics:
                     raise JsonOutputError(
                         "The chat message copies a validation diagnostic. Write the simulated user's "
@@ -358,7 +390,8 @@ class Agents:
                                "output": output, "result": result.model_dump(mode="json")})
             return result
 
-    def review(self, context: ActorContext, draft: ActorTurn, future_facts: list[Fact]) -> ActorDraftReview:
+    def review(self, context: ActorContext, draft: ActorTurn, future_facts: list[Fact], *,
+               actor_case: Path | None = None) -> ActorDraftReview:
         """Require historical voice, correct identity, natural chat, and consistency."""
         return self.call(SimulationOperation.ActorReview,
             "Review the user's next message to their AI companion. Immersion is the highest priority. "
@@ -387,7 +420,8 @@ class Agents:
             "details and future intentions such as buying a litter box are allowed. Do not reject ordinary "
             "figurative speech or playful personification already present in this relationship. "
             "Return four independent checks and accepted=true only when all pass, with a specific reason.",
-            ReviewRequest(context=context, draft=draft, future_facts=future_facts), schema=ActorDraftReview)
+            ReviewRequest(context=context, draft=draft, future_facts=future_facts), schema=ActorDraftReview,
+            actor_case=actor_case)
 
     def _history_index(self, profile: ActorProfile, home: Path) -> HistoryIndex:
         """Build one in-memory index per source checkpoint and reuse it."""
@@ -407,7 +441,7 @@ class Agents:
         return selected
 
     def wants_to_reply(self, context: ActorContext) -> bool:
-        choice = self.call(SimulationOperation.Actor,
+        choice = self.call(SimulationOperation.ReplyTiming,
             "Decide whether this person would reply now to the latest companion message. "
             "Respect sleep, availability, requests for space and natural endings. A direct "
             "question is an opportunity to answer, decline, or ignore it. Use only public evidence.",
@@ -420,12 +454,24 @@ class Agents:
         context = self._prepare_context(context, profile, home)
         rejected: list[RejectedDraft] = []
         while True:
-            draft = self.call(SimulationOperation.Actor, ACTOR_INSTRUCTION,
-                DraftRequest(context=context, rejected_drafts=rejected[-3:]), schema=ActorTurn)
-            review = self.review(context, draft, future_facts)
-            if review.accepted:
-                return draft
-            rejected.append(RejectedDraft(draft=draft, reason=review.reason))
+            case = ActorWritingCase(request=DraftRequest(context=context, rejected_drafts=rejected[-3:]),
+                                    future_facts=future_facts)
+            outcome = self.evaluate_actor_draft(case)
+            if outcome.review.accepted:
+                return outcome.draft
+            rejected.append(RejectedDraft(draft=outcome.draft, reason=outcome.review.reason))
+
+    def evaluate_actor_draft(self, case: ActorWritingCase) -> ActorWritingResult:
+        """Write and review one draft. An isolated replay uses this path without delivery."""
+        capture = self.evidence / "actor-cases" / uuid4().hex
+        atomic_json(capture / "case.json", case.model_dump(mode="json"))  # pm-lint: allow PM007 -- frozen actor evidence file
+        atomic_json(capture / "recipe.json", self.actor_writer_recipe.model_dump(mode="json"))  # pm-lint: allow PM007 -- frozen actor evidence file
+        draft = self.call(SimulationOperation.Actor, self.actor_writer_recipe.instruction, case.request,
+                          schema=ActorTurn, actor_case=capture)
+        review = self.review(case.request.context, draft, case.future_facts, actor_case=capture)  # pm-lint: allow PM003 -- typed fact list for the reviewer
+        outcome = ActorWritingResult(draft=draft, review=review)
+        atomic_json(capture / "result.json", outcome.model_dump(mode="json"))  # pm-lint: allow PM007 -- frozen actor evidence file
+        return outcome
 
     def plan(self, brief: str, start_time: datetime, profile: ActorProfile) -> ScenarioPlan:
         """Extract semantic facts, then plan scenes without prescribing dialogue."""

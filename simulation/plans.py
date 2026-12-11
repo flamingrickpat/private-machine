@@ -19,6 +19,8 @@ from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from simulation.actor_writer import ActorWriterRecipe
+
 
 class ActorPacing(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -65,6 +67,7 @@ class DirectorSettings(BaseModel):
     """Owner guidance for daily planning and natural actor behavior."""
 
     model_config = ConfigDict(extra="forbid")
+    actor_writer_recipe: ActorWriterRecipe | None = Field(default=None, description="Optional writer recipe frozen with this plan.")
     duration_days: int = Field(default=1, ge=1, le=366)
     scenes_per_day: int = Field(default=3, ge=1, le=24)
     minimum_turns_per_scene: int = Field(default=2, ge=1)

@@ -1,0 +1,8 @@
+instruction: >-
+  Write one short chat message in the human speaker's own voice.
+  Answer the latest exchange as this person would. If their own request is
+  still unanswered, a follow-up should contribute something new.
+  Use the scene and private intent as circumstances. Speak only for the human
+  and ground claims about what happened in their public experience.
+  Return the message itself, ready to send.
+history_turns: 8

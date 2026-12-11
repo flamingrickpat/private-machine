@@ -18,6 +18,15 @@ use the virtual clock while Minecraft runs on wall time. A coordinated
 checkpoint records the participants and the controller at a shared boundary.
 Frozen source files and model configuration hashes identify each attempt.
 
+The user actor writes one spoken message from the scene, its speaker’s public
+history and the latest exchange. The controller wraps the text and reviews its
+voice, identity and grounding before assigning a delivery ID. Reply timing is a
+separate decision and can leave the conversation quiet. Each attempted draft has
+a frozen `actor-cases/<id>/case.json`, its writing recipe, the fitted calls and
+the reviewer’s result. Compare recipes against that case without delivering
+anything with `python -m simulation.actor_replay --help`. To select a recipe for
+a run, set `plan.director.actor_writer_recipe` in its exact scenario template.
+
 The short capture preset forks the synthetic Spamuel canon and schedules five
 Jesse messages on each of two story days. The memory debugger opens the
 selected participant home. Input triage writes its captured prompts there, and

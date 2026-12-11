@@ -12,6 +12,7 @@ from pm.context_render.budget import TokenEstimator
 from pm.context_render.prompt import EvidenceDecision, RenderedPrompt, RenderSettings, require_rendered_prompt
 from pm.context_render.turns import Role, Turn
 from simulation.actors import ConversationTurn, DeliveryEvidence, HistoricalTurn
+from simulation.actor_writer import ActorWriterRecipe
 from simulation.plans import Fact, ScenarioPlan, Step
 
 if TYPE_CHECKING:
@@ -49,22 +50,32 @@ class OrderedPromptEvidence:
 class SimulationPromptInput:
     operation: str
     instruction: str
-    output_schema: str
+    output_schema: str | None
     required: str
     evidence: tuple[PromptEvidence, ...] = ()
     correction: str = ""
     rejected_answer: str = ""
+    last_exchange: str = ""
+
+    def evidence_text(self, rows: list[PromptEvidence]) -> str:
+        sections = [self.required]
+        if rows:
+            sections.append("Selected evidence:\n" + "\n".join(row.text for row in rows))
+        if self.last_exchange:
+            sections.append(self.last_exchange)
+        return "\n\n".join(sections)
 
 
 def render_simulation_prompt(input: SimulationPromptInput, settings: RenderSettings) -> RenderedPrompt:
-    system = input.instruction + (
-        "\nReturn a JSON data instance matching this schema, not the schema itself:\n" + input.output_schema)
+    system = input.instruction
+    if input.output_schema is not None:
+        system += "\nReturn a JSON data instance matching this schema, not the schema itself:\n" + input.output_schema
     correction: tuple[Turn, ...] = ()
     if input.correction:
         feedback = render_regeneration_feedback(input.operation, input.correction, settings)
         correction = (Turn(Role.User, feedback.text),)
         settings = settings.without_correction_reserve()
-    required_turns = (Turn(Role.System, system), Turn(Role.User, input.required), *correction)
+    required_turns = (Turn(Role.System, system), Turn(Role.User, input.evidence_text([])), *correction)
     require_rendered_prompt(input.operation, required_turns, settings)
     estimator = TokenEstimator(estimate_factor=settings.estimate_factor)
     chosen: list[PromptEvidence] = []
@@ -82,16 +93,14 @@ def render_simulation_prompt(input: SimulationPromptInput, settings: RenderSetti
             continue
         ordered = sorted(OrderedPromptEvidence(item.order, item.identity, item) for item in [*chosen, row])
         trial = [item.evidence for item in ordered]
-        text = input.required + "\n\nSelected evidence:\n" + "\n".join(item.text for item in trial)
+        text = input.evidence_text(trial)
         turns = (required_turns[0], Turn(Role.User, text), *correction)
         included = estimator.estimate(turns) <= settings.input_ceiling
         if included:
             chosen = trial
         decisions.append(EvidenceDecision(row.record_id, row.priority, included,
                                           ("selected " if included else "budget excluded ") + row.identity))
-    text = input.required
-    if chosen:
-        text += "\n\nSelected evidence:\n" + "\n".join(item.text for item in chosen)
+    text = input.evidence_text(chosen)
     return require_rendered_prompt(input.operation, (required_turns[0], Turn(Role.User, text), *correction),
                                    settings, tuple(decisions))
 
@@ -164,6 +173,26 @@ def actor_draft_input(request: DraftRequest, instruction: str, schema: str) -> S
     return SimulationPromptInput("simulation actor", instruction, schema, required, actor_evidence(context),
         correction=latest.reason if latest is not None else "",
         rejected_answer=latest.draft.content if latest is not None else "")
+
+
+def actor_writer_input(request: DraftRequest, recipe: ActorWriterRecipe) -> SimulationPromptInput:
+    context = request.context
+    evidence = actor_evidence(context)
+    # Historical turns precede this run. Rank for selection, then present retained turns in time order.
+    history = sorted(RankedPromptEvidence(-row.priority, row.order, row.identity, row)
+                     for row in evidence if row.record_id)
+    selected_ids = {row.evidence.record_id for row in history[:recipe.history_turns]}
+    ordered: list[PromptEvidence] = []
+    for row in evidence:
+        if row.record_id:
+            priority = row.priority if row.record_id in selected_ids else 0
+            order = row.order - len(context.conversation) - len(context.history)
+            row = PromptEvidence(row.identity, row.text, priority, order, row.record_id)
+        ordered.append(row)
+    exchange = "\n".join(conversation_text(turn) for turn in context.conversation[-2:])
+    latest = "Latest public exchange:\n" + (exchange or "(first contact)")
+    return SimulationPromptInput("simulation actor writer", recipe.instruction, None, actor_required(context),
+                                 tuple(ordered), last_exchange=latest)
 
 
 def actor_review_input(request: ReviewRequest, instruction: str, schema: str) -> SimulationPromptInput:
