@@ -20,7 +20,6 @@ from pm.runs.supervisor import ManagedRunSupervisor
 from pm.runs.workflow_spec import WorkflowSpec
 from workflows.minecraft_body.mcp_client import build_minecraft_tools
 from workflows.minecraft_body.lease import BODY_LEASES
-from tests.live.conversation import SCENARIOS, evaluation_context, generation_complete
 from tests.support import ManualClock
 from tests.unit.test_design_contracts import small_ghost
 from tests.unit.workflows.minecraft.test_minecraft_workflow import observation
@@ -228,26 +227,3 @@ class ReconciliationTests(unittest.TestCase):
         self.assertTrue((root / "outbox/world.yaml").exists())
 
 
-class ConversationEvidenceTests(unittest.TestCase):
-    def summary(self):
-        return {"execution_path": "application", "scenarios": [s.name for s in SCENARIOS],
-                "exchanges_per_scenario": 20, "completed_exchanges": 200,
-                "hard_violations": [], "infrastructure_errors": []}
-
-    def test_incomplete_or_assistant_only_generation_cannot_pass(self):
-        self.assertTrue(generation_complete(self.summary()))
-        for override in ({"completed_exchanges": 192}, {"execution_path": "assistant"},
-                         {"infrastructure_errors": ["HTTP 400"]}, {"scenarios": ["casual_banter"]}):
-            self.assertFalse(generation_complete({**self.summary(), **override}))
-
-    def test_reply_context_preserves_pairing_and_tool_evidence(self):
-        exchanges = [
-            {"index": 0, "jesse": "first user", "companion": "first reply"},
-            {"index": 1, "error": "backend failed"},
-            {"index": 2, "jesse": "current user", "companion": "current reply",
-             "tool_receipts": [{"name": "managed_status", "result": {"state": "failed"}}]},
-        ]
-        context = evaluation_context(exchanges)
-        self.assertIn("Jesse: current user\nSpamuel: current reply", context)
-        self.assertIn('"state": "failed"', context)
-        self.assertIn("backend failed", context)

@@ -118,12 +118,13 @@ class ConversationAcceptanceTests(unittest.TestCase):
         }
         _save(EVIDENCE_ROOT / "summary.json", generation_fields)
         if evaluate:
-            summary = conv.run_evaluation(
+            graded = conv.run_evaluation(
                 EVIDENCE_ROOT,
                 config=self.config,
                 owner=self.owner,
                 selected=[result.name for result in results],
             )
+            summary = graded.model_dump(mode="json", exclude_unset=True)
         else:
             summary = {**generation_fields, "evaluated": False}
             _save(EVIDENCE_ROOT / "summary.json", summary)
