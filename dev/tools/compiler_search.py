@@ -22,7 +22,7 @@ from optuna.samplers import TPESampler
 from optuna.trial import TrialState
 from pydantic import Field, ValidationError
 
-from dev.tools.compiler_evaluation import EvalCase, Split, StudyRunner, TrialSample
+from dev.tools.compiler_evaluation import EvalCase, EvaluationJob, Split, StudyRunner, TrialSample
 from pm.utils.llm_validation import format_error
 from pm.context_render.compiler_history import StudyEvent, StudyHistory
 from pm.context_render.compiler import InstructionBlock, ResolvedSpec, SourcePolicy
@@ -235,7 +235,8 @@ class GepaAdapter(GEPAAdapter[EvalCase, TrialSample, TrialSample]):
     def evaluate(self, batch: list[EvalCase], candidate: dict[str, str],  # pm-lint: allow PM004 -- GEPA component names
                  capture_traces: bool = False) -> EvaluationBatch[TrialSample, TrialSample]:
         spec = PromptCandidate.model_validate(candidate).apply_to(self.base, self.runner.manifest.gepa_packing_source)
-        outputs = [self.runner.evaluate_case(case, spec, 0) for case in batch]
+        jobs = [EvaluationJob(case=case, spec=spec, replica=0) for case in batch]
+        outputs = self.runner.execute_jobs(jobs)
         for item in outputs:
             if not item.fresh:
                 raise ValueError(f"GEPA trial {item.attempt_id} lacks freshness evidence.")

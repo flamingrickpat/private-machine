@@ -1,6 +1,12 @@
 {
-  "next_id": 17,
+  "next_id": 18,
   "cards": [
+    {
+      "id": 17,
+      "title": "Run concurrent per-agent studies on working ghosts",
+      "description": "One process per ghost, independent studies and shared replay capacity. Check the two archived Spamuel conversations under .runtime/agent-studies and record missing evidence per decision.",
+      "status": "doing"
+    },
     {
       "id": 16,
       "title": "Collect five matched Spamuel runs for ranks 2 through 9",

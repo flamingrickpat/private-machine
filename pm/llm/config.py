@@ -42,6 +42,8 @@ class InferenceIO(BaseModel):
         description="Triage repairs allowed to think after the initial answer. Zero disables thinking from repair one.")
     reasoning_effort: Literal["off", "low", "high", "xhigh"] | None = Field(default=None,
         description="Chat reasoning effort when the call has no more specific controls. Unset uses the model default.")
+    transient_retries: StrictInt | None = Field(default=None, ge=0,
+        description="HTTP retries per request after transient errors. Zero disables them. Unset waits until cancellation or a deadline.")
     completion_cache: bool = Field(default=True, description="Replay matching completions from disk.")
     cache_directory: Path = Field(default=Path("~/.pm/private-machine/cache"))
     prompt_log: bool = Field(default=True, description="Write request and response evidence.")

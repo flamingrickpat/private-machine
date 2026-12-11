@@ -70,7 +70,7 @@ def prepare_seed(checkpoint: Path | None, destination: Path) -> Path:
     return destination
 
 
-def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_services: bool) -> None:
+def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_services: bool, resume: bool) -> None:
     config = config.resolve()
     if not config.is_file():
         raise SetupError(f"Missing {config}. Copy config_simulation.yaml.example to {config}. "
@@ -100,7 +100,7 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
         run.template.time_multiplier = installation.time_multiplier
     root = DEFAULT_RUNS / "instances" / run.root.name
     with ProcessLock(root / "launcher.lock"):
-        if run.root.exists() and not preflight and not check_services:
+        if run.root.exists() and not preflight and not check_services and not resume:
             raise SetupError(f"Run {run.root.name} already exists. Choose a new -RunId to start another simulation.")
         source = (config.parent / installation.model_config_path.expanduser()).resolve()
         campaign.config = root / "model-config.yaml"
@@ -117,6 +117,8 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
         if setup is not None:
             purpose = "service-checks" if check_services else "launches"
             work_root = root / purpose / datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+            if not check_services:
+                work_root = root / "world"
             world = LocalWorld(root, work_root, (config.parent / installation.server_installation.expanduser()).resolve(),
                                (config.parent / installation.mcp_checkout.expanduser()).resolve(), config, setup)
             world.validate()
@@ -141,12 +143,14 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
                 campaign.check_bodies([run], layout)
                 print("Service check passed. Closing the check world. No simulation started.")
                 return
-            seed = prepare_seed(checkpoint, root / "seed")
+            seed = root / "seed"
+            if not resume or not run.root.exists():
+                seed = prepare_seed(checkpoint, seed)
             for member in run.template.participants:
                 member.home = str(seed)
             from simulation.current import append_current
             append_current(f"{run.root.name} · starting scenario · evidence in {run.root}")
-            campaign.launch(resume=False, layout=layout, services=world)
+            campaign.launch(resume=resume, layout=layout, services=world)
             append_current(f"{run.root.name} · {run.progress().status}")
         finally:
             if world is not None:
@@ -161,9 +165,10 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--preflight", action="store_true")
     mode.add_argument("--check-services", action="store_true")
+    mode.add_argument("--resume", action="store_true")
     arguments = parser.parse_args()
     try:
-        launch(arguments.config, arguments.sim_config, arguments.run_id, arguments.preflight, arguments.check_services)
+        launch(arguments.config, arguments.sim_config, arguments.run_id, arguments.preflight, arguments.check_services, arguments.resume)
     except SetupError as error:
         print(error, file=sys.stderr)
         return 2

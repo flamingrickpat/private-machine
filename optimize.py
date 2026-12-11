@@ -1,20 +1,24 @@
-"""Optimize input triage from a character home's committed conversation captures."""
+"""Optimize one working character home per process."""
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
 from time import sleep
 
-from simulation.ghost_optimization import GhostOptimization, OptimizationSettings
+from simulation.ghost_optimization import GhostOptimization, OptimizationSettings, StudyAgent
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", required=True, type=Path, help="Character home containing ghost.db.")
     parser.add_argument("--config", type=Path, default=Path("config.yaml"))
-    parser.add_argument("--max-cases", type=int, default=10, help="Most recent committed triage captures to replay.")
+    parser.add_argument("--max-cases", type=int, default=24, help="Most recent eligible captures per study.")
+    parser.add_argument("--min-replay-cases-for-optimization", type=int, default=12)
     parser.add_argument("--rounds", type=int, default=1, help="Rounds of context selection and instruction revision.")
     parser.add_argument("--max-minutes", type=float, default=30)
+    parser.add_argument("--agents", nargs="+", choices=[*StudyAgent, "all"], default=[StudyAgent.Triage])
+    parser.add_argument("--max-concurrent-agent-optimizers", type=int, default=8)
+    parser.add_argument("--max-concurrent-cases", type=int, default=16)
     parser.add_argument("--adopt", metavar="RUN_ID", help="Use a reviewed study selection on this ghost.")
     args = parser.parse_args()
     if not args.config.is_file():
@@ -24,25 +28,35 @@ def main() -> int:
         result = ghost.adopt(args.adopt)
         print(f"Using {result.candidate_bundle} from {result.run_id} on this ghost.")
         return 0
-    settings = OptimizationSettings(max_cases=args.max_cases, max_minutes=args.max_minutes, rounds=args.rounds)
-    status = ghost.start(settings)
-    print(f"{status.run_id} · {status.sampled_captures} of {status.captures} committed captures", flush=True)
+    settings = OptimizationSettings(max_cases=args.max_cases, max_minutes=args.max_minutes, rounds=args.rounds,
+        min_replay_cases_for_optimization=args.min_replay_cases_for_optimization,
+        max_concurrent_agent_optimizers=args.max_concurrent_agent_optimizers,
+        max_concurrent_cases=args.max_concurrent_cases)
+    agents = list(StudyAgent) if args.agents == ["all"] else [StudyAgent(name) for name in args.agents]
+    statuses = ghost.start_many(agents, settings)
     try:
-        while status.state == "running":
-            print(f"{status.completed}/{status.total}  {status.message}", flush=True)
-            previous = status
-            while status == previous:
+        while True:
+            for status in statuses:
+                print(f"{status.agent} {status.run_id} {status.completed}/{status.total} {status.message}", flush=True)
+            if all(status.state != "running" for status in statuses):
+                break
+            previous = statuses
+            while statuses == previous:
                 sleep(0.75)
-                status = ghost.status(previous.run_id)
+                statuses = [ghost.status(item.run_id) for item in previous]
     except KeyboardInterrupt:
-        status = ghost.cancel(status.run_id)
-        while status.state == "running":
-            sleep(0.5)
-            status = ghost.status(status.run_id)
-    print(status.message)
-    if status.yaml_path:
-        print(status.yaml_path)
-    return 0 if status.state == "completed" else 1
+        for status in statuses:
+            ghost.cancel(status.run_id)
+        return 130
+    finally:
+        if ghost.batch is not None:
+            ghost.batch.join()
+    for status in statuses:
+        if status.yaml_path:
+            print(status.yaml_path)
+    if not any(status.state == "completed" for status in statuses):
+        return 1
+    return 0 if all(status.state in ("completed", "insufficient_evidence") for status in statuses) else 1
 
 
 if __name__ == "__main__":

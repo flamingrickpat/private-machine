@@ -1,4 +1,4 @@
-"""Run one capture-backed optimization on a character home, from the CLI or debugger.
+"""Run independent capture-backed studies on a character home, from the CLI or debugger.
 
 The ghost database owns progress, replay receipts, candidate recipes and selection.
 A native file lock prevents two processes from studying the same home at once.
@@ -8,10 +8,11 @@ the same scoped bundle pointer that InputTriageCompiler pins at the next call.
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import StrEnum
 from pathlib import Path
 import sqlite3
 from threading import Event, Thread
@@ -31,21 +32,29 @@ from pm.context_render.compiler_history import StudyEvent, StudyHistory
 from pm.context_render.compiler_trace import TraceStore
 from pm.llm.compiler_exchange import StudyPostBudget
 from pm.context_render.compiler.retrieval import ReviewedRetrieval
-from pm.llm.config import ModelConfig, load_config
+from pm.llm.config import ModelConfig, load_config, resolve_connection
 from pm.utils.operating_system import OperatingSystem
 from simulation.ghost_trials import (
     CandidateRating, CaptureCounts, CapturedTriage, CaseReview, GhostTrials, ReplayMetrics, ReplaySample, ReviewPrompt,
     StudyRoute, StudyTarget,
     captured_cases, count_captures, has_capture_tables,
 )
-from workflows.input_triage.projection import TRIAGE_CONTRACT
 
-type RunState = Literal["idle", "running", "completed", "failed", "cancelled", "interrupted", "budget_exhausted"]
+type RunState = Literal["idle", "running", "completed", "failed", "cancelled", "interrupted", "budget_exhausted", "insufficient_evidence"]
+
+
+class StudyAgent(StrEnum):
+    """The decision under study, which can be narrower than its owning workflow."""
+
+    Triage = "input_triage"
 
 
 class OptimizationSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    max_cases: int = Field(default=10, ge=1, le=100)
+    max_concurrent_agent_optimizers: int = Field(default=8, ge=1, description="Concurrent studies on this home.")
+    max_concurrent_cases: int = Field(default=16, ge=1, description="Shared workers for independent case evaluations.")
+    min_replay_cases_for_optimization: int = Field(default=12, ge=1, description="Minimum eligible cases after sampling.")
+    max_cases: int = Field(default=24, ge=1, le=100)
     max_minutes: float = Field(default=30, gt=0, le=1440)
     rounds: int = Field(default=1, ge=1, le=20, description="Compare authored layouts and hybrid retrieval, then vary packing, ranking and instructions.")
 
@@ -168,6 +177,7 @@ class GhostOptimization:
         self.home = CharacterHome(home.resolve(strict=True))
         self.database = self.home.ghost_db.resolve(strict=True)
         self.config = config
+        self.batch: StudyBatch | None = None
         self.capture_counts: CaptureCountSnapshot | None = None
         self.checked_route: CheckedRoute | None = None
 
@@ -282,14 +292,20 @@ class GhostOptimization:
         return str(row[0])
 
     def start(self, settings: OptimizationSettings | None = None) -> OptimizationStatus:
+        return self.start_many([StudyAgent.Triage], settings or OptimizationSettings())[0]
+
+    def start_many(self, agents: list[StudyAgent], settings: OptimizationSettings) -> list[OptimizationStatus]:
+        """Hold the native home lock until every queued study and its replays have joined."""
         if self.config is None or not self.config.is_file():
             raise ValueError("READ ONLY - NO MODEL CONFIGURED")
-        requested = settings or OptimizationSettings()
+        if not agents or len(set(agents)) != len(agents):
+            raise ValueError("Select each agent once and at least one agent.")
         config = load_config(self.config)
+        jobs: list[StudyJob] = []
         with closing(sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
-            cases = captured_cases(db, requested.max_cases)
-        if not cases:
-            raise ValueError("No committed triage captures with replayable model inputs. Chat with this ghost first.")
+            for agent in agents:
+                cases = captured_cases(db, settings.max_cases)
+                jobs.append(StudyJob(agent, "triage-" + uuid4().hex, cases))
         directory = self.home.root / "optimizations"
         directory.mkdir(exist_ok=True)
         lock = (directory / "worker.lock").open("a+b")
@@ -301,7 +317,6 @@ class GhostOptimization:
             if error.errno in (11, 13):
                 raise ValueError("An optimization is already running on this ghost.") from error
             raise
-        run_id = "triage-" + uuid4().hex
         try:
             with closing(sqlite3.connect(self.database, timeout=30)) as db, db:
                 db.executescript(SCHEMA)
@@ -309,18 +324,24 @@ class GhostOptimization:
                     # Every historical row came from the input-triage-only worker.
                     db.execute("ALTER TABLE ghost_optimizations ADD COLUMN agent TEXT NOT NULL DEFAULT 'input_triage'")
                 db.execute("UPDATE ghost_optimizations SET state='interrupted',message='Previous worker exited.' WHERE state='running'")
-                encoded = requested.model_dump_json()  # pm-lint: allow PM007 -- persist immutable study settings
-                db.execute("""INSERT INTO ghost_optimizations
-                    (run_id,created_utc,state,message,completed,total,captures,settings,heartbeat,agent)
-                    VALUES(?,?,'running',?,0,?,?,?,?,?)""",
-                    (run_id, datetime.now(timezone.utc).isoformat(), "Preparing model and captured inputs.",
-                     requested.candidate_limit*len(cases), len(cases), encoded, time(), TRIAGE_CONTRACT.prompt_id))
-            worker = OptimizationWorker(self.home, config, run_id, requested, cases, lock)
-            worker.start()
+                encoded = settings.model_dump_json()  # pm-lint: allow PM007 -- immutable settings in SQLite
+                for job in jobs:
+                    state = "running"
+                    message = "Queued for study."
+                    if len(job.cases) < settings.min_replay_cases_for_optimization:
+                        state = "insufficient_evidence"
+                        message = f"Only {len(job.cases)} eligible cases, need {settings.min_replay_cases_for_optimization}."
+                    db.execute("""INSERT INTO ghost_optimizations
+                        (run_id,created_utc,state,message,completed,total,captures,settings,heartbeat,agent)
+                        VALUES(?,?,?,?,0,?,?,?,?,?)""",
+                        (job.run_id, datetime.now(timezone.utc).isoformat(), state, message, settings.candidate_limit*len(job.cases),
+                         len(job.cases), encoded, time(), job.agent.value))
+            self.batch = StudyBatch(self.home, config, settings, jobs, lock)
+            self.batch.start()
         except BaseException:
             lock.close()
             raise
-        return self.status(run_id)
+        return [self.status(job.run_id) for job in jobs]
 
     def cancel(self, run_id: str) -> OptimizationStatus:
         if self.config is None or not self.config.is_file():
@@ -393,17 +414,61 @@ class RunMonitor(Thread):
             self.stop.set()
 
 
-class OptimizationWorker(Thread):
-    def __init__(self, home: CharacterHome, config: ModelConfig, run_id: str, settings: OptimizationSettings,
-                 cases: list[CapturedTriage], lock: BinaryIO) -> None:
-        super().__init__(name="ghost-optimization-" + run_id, daemon=True)
+@dataclass(frozen=True, slots=True)
+class StudyJob:
+    agent: StudyAgent
+    run_id: str
+    cases: list[CapturedTriage]
+
+
+class StudyBatch(Thread):
+    """Own both pools. Only study threads wait for case futures, never the reverse."""
+
+    def __init__(self, home: CharacterHome, config: ModelConfig, settings: OptimizationSettings,
+                 jobs: list[StudyJob], lock: BinaryIO) -> None:
+        super().__init__(name="ghost-studies", daemon=True)
+        self.home = home
+        self.config = config
+        self.settings = settings
+        self.jobs = jobs
+        self.lock = lock
+
+    def run(self) -> None:
+        connection = resolve_connection(self.config)
+        agent_limit = self.settings.max_concurrent_agent_optimizers
+        case_limit = self.settings.max_concurrent_cases
+        if 0 < connection.max_concurrent_requests < 9999:
+            case_limit = min(case_limit, connection.max_concurrent_requests)
+        if connection.disable_threading:
+            agent_limit = case_limit = 1
+        with self.lock, ThreadPoolExecutor(case_limit, thread_name_prefix="case") as cases:
+            with ThreadPoolExecutor(agent_limit, thread_name_prefix="agent") as agents:
+                eligible = [job for job in self.jobs if len(job.cases) >= self.settings.min_replay_cases_for_optimization]
+                futures = [agents.submit(self.study, job, cases) for job in eligible]  # pm-lint: allow PM003 -- executor worker
+                for future in as_completed(futures):
+                    future.result()
+
+    def study(self, job: StudyJob, pool: ThreadPoolExecutor) -> None:
+        """A queued study starts its clock only after acquiring an agent slot."""
+        with closing(sqlite3.connect(self.home.ghost_db, timeout=30)) as db, db:
+            cancelled = db.execute("""UPDATE ghost_optimizations SET state='cancelled',message='Cancelled before start.'
+                WHERE run_id=? AND cancel_requested=1""", (job.run_id,)).rowcount
+        if cancelled:
+            return
+        worker = OptimizationWorker(self.home, self.config, job, self.settings, pool)
+        worker.run()
+
+
+class OptimizationWorker:
+    def __init__(self, home: CharacterHome, config: ModelConfig, job: StudyJob,
+                 settings: OptimizationSettings, pool: ThreadPoolExecutor) -> None:
         self.home = home
         self.database = home.ghost_db
         self.config = config
         self.settings = settings
-        self.cases = cases
-        self.run_id = run_id
-        self.lock = lock
+        self.cases = job.cases
+        self.run_id = job.run_id
+        self.pool = pool
         self.stop = Event()
         self.evaluations: dict[str, Evaluation] = {}  # pm-lint: allow PM004 -- fully evaluated recipes keyed by fingerprint
         self.reviews: dict[int, CaseReview] = {}  # pm-lint: allow PM004 -- reviewer judgments keyed by captured assessment ID
@@ -438,7 +503,6 @@ class OptimizationWorker(Thread):
         finally:
             monitor.finished.set()
             monitor.join()
-            self.lock.close()
 
     def optimize(self, history: StudyHistory, monitor: RunMonitor) -> None:
         total_samples = self.settings.candidate_limit * len(self.cases)
@@ -459,9 +523,22 @@ class OptimizationWorker(Thread):
                 self.progress(f"Checking full reviewer input {position}/{len(self.cases)} against the serving window.")
                 split = "confirmation" if case.source_record in confirmation else "development"
                 review_prompts.append(trials.prepare_review(case, split))
-            for position, prompt in enumerate(review_prompts, 1):
-                self.progress(f"Reviewing frozen input {position}/{len(self.cases)} before candidate replay.")
-                self.reviews[prompt.source_record] = trials.review_case(prompt)
+            self.progress(f"Reviewing {len(review_prompts)} frozen inputs before candidate replay.")
+            transport = trials.model.ensure_client(cancel=self.stop).client
+            transport.study_budget = budget
+            futures = [self.pool.submit(trials.review_case, prompt) for prompt in review_prompts]  # pm-lint: allow PM003 -- executor worker
+            try:
+                for future in as_completed(futures):
+                    review = future.result()
+                    self.reviews[review.source_record] = review
+            except BaseException:
+                self.stop.set()
+                for future in futures:
+                    future.cancel()
+                wait(futures)
+                raise
+            finally:
+                transport.study_budget = None
             self.measure_candidates(trials)
         except (asyncio.CancelledError, TimeoutError):
             with closing(sqlite3.connect(self.database, timeout=30)) as db:
@@ -670,18 +747,18 @@ class OptimizationWorker(Thread):
         event = StudyEvent(run_id=self.run_id, kind=kind, title=title, parent=parent, candidate=digest)
         trials.history.append(event, spec.model_dump_json())  # pm-lint: allow PM007 -- retain the exact recipe for arbitrary diffs
         samples_by_record: dict[int, ReplaySample] = {}  # pm-lint: allow PM004 -- samples indexed by the originating assessment record
-        with ThreadPoolExecutor(max_workers=trials.slots, thread_name_prefix="triage-replay") as pool:
-            futures = [pool.submit(trials.sample, case, spec, case.source_record % 2**31, self.reviews[case.source_record])
-                       for case in self.cases]  # pm-lint: allow PM003 -- standard executor worker method
-            try:
-                for future in as_completed(futures):
-                    replay = future.result()
-                    samples_by_record[replay.source_record] = replay
-            except BaseException:
-                self.stop.set()
-                for future in futures:
-                    future.cancel()
-                raise
+        futures = [self.pool.submit(trials.sample, case, spec, case.source_record % 2**31, self.reviews[case.source_record])
+                   for case in self.cases]  # pm-lint: allow PM003 -- standard executor worker method
+        try:
+            for future in as_completed(futures):
+                replay = future.result()
+                samples_by_record[replay.source_record] = replay
+        except BaseException:
+            self.stop.set()
+            for future in futures:
+                future.cancel()
+            wait(futures)
+            raise
         record_ids = sorted(samples_by_record.keys())
         samples = [samples_by_record[number] for number in record_ids]
         development = ReplayMetrics.measure([sample for sample in samples if sample.split == "development"])

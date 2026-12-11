@@ -13,6 +13,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 from typing import Self
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import yaml
@@ -104,11 +105,11 @@ class PortReservation:
     port: int
 
     @classmethod
-    def available(cls) -> PortReservation:
+    def available(cls, port: int = 0) -> PortReservation:
         listener = socket.socket()
         try:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            listener.bind(("0.0.0.0", 0))
+            listener.bind(("0.0.0.0", port))
             return cls(listener, listener.getsockname()[1])
         except BaseException:
             listener.close()
@@ -202,8 +203,8 @@ class LocalWorld:
             shutil.copyfile(self.root / name, server / "config" / name)
         return server
 
-    def reserve(self) -> PortReservation:
-        reservation = PortReservation.available()
+    def reserve(self, port: int = 0) -> PortReservation:
+        reservation = PortReservation.available(port)
         self.reservations.append(reservation)
         return reservation
 
@@ -225,6 +226,11 @@ class LocalWorld:
         server = self.stage_server()
         server_path = self.root / "config_minecraft_server.yaml"
         settings = ServerSettings.read(server_path)
+        receipt_path = self.work_root / "services.json"
+        previous_players: dict[str, PlayerService] = {}
+        if receipt_path.is_file():
+            previous = ServiceReceipt.model_validate_json(receipt_path.read_bytes())
+            previous_players = {player.participant: player for player in previous.players}
         game, rcon = self.reserve(), self.reserve()
         password = secrets.token_hex(24)
         (server / "server.properties").write_text(self.properties(game.port, rcon.port, password), encoding="ascii")
@@ -242,8 +248,8 @@ class LocalWorld:
         receipt = ServiceReceipt(world=server / "simulation-world", seed=self.layout.seed, game_port=game.port,
                                  mcp_revision=revision.stdout.strip() if revision.returncode == 0 else None,
                                  rcon_port=rcon.port, server_pid=self.children[0].pid, mod_hashes=hashes)  # pm-lint: allow PM005 -- map of mod filenames to SHA-256
-        receipt_path = self.work_root / "services.json"
-        receipt.save(receipt_path)
+        if not previous_players:
+            receipt.save(receipt_path)
         print(f"Waiting for Fabric on port {game.port}. Server log: {log}", flush=True)
         deadline = time.monotonic() + settings.startup_timeout_seconds
         while "Done (" not in log.read_text(encoding="utf-8", errors="replace"):
@@ -254,7 +260,14 @@ class LocalWorld:
         body_path = self.root / "config_pm_minecraft.yaml"
         settings_body = BodySettings.read(body_path)
         for body in self.layout.bodies:
-            mcp, http, viewer = self.reserve(), self.reserve(), self.reserve()
+            previous_player = previous_players.get(body.participant)
+            mcp_port = 0
+            if previous_player is not None:
+                saved_port = urlsplit(previous_player.mcp_endpoint).port
+                if saved_port is None:
+                    raise SetupError(f"Missing MCP port in {receipt_path}")
+                mcp_port = saved_port
+            mcp, http, viewer = self.reserve(mcp_port), self.reserve(), self.reserve()
             home = self.work_root / "players" / body.participant
             home.mkdir(parents=True, exist_ok=True)
             env_path = home / "body.env"
@@ -281,7 +294,6 @@ class LocalWorld:
             receipt.players.append(PlayerService(participant=body.participant, username=body.username, home=home,
                                    mcp_endpoint=body.endpoint, body_port=http.port, viewer_port=viewer.port,
                                    process_id=self.children[-1].pid))
-            receipt.save(receipt_path)
             print(f"Waiting for {body.username} at {body.endpoint}. MCP log: {home / 'mcp.log'}", flush=True)
             deadline = time.monotonic() + settings.startup_timeout_seconds
             while True:
@@ -293,6 +305,8 @@ class LocalWorld:
                     if time.monotonic() >= deadline:
                         raise SetupError(f"MCP startup timed out. Open {home / 'mcp.log'}. Settings: {body_path}")
                     time.sleep(.5)
+
+        receipt.save(receipt_path)
 
     def record_run_setup(self, run_root: Path) -> None:
         """Keep the effective rules and port receipt in exported evidence. The RCON password stays local."""

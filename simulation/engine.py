@@ -335,7 +335,7 @@ class RunEngine:
                 self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
                 self._finish_restore()
                 if self.state["status"] == "failed" and len(self.state["participants"]) > 1:
-                    self._refuse_body_restore()
+                    # This local run keeps its Minecraft world at the last saved state.
                     barriers = list((self.root / "attempts").glob("*/coordinated-checkpoint.json"))
                     checkpoint = (max(barriers, key=lambda path: int(path.parent.name)) if barriers
                                   else self.root / "checkpoints/initial.json")

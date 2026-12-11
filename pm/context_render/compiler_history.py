@@ -25,7 +25,7 @@ class StudyEvent(BaseModel):
 
 
 class StudyHistory:
-    """Short transactions let the IDE read new samples while four workers evaluate candidates."""
+    """Short transactions let the IDE read new samples while workers evaluate candidates."""
 
     def __init__(self, path: Path, run_id: str) -> None:
         self.path = path

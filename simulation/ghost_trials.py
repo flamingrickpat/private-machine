@@ -461,7 +461,6 @@ class GhostTrials:
     chronological: ReviewedLayout
     hybrid: ReviewedRetrieval | None
     embedding: EmbeddingConfig
-    slots: int
 
     @classmethod
     def prepare(cls, database: Path, config: ModelConfig, history: StudyHistory, stop: Event,
@@ -490,8 +489,7 @@ class GhostTrials:
         if deployment.spec.projection == "world-history-v2" and not deployment.spec.oracles:
             hybrid = ReviewedRetrieval.from_repository(TRIAGE_SPEC.with_name("hybrid.yaml"), TRIAGE_SPEC.parents[2],
                                                        config.embedding.compiler_profile(), deployment.spec)
-        return cls(database, history, runtime.session.model, stop, budget, deployment, target.route, chronological, hybrid, config.embedding,
-                   min(4, runtime.session.model.connection.max_concurrent_requests))
+        return cls(database, history, runtime.session.model, stop, budget, deployment, target.route, chronological, hybrid, config.embedding)
 
     def prepare_review(self, case: CapturedTriage, split: SampleSplit) -> ReviewPrompt:
         """Retain the complete blinded input and reject any oversized reference prior to inference."""
@@ -561,19 +559,14 @@ class GhostTrials:
         """Freeze the independent references before any recipe can answer this case."""
         decisions: dict[int, ReviewDecision] = {}  # pm-lint: allow PM004 -- independent reference per incoming event
         session = ModelSession(self.model, self.stop)
-        transport = self.model.ensure_client(cancel=self.stop).client
-        transport.study_budget = self.budget
-        try:
-            for event_id in prompt.target_questions:
-                with invocation_scope("input_triage.optimizer.reference", self.history.run_id):
-                    try:
-                        decisions[event_id] = complete_json(session, prompt.messages_for(event_id), ReviewDecision,
-                            validation_context=prompt.options, cancel=self.stop, settings=REVIEW_GENERATION)
-                    except RequiredContextTooLarge as error:
-                        raise RequiredContextTooLarge(f"Reviewer for capture {prompt.source_record}, event {event_id}: {error} "
-                            f"Full evidence is retained in study {self.history.run_id}.") from error
-        finally:
-            transport.study_budget = None
+        for event_id in prompt.target_questions:
+            with invocation_scope("input_triage.optimizer.reference", self.history.run_id):
+                try:
+                    decisions[event_id] = complete_json(session, prompt.messages_for(event_id), ReviewDecision,
+                        validation_context=prompt.options, cancel=self.stop, settings=REVIEW_GENERATION)
+                except RequiredContextTooLarge as error:
+                    raise RequiredContextTooLarge(f"Reviewer for capture {prompt.source_record}, event {event_id}: {error} "
+                        f"Full evidence is retained in study {self.history.run_id}.") from error
         review = CaseReview(source_record=prompt.source_record, source_build=prompt.source_build, split=prompt.split,
             model=prompt.model, decisions=decisions)  # pm-lint: allow PM005 -- validated answers by incoming event ID
         event = StudyEvent(run_id=self.history.run_id, kind="blinded reference", title=f"Reviewer · capture {prompt.source_record}")

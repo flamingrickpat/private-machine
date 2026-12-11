@@ -60,7 +60,7 @@ async function overview(signal) {
     fields.append(container);
     return field;
   }
-  const cases = numberField("Latest captures", 10, 100, 1),
+  const cases = numberField("Latest captures", 24, 100, 1),
     rounds = numberField("Rounds", 1, 20, 1),
     minutes = numberField("Time limit (minutes)", 30, 1440, 0.1);
   limits.append(

@@ -211,7 +211,9 @@ class JsonClient:
                  transient_retries: int | None = None, retry_delay_seconds: float = 30) -> None:
         self.connection = connection
         self.live_test = live_test
-        self.transient_retries = 0 if live_test and transient_retries is None else transient_retries
+        if transient_retries is None:
+            transient_retries = 0 if live_test else connection.io.transient_retries
+        self.transient_retries = transient_retries
         if self.transient_retries is not None and self.transient_retries < 0:
             raise ValueError("transient_retries must be nonnegative or None for unlimited waits.")
         self.retry_delay_seconds = retry_delay_seconds

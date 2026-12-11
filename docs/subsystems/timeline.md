@@ -65,6 +65,14 @@ An **accepted** call can contain a validation error in its prompt. That error de
 
 On **Overview**, expand **Replay settings** to choose the recent captures, rounds and time limit. To judge a disagreement yourself, read the incoming message, the premise behind the next reply, and both model outputs. A **Critical** classification instructs the host to hold publication. A **Significant** host fallback after validation exhaustion records what the host did. [Triage projection][workflows.input_triage.projection.capture_triage] · [Replay scoring][simulation.ghost_trials.ReplayMetrics]
 
+### Concurrent studies
+
+Run `python optimize.py --home PATH --config config.openrouter.yaml --agents all` in a separate terminal for each **working copy**. One process locks a home until all its studies finish. Each study has its own cancellation signal, clock, budget and journal. Ctrl+C cancels the batch. The CLI defaults to input triage when you omit `--agents`.
+
+By default each study samples up to 24 cases and needs at least 12 eligible cases after sampling. Below that threshold it records insufficient evidence without an inference call. Use `--min-replay-cases-for-optimization` to change the threshold.
+
+Up to eight studies share 16 case workers per process. Cases of a fixed recipe can run together. Search rounds remain ordered within a study. Set `--max-concurrent-agent-optimizers 1 --max-concurrent-cases 1` for serial evaluation. The model's finite request limit still applies. Transport retries wait 30 seconds between temporary failures and consume the study's request and time budgets. Set `inference_io.transient_retries: 0` in the supplied model configuration to disable automatic HTTP retries for that configuration.
+
 The optimizer compares development recipes on validity, valid replies with no discarded claims, and reviewer agreement on category, hold and dispatch. When these measures tie, it prefers fewer discarded claims, more first-pass successes, fewer calls, then lower measured token cost. Historical agreement helps explain behavior changes.
 
 In a study with confirmation captures, the optimizer sets aside the most recent part of the batch before reviewing the inputs. The instruction editor receives development cases. If the development winner loses ground to the baseline on the reserved validity, claim or reviewer measures, the baseline stays selected. Both groups can belong to the same conversation, so inspect their size and the situations they cover. [Selection rule][simulation.ghost_optimization.OptimizationWorker.select_result]
