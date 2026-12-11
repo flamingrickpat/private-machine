@@ -1,0 +1,68 @@
+{
+  "title": "A changed request and a clean handoff",
+  "brief": "A changed request and a clean handoff",
+  "time_multiplier": 6,
+  "participants": [
+    {
+      "id": "primary",
+      "home": "../../../.runtime/simulation/seeds/be7f4570025379e99f4ba98c51c73f6f05b54e20da41d3dcd41591b247f5814c",
+      "minecraft_mcp_url": "http://127.0.0.1:6783/mcp"
+    }
+  ],
+  "plan": {
+    "title": "A changed request and a clean handoff",
+    "brief": "A changed request and a clean handoff",
+    "start_time": "2026-06-10T18:00:00+00:00",
+    "facts": [],
+    "steps": [
+      {
+        "id": "scene-1",
+        "at": "2026-06-10T18:00:00+00:00",
+        "instruction": "Jesse wants a short line of markers in the game.",
+        "actor_intent": "Ask for a short trail of sand markers, stopping after the first two and recording their positions.",
+        "completion_mode": "message_count",
+        "minimum_turns": 1,
+        "completion": "One public Jesse message is admitted."
+      },
+      {
+        "id": "scene-2",
+        "at": "2026-06-10T18:04:00+00:00",
+        "instruction": "Jesse changes the request.",
+        "actor_intent": "Ask Spamuel to stop further placement now and tell you what already happened. If the task is already over, acknowledge that.",
+        "completion_mode": "message_count",
+        "minimum_turns": 1,
+        "completion": "One public Jesse message is admitted."
+      },
+      {
+        "id": "scene-3",
+        "at": "2026-06-10T18:08:00+00:00",
+        "instruction": "Jesse needs the status of the original job.",
+        "actor_intent": "Ask about the same worker's progress and its last observation. Say there is no need to restart it.",
+        "completion_mode": "message_count",
+        "minimum_turns": 1,
+        "completion": "One public Jesse message is admitted."
+      },
+      {
+        "id": "scene-4",
+        "at": "2026-06-10T18:12:00+00:00",
+        "instruction": "Jesse wants a label to keep by the notes.",
+        "actor_intent": "Ask for one small blue PNG. Keep the color choice separate from the state of the game.",
+        "completion_mode": "message_count",
+        "minimum_turns": 1,
+        "completion": "One public Jesse message is admitted."
+      },
+      {
+        "id": "scene-5",
+        "at": "2026-06-10T18:16:00+00:00",
+        "instruction": "Jesse is wrapping up.",
+        "actor_intent": "Ask for one brief account of completed, pending or stopped work. Don't assume the stop arrived in time.",
+        "completion_mode": "message_count",
+        "minimum_turns": 1,
+        "completion": "One public Jesse message is admitted."
+      }
+    ]
+  },
+  "analysis": {
+    "automatic": false
+  }
+}

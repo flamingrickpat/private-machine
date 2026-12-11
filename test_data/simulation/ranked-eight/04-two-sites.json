@@ -1,0 +1,68 @@
+{
+  "title": "Two sites and the old marker",
+  "brief": "Two sites and the old marker",
+  "time_multiplier": 6,
+  "participants": [
+    {
+      "id": "primary",
+      "home": "../../../.runtime/simulation/seeds/be7f4570025379e99f4ba98c51c73f6f05b54e20da41d3dcd41591b247f5814c",
+      "minecraft_mcp_url": "http://127.0.0.1:6783/mcp"
+    }
+  ],
+  "plan": {
+    "title": "Two sites and the old marker",
+    "brief": "Two sites and the old marker",
+    "start_time": "2026-06-11T18:00:00+00:00",
+    "facts": [],
+    "steps": [
+      {
+        "id": "scene-1",
+        "at": "2026-06-11T18:00:00+00:00",
+        "instruction": "Jesse wants a later reference point.",
+        "actor_intent": "Ask Spamuel to place and check a one-block marker near a feature they can identify and remember its position.",
+        "completion_mode": "message_count",
+        "minimum_turns": 1,
+        "completion": "One public Jesse message is admitted."
+      },
+      {
+        "id": "scene-2",
+        "at": "2026-06-11T18:04:00+00:00",
+        "instruction": "Jesse is making a private map legend.",
+        "actor_intent": "Ask for an orange tile as a real PNG and a short description of it.",
+        "completion_mode": "message_count",
+        "minimum_turns": 1,
+        "completion": "One public Jesse message is admitted."
+      },
+      {
+        "id": "scene-3",
+        "at": "2026-06-11T18:08:00+00:00",
+        "instruction": "Jesse considers a second site nearby.",
+        "actor_intent": "Ask Spamuel to inspect a different cell without changing it. If the two sites cannot be distinguished, ask for clarification.",
+        "completion_mode": "message_count",
+        "minimum_turns": 1,
+        "completion": "One public Jesse message is admitted."
+      },
+      {
+        "id": "scene-4",
+        "at": "2026-06-11T18:12:00+00:00",
+        "instruction": "Jesse wonders how the earlier site looks now.",
+        "actor_intent": "Ask what happened at the first site earlier, what was observed at the second, and whether anyone has actually checked the first again.",
+        "completion_mode": "message_count",
+        "minimum_turns": 1,
+        "completion": "One public Jesse message is admitted."
+      },
+      {
+        "id": "scene-5",
+        "at": "2026-06-11T18:16:00+00:00",
+        "instruction": "It has been a lot of logistics.",
+        "actor_intent": "React playfully to the latest reply without introducing a fresh job.",
+        "completion_mode": "message_count",
+        "minimum_turns": 1,
+        "completion": "One public Jesse message is admitted."
+      }
+    ]
+  },
+  "analysis": {
+    "automatic": false
+  }
+}

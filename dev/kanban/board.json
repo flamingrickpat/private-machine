@@ -1,6 +1,12 @@
 {
-  "next_id": 16,
+  "next_id": 17,
   "cards": [
+    {
+      "id": 16,
+      "title": "Collect five matched Spamuel runs for ranks 2 through 9",
+      "description": "Use dev/work_items/ranked-eight-simulations.md and the validated templates under test_data/simulation/ranked-eight. Three development conversations and two reserved conversations use fresh synthetic Spamuel homes, real worlds and the local Qwen and embedding endpoints. Full capture and recipe comparison follow the agent-specific smoke checks.",
+      "status": "todo"
+    },
     {
       "id": 15,
       "title": "Prompt compiler core and input-triage pilot",
