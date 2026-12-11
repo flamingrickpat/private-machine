@@ -1,6 +1,12 @@
 {
-  "next_id": 15,
+  "next_id": 16,
   "cards": [
+    {
+      "id": 15,
+      "title": "Prompt compiler core and input-triage pilot",
+      "description": "Reusable compiler and early-triage integration implemented. Inspect the live comparison, model studies, and outstanding acceptance in dev/work_items/prompt-compiler-pilot.md. Owner review precedes wider integration. Specification: HANDOFF_prompt_compiler.md.",
+      "status": "doing"
+    },
     {
       "id": 13,
       "title": "Gamma G03: unconscious valence and reflective inference",

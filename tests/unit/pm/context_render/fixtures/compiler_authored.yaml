@@ -1,0 +1,54 @@
+spec_version: 2
+prompt_id: input_triage
+contract_version: "authoring-v2"
+abstract: false
+description: Judge whether past dialogue helps classify a new partner message.
+params:
+  candidate_cap: {type: int, default: 24, domain: {min: 8, max: 64, step: 4}, tune: true}
+  optional_item_cap: {type: int, default: 4, domain: {min: 0, max: 16, step: 1}, tune: true}
+  optional_token_cap: {type: int, default: 800, domain: {min: 0, max: 2000, step: 100}, tune: true}
+  input_cap: {type: int, default: 4096, domain: {min: 2048, max: 8192, step: 256}, tune: true}
+  output_cap: {type: int, default: 512, domain: {min: 128, max: 1024, step: 64}, tune: true}
+  presentation: {type: enum, default: compact, domain: [compact, markdown, xml], tune: true}
+sources:
+  required:
+    from: {kind: contract_required}
+    order: {by: contract}
+  optional_context:
+    from: {kind: authorized_records, pool: dialogue}
+    rank:
+      combine: rrf
+      rank_constant: 60
+      candidate_cap: {param: candidate_cap}
+      inputs:
+        - {kind: embedding, anchor: task_query}
+        - {kind: bm25, anchor: task_query}
+    assess: {kind: classifier, profile: usefulness, rubric: optional_context_utility, admission: reviewed-labels}
+    dependencies: {policy: contract}
+    pack:
+      max_items: {param: optional_item_cap}
+      max_tokens: {param: optional_token_cap}
+      allow_empty: true
+      preferred_detail: full
+      alternatives: [brief, title]
+    order: {by: selection}
+    label: Prior dialogue
+blocks:
+  instructions: Classify the incoming message in the current relationship.
+  optional_context_utility: Determine whether this dialogue helps interpret the current message.
+budget:
+  input_max_tokens: {param: input_cap}
+  optional_allocations: {optional_context: {rest: true}}
+  overflow: fit
+layout:
+  - message:
+      role: system
+      segments: [{reuse: global, text: "{{ block.instructions }}"}]
+  - message:
+      role: user
+      segments:
+        - {reuse: snapshot, text: "{{ source.required }}"}
+        - {reuse: call, text: "{{ source.optional_context }}"}
+output: {from: task_contract}
+policies: {format: {param: presentation}}
+request: {max_output_tokens: {param: output_cap}}

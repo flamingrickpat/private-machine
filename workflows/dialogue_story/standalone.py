@@ -17,6 +17,7 @@ from uuid import uuid4
 from pathlib import Path
 from pydantic import BaseModel, JsonValue
 
+from pm.utils.llm_validation import format_error
 from pm.constants import Sampler
 from pm.utils import yaml_util
 
@@ -35,7 +36,7 @@ from pm.context_render.correction import render_regeneration_feedback
 from pm.context_render.turns import Role, Turn
 from threading import Event
 from pm.runs.workflow_runner import WorkflowRequest, WorkflowResult, WorkflowRunner, WorkflowStatus
-from workflows.dialogue_story.schemas import StoryQualityScore, StoryReport, StoryRequest, StorySituation, EvaluationPrompts
+from workflows.dialogue_story.schemas import StoryQualityScore, StoryReplayRequest, StoryReport, StoryRequest, StorySituation, EvaluationPrompts
 from workflows.public_speech.speech_text import reject_classifier_report
 from pm.memory.bash_view import MemoryBashEnvironment
 
@@ -69,7 +70,7 @@ def generate_story(
     ghost: MemoryStore,
     environment: MemoryBashEnvironment,
     client: ChatClient,
-    request: StoryRequest,
+    request: StoryRequest | StoryReplayRequest,
     runtime_root: Path,
     run_id: str,
     *,
@@ -182,7 +183,7 @@ async def evaluate_candidate(
         try:
             return StoryQualityScore.model_validate(extract_json(raw))
         except (JsonOutputError, ValidationError) as error:
-            problem = str(error)
+            problem = format_error(error)
             rejected_answer = raw
             if attempt == evaluator.connection.io.validation_attempts:
                 raise AnswerAttemptsExhausted(raw, problem) from error

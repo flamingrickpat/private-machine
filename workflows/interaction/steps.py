@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from pm_workflows.python_role import RoleContext
 
+from pm.utils.llm_validation import format_error
 from pm.llm.role_model import role_model
 from pm.llm.completion import AnswerAttemptsExhausted
 from copy import deepcopy
@@ -99,7 +100,7 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
     try:
         answer = complete(context, messages, InteractionDecision, validation_context=check)
     except AnswerAttemptsExhausted as error:
-        context.kernel_data.joinpath("interaction-decision-rejected.txt").write_text(str(error), encoding="utf-8")
+        context.kernel_data.joinpath("interaction-decision-rejected.txt").write_text(format_error(error), encoding="utf-8")
         answer = decide.retained_decision(InteractionDecision, error, check)
         if not answer.variants:
             answer = InteractionDecision(variants=["Answer the partner's latest message from the available evidence."])

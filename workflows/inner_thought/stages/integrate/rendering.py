@@ -12,6 +12,7 @@ See ``workflows/inner_thought/host.py`` for the loop overview.
 """
 from __future__ import annotations
 
+from pm.utils.llm_validation import format_error
 from pm.llm.generation import GenerationSettings
 
 from dataclasses import dataclass
@@ -126,7 +127,7 @@ def run(context: RoleContext) -> PrivateRoleResult:
                 validate_graph_outcome_rules(result, request.graph_outcome_rules, known)
         except (ValidationError, JsonOutputError, ValueError) as error:
             attempt += 1
-            correction = str(error)
+            correction = format_error(error)
             context.runtime.environment.write_text(f"scratch/integration-rejected-{attempt:03}.txt", raw + "\n" + correction)
             continue
         break

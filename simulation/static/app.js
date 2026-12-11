@@ -12,11 +12,20 @@ let polling = false;
 let reportKey = "";
 let recordCheckpoint = "";
 let recordFeedback = {};
+let visibleRecordLimit = 40;
 let actorSummary = null;
 let profileHome = null;
 let factsRenderKey = "";
 const renderedConversations = new WeakMap();
 const RUN_TABS = ["conversation", "facts", "evidence", "script", "analysis", "debugger"];
+const modelActions = "#start-capture,#load-canon,#generate,#create-run,#fork,#save-review,#save-capture-review,#save-analysis-settings,#rerun-analysis,[data-write]";
+let pendingActions = 0;
+
+function busy(message) {
+  const bar = $("operation");
+  bar.hidden = !message;
+  bar.querySelector("span").textContent = message || "";
+}
 
 function savedView() {
   try {
@@ -55,10 +64,20 @@ function notice(error) {
 }
 function action(id, callback) {
   $(id).addEventListener("click", async () => {
+    const control = $(id);
+    if (control.hasAttribute("aria-busy")) return;
     notice(null);
-    $(id).disabled = true;
+    control.setAttribute("aria-disabled", "true");
+    control.setAttribute("aria-busy", "true");
+    pendingActions++;
+    busy(control.dataset.pending || control.textContent.trim() + "…");
     try { await callback(); } catch (error) { notice(error); }
-    finally { $(id).disabled = false; }
+    finally {
+      pendingActions--;
+      if (!pendingActions) busy("");
+      control.removeAttribute("aria-busy");
+      control.removeAttribute("aria-disabled");
+    }
   });
 }
 function show(section, title, status = "Ready") {
@@ -118,7 +137,12 @@ function runStatusLabel(status) {
 
 async function refreshCatalog() {
   catalog = await api("/api/catalog");
+  $("model-banner").hidden = Boolean(catalog.config);
+  for (const control of document.querySelectorAll(modelActions)) {
+    if (!catalog.config) control.disabled = true;
+  }
   $("captures").replaceChildren();
+  $("capture-group").hidden = !catalog.captures?.length;
   for (const capture of catalog.captures || []) {
     const button = node("button", capture.title);
     button.disabled = !capture.available;
@@ -132,14 +156,7 @@ async function refreshCatalog() {
     button.addEventListener("click", () => openHome(home).catch(notice));
     $("homes").append(button);
   }
-  $("runs").replaceChildren();
-  for (const run of catalog.runs) {
-    const button = node("a", run.title, "run-link");
-    button.dataset.runId = run.id;
-    button.href = `#run/${encodeURIComponent(run.id)}/conversation`;
-    button.append(node("small", `${runStatusLabel(run.status)} · attempt ${run.attempt}`));
-    $("runs").append(button);
-  }
+  renderRunLinks();
   for (const id of ["primary", "secondary"]) {
     const current = $(id).value;
     $(id).replaceChildren();
@@ -148,6 +165,25 @@ async function refreshCatalog() {
     if ([...$(id).options].some(option => option.value === current)) $(id).value = current;
   }
 }
+function renderRunLinks() {
+  const query = $("run-search").value.trim().toLowerCase();
+  const sort = $("sort-runs").value;
+  const runs = catalog.runs.filter(run => [run.title, run.brief, run.id, run.status].join(" ").toLowerCase().includes(query));
+  runs.sort((a, b) => sort === "recent" ? b.created_at.localeCompare(a.created_at) : a[sort].localeCompare(b[sort]));
+  $("runs").replaceChildren();
+  if (!runs.length) $("runs").append(node("p", query ? "No runs match your search." : "Your first simulation will appear here.", "muted"));
+  for (const run of runs) {
+    const button = node("a", run.title, "run-link");
+    button.dataset.runId = run.id;
+    button.href = `#run/${encodeURIComponent(run.id)}/conversation`;
+    if (run.brief) button.append(node("span",run.brief,"run-situation"));
+    button.append(node("small", `${runStatusLabel(run.status)} · ${run.created_at.slice(0,16).replace("T"," ")} UTC`));
+    if (run.id === selectedRun) button.setAttribute("aria-current", "page");
+    $("runs").append(button);
+  }
+}
+$("run-search").addEventListener("input", renderRunLinks);
+$("sort-runs").addEventListener("change", renderRunLinks);
 async function refreshActorProfile() {
   const home = $("primary").value;
   if (!home) return;
@@ -209,6 +245,11 @@ function showHistory() {
 }
 async function openRun(id, tab = "conversation") {
   selectedRun = id;
+  runState = null;
+  $("ghost-actions").hidden = true;
+  $("continuation").hidden = true;
+  $("debugger-frame").removeAttribute("src");
+  renderRunLinks();
   selectedHome = null;
   selectedCapture = null;
   reportKey = "";
@@ -236,19 +277,36 @@ async function updateRun() {
   const active = ["starting", "running"].includes(runState.status);
   const draining = active && runState.requested_status;
   for (const button of document.querySelectorAll("[data-command]")) {
-    button.disabled = Boolean(draining) || (button.dataset.command === "start" ? active || runState.status === "completed" : !active || !runState.owns_attempt);
+    button.disabled = !catalog.config || button.hasAttribute("aria-busy") || Boolean(draining) || (button.dataset.command === "start" ? active || runState.status === "completed" : !active || !runState.owns_attempt);
   }
   const labels = {title: runState.title,
     status: draining ? `${draining} requested · draining` : statusLabel,
     "run-progress": `${draining ? draining + " requested" : statusLabel} | Stage ${Math.min(runState.step_index + 1, value.plan.steps.length)} / ${value.plan.steps.length} · Story ${runState.clock} | Last saved ${runState.last_saved_at || "unknown"}`};
   for (const [name, text] of Object.entries(labels)) if ($(name).textContent !== text) $(name).textContent = text;
   renderChat($("conversation"), runState.timeline);
+  const bar = $("scene-progress");
+  bar.hidden = true;
+  if (value.plan.steps.every(step => step.completion_mode === "message_count")) {
+    const total = value.plan.steps.reduce((sum, step) => sum + step.minimum_turns, 0);
+    const delivered = runState.timeline.filter(row => row.kind === "actor").length;
+    const phase = runState.status === "running" ? (runState.pending_input ? "Processing the delivery" : "Preparing the next message") : statusLabel;
+    bar.hidden = false; bar.max = total; bar.value = delivered;
+    $("run-progress").textContent = `${delivered} / ${total} Jesse messages delivered · ${phase} · Story ${runState.clock}`;
+  }
+  if (value.startup_progress?.length) {
+    const prepared = value.startup_progress.map(row => `${row.participant}: ${row.ready.toLocaleString()} / ${row.total.toLocaleString()} stored vectors`);
+    bar.hidden = false; bar.max = value.startup_progress.reduce((sum, row) => sum + row.total, 0);
+    bar.value = value.startup_progress.reduce((sum, row) => sum + row.ready, 0);
+    $("run-progress").textContent = "Starting character · " + prepared.join(" · ");
+  }
+  await updateGhostActions(id);
   await updateAnalysis(id);
   if (id !== selectedRun) return;
   const factsKey = JSON.stringify([id, value.plan.facts, runState.facts]);
   if (factsKey !== factsRenderKey) {
     factsRenderKey = factsKey;
     $("facts").replaceChildren(node("h2", "Required facts"));
+    if (!value.plan.facts.length) $("facts").append(node("p", "This conversation ends after its scheduled messages. There are no required story facts.", "muted"));
     for (const fact of value.plan.facts) {
       const line = node("div", undefined, "fact");
       line.append(node("span", runState.facts[fact.id] ? "✓" : "○", "check"), node("span", fact.text));
@@ -283,34 +341,55 @@ async function openReport(path) {
   panel.replaceChildren(node("h2", `Attempt ${report.run.attempt} · ${report.run.status}`), node("p", `Human review: ${report.human_review}. Fact checks are automated.`, "muted"));
   if (report.coordinated_checkpoint) {
     const restore = node("button", "Restore all participants to this checkpoint", "secondary");
-    restore.disabled = ["running", "starting"].includes(runState.status);
+    restore.disabled = !catalog.config || ["running", "starting"].includes(runState.status);
     restore.addEventListener("click", async () => {
       try { await api(`/api/runs/${selectedRun}/restore`, {attempt: report.run.attempt}); await updateRun(); }
       catch (error) { notice(error); }
     });
     panel.append(restore, node("p", "Restore archives the later branch and retains its reports.", "muted"));
   }
-  const links = node("div", undefined, "report-links");
   for (const [id, participant] of Object.entries(report.participants)) {
-    const prefix = `${base}/evidence/${id}/`;
-    const historyButton = node("button", `${id}: History and forks`, "secondary");
-    historyButton.addEventListener("click", () => openHome({id: participant.home, folder: `${report.run.title} / ${id}`}).catch(notice));
-    links.append(historyButton);
-    for (const [label, source] of [["Chat", participant.chat], ["Private activity", participant.activity], ["Transactions", participant.transactions], ...participant.cycles.map(cycle => [`${cycle.slot} · tick ${cycle.tick_id}`, cycle.path])]) {
-      const button = node("button", `${id} · ${label}`, "secondary");
-      button.addEventListener("click", () => readPackage(prefix + source, `${id} · ${label}`).catch(notice));
-      links.append(button);
+    const prefix = base + "/evidence/" + id + "/";
+    const section = node("section", undefined, "evidence-actor");
+    section.append(node("h3", id), node("p", participant.cycles.length + " captured cycles and " + participant.prompt_files.length + " prompt files.", "muted"));
+    const live = node("a", "Inspect this character home");
+    live.href = "/ghosts/" + encodeURIComponent(selectedRun) + "/" + encodeURIComponent(id) + "/";
+    live.target = "_blank"; live.rel = "noopener";
+    section.append(live);
+    const group = node("details");
+    group.append(node("summary", "Browse this attempt's saved evidence"));
+    const query = node("input"); query.type = "search"; query.ariaLabel = "Search saved evidence"; query.placeholder = "Find a cycle, package or prompt file";
+    const order = node("select"); order.ariaLabel = "Evidence order";
+    order.add(new Option("Capture order", "capture")); order.add(new Option("Name A-Z", "name"));
+    const list = node("div", undefined, "report-links");
+    const rows = [
+      {label:"Public conversation", path:participant.chat},
+      {label:"Private activity", path:participant.activity},
+      {label:"Transactions", path:participant.transactions},
+      ...participant.cycles.map(cycle => ({label:cycle.slot + " / Cycle " + cycle.tick_id, path:cycle.path})),
+      ...participant.prompt_files.map(file => ({label:file, path:file}))
+    ];
+    let limit = 30;
+    function draw() {
+      const term = query.value.toLowerCase();
+      const matches = rows.filter(row => (row.label + " " + row.path).toLowerCase().includes(term));
+      if (order.value === "name") matches.sort((a,b) => a.label.localeCompare(b.label));
+      list.replaceChildren();
+      for (const row of matches.slice(0,limit)) {
+        const button = node("button", row.label, "secondary");
+        button.onclick = () => readPackage(prefix + row.path, id + " / " + row.label).catch(notice);
+        list.append(button);
+      }
+      if (!matches.length) list.append(node("p","No captured files match your search.","muted"));
+      if (matches.length > limit) {
+        const more = node("button", "Show more (" + (matches.length-limit) + " remaining)", "secondary");
+        more.onclick = () => { limit += 30; draw(); }; list.append(more);
+      }
     }
-    const details = node("details");
-    details.append(node("summary", `${id} · ${participant.prompt_files.length} captured prompt files`));
-    for (const source of participant.prompt_files) {
-      const button = node("button", source, "quiet");
-      button.addEventListener("click", () => readPackage(prefix + source, source).catch(notice));
-      details.append(button);
-    }
-    panel.append(details);
+    query.oninput = () => {limit=30; draw();}; order.onchange = draw;
+    group.addEventListener("toggle", () => {if (group.open) draw();});
+    group.append(query, order, list); section.append(group); panel.append(section);
   }
-  panel.append(links);
 }
 async function readPackage(path, title) {
   path = path.replaceAll("\\", "/");
@@ -321,6 +400,8 @@ async function readPackage(path, title) {
   $("reader-title").textContent = title;
   packages = typeof value === "string" ? [{content: value}] : value.records || value.transactions || [value];
   $("record-filter").value = "";
+  $("record-order").value = "capture";
+  visibleRecordLimit = 40;
   let display = null;
   if (value.schema_id === "pm.record-package.v1") {
     display = await api("/api/present", {package: value});
@@ -332,9 +413,16 @@ async function readPackage(path, title) {
 }
 function renderRecords() {
   const query = $("record-filter").value.toLocaleLowerCase();
-  const records = packages.filter(value => JSON.stringify(value).toLocaleLowerCase().includes(query));
+  const exactId = query.match(/^#([0-9]+)$/);
+  const records = exactId ? packages.filter(row => (row.data || row).id === Number(exactId[1]))
+    : packages.filter(value => JSON.stringify(value).toLocaleLowerCase().includes(query));
+  const order = $("record-order").value;
+  if (order !== "capture") {
+    const key = row => (row.data || row).id ?? Number.MAX_SAFE_INTEGER;
+    records.sort((a,b) => order === "asc" ? key(a) - key(b) : key(b) - key(a));
+  }
   $("records").replaceChildren();
-  for (const wrapped of records) {
+  for (const wrapped of records.slice(0,visibleRecordLimit)) {
     const data = wrapped.data || wrapped;
     const card = node("details", undefined, "record");
     card.open = records.length < 8;
@@ -354,6 +442,7 @@ function renderRecords() {
       const rating = node("input"); rating.type = "number"; rating.min = "1"; rating.max = "5";
       rating.placeholder = "Unrated"; rating.value = recordFeedback[feedbackKey]?.rating ?? "";
       const save = node("button", "Save record feedback", "secondary");
+      save.disabled = !catalog.config;
       save.addEventListener("click", async () => {
         try {
           const value = {notes: notes.value, rating: rating.value ? Number(rating.value) : null};
@@ -378,6 +467,11 @@ function renderRecords() {
     }
     $("records").append(card);
   }
+  if (!records.length) $("records").append(node("p","No captured records match your search.","muted"));
+  if (records.length > visibleRecordLimit) {
+    const more = node("button", `Show more records (${records.length-visibleRecordLimit} remaining)`, "secondary");
+    more.onclick = () => {visibleRecordLimit += 40; renderRecords();}; $("records").append(more);
+  }
 }
 action("new", async () => { selectedRun = null; selectedHome = null; selectedCapture = null; rememberView(null); history.replaceState(null, "", location.pathname); show("setup", "New simulation"); if (profileHome !== $("primary").value) await refreshActorProfile(); });
 action("reload", refreshCatalog);
@@ -399,9 +493,22 @@ action("create-run", async () => {
 action("fork", async () => { const name = prompt("New home folder name", selectedHome.folder + "-fork"); if (name) { await job("/api/homes/fork", {source: selectedHome.id, snapshot: $("snapshot").value, name}); await refreshCatalog(); } });
 action("earlier", async () => { shownHistory += 100; showHistory(); });
 $("snapshot").addEventListener("change", async () => { try { const result = await api(`/api/history?home=${encodeURIComponent(selectedHome.id)}&snapshot=${encodeURIComponent($("snapshot").value)}`); historyRows = result.messages; shownHistory = 100; showHistory(); } catch (error) { notice(error); } });
-for (const button of document.querySelectorAll("[data-command]")) button.addEventListener("click", async () => { try { await api(`/api/runs/${selectedRun}/${button.dataset.command}`, {}); await updateRun(); } catch (error) { notice(error); } });
+for (const button of document.querySelectorAll("[data-command]")) button.addEventListener("click", async () => {
+  const run = selectedRun;
+  button.disabled = true;
+  button.setAttribute("aria-busy","true");
+  busy(`Sending ${button.dataset.command} to the simulation…`);
+  try { await api(`/api/runs/${run}/${button.dataset.command}`, {}); }
+  catch (error) { notice(error); }
+  finally {
+    button.removeAttribute("aria-busy");
+    busy("");
+    if (run === selectedRun) updateRun().catch(notice);
+  }
+});
 for (const button of document.querySelectorAll("[data-tab]")) button.addEventListener("click", () => selectRunTab(button.dataset.tab));
-$("record-filter").addEventListener("input", renderRecords);
+$("record-filter").addEventListener("input", () => {visibleRecordLimit=40;renderRecords();});
+$("record-order").addEventListener("change", renderRecords);
 action("save-review", async () => { const rating = $("review-rating").value; await api(`/api/runs/${selectedRun}/feedback`, {notes: $("review-notes").value, rating: rating ? Number(rating) : null}); $("review-saved").textContent = "Saved separately from captured evidence."; });
 setInterval(async () => { if (!selectedRun || polling) return; polling = true; try { await updateRun(); } catch (error) { notice(error); } finally { polling = false; } }, 2000);
 async function openRoute() {
@@ -485,10 +592,12 @@ action("save-capture-review", async () => {
 async function followRecord(id) {
   let selected = document.getElementById(`record-${id}`);
   if (!selected && recordCheckpoint) {
-    const record = await api(`/api/runs/${selectedRun}/record?checkpoint=${encodeURIComponent(recordCheckpoint)}&id=${id}`);
-    record.links = await api("/api/record-links", {record: record.data});
-    packages.unshift(record);
-    $("record-filter").value = "";
+    if (!packages.some(row => (row.data || row).id === id)) {
+      const record = await api(`/api/runs/${selectedRun}/record?checkpoint=${encodeURIComponent(recordCheckpoint)}&id=${id}`);
+      record.links = await api("/api/record-links", {record: record.data});
+      packages.push(record);
+    }
+    $("record-filter").value = "#" + id;
     renderRecords();
     selected = document.getElementById(`record-${id}`);
   }

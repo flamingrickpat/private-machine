@@ -14,6 +14,7 @@ import hashlib
 import json
 
 import tiktoken
+from pm.context_render.provenance import render_field, render_section
 
 from pm.context_render.budget import RequiredContextTooLarge
 from pm.memory.dependencies import SourceDependency, capture_source, changed_dependencies
@@ -32,6 +33,7 @@ class EntityContextChanged(RuntimeError):
     """Relevant current meaning changed; refresh this direction before acceptance."""
 
 
+@render_field
 def _claim_line(item: EntityClaimView) -> str:
     """Keep a complete assertion, its epistemic role, and its actual evidence sources."""
     claim = item.claim
@@ -155,6 +157,7 @@ def project_entity_context(view: Snapshot, *, query: EntityProjectionQuery,
         omitted_claim_count=len(relevant) - len(selected))
 
 
+@render_section
 def render_entity_context(context: EntityContextView, claim_limit: int | None = None) -> str:
     """Render only the admitted claims and derive the ability estimate from that same evidence."""
     claims = context.claims if claim_limit is None else context.claims[:claim_limit]

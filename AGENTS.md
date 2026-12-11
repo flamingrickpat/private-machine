@@ -701,6 +701,52 @@ For each meaningful implementation or refactor, report in this order:
 
 Do not claim tests pass because they would pass in a normal CI setup. Do not call code complete because it parses, because an agent said so, or because a build succeeded while real behavior remains untested.
 
+## UI design and completion
+
+UI requests describe work the owner wants to accomplish. Preserve explicit
+constraints and take responsibility for unspecified interaction and
+presentation decisions.
+
+For PM web applications, use the repository's [PM web inspection skill](.agents/skills/pm-web-inspection/SKILL.md) with Impeccable. The simulation workspace and the standalone memory debugger share a compact light workspace with white panels, blue actions and a visible selection. Use the same inspector when a ghost opens inside a simulation.
+
+Before substantial UI changes:
+- Inspect the existing screen, representative data, and relevant API behavior.
+- Identify the primary user tasks and how successful completion will be
+  demonstrated. Keep the brief short.
+- Choose an interaction structure that supports those tasks. Explain material
+  tradeoffs; do not use backend serialization as the screen design by default.
+- Resolve ordinary design decisions independently. Ask only about consequential
+  ambiguity that cannot reasonably be resolved from project context.
+
+Implement the complete interaction required by the tasks. For data views,
+consider finding, ordering, selecting, reading, and navigating together.
+Search and sorting must cover the intended dataset; make meaningful scope
+limitations explicit. Preserve investigation context across navigation and
+updates where relevant.
+
+Use wide screens for side-by-side evidence and comparison. Let the owner resize panes. On narrow screens, keep each pane reachable and retain the selection when switching. Keep knoxel types and feature subtypes distinguishable by text and consistent color. A knoxel reference should open either its record or its directed relations over the current investigation. Closing the inspector restores the opening control, selection and scroll position.
+
+Show what the model saw in reading order. Make its inputs, omissions, rendering rules and source available at the point of inspection. Label comparisons **Before** and **After** and show which version owns each change. Keep raw receipts and full recipe diffs within reach.
+
+Make important loading, empty, no-match, failure, and stale-data states
+understandable. Add controls because they serve a task, not because a generic
+checklist mentions them. Follow existing useful conventions and improve
+inconsistent ones within the task's scope.
+
+Before declaring completion:
+- Run the application and perform the primary tasks through its browser UI
+  using representative data, including relevant awkward cases.
+- Check readability and interaction, not merely the presence of elements.
+- Look at the rendered screen at an ultrawide desktop size and a narrow width. Use a real capture to exercise the changed interaction, including the trip back from its evidence. For live views, check what happens to a reader's place when new data arrives.
+- Fix blockers and major friction in the changed workflows.
+- Report what was demonstrated and any material limitation. Clearly state
+  when browser verification could not be performed.
+
+For substantial screen changes, obtain an independent task-based review.
+Findings must describe an observable problem and its consequence for the user.
+Compilation, screenshots, and reviewer approval alone do not establish that
+the intended task works.
+
 ## 20. Agent self-review: disallowed shortcuts
 
 Before finalizing a change, answer all of these with evidence:

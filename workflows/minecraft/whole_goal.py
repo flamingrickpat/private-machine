@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, ValidationError
 from pm_workflows.drivers import PmCoderDriver
 from pm_workflows.python_role import RoleContext
 
+from pm.utils.llm_validation import format_error
 from pm.host.durable_files import atomic_json
 from pm.host.mcp_listeners import serve_services
 from pm.llm.concurrency import InferenceRole, inference_role
@@ -238,7 +239,7 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                             "Your last message had no valid final goal report. Use your tool receipts and inspect "
                             "uncertain effects before taking further action. If the goal already holds, return the "
                             "completion JSON now. For a real blocker, report the observed obstacle.\n"
-                            f"Report errors: {error.errors(include_input=False, include_url=False)}"
+                            f"Report errors: {format_error(error)}"
                         )
                         continue
                     if ending["revision"] == turn_revision and outcome.revision != turn_revision:

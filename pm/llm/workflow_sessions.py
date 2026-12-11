@@ -9,7 +9,7 @@ end the session.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 import json
@@ -17,7 +17,11 @@ from pathlib import Path
 import sys
 from threading import Event, Lock
 import time
-from typing import Iterator
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pm.utils.llm_validation import format_error
+from pm.llm.stage_model import LazyStageModel
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -27,7 +31,7 @@ from pm.llm.concurrency import connection_admission
 from pm_workflows.inputs import InputError
 from pm_workflows.runtime import AgentModel, WorkflowRuntime, WorkflowTerminated
 
-from pm.llm.activation import ModelActivation
+from pm.llm.activation import ModelActivation, ModelCatalog
 from pm.llm.http_client import JsonClient, ModelError, cancellable, EndpointRetry
 from pm.llm.config import Connection, LlmPreset, ModelConfig, resolve_connection
 
@@ -49,8 +53,24 @@ def wait_before_retry(cancel: Event, delay_seconds: float = 30) -> None:
         time.sleep(0.1)
 
 
-_serving_contexts: dict[Connection, tuple[int, str]] = {}
+@dataclass(slots=True)
+class ServingDiscovery:
+    """One endpoint's load revision and in-flight serving-capacity discovery."""
+    lock: Lock
+    load_revision: int = 0
+    limits: tuple[int, str] | None = None
+
+
 _serving_context_lock = Lock()
+_discovery_by_connection: dict[Connection, ServingDiscovery] = {}  # pm-lint: allow PM004 -- per-connection serving capability cache
+
+
+def invalidate_serving_context(connection: Connection) -> None:
+    with _serving_context_lock:
+        state = _discovery_by_connection.get(connection)
+        if state is not None:
+            state.load_revision += 1
+            state.limits = None
 
 
 async def serving_context(connection: Connection, cancel: Event, *, live_test: bool = False) -> tuple[int, str]:
@@ -61,8 +81,8 @@ async def serving_context(connection: Connection, cancel: Event, *, live_test: b
     ``override_context`` can reduce the resolved window.
     Local training context metadata cannot establish serving limits.
     Cancellation closes the discovery request. No source context is clipped.
-    Successful discovery is shared by equal resolved connections until process
-    exit. Concurrent callers wait for the same discovery; failures are not cached.
+    Successful discovery is shared by equal resolved connections until the next
+    model activation. Concurrent callers wait for the same discovery; failures are not cached.
 
     An endpoint that is down, or that has not finished loading, is waited
     out. The discovery call repeats every 30 seconds until the endpoint
@@ -70,28 +90,42 @@ async def serving_context(connection: Connection, cancel: Event, *, live_test: b
     returns the first error instead, for startup probes, tests, and gates.
     """
     if connection.context_window is not None:
-        return min(connection.context_window, connection.override_context or connection.context_window), "configuration"
-    # Configuration is fixed until restart. A thread lock also coordinates
-    # callers using separate asyncio.run() event loops; no async client is shared.
-    while not _serving_context_lock.acquire(blocking=False):
+        return per_slot_context(connection, min(connection.context_window, connection.override_context or connection.context_window)), "configuration"
+    with _serving_context_lock:
+        state = _discovery_by_connection.get(connection)
+        if state is None:
+            state = ServingDiscovery(Lock())
+            _discovery_by_connection[connection] = state
+    while not state.lock.acquire(blocking=False):
         if cancel.is_set():
             raise asyncio.CancelledError
         await asyncio.sleep(0.01)
     try:
-        if cancel.is_set():
-            raise asyncio.CancelledError
-        if connection not in _serving_contexts:
-            retry = EndpointRetry(f"Serving context at {connection.base_url}", cancel, live_test=live_test)
-            while True:
-                try:
-                    _serving_contexts[connection] = await _discover_serving_context(connection, cancel)
-                    break
-                except (ModelError, httpx.HTTPError) as error:
-                    await retry.wait(error)
-
-        return _serving_contexts[connection]
+        retry = EndpointRetry(f"Serving context at {connection.base_url}", cancel, live_test=live_test)
+        while True:
+            if cancel.is_set():
+                raise asyncio.CancelledError
+            with _serving_context_lock:
+                if state.limits is not None:
+                    return state.limits
+                started_revision = state.load_revision
+            try:
+                window, source = await _discover_serving_context(connection, cancel)
+            except (ModelError, httpx.HTTPError) as error:
+                await retry.wait(error)
+                continue
+            with _serving_context_lock:
+                if state.load_revision == started_revision:
+                    state.limits = (per_slot_context(connection, window), source)
+                    return state.limits
     finally:
-        _serving_context_lock.release()
+        state.lock.release()
+
+
+def per_slot_context(connection: Connection, serving_window: int) -> int:
+    if connection.shared_context_tokens is None:
+        return serving_window
+    return min(serving_window, connection.shared_context_tokens // connection.max_concurrent_requests)
 
 
 async def _discover_serving_context(connection: Connection, cancel: Event) -> tuple[int, str]:
@@ -101,8 +135,8 @@ async def _discover_serving_context(connection: Connection, cancel: Event) -> tu
         # OpenRouter owns provider routing. Its catalog supplies the context
         # bound when the operator does not configure a smaller bound.
         result = await JsonClient(connection, live_test=True).request("GET", "models", cancel=cancel)
-        entries = result.get("data", [])
-        selected = next((item for item in entries if item.get("id") == connection.model), None)
+        catalog = ModelCatalog.model_validate(result)
+        selected = next((entry for entry in catalog.data if entry["id"] == connection.model), None)
         value = selected.get("context_length") if selected else None
         if type(value) is not int or value <= 0:
             raise ModelError("OpenRouter has no context bound for the configured model.")
@@ -140,11 +174,30 @@ class WorkflowModels:
         self.connections = {str(name): resolve_connection(config, preset=name) for name in config.chat}
         for connection in self.connections.values():
             connection_admission(connection)
+        self.compiler_endpoints = {key: endpoint.resolve() for key, endpoint in config.compiler_endpoints.items()}
+        self.compiler_routes = config.compiler_routes
         self.owner = owner
         self.recovery_preset = recovery_preset
         self.live_test = live_test
-        self._lock = Lock()
+        self._load_locks: dict[str, Lock] = {}  # pm-lint: allow PM004 -- synchronize readiness inside each model load group
+        for connection in self.connections.values():
+            group = connection.load_group_id or "default"
+            self._load_locks.setdefault(group, Lock())
         self._receipt_lock = Lock()
+
+    def compiler_model(self, prompt_id: str, ghost_name: str, default: LazyStageModel) -> LazyStageModel:
+        """Resolve the character-specific route first, then the prompt route, then the configured stage."""
+        from pm.llm.stage_model import LazyStageModel
+        for scope in (ghost_name, None):
+            for route in self.compiler_routes:
+                if route.prompt_id == prompt_id and route.ghost_name == scope:
+                    primary = LazyStageModel(self.compiler_endpoints[route.endpoint_id], self.owner,
+                                             live_test=default.live_test, capture_options=default.capture_options)
+                    primary.readiness_timeout_seconds = route.readiness_timeout_seconds
+                    primary.fallback_models = tuple(LazyStageModel(self.compiler_endpoints[key], self.owner,
+                        live_test=default.live_test, capture_options=default.capture_options) for key in route.fallback_endpoint_ids)
+                    return primary
+        return default
 
     def bind(self, runtime: WorkflowRuntime, receipt_path: Path) -> WorkflowRuntime:
         """Return an invocation copy with a lazy session and local service log.
@@ -171,7 +224,7 @@ class WorkflowModels:
     @contextmanager
     def session(
         self, name: str, recovery: bool, cancel: Event, *, receipt_path: Path,
-    ) -> Iterator[AgentModel]:
+    ) -> Generator[AgentModel, None, None]:
         """Activate, lease, and release one normal LLM connection.
 
         A dead endpoint holds this call open. Readiness, the lease, and
@@ -192,6 +245,8 @@ class WorkflowModels:
         if connection is None:
             self._record(receipt_path, {**event, "event": "failed", "code": "missing_connection"})
             raise InputError("missing_connection", f"chat connection {selected!r} is not configured")
+        activation = self.owner.for_connection(connection)
+        readiness_lock = self._load_locks[connection.load_group_id or "default"]
         event.update({"base_url": connection.base_url, "model": connection.model})
         started = time.monotonic()
         leased = False
@@ -201,7 +256,7 @@ class WorkflowModels:
             # Calls can then overlap, but activation cannot switch an active
             # model. A dead endpoint holds the lock through its retries, which
             # is correct: no other session can use that endpoint either.
-            while not self._lock.acquire(timeout=0.1):
+            while not readiness_lock.acquire(timeout=0.1):
                 if cancel.is_set():
                     raise WorkflowTerminated()
             try:
@@ -209,12 +264,12 @@ class WorkflowModels:
                 while True:
                     if cancel.is_set():
                         raise WorkflowTerminated()
-                    reused = self.owner.is_ready(connection)
+                    reused = activation.is_ready(connection)
                     # Build a fresh lease each pass. A rejected lease cannot be re-entered.
-                    lease = self.owner.use(connection)
+                    lease = activation.use(connection)
                     try:
                         if not reused:
-                            asyncio.run(self.owner.activate(connection, cancel=cancel, live_test=self.live_test))
+                            asyncio.run(activation.activate(connection, cancel=cancel, live_test=self.live_test))
                         lease.__enter__()
                     except ModelError as error:
                         # Another thread can switch the active model between
@@ -222,14 +277,14 @@ class WorkflowModels:
                         if self.live_test:
                             raise
                         attempts += 1
-                        print(f"Cannot use model {connection.model}: {error} Retrying in 30 seconds "
+                        print(f"Cannot use model {connection.model}: {format_error(error)} Retrying in 30 seconds "
                               f"(attempt {attempts}; this wait has no limit).", file=sys.stderr)
                         wait_before_retry(cancel)
                         continue
                     leased = True
                     break
             finally:
-                self._lock.release()
+                readiness_lock.release()
             context, source = asyncio.run(serving_context(connection, cancel, live_test=self.live_test))
             self._record(receipt_path, {**event, "event": "ready", "reused_activation": reused,
                                        "startup_script_ran": not reused and connection.startup_script is not None,
@@ -237,18 +292,19 @@ class WorkflowModels:
                                        "readiness_ms": (time.monotonic() - started) * 1000})
             yield ConfiguredAgentModel(connection.base_url, connection.model, connection.api_key.get_secret_value(),
                                        context, enable_thinking=connection.require_reasoning, live_test=self.live_test,
-                                       connection=connection, activation=self.owner,
+                                       connection=connection, activation=activation,
                                        request_policy=ModelRequestPolicy(connection_admission(connection), cancel,
                                            connection.io.validation_attempts))
         except ModelOutputExhausted as error:
-            raise AnswerAttemptsExhausted("", str(error)) from error
+            raise AnswerAttemptsExhausted("", format_error(error)) from error
         except (asyncio.CancelledError, WorkflowTerminated):
             self._record(receipt_path, {**event, "event": "cancelled"})
             raise WorkflowTerminated() from None
         except ModelError as error:
-            self._record(receipt_path, {**event, "event": "failed", "code": "endpoint_unavailable", "reason": str(error)})
-            raise InputError("endpoint_unavailable", str(error)) from None
+            reason = format_error(error)
+            self._record(receipt_path, {**event, "event": "failed", "code": "endpoint_unavailable", "reason": reason})
+            raise InputError("endpoint_unavailable", reason) from error
         finally:
-            if leased:
+            if leased and lease is not None:
                 lease.__exit__(None, None, None)
                 self._record(receipt_path, {**event, "event": "released", "elapsed_ms": (time.monotonic() - started) * 1000})

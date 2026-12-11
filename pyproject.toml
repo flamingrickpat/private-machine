@@ -16,7 +16,17 @@ dependencies = [
     "numpy>=2,<3",
     "websockets>=17.1,<18",
     "sqliteai-vector>=1.2,<2",
+    "scipy==1.18.1",
+    "scikit-learn==1.9.1",
 ]
 
 [tool.uv.sources]
 pm-workflows = { git = "https://github.com/flamingrickpat/pm-workflows.git", branch = "main" }
+
+[dependency-groups]
+compiler-study = [
+    "gepa==0.1.4",
+    "optuna==5.1.0",
+    "scikit-learn-stubs>=0.0.3",
+    "scipy-stubs>=1.18.1.1",
+]

@@ -10,6 +10,7 @@ from collections.abc import Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from pm.utils.llm_validation import format_error
 from pm.constants import WORKSPACE_TAIL_TOKENS
 from pm.llm.structured import ModelFormatError
 from pm.memory.snapshot import Snapshot
@@ -97,7 +98,7 @@ def prepare_perspective_revisions(owner: EntityContextOwner, view: Snapshot, sti
             # The stored draft is checked against the world as it is now. A
             # changed family, a retracted target, or a removed source is a
             # recorded rejection; the finding keeps its evidence for review.
-            result.rejected.append({"source_id": finding_id, "reason": str(error)})
+            result.rejected.append({"source_id": finding_id, "reason": format_error(error)})
             continue
         result.proposals.extend(proposals)
     return result

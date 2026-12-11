@@ -28,6 +28,7 @@ returns an empty list gets no decision: the character does nothing about it.
 """
 from __future__ import annotations
 
+from pm.utils.llm_validation import format_error
 from workflows.main_cognition.prompt_values import DecisionTemplateValues, InhibitionTemplateValues
 
 from pm.llm.role_model import role_model
@@ -205,7 +206,7 @@ def inhibit_decision(context: RoleContext, work: CycleWork, proposal: DecisionAn
     try:
         assessment = complete(context, messages, InhibitionAssessment)
     except AnswerAttemptsExhausted as error:
-        logging.getLogger(__name__).warning("Retaining proposal after inhibition validation exhausted: %s", error)
+        logging.getLogger(__name__).warning("Retaining proposal after inhibition validation exhausted: %s", format_error(error))
         return DecisionInhibition(verdict=InhibitionVerdict.ALLOW, reason="Inhibition exhausted its validation budget; using the original proposal.")
     result = DecisionInhibition(verdict=assessment.verdict, reason=assessment.reason)
     if assessment.verdict is not InhibitionVerdict.SILENCE and assessment.reminds_partner_about_unanswered_question:
@@ -272,7 +273,7 @@ def decide(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix:
         proposal = complete(context, build_messages(work, prompts, prefix, group), DecisionAnswer,
                             validation_context=check)
     except AnswerAttemptsExhausted as error:
-        logging.getLogger(__name__).warning("No valid decision for group %s: %s", group.key, error)
+        logging.getLogger(__name__).warning("No valid decision for group %s: %s", group.key, format_error(error))
         proposal = retained_decision(DecisionAnswer, error, check)
     inhibition = inhibit_decision(context, work, proposal, group, prompts) if proposal.variants else None
     return DecisionSelection(proposal=proposal, inhibition=inhibition)

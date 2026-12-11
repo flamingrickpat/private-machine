@@ -1,5 +1,6 @@
 """Review role: independent review of one plan revision."""
 from __future__ import annotations
+from pm.utils.llm_validation import format_error
 from workflows.minecraft_project.schemas import ProjectPhaseResult
 from workflows.minecraft.runtime import require_minecraft_runtime
 from pm.runs.managed_boundary import BoundaryReadSettings
@@ -102,11 +103,12 @@ def review(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
         try:
             result = reason(context, store, DecisionRole.Reviewer, PlanReview, scoped, budget)
         except AnswerAttemptsExhausted as error:
+            diagnostic = format_error(error)
             if mode == "strict":
-                store.state.update(feedback=str(error), review_rejections=budget.used)
+                store.state.update(feedback=diagnostic, review_rejections=budget.used)
                 store.save()
-                return ProjectPhaseResult(status="blocked", summary=f"Strict plan review exhausted: {error}")
-            result = PlanReview(status="good_enough", summary=f"Using the validated plan after review exhaustion: {error}")
+                return ProjectPhaseResult(status="blocked", summary=f"Strict plan review exhausted: {diagnostic}")
+            result = PlanReview(status="good_enough", summary=f"Using the validated plan after review exhaustion: {diagnostic}")
             store.write(store.state["decisions"][-1]["path"] + "/review-fallback.json", result)
             break
         if not boundary(context, store):

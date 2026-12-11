@@ -128,6 +128,14 @@ class StoryRequest(BaseModel):
     required_evidence_ids: tuple[int, ...] = Field(default=(), description="Evidence the reviewer must retain because it was supplied to speech generation.")
 
 
+class StoryReplayRequest(BaseModel):
+    """Run one frozen Story request with an explicit trial copy of its prompt settings."""
+
+    model_config = ConfigDict(extra="forbid")
+    request: StoryRequest
+    prompts: StoryPrompts
+
+
 class OntologyViolation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

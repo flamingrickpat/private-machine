@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from pydantic import BaseModel, Field, JsonValue, ValidationError
 
+from pm.utils.llm_validation import format_error
 from pm.llm.activation import ModelActivation
 from pm.llm.generation import GenerationSettings
 from pm.llm.http_client import ModelError
@@ -333,8 +334,8 @@ class Agents:
                 # our control: ask again with the same turns, without a cap,
                 # after a growing delay, until it works or the run is paused.
                 atomic_json(path, {"id": call_id, "status": "retrying", "request": request, "output": output,
-                                   "error": repr(error), "retry_after_seconds": failure_delay})
-                print(f"Scenario agent {role}: model failure, asking again in {failure_delay:.0f}s: {error!r}",
+                                   "error": format_error(error), "retry_after_seconds": failure_delay})
+                print(f"Scenario agent {role}: model failure, asking again in {failure_delay:.0f}s: {format_error(error)}",
                       flush=True)
                 if self.cancel is not None and self.cancel.wait(failure_delay):
                     raise CancelledError() from error
@@ -343,15 +344,15 @@ class Agents:
                 failure_delay = min(failure_delay * 2, AGENT_RETRY_MAX_DELAY_SECONDS)
                 continue
             except (JsonOutputError, ValidationError) as error:
+                correction = format_error(error)
                 atomic_json(path, {"id": call_id, "status": "rejected", "request": request,
-                                   "output": output, "error": str(error)})
-                correction = str(error)
+                                   "output": output, "error": correction})
                 rejected_diagnostics.append(correction.strip())
                 rejected_answer = output
                 continue
             except BaseException as error:
                 atomic_json(path, {"id": call_id, "status": "failed", "request": request,
-                                   "output": output, "error": repr(error)})
+                                   "output": output, "error": format_error(error)})
                 raise
             atomic_json(path, {"id": call_id, "status": "completed", "request": request,
                                "output": output, "result": result.model_dump(mode="json")})

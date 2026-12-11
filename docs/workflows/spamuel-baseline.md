@@ -19,11 +19,11 @@ if (-not (Test-Path "$baseline/runs")) {
 & ./.venv/Scripts/python.exe -m simulation --data $baseline --port 8095
 ```
 
-Keep PowerShell open. Choose a view from this list.
+Keep PowerShell open. The small archive provides the simulation conversation. Restore the full archive below to open the character home in the memory debugger.
 
 - [Conversation and world events](http://127.0.0.1:8095/#run/interrupt-overnight-20261124-jesse-spamuel-minecraft/conversation)
-- [Cycle 1000 in the debugger](http://127.0.0.1:8095/debugger/#/run/interrupt-overnight-20261124-jesse-spamuel-minecraft/1/overview/cycle/primary/1000)
-- [Profiler](http://127.0.0.1:8095/debugger/#/run/interrupt-overnight-20261124-jesse-spamuel-minecraft/1/profile)
+- [Cycle 1000 in the debugger](http://127.0.0.1:8095/ghosts/interrupt-overnight-20261124-jesse-spamuel-minecraft/primary/#/cycle/1000)
+- [Profiler](http://127.0.0.1:8095/ghosts/interrupt-overnight-20261124-jesse-spamuel-minecraft/primary/#/profiler)
 
 ## Restore the full archive
 
@@ -60,8 +60,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Prompt and world extraction failed.' }
 ```
 
 Restart the workspace with the [inspection command](#inspect-the-recording).
-Open [Records](http://127.0.0.1:8095/debugger/#/run/interrupt-overnight-20261124-jesse-spamuel-minecraft/1/records)
-and choose `ghost.db` to read the final memory. The conversion retains the archived JSON checkpoint. Open [Calls](http://127.0.0.1:8095/debugger/#/run/interrupt-overnight-20261124-jesse-spamuel-minecraft/1/calls)
+Open [Records](http://127.0.0.1:8095/ghosts/interrupt-overnight-20261124-jesse-spamuel-minecraft/primary/#/records)
+to read the final memory. The conversion retains the archived JSON checkpoint. Open [Calls](http://127.0.0.1:8095/ghosts/interrupt-overnight-20261124-jesse-spamuel-minecraft/primary/#/agents)
 and select a call to read its prompt, response, and token counts.
 
 | What you restored | Path under `.runtime/spamuel-baseline` |

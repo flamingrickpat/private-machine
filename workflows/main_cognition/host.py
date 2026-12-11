@@ -66,6 +66,7 @@ lifecycle; the ``phases`` package holds the cognitive work of each phase.
 """
 from __future__ import annotations
 
+from pm.utils.llm_validation import format_error
 from workflows.cognitive_control.schemas import WaitRequest
 from contextlib import AbstractContextManager, nullcontext
 from pm.host.cognition_profiler import ProfileEvent, SpanEvidence, SpanKind
@@ -486,7 +487,7 @@ class MainCogLoop(CognitiveWorkflow):
                 return
             except (ModelFormatError, ModelError) as error:
                 diagnostic = {"invocation_id": self.invocation_id, "error_type": type(error).__name__,
-                              "reason": str(error), "traceback": traceback.format_exc()}
+                              "reason": format_error(error), "traceback": traceback.format_exc()}
                 path = self.runtime_root / "kernel" / self.invocation_id / "model-output-rejection.json"
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(json.dumps(diagnostic, indent=2), encoding="utf-8")
@@ -497,7 +498,7 @@ class MainCogLoop(CognitiveWorkflow):
                     format_rejections += 1
                     assert self.stage_model is not None
                     if format_rejections >= self.stage_model.connection.io.validation_attempts:
-                        raise AnswerAttemptsExhausted("", str(error)) from error
+                        raise AnswerAttemptsExhausted("", "Main cognition exhausted its format retries.") from error
                 # No report reached publication. Retain the original input and
                 # its event records while the next invocation reads fresh state.
                 # A failed parallel call sets run_stop to join its siblings.
@@ -698,7 +699,7 @@ class MainCogLoop(CognitiveWorkflow):
                 # Old generated records can predate validation at the producer.
                 # Preserve them as evidence and reject only their proposal.
                 self.bus.put(new_envelope(self.module_id, "telemetry", "mental.rejected", correlation,
-                    {"record_id": source.id, "reason": str(error)}))
+                    {"record_id": source.id, "reason": format_error(error)}))
                 continue
             if plan.disposition != "propose":
                 continue

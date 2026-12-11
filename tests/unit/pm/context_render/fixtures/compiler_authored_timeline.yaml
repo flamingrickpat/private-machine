@@ -1,0 +1,23 @@
+extends: compiler_authored_local.yaml
+sources:
+  journal:
+    from: {kind: authorized_records, pool: memory}
+    rank:
+      combine: rrf
+      inputs: [{kind: recency, half_life: 3h}, {kind: graph_distance}]
+    expand: {directions: [outgoing], edge_kinds: [evidence], hops: 2, per_anchor_cap: 8, total_cap: 8}
+    order: {by: contract}
+layout:
+  - protocol: {source: required}
+  - interleave:
+      spine: optional_context
+      spine_role: user
+      grouping: {split_on_day: true, split_on_gap: 3h, max_items: 1}
+      fill: journal
+      fill_role: assistant
+      inside: after
+      leading: include
+      trailing: include
+      per_gap: {max_items: 1, max_tokens: 200}
+      priority: recent_first
+      empty_gap: omit

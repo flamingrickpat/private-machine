@@ -4,6 +4,26 @@
 
 Goal: **Fun, immersive, functionally self-aware** AI companion that runs on your local machine!
 
+## Run a character locally
+
+Start with the simulation workspace to create a fresh Spamuel and talk to Jesse over two story days.
+
+```powershell
+.\.venv\Scripts\python.exe simulate.py --home .runtime
+```
+
+Open [the workspace](http://127.0.0.1:8095/), choose **Start 10-turn simulation**, and enter a situation. At the end, open **Memory debugger**. [Simulation walkthrough](docs/workflows/simulation-workspace.md)
+
+The other two commands operate on a character home. Use the actual participant folder printed by the workspace, or an existing home of your own.
+
+```powershell
+$character = '.runtime\characters\jesse-spamuel'
+.\.venv\Scripts\python.exe main.py --home $character
+.\.venv\Scripts\python.exe debug.py --home $character
+```
+
+Each command reads `config.yaml` in the working directory. Pass `--config PATH` to select another model configuration. Without a model configuration, the browser opens in read-only mode. [Memory debugger](docs/subsystems/timeline.md)
+
 ## Boring backstory
 
 I began with the humble LLama2 in Silly-Tavern, and what pissed me off right away was the **limited context and memory**.
@@ -143,7 +163,7 @@ Spamuel jokes that the bush is “supervising nothing,” then tells her, “I w
 
 [![Light-mode debugger showing Jesse and Spamuel's conversation beside cycle 1015. The attention codelet records envy of a dead bush. Spamuel's public reply says he wants Jesse there for tomorrow's walk.](docs/assets/readme/spamuel-cycle.png)](docs/assets/readme/spamuel-cycle.png)
 
-Start the [overnight debugger](docs/workflows/spamuel-baseline.md#inspect-the-recording), then [open Spamuel's recorded reply](http://127.0.0.1:8095/debugger/#/run/interrupt-overnight-20261124-jesse-spamuel-minecraft/1/overview/record/primary/13909).
+Start the [overnight debugger](docs/workflows/spamuel-baseline.md#inspect-the-recording), then [open Spamuel's recorded reply](http://127.0.0.1:8095/ghosts/interrupt-overnight-20261124-jesse-spamuel-minecraft/primary/#/record/13909).
 
 ### Follow the work in the debugger
 

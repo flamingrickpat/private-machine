@@ -69,6 +69,22 @@ class ClusteringTests(unittest.TestCase):
         self.assertGreater(silhouette(distances, [0, 0, 1, 1]), 0.9)
         self.assertEqual(silhouette(distances, [0, 1, 2, 3]), 0.0)
 
+    def test_invalid_embedding_dimensions_and_nonfinite_values(self) -> None:
+        for vectors in ([[1.0], [1.0, 0.0]], [[float("nan")]], [[float("inf")]], [[]]):
+            with self.subTest(vectors=vectors), self.assertRaises(ValueError):
+                cosine_distances(vectors)
+        with self.assertRaises(ValueError):
+            contextual_embeddings([[1.0], [1.0]], [1], 3)
+        with self.assertRaises(ValueError):
+            optimal_labels([[0.0, 1.0], [0.9, 0.0]])
+
+    def test_duplicate_zero_vectors_threshold_equality_and_first_admissible_size(self) -> None:
+        matrix = cosine_distances([[0.0], [0.0], [1.0], [1.0]])
+        self.assertEqual(matrix[0], [0.0, 1.0, 1.0, 1.0])
+        self.assertEqual(cut(average_linkage(matrix), 4, 1.0), [0, 1, 2, 2])
+        self.assertFalse(allowed_cluster_counts(31))
+        self.assertEqual(list(allowed_cluster_counts(32)), [3])
+
     def test_smoothing_absorbs_a_single_stray_event(self):
         self.assertEqual(smooth_labels([0, 0, 1, 0, 2, 2]), [0, 0, 0, 0, 2, 2])
 

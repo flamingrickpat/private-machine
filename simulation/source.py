@@ -98,6 +98,12 @@ def copy_simulation_config(source: Path, destination: Path,
         entry["api_key"] = connection.resolve().api_key.get_secret_value()
         chat[preset.value] = entry
     document["chat"] = chat
+    compiler_endpoints: dict[str, JsonValue] = {}  # pm-lint: allow PM004 -- named endpoint IDs at private YAML boundary
+    for endpoint_id, connection in settings.compiler_endpoints.items():
+        entry = wire.validate_python(connection.model_dump(mode="json"))  # pm-lint: allow PM007 -- private YAML serialization
+        entry["api_key"] = connection.resolve().api_key.get_secret_value()
+        compiler_endpoints[endpoint_id] = entry
+    document["compiler_endpoints"] = compiler_endpoints
     embedding = wire.validate_python(settings.embedding.model_dump(mode="json"))  # pm-lint: allow PM007 -- private YAML serialization
     embedding["api_key"] = settings.embedding.resolve().api_key.get_secret_value()
     document["embedding"] = embedding
@@ -140,6 +146,8 @@ def freeze_source(destination: Path, config: Path) -> FrozenSource:
         if not raw:
             continue
         relative = Path(raw.decode("utf-8"))
+        if relative.parent == Path(".") and relative.match("config*.yaml") and relative.name != "config.example.yaml":
+            continue  # Operator model configurations can contain credentials.
         if relative.is_relative_to(Path("test_data")) and relative.name.endswith((".zip", ".tar.zst")):
             continue  # Baseline review archives are never participant source.
         source = REPO_ROOT / relative

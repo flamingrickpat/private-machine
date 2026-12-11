@@ -22,6 +22,22 @@ class InvocationOwner(Protocol):
 RunId = str | InvocationOwner
 
 
+@dataclass(frozen=True, slots=True)
+class InvocationIdentity:
+    module: str
+    invocation: str
+
+
+def invocation_identity() -> InvocationIdentity:
+    """Read the identity the workflow host attached to this model operation."""
+    scope = _INVOCATION.get()
+    if scope is None:
+        return InvocationIdentity("", "")
+    module, owner = scope
+    invocation = owner if isinstance(owner, str) else owner.invocation_id
+    return InvocationIdentity(module, invocation or "")
+
+
 @dataclass(slots=True)
 class ConversationCache:
     previous_hash: str | None = None
@@ -38,7 +54,7 @@ def conversation_cache() -> ConversationCache | None:
 def invocation_scope(module: str, run_id: RunId) -> Iterator[None]:
     """Link direct model calls to their owning workflow, including preparation.
 
-    A callable run ID supports module preparation before the host assigns it.
+    A run owner may receive its invocation ID after preparation starts.
     The scope follows async calls and resets after success or failure.
     """
     cache_token = _CACHE.set(ConversationCache())

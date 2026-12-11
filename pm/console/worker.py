@@ -15,6 +15,7 @@ or the application's first error.
 """
 from __future__ import annotations
 
+from pm.utils.llm_validation import format_error
 from pm.utils.operating_system import OperatingSystem
 from collections.abc import Callable, Sequence
 from threading import Event
@@ -23,7 +24,6 @@ import asyncio
 import sys
 import threading
 import time
-import traceback
 from typing import TYPE_CHECKING
 from pm.utils import yaml_util
 from pathlib import Path
@@ -92,7 +92,7 @@ def run(settings: InstanceSettings, root: Path) -> None:
                  status=str(result.status), report=result.report, artifacts=str(result.artifact_dir))
             return result
         except BaseException as exc:
-            emit("workflow.error", **fields, seconds=time.perf_counter() - started, error=str(exc))
+            emit("workflow.error", **fields, seconds=time.perf_counter() - started, error=format_error(exc))
             raise
         finally:
             context.workflow = previous
@@ -123,7 +123,7 @@ def run(settings: InstanceSettings, root: Path) -> None:
             return result
         except BaseException as exc:
             emit("model.error", **fields,
-                 seconds=time.perf_counter() - started, error=str(exc))
+                 seconds=time.perf_counter() - started, error=format_error(exc))
             raise
 
     ChatClient.complete = complete
@@ -213,7 +213,7 @@ def run(settings: InstanceSettings, root: Path) -> None:
                 progress=lambda done, total: emit("memory.index", indexed=done, total=total)))
             emit("memory.search", result=result)
         except BaseException as exc:
-            emit("memory.search", error=str(exc) or type(exc).__name__)
+            emit("memory.search", error=format_error(exc))
         finally:
             search_active.clear()
 
@@ -292,7 +292,7 @@ def run(settings: InstanceSettings, root: Path) -> None:
                     raise ValueError("Unknown command.")
                 emit("ack", request_id=request_id)
             except Exception as exc:
-                emit("rejected", request_id=request_id, error=str(exc))
+                emit("rejected", request_id=request_id, error=format_error(exc))
     finally:
         search_cancel.set()
         app.shutdown()
@@ -313,7 +313,6 @@ if __name__ == "__main__":
     except BaseException:
         import logging
         logging.getLogger(__name__).exception("Console worker failed")
-        traceback.print_exc()
         raise
     finally:
         from pm.host.diagnostics import close_logging

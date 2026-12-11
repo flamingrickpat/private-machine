@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pm.host.durable_files import ProcessLock, atomic_json
 from pm.llm.config import LlmPreset
 from simulation.actors import ActorProfile, HistoricalTurn
+from simulation.run_files import RunFiles
 
 
 class RatingCriterion(BaseModel):
@@ -167,9 +168,10 @@ def analyze_run(root: Path, config: str) -> Path:
         source = AnalysisSource.model_validate_json((root / "state.json").read_text(encoding="utf-8"))
         if source.status != "completed":
             raise ValueError("Finish the simulation before analyzing its conversation.")
-        settings = AnalysisSettings.model_validate_json((root / "analysis-settings.json").read_text(encoding="utf-8"))
+        files = RunFiles.existing(root)
+        settings = AnalysisSettings.model_validate_json((files.parameters / "analysis-settings.json").read_bytes())
         profiles = [ActorProfile.model_validate_json(path.read_text(encoding="utf-8"))
-                    for path in sorted((root / "actors").glob("*.json"))]
+                    for path in sorted((files.metadata / "actors").glob("*.json"))]
         reference: list[HistoricalTurn] = []
         names: list[str] = []
         for profile in profiles:

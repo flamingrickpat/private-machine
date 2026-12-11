@@ -219,12 +219,10 @@ WEB_CHAT_POLL_MS = 1500  # Milliseconds between two browser polls for new messag
 WEB_CHAT_MAX_BODY_BYTES = 64_000  # Largest accepted POST body, in bytes.
 WEB_CHAT_MAX_NAME_CHARS = 64  # Longest accepted login name, in characters.
 
-# Memory inspector (pm.tools.inspector). Read-only, with an all-interface bind.
+# Character-home debugger. Browser clients connect to a hostname or machine address.
 INSPECTOR_HOST = "0.0.0.0"  # Bind address; clients use a hostname or machine address.
 INSPECTOR_PORT = 8771  # Default TCP port. `--inspector-port` changes it.
 INSPECTOR_PAGE_SIZE = 200  # Records, cycles, or relations that one API page returns.
-TIMELINE_HOST = "0.0.0.0"  # Bind address; clients use a hostname or machine address.
-TIMELINE_PORT = 8772  # Default TCP port. `--port` changes it.
 
 # Character import (pm.app.chat_import). Times are naive UTC.
 IMPORT_MESSAGE_SPACING_SECONDS = 120  # Synthetic gap between two messages of a log without timestamps.
@@ -240,7 +238,7 @@ RECONSOLIDATION_TRIGGER_EVENTS = 60  # Unclustered events that trigger an automa
 RECONSOLIDATION_MIN_EVENTS = 3  # Fewest unclustered events that a topical run processes (old min_events_for_processing).
 RECONSOLIDATION_CONTEXT_WINDOW = 3  # Neighbors on each side in the contextual embedding (old topical_clustering_context_window).
 RECONSOLIDATION_MIN_BLOCK = 8  # A topic block of at least twice this size splits into chunks of at least this size (old min_split_up_cluster_size).
-RECONSOLIDATION_CHUNK_EVENTS = 400  # Events per clustering window. The pure Python clustering is quadratic in this number.
+RECONSOLIDATION_CHUNK_EVENTS = 400  # Events per clustering window. Average linkage is quadratic in this number.
 RECONSOLIDATION_OPEN_TOPIC_MINUTES = 60  # The newest topic block stays open while its last event is younger than this.
 RECONSOLIDATION_SUMMARY_TOKEN_LIMIT = 4000  # Raw story tokens up to which a temporal range is summarized from raw events (old hierchical_summary_token_limit).
 RECONSOLIDATION_NARRATIVE_MIN_TOKENS = 3000  # New evidence tokens that a narrative refinement needs (old narrative_rolling_tokens_min).
@@ -252,7 +250,7 @@ RECONSOLIDATION_EMBED_WORKERS = 8  # Parallel embedding requests.
 RECONSOLIDATION_PROVIDER_RETRIES = 3  # Repeats of a call that the provider failed (ModelError). Transport errors retry inside JsonClient.
 RECONSOLIDATION_TEMPERATURE = 0.4  # Sampling temperature of the reconsolidation calls.
 # Measured 2026-11-22: one fact classification was repaired 164 times in 108 minutes because the correction text
-# named neither the rejected value nor the allowed values. With both named (pm.llm.structured._enum_detail), a call
+# named neither the rejected value nor the allowed values. With both named by the validation formatter, a call
 # that still has not produced a valid answer after this many answers is a prompt or model defect, not bad luck.
 RECONSOLIDATION_SESSION_GAP_MINUTES = 120  # Contextual embeddings do not blend events across a silence this long. New in the port.
 RECONSOLIDATION_COMMIT_GROUP = 16  # Clusters or ranges that one commit holds, so a long run keeps finished work.

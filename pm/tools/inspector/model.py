@@ -15,7 +15,10 @@ line in the inspector is the line that the cycle of that checkpoint showed.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping
 from datetime import datetime
+from operator import attrgetter
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -51,6 +54,14 @@ class RecordLabel(BaseModel):
     timestamp: datetime | None = None
     in_checkpoint: bool = True
 
+    @classmethod
+    def from_content(cls, record_id: int, record_class: type[RecordBase], subtype: str, content: str,
+                     tick_id: int, timestamp: datetime | None) -> RecordLabel:
+        """One label for a record, whether read from a live object or its stored columns."""
+        return cls(record_id=record_id, kind=persisted_type_name(record_class), record_class=record_class.__name__,
+                   subtype=subtype, preview=_preview(content), content_chars=len(content), tick_id=tick_id,
+                   timestamp=timestamp)
+
 
 class Count(BaseModel):
     """A name and how often it occurs."""
@@ -65,6 +76,14 @@ class Relation(BaseModel):
     field: str
     record_id: int
     target: RecordLabel
+
+
+class RecordReference(BaseModel):
+    """Stored field on source_id that names target_id."""
+
+    source_id: int
+    target_id: int
+    field: str
 
 
 class ShardHit(BaseModel):
@@ -86,7 +105,7 @@ class TickRow(BaseModel):
     shard_items: int = 0
     tail_items: int = 0
     shards: int = 0
-    stimulus_ids: list[int] = Field(default_factory=list)
+    stimulus_ids: list[int] = Field(default_factory=list[int])
     token_estimate: int = 0
     llm_calls: int = 0
 
@@ -97,9 +116,9 @@ class RecordDetail(BaseModel):
     label: RecordLabel
     content: str = ""
     fields: dict[str, Any] = Field(default_factory=dict)
-    outgoing: list[Relation] = Field(default_factory=list)
-    incoming: list[Relation] = Field(default_factory=list)
-    shard_hits: list[ShardHit] = Field(default_factory=list)
+    outgoing: list[Relation] = Field(default_factory=list[Relation])
+    incoming: list[Relation] = Field(default_factory=list[Relation])
+    shard_hits: list[ShardHit] = Field(default_factory=list[ShardHit])
 
 
 def _preview(content: str, limit: int = 160) -> str:
@@ -149,17 +168,76 @@ def relation_edges(record: RecordBase) -> list[tuple[str, int]]:
     return edges
 
 
+class ClusterSummary(BaseModel):
+    record_id: int
+    cluster_type: str
+    level: int
+    temporal_key: str
+    token: int
+    content_chars: int
+    preview: str
+    content: str = Field(exclude=True)
+    events: list[int]
+    clusters: list[int]
+    timestamp: datetime | None
+
+    @classmethod
+    def from_record(cls, record: MemoryClusterRecord) -> ClusterSummary:
+        content = record.content or ""
+        return cls(record_id=record.id, cluster_type=record.cluster_type.value, level=record.level,
+                   temporal_key=record.temporal_key or "", token=record.token, content_chars=len(content),
+                   preview=_preview(content, 220), content=content, events=_csv_ids(record.included_event_ids or ""),
+                   clusters=_csv_ids(record.included_cluster_ids or ""), timestamp=record.timestamp_world_begin)
+
+    @property
+    def event_count(self) -> int:
+        return len(self.events)
+
+    @property
+    def child_count(self) -> int:
+        return len(self.clusters)
+
+
+class ClusterPage(BaseModel):
+    total: int
+    offset: int
+    items: list[ClusterSummary]
+
+    @classmethod
+    def select(cls, records: Iterable[ClusterSummary], search: str, column: str, descending: bool,
+               offset: int, limit: int) -> ClusterPage:
+        fields = {"level", "record_id", "cluster_type", "temporal_key", "preview", "token", "events", "clusters"}
+        if column not in fields or offset < 0 or limit < 1:
+            raise ValueError(f"Invalid cluster query: sort={column}, offset={offset}, limit={limit}")
+        sort = {"events":"event_count", "clusters":"child_count"}.get(column, column)
+        needle = search.strip().casefold()
+        matches: list[ClusterSummary] = []
+        for cluster in records:
+            text = f"{cluster.record_id} {cluster.cluster_type} {cluster.temporal_key} {cluster.content}"
+            if needle in text.casefold():
+                matches.append(cluster)
+        matches.sort(key=attrgetter("record_id"))
+        matches.sort(key=attrgetter(sort), reverse=descending)
+        return cls(total=len(matches), offset=offset, items=matches[offset:offset+limit])
+
+
 class MemoryIndex:
     """The derived views of one loaded checkpoint. Build it once per run.
 
-    A checkpoint of this size (a few thousand records) scans in well under a
-    second, so the index builds the relation maps and the shard membership
-    map at startup and answers every request from memory.
+    Record details and neighborhood inspection build the relation maps and
+    workspace shard memberships on first use. Lists use the compact catalog.
 
     Record views and record labels build lazily and stay cached. A view holds
     a reference to the record's embedding list, so building every view up
     front would touch the whole checkpoint for records that nobody opens.
     """
+
+    @classmethod
+    def open_checkpoint(cls, checkpoint: Path, *, raw: bool = False) -> MemoryIndex:
+        """Index one ghost on demand. Raw reads include provisional memory records."""
+        if not checkpoint.is_file():
+            raise FileNotFoundError(f"No ghost checkpoint at {checkpoint}.")
+        return cls(MemoryStore.from_checkpoint(checkpoint, raw=raw))
 
     def __init__(self, store: MemoryStore) -> None:
         self.store = store
@@ -167,7 +245,7 @@ class MemoryIndex:
         self.user_name = store.get_user_name()
         self.entity_names = {entity.id: entity.content for entity in store.all_entities}
         self.user_entity_id = store.get_entity_id(self.user_name) or 0
-        self.records: dict[int, RecordBase] = store.all_knoxels
+        self.records: Mapping[int, RecordBase] = store.all_knoxels
         self.states: dict[int, CycleState] = {state.tick_id: state for state in store.states}
         self.turns: dict[int, GwtTurnRecord] = dict(store.gwt_turns)
         self._views: dict[int, RecordView] = {}
@@ -214,21 +292,12 @@ class MemoryIndex:
             row = RecordLabel(record_id=record_id, kind="(absent)", content_chars=0,
                               preview="(no such record in this checkpoint)", in_checkpoint=False)
         else:
-            subtype = getattr(record, "get_sub_type", None)
-            row = RecordLabel(
-                record_id=record_id,
-                kind=persisted_type_name(type(record)),
-                record_class=type(record).__name__,
-                subtype=subtype().value if callable(subtype) else "",
-                preview=_preview(record.content),
-                content_chars=len(record.content or ""),
-                tick_id=record.tick_id,
-                timestamp=record.timestamp_world_begin,
-            )
+            row = RecordLabel.from_content(record_id, type(record), record.subtype.value, record.content or "",
+                                          record.tick_id, record.timestamp_world_begin)
         self._labels[record_id] = row
         return row
 
-    def labels(self, record_ids) -> list[RecordLabel]:
+    def labels(self, record_ids: Iterable[int]) -> list[RecordLabel]:
         """Return the list rows of many records, in the given order."""
         return [self.label(record_id) for record_id in record_ids]
 
@@ -249,7 +318,7 @@ class MemoryIndex:
         self._views[record_id] = view
         return view
 
-    def views(self, record_ids) -> dict[int, RecordView]:
+    def views(self, record_ids: Iterable[int]) -> dict[int, RecordView]:
         """Return the ``{record_id: view}`` map that the story renderers take."""
         return {record_id: self.view(record_id) for record_id in dict.fromkeys(record_ids)}
 
@@ -275,12 +344,20 @@ class MemoryIndex:
     def relations_out(self, record_id: int, limit: int = INSPECTOR_PAGE_SIZE) -> list[Relation]:
         """Return the records that this record points at."""
         return [Relation(field=field, record_id=target, target=self.label(target))
-                for field, target in self._outgoing.get(record_id, [])][:limit]
+                for field, target in self._outgoing.get(record_id, [])[:limit]]
 
     def relations_in(self, record_id: int, limit: int = INSPECTOR_PAGE_SIZE) -> list[Relation]:
         """Return the records that point at this record."""
         return [Relation(field=field, record_id=source, target=self.label(source))
-                for field, source in self._incoming.get(record_id, [])][:limit]
+                for field, source in self._incoming.get(record_id, [])[:limit]]
+
+    def references(self, record_id: int) -> Iterator[RecordReference]:
+        """Walk both sides of one stored neighborhood, preserving each field's direction."""
+        for field, target in self._outgoing.get(record_id, ()):
+            yield RecordReference(source_id=record_id, target_id=target, field=field)
+        for field, source in self._incoming.get(record_id, ()):
+            if source != record_id:
+                yield RecordReference(source_id=source, target_id=record_id, field=field)
 
     def relation_census(self) -> list[Count]:
         """Return how many edges each reference field carries in this checkpoint."""
@@ -319,7 +396,7 @@ class MemoryIndex:
         """Return the one lowercase text that a search may match for this record."""
         record = self.records[record_id]
         view = self.view(record_id)
-        return " ".join(part for part in (row.kind, row.subtype, view.source, record.content) if part).casefold()
+        return " ".join(part for part in (str(record_id), row.kind, row.subtype, view.source, record.content) if part).casefold()
 
     def records_page(self, *, text: str = "", kind: str = "", subtype: str = "",
                      limit: int = INSPECTOR_PAGE_SIZE, offset: int = 0) -> list[RecordLabel]:
@@ -356,29 +433,9 @@ class MemoryIndex:
                               for name, count in subtypes.most_common()]}
                 for kind, subtypes in sorted(kinds.items(), key=lambda item: -sum(item[1].values()))]
 
-    def clusters(self) -> list[dict]:
-        """Return the episodic clusters with their hierarchy links.
-
-        ``MemoryClusterRecord`` keeps its members as comma-separated id
-        strings, so the inspector parses them here.
-        """
-        rows = []
-        for record in self.store.all_episodic_memories:
-            if not isinstance(record, MemoryClusterRecord):
-                continue
-            rows.append({
-                "record_id": record.id,
-                "cluster_type": record.cluster_type.value,
-                "level": record.level,
-                "temporal_key": record.temporal_key or "",
-                "token": record.token,
-                "content_chars": len(record.content or ""),
-                "preview": _preview(record.content, 220),
-                "events": _csv_ids(record.included_event_ids or ""),
-                "clusters": _csv_ids(record.included_cluster_ids or ""),
-                "timestamp": record.timestamp_world_begin,
-            })
-        return sorted(rows, key=lambda row: (-row["level"], row["record_id"]))
+    def clusters(self) -> list[ClusterSummary]:
+        """Project the cluster records visible in this memory view."""
+        return [ClusterSummary.from_record(record) for record in self.store.all_episodic_memories]
 
     # --------------------------------------------------------------- timeline
 

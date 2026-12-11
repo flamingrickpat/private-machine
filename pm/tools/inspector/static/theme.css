@@ -1,0 +1,23 @@
+/* Shared light workspace palette. */
+:root {
+  color-scheme: light;
+  --bg: #f4f7fa;
+  --bg-2: #fff;
+  --bg-3: #edf3f9;
+  --panel: #fff;
+  --line: #d5dfe8;
+  --fg: #172c41;
+  --ink: #172c41;
+  --fg-dim: #50677b;
+  --muted: #50677b;
+  --accent: #175f9f;
+  --blue: var(--accent);
+  --soft-blue: #e9f2fb;
+  --good: #257246;
+  --warn: #885b15;
+  --bad: #a83137;
+  --waste: var(--bad);
+  --token: #8a6212;
+  --violet: #6a4fa3;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}

@@ -1,5 +1,6 @@
 """Planner role: propose, repair, or refine the task tree."""
 from __future__ import annotations
+from pm.utils.llm_validation import format_error
 from workflows.minecraft_project.schemas import ProjectPhaseResult
 from workflows.minecraft.runtime import require_minecraft_runtime
 from pm.runs.managed_boundary import BoundaryReadSettings
@@ -97,7 +98,7 @@ def plan(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
         try:
             validate_tree(candidate)
         except ValueError as error:
-            payload.initial_repair_base.tree_error = str(error)
+            payload.initial_repair_base.tree_error = format_error(error)
     candidates = store.acceptance_candidates()
     if candidates:
         from workflows.minecraft_project.tree_store import node_digest
@@ -206,7 +207,7 @@ def plan(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
                 scope=selected_scope | ancestors if selected_scope is not None else None, budget=budget)
             proposal, sources = inspected.proposal, inspected.sources
         except AnswerAttemptsExhausted as error:
-            return ProjectPhaseResult(status="blocked", summary=f"No executable plan within the attempt limit: {error}")
+            return ProjectPhaseResult(status="blocked", summary=f"No executable plan within the attempt limit: {format_error(error)}")
         except InstructionsChanged as error:
             store.state.update(feedback=str(error), rejected_proposal="")
             store.save()
@@ -230,7 +231,7 @@ def plan(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
             proposed = proposal.tree if proposal.tree is not None else revision_candidate(
                 repair_base[1] if repair_base else store.load(), proposal)
         except ValueError as error:
-            store.state.update(feedback="The node revision was rejected before dispatch: " + str(error),
+            store.state.update(feedback="The node revision was rejected before dispatch: " + format_error(error),
                                rejected_proposal=store.state["decisions"][-1]["path"] + "/raw.json")
             store.save()
             return ProjectPhaseResult(status="invalid", summary=store.state["feedback"])
@@ -276,7 +277,7 @@ def plan(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
         rejection = store.state.get("rejections", 0) + 1
         relative = f"planning/rejected/{rejection:04d}.json"
         store.write(relative, proposed.model_dump(mode="json"))
-        store.state.update(feedback="The proposed tree was rejected before dispatch: " + str(error),
+        store.state.update(feedback="The proposed tree was rejected before dispatch: " + format_error(error),
                            rejected_proposal=relative, rejections=rejection)
         store.save()
         return ProjectPhaseResult(status="invalid", summary=store.state["feedback"])

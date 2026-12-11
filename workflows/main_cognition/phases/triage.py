@@ -23,6 +23,7 @@ the same fitting.
 """
 from __future__ import annotations
 
+from pm.utils.llm_validation import format_error
 from workflows.main_cognition.prompt_values import TriageTemplateValues
 
 from collections.abc import Sequence
@@ -505,7 +506,7 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
         try:
             batch_result = complete(context, prompt.turns, TriageResult, validation_context=check)
         except AnswerAttemptsExhausted as error:
-            work.receipt("triage-validation", str(error))
+            work.receipt("triage-validation", format_error(error))
             batch_result = retained_triage(error.samples, check)
         items.extend(batch_result.items)
         codelet_budget = max(codelet_budget, batch_result.codelet_budget)

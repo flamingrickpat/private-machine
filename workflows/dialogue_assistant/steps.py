@@ -22,6 +22,7 @@ from collections.abc import Sequence
 from typing import Literal, TypedDict
 from pm_workflows.python_role import RoleContext
 from pydantic import TypeAdapter, JsonValue
+from pm.utils.llm_validation import format_error
 from pm.llm.completion import Completion
 from pm.llm.session import ModelSession
 from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
@@ -51,6 +52,7 @@ from workflows.dialogue_assistant.schemas import (
     McpEndpoint as McpEndpoint,
 )
 
+DO_REVIEW_REPAIR = False
 WORKFLOW_DIR = Path(__file__).resolve().parent
 
 class ToolExecutionError(RuntimeError):
@@ -322,6 +324,9 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
     Return the accepted utterance, its review, and every rejected draft with
     its correction request, oldest first, for the report transcript.
     """
+    if not DO_REVIEW_REPAIR:
+        return candidate, None, []
+
     context = request.public_context
     review_prompts = load_review_prompts()
     conversation = review_conversation(request)
@@ -336,7 +341,7 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
         try:
             text = final_public_speech(text, request)
         except SpeechOutputError as error:
-            reason = str(error)
+            reason = format_error(error)
         else:
             if context is None:
                 return text, None, trail

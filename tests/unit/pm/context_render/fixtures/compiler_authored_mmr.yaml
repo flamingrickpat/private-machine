@@ -1,0 +1,5 @@
+extends: compiler_authored_local.yaml
+sources:
+  optional_context:
+    pack:
+      diversity: {kind: mmr, similarity_profile: frozen-dialogue-v1, relevance_weight: 0.7}

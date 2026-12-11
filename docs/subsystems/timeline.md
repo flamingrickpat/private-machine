@@ -1,177 +1,66 @@
-# Execution timeline
+# Memory debugger
 
-## Summary
+Open a character home to follow one input from Jesse's public message to the model request, the records it used, and the next decision. The simulation workspace opens the same debugger as the standalone command.
 
-The execution timeline is a read-only review surface for one simulation attempt.
-The simulation dashboard mounts this same reader under `/debugger/`.
-Select **Memory debugger** in a run to inspect its captured attempt without another server.
-The standalone launcher remains available for independent review.
-It joins the public conversation, model calls, workflow phases, global-workspace
-cycles, and captured records by time and recorded identity.
-The owner uses it to trace why a companion said or did something after a run.
+```powershell
+.\.venv\Scripts\python.exe debug.py --home .runtime\characters\jesse-spamuel --config config.yaml
+```
 
-Parent: [engineering manual](../index.md).
-Requirements and POC status: [K003](../work_items/k003/index.md).
-Capture path: [simulation and review](simulation.md).
-Record presentation: [runtime record packages](record-packages.md).
+Open [the standalone debugger](http://127.0.0.1:8771/). For a simulated participant, pass its actual home under the run's `participants` directory. A missing model configuration allows inspection and displays **READ ONLY - NO MODEL CONFIGURED**.
 
-## Why it exists
+## Follow a decision
 
-A companion run is asynchronous. A visible reply can depend on a stimulus, an
-attention cycle, several codelet calls, a workflow decision, a story call, and a
-routing step. The accepted records explain what survived. They do not show the
-order of execution by themselves.
+| View | What you can inspect |
+| --- | --- |
+| Overview | Stored record and cycle counts, recent prompt activity, and the number of replayable triage decisions. Start or cancel an optimization here. |
+| Chat | The conversation opens at the latest message. Scroll up for earlier messages or search the accepted dialogue. Select a bubble to see its knoxel and the evidence recorded for that cycle. |
+| Profiler | Click a cycle to isolate it, or use the checkboxes to compare several. Read overlapping work on one timeline. Select a bar or search the execution tree to inspect inputs, outputs, model calls and memory. |
+| Records and Clusters | Search and sort the stored records before paging. Open a record for its content, rendering and references. Stored evidence can include interrupted work. |
+| Relations | Select a knoxel, filter edge fields and node types, then follow a directed reference to its neighbor. |
+| Agents | Choose a registered agent and a call. For triage, inspect the compiled messages, selected or omitted evidence, renderer source and model attempts. Open the playground to replay the same frozen input. |
+| Optimization | Follow the parent lines across generations. Choose **Before** and **After** to compare any two saved versions. Inspect the annotated context or prompt changes, or open **Full recipe YAML** for a unified or side-by-side diff. Select an attempt to inspect its captured input and replay. |
 
-The older console shows live bus traffic, workflow reports, and model calls.
-It is a development service, and its memory views are mostly flat lists. K003
-adds a post-run view that starts from the event the owner wants to explain and
-follows the recorded evidence around it.
+Chat follows the ghost's story clock. The profiler positions execution spans by wall time and uses a recorded monotonic duration where available. Overlapping spans from other workflows appear in the same window. Select **Native threads** to see recorded thread identities, or inspect **Trace provenance** for the evidence behind a parent or cycle link. **Unassigned activity** includes work without a recorded cycle link. Old checkpoints can contain a cycle's state and codelet activations without timing data.
 
-The timeline does not claim that recorded order proves causality. It shows:
+Use the **Zoom** and **Pan** sliders to inspect short operations. You can also drag the timeline to pan or use Ctrl and the mouse wheel to zoom around the pointer. The mental-state plot above it samples the selected cycles in tick order. Open **Choose channels** to find an axis by name or group. **Fit plotted values** reveals small changes. **Full channel bounds** shows their size on the model's declared scale. Missing measurements appear as gaps.
 
-- the public line and its record ID;
-- the GWT cycle that carried the stimulus and decision;
-- the workflow invocation and its phases;
-- the exact model calls and prompts in that invocation;
-- the private records the cycle captured;
-- the recorded links between records;
-- failures and missing evidence.
+Select a knoxel reference to open its inspector over the current view. **Record** shows the stored content and its prompt renderings. **Relations** opens the graph around that knoxel. Type markers identify record kinds and feature subtypes. Close the inspector to return to the same selection and scroll position.
 
-## How one view is built
+## Ask about a recorded decision
 
-The simulation controller owns the run format.
-The timeline reads that format as evidence and never imports the application
-assembly, bus, or simulation application.
+Open **Reality check** on a compiled prompt, model call, or optimization study. Ask a question such as *Which input made this version hold publication, and what did the earlier version do?* The model named in the dialog uses a read-only tool to inspect sections of the selected evidence. Those sections can contain model requests, responses, diagnostics and study measurements. The review runs outside the companion's cognition. Its questions and answers go into separate tables in `ghost.db` and create no character memories or actions. [Evidence reader][simulation.reality_evidence.RealityEvidence] · [Review storage][simulation.ghost_reviews.GhostReviews]
+
+Choose **Overview → Saved reviews** to browse the ghost's review history. Open a conversation and bookmark its address to return to that thread. On a particular prompt, call, or study, **Reality check → Saved conversations** lists reviews for that target. A follow-up retains the earlier turns. **New conversation** starts a separate thread and keeps the old one. A debugger opened without a model configuration can read saved reviews. A new answer requires a configured model.
+
+## Evidence ownership
 
 ```mermaid
 flowchart LR
-  S[state.json and plan.json] --> E[EvidenceStore]
-  A[attempt report] --> E
-  C[chat.json] --> R[RecordIndex]
-  P[activity.json and cycles] --> R
-  L[prompt logs] --> K[CallIndex]
-  W[kernel journals] --> F[KernelIndex]
-  E --> V[AttemptView]
-  R --> V
-  K --> V
-  F --> V
-  V --> T[Timeline events]
-  V --> D[Detail API]
-  T --> B[Browser]
-  D --> B
+    C["Companion handles input"] --> G["Character home / ghost.db"]
+    G --> R["Inspector reads evidence"]
+    R --> S["Operator starts triage study"]
+    S --> M["Configured model replays captured input"]
+    M --> G
+    G --> V["Compare attempts and saved YAML"]
+    V --> A["Use on this ghost"]
+    A --> F["Continue from this ghost"]
+    F --> N["Child home with active recipe"]
 ```
 
-Each evidence source has one owner:
+The HTTP mount resolves one home. Ordinary browser reads leave it unchanged. The runtime records model call identities and wall-clock spans with the ghost. The profiler also reads older span and usage streams from a restored participant or attempt. An archived request with no recorded owner appears under unattributed calls. [Home reader][simulation.ghost_inspector.GhostInspector] · [Activity projection][pm.tools.inspector.activity.GhostActivity] · [Profiler writer][pm.host.cognition_profiler.CognitionProfiler]
 
-| Module | Responsibility |
+## Interpret an optimization
+
+A **case replay** runs one recipe on one frozen input. The original character call and its matching triage commit identify the case. The first replay call can succeed, or the model can need several calls to produce an acceptable answer. Open **Compare replay calls**, choose the same capture on both sides, then switch between **Full prompt** and **Model output**. A later model call shows the rejected answer and the validation feedback the model received for repair.
+
+An **accepted** call can contain a validation error in its prompt. That error describes the previous answer. The accepted status belongs to the new output. **Agents** hides experimental calls by default. Select **Show optimization prompts** to include replay calls, their repairs and optimizer agents in that view.
+
+| Measure | What the number answers |
 | --- | --- |
-| [`pm.tools.timeline.evidence`][] | Discover runs and attempts, validate identities, and keep evidence paths inside their root. |
-| [`pm.tools.timeline.calls`][] | Join the exact prompt JSON, readable Markdown log, and usage events by call ID. |
-| [`pm.tools.timeline.workflows`][] | Read kernel journals, workflow names, phases, and local artifacts. |
-| [`pm.tools.timeline.records`][] | Read chat, activity, and cycle packages; call the shared record formatter. |
-| [`pm.tools.timeline.timeline`][] | Merge the sources into one ordered event stream. |
-| [`pm.tools.timeline.api`][] and [`pm.tools.timeline.server`][] | Expose the view in the browser. |
+| First pass | How many replays passed validation on their first model call? A red retry count gives the number of additional calls for that input. |
+| Valid | How many replays eventually passed the response checks? Inspect the reason and any omitted memory claims separately. |
+| Agreement with the captured decision | How often did the replay reproduce the validated category and controls recorded in the ghost? A host fallback supplies no model judgment to match. For that measure the case is unscored, even when its replay succeeds. |
+| Reviewer agreement | In studies with a blinded review, how often did the replay match a separate model judgment on category, holding publication, and dispatch? The reviewer sees the available pre-decision evidence and controls. It uses the study model and can share its mistakes. Check how many inputs actually called for a hold or dispatch. |
+| Tokens | How many tokens did the provider report across the classification calls for this replay, including rejected answers? The input count measures prompts. Total tokens also include completions. A separate reviewer call or embedding request sits outside this count. |
 
-`AttemptView` loads one participant's `RecordIndex`, `CallIndex`, and
-`KernelIndex` once. Moving between tabs does not re-read the same call or kernel
-folder.
-
-## Time and identity
-
-The simulation uses a virtual clock. The runtime also writes real time for
-model transport and process activity. The timeline keeps both:
-
-- `at` is the UTC sort instant;
-- `wall_at` is the recorded real time when one exists;
-- `clock` is `virtual`, `wall`, or `unknown`.
-
-A cycle stores its world time in `cycle.timestamp` and its wall time in
-`gwt.timestamp`. A speech record stores world time in
-`timestamp_world_begin` and wall time in `timestamp_creation`. A prompt log
-stores `world_time` and `started_at`. The page shows a `wall` marker when only
-real time exists.
-
-The join identities are recorded identities, not guesses:
-
-- a record opens by its knoxel ID;
-- a call opens by its prompt-log call ID;
-- a workflow opens by its kernel invocation ID;
-- a cycle opens by its participant and tick ID.
-
-A link that the evidence does not record stays absent. A missing record in a
-cycle is shown as uncaptured.
-
-## Data flow
-
-The timeline is a projection. It does not create a second memory store.
-
-1. `EvidenceStore` reads the controller run and attempt documents.
-2. `RecordIndex` merges the captured chat, activity, raw activity, and cycle
-   packages. Two different captured versions of one knoxel raise an error.
-3. `CallIndex` maps every prompt-log JSON file to its usage events and response.
-4. `KernelIndex` maps every kernel folder to its journal, workflow name, and
-   artifacts.
-5. `AttemptView` holds those indexes for one attempt.
-6. `TimelineEvent` rows reference the source identity that opens a detail view.
-
-## Execution and failure flow
-
-The timeline starts no cognition. A request reads prepared evidence and builds
-or reuses one `AttemptView`.
-Unknown run or participant IDs fail with a visible response.
-An unreadable prompt log becomes an error row.
-A conflicting captured record stops the attempt view instead of choosing one
-version silently.
-A file outside the selected evidence root is refused.
-The server binds to `0.0.0.0` by default.
-
-## Telemetry and provenance
-
-The timeline is itself a telemetry reader. It adds no runtime events.
-It keeps these provenance points visible:
-
-- participant ID on every call, record, cycle, and workflow;
-- call ID on every model request;
-- invocation ID on every workflow phase and its calls;
-- cycle tick on every GWT view;
-- delivery ID and routing status where the controller recorded them;
-- failure text and attempt number.
-
-The page separately labels simulation harness calls such as the actor and stage
-director. They are not companion model calls.
-
-## Read the evidence
-
-Start the page from the repository root:
-
-```powershell
-uv run --locked python -m pm.tools.timeline --port 8772
-```
-
-Open the page through the machine address or your forwarded local port.
-Select a run and an attempt.
-Use the timeline to find the moment, then open the call, workflow, cycle, or
-record behind it.
-
-The detail panel shows the exact prompt, response, usage, and artifacts when the
-evidence recorded them. It shows a missing-evidence message when it did not.
-
-The timeline and record lists initially show 600 rows.
-Their counters show the full matching count. Use **Show 600 more** to continue.
-Search includes every summary in the selected attempt, including later rows.
-The page automatically selects the participant when an attempt contains only one.
-
-To inspect evidence kept outside the active harness, select its run directory:
-
-```powershell
-uv run --locked python -m pm.tools.timeline --runs-root .runtime/debugger/runs --port 8772
-```
-
-## Limits
-
-The POC does not compare runs, replay a branch, or draw a graph.
-It does not judge companion quality.
-It does not prove that a cycle caused a later line. It shows recorded order and
-recorded links.
-The richer comparison and graph views remain open work in
-[K003](../work_items/k003/index.md).
+In **Full recipe YAML**, a minus line belongs to **Before** and a plus line belongs to **After**. Both versions use the same YAML export format for comparison. **Show all lines** includes the unchanged sections. An older downloaded file can use different quoting or line breaks for the same values.

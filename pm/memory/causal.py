@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 
 def public_acknowledgement_id(reply_id: int) -> str:
@@ -64,6 +64,16 @@ class Transaction(BaseModel):
         self.__dict__.setdefault("authority_record_id", None)
         self.__dict__.setdefault("baseline_authority", False)
         self.__dict__.setdefault("recovery_root", False)
+
+
+@dataclass(slots=True)
+class LedgerMembership:
+    """Historical records, current heads, cycle IDs and lifecycle overlays for one branch selection."""
+
+    record_ids: tuple[int, ...]
+    head_ids: set[int]
+    ticks: set[int]
+    lifecycle: dict[int, dict[str, JsonValue]]  # pm-lint: allow PM004 -- record metadata changes indexed by ID and field
 
 
 class CausalHistory(BaseModel):
@@ -191,6 +201,33 @@ class CausalHistory(BaseModel):
                     and set(transaction.dependencies).issubset(accepted)):
                 accepted.add(transaction.commit_id)
         return accepted
+
+    def record_membership(self, accepted: set[str]) -> LedgerMembership:
+        """Apply selected transactions in journal order, including supersessions and tombstones."""
+        self.producers()
+        public_commits = {item.publication_commit_id for item in self.published_replies()}
+        ids: dict[int, None] = dict.fromkeys(self.baseline_ids)  # pm-lint: allow PM004 -- record IDs in insertion order
+        heads = set(ids)
+        ticks = set(self.baseline_ticks)
+        lifecycle: dict[int, dict[str, JsonValue]] = {}  # pm-lint: allow PM004 -- retained metadata changes indexed by record ID and field
+        for transaction in self.transactions.values():
+            if transaction.commit_id not in accepted:
+                continue
+            is_published = transaction.commit_id in public_commits
+            if not is_published and any(key not in ids for key in transaction.input_ids):
+                raise ValueError(f"Missing causal input in {transaction.commit_id!r}.")
+            for record_id in transaction.created_ids:
+                ids[record_id] = None
+            heads.difference_update(transaction.superseded_ids)
+            heads.update(transaction.created_ids)
+            heads.difference_update(transaction.tombstone_ids)
+            for key, fields in transaction.lifecycle.items():
+                if is_published and key not in ids:
+                    continue
+                lifecycle.setdefault(key, {}).update(fields)
+            if transaction.main or transaction.manifest.get("gwt"):
+                ticks.add(transaction.tick_id)
+        return LedgerMembership(tuple(ids), heads, ticks, lifecycle)
 
     def producers(self) -> dict[int, str]:
         """Map each appended record to its single creating transaction."""

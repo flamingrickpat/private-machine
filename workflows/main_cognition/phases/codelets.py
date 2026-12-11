@@ -39,6 +39,7 @@ retries the whole cycle.
 """
 from __future__ import annotations
 
+from pm.utils.llm_validation import format_error
 from workflows.main_cognition.prompt_values import CodeletViewTemplateValues, CodeletJobTemplateValues, CodeletConversionTemplateValues, CodeletSelectionTemplateValues
 
 from workflows.main_cognition.runtime import cognition_runtime
@@ -226,8 +227,8 @@ def execute(context: RoleContext, work: CycleWork, frame: CodeletFrame, definiti
             span.evidence.retrieved_record_ids = [record.record_id for record in result.records]
             return result
     except AnswerAttemptsExhausted as error:
-        logging.getLogger(__name__).warning("Omitting exhausted codelet %s: %s", job.codelet, error)
-        return JobResult(validation_failure=str(error))
+        logging.getLogger(__name__).warning("Omitting exhausted codelet %s: %s", job.codelet, format_error(error))
+        return JobResult(validation_failure=format_error(error))
 
 
 def evaluate_job(context: RoleContext, work: CycleWork, frame: CodeletFrame, definition: CodeletDefinition,

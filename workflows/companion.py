@@ -542,7 +542,7 @@ def build_app(
         loaded = load_config(resolved_config)
         if loaded.profile_cognition:
             from pm.host.cognition_profiler import CognitionProfiler
-            app.profiler = CognitionProfiler(runtime_root)
+            app.profiler = CognitionProfiler(runtime_root, ghost.checkpoint)
         context_embeddings = EmbeddingService(loaded.embedding)
         ghost.initialize_embeddings(context_embeddings)
         if tool_call is None:
@@ -820,6 +820,8 @@ def build_app(
             module.workflow_models = workflow_models
         bus.subscribe(module.module_id, module.accepts, module.deliver)
     app.modules = modules
+    if app.profiler is not None:
+        app.profiler.record_agents([module.module_id for module in modules], sorted(supervisor.workflows) if supervisor else [])
 
     app.user_input = user_input
     app.main_cog = main_cog

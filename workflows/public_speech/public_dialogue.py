@@ -16,6 +16,7 @@ from pm.llm.completion import AnswerAttemptsExhausted
 
 from pm.llm.concurrency import InferenceRole, inference_role
 from pm.utils import yaml_util
+from pm.utils.llm_validation import format_error
 
 from pm.bus.envelopes import Envelope, new_id
 from workflows.main_cognition.schemas import ActionMetadata, ActionRequest, Stimulus
@@ -337,7 +338,8 @@ class PublicDialogue(CognitiveWorkflow):
                     self.supersede_reply(envelope,
                         f"Critical assessment {self._interrupted_epoch} interrupted obsolete public calculation.")
             except AnswerAttemptsExhausted as error:
-                logging.getLogger(__name__).error("Speech validation exhausted for %s: %s", envelope.correlation_id, error)
+                diagnostic = format_error(error)
+                logging.getLogger(__name__).error("Speech validation exhausted for %s: %s", envelope.correlation_id, diagnostic)
                 if request.knoxel_id is not None:
                     with self.ghost.lock:
                         current = self.ghost.snapshot({request.knoxel_id}).get(request.knoxel_id)
@@ -348,7 +350,7 @@ class PublicDialogue(CognitiveWorkflow):
                                                   recovery_outcome="speech_validation_exhausted")
                             self.ghost.commit(changes)
                 self.bus.put(new_envelope(self.module_id, "telemetry", "action.receipt", envelope.correlation_id,
-                    {"status": "rejected", "workflow_name": self.WORKFLOW_NAME, "rejection_reason": str(error),
+                    {"status": "rejected", "workflow_name": self.WORKFLOW_NAME, "rejection_reason": diagnostic,
                      "recovery_outcome": "speech_validation_exhausted"}, causation_id=envelope.id))
             except ReplySuperseded as error:
                 self.supersede_reply(envelope, str(error))

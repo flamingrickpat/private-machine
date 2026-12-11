@@ -16,6 +16,7 @@ completes alt text before it embeds a text that holds image tags.
 """
 from __future__ import annotations
 
+from pm.utils.llm_validation import format_error
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.session import ModelSession
 from pm.llm.generation import GenerationSettings
@@ -121,7 +122,7 @@ def describe_image(image: RecordImage, complete: LazyStageModel, *, cancel: Even
         try:
             return clean_alt_text(raw)
         except ValueError as error:
-            problem = str(error)
+            problem = format_error(error)
             rejected_output = raw
             if budget.exhausted:
                 raise AnswerAttemptsExhausted(raw, problem) from error

@@ -17,7 +17,7 @@ import asyncio
 import secrets
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 import sys
 import logging
 from collections.abc import Awaitable
@@ -29,11 +29,14 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import JsonValue, TypeAdapter, BaseModel, ValidationError
 
+from pm.utils.llm_validation import format_error
+from pm.llm.compiler_exchange import HttpExchange, StudyPostBudget
 from pm.llm.config import Connection
 from pm.llm.prompt_log import ConversationCache, conversation_cache
 from pm.llm.cache import completion_hash
+from pm.llm.call_receipt import CallReceipt
 from pm.llm.prompt_images import store_prompt_images
-from pm.llm.concurrency import connection_admission
+from pm.llm.concurrency import AdmissionRequest, connection_admission
 
 #: A value returned by one awaited endpoint operation.
 T = TypeVar("T")
@@ -189,7 +192,7 @@ class EndpointRetry:
         if self.cancel is not None and self.cancel.is_set():
             raise asyncio.CancelledError
         self.attempts += 1
-        reason = str(error) if isinstance(error, ModelError) else "The connection failed."
+        reason = format_error(error) if isinstance(error, ModelError) else "The connection failed."
         logging.getLogger(__name__).warning("Endpoint wait label=%s attempt=%s reason=%s", self.label, self.attempts, reason)
         print(f"{self.label} is not ready: {reason} Retrying in {self.delay_seconds:g} seconds "
               f"(attempt {self.attempts}; until cancellation).", file=sys.stderr)
@@ -213,12 +216,14 @@ class JsonClient:
             raise ValueError("transient_retries must be nonnegative or None for unlimited waits.")
         self.retry_delay_seconds = retry_delay_seconds
         self.request_count = 0
+        self.study_budget: StudyPostBudget | None = None
         self.cache_hits = 0
         self.database: Path | None = None
         self.conversation = ConversationCache()
 
     async def request(self, method: str, route: str, *, payload: dict[str, JsonValue] | None = None,
-                      cancel: Event | None = None, fresh_sample: bool = False) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- provider response JSON
+                      cancel: Event | None = None, fresh_sample: bool = False,
+                      exchange: HttpExchange | None = None, admission: AdmissionRequest | None = None) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- provider response JSON
         """Wait through temporary failures until recovery or cancellation.
 
         Production waits have no retry quota. An explicit transient_retries
@@ -239,24 +244,39 @@ class JsonClient:
         request_hash: str | None = None
         chat = method == "POST" and route == "chat/completions"
         cached_chat = chat and self.connection.io.completion_cache and not self.live_test and not fresh_sample
-        if chat:
-            payload = {**(payload or {}), "seed": secrets.randbelow(2**31)}
+        if chat and exchange is None:
+            payload = dict(payload or {})
+            if "seed" not in payload:
+                payload["seed"] = secrets.randbelow(2**31)
             if urlsplit(self.connection.base_url).hostname == "openrouter.ai":
                 if self.connection.provider is not None:
                     payload["provider"] = {"only": [self.connection.provider], "allow_fallbacks": False}
+        if exchange is not None:
+            if not chat or not fresh_sample:
+                raise ValueError("A compiled exchange requires a fresh chat request.")
+            headers["Content-Type"] = "application/json"
+            if urlsplit(self.connection.base_url).hostname == "openrouter.ai":
+                headers["X-OpenRouter-Cache"] = "false"
         # The read timeout includes time queued inside a local inference server.
-        async with httpx.AsyncClient(timeout=httpx.Timeout(self.connection.request_timeout_seconds, connect=10.0)) as client:
+        receipt = CallReceipt(self.database if chat else None, self.connection.model,
+                              exchange.attempt_id if exchange is not None else None)
+        async with receipt, httpx.AsyncClient(timeout=httpx.Timeout(self.connection.request_timeout_seconds, connect=10.0)) as client:
             retries = 0
             while True:
                 if cancel is not None and cancel.is_set():
                     raise asyncio.CancelledError
                 failure = None
+                study_reservation: str | None = None
                 try:
-                    if chat:
-                        async with connection_admission(self.connection).slot(cancel):
+                    model_request = chat or method == "POST" and route in ("embeddings", "rerank", "../alpha/decisions")
+                    ticket = exchange.admission if exchange is not None else admission
+                    capacity = connection_admission(self.connection).slot(cancel, ticket) if model_request else nullcontext()
+                    async with capacity:
+                        if chat:
                             if request_hash is None and self.database is not None:
                                 assert payload is not None
                                 request_hash = completion_hash(self.connection.base_url, payload)
+                                receipt.request_hash = request_hash
                                 self.database.parent.mkdir(parents=True, exist_ok=True)
                                 with closing(sqlite3.connect(self.database)) as db, db:
                                     db.execute("create table if not exists prompts(hash text primary key, request text not null, completion blob)")
@@ -273,15 +293,43 @@ class JsonClient:
                                         content, = row
                                         if content is not None:
                                             self.cache_hits += 1
+                                            receipt.cached = True
+                                            receipt.response = content
                                             return TypeAdapter(dict[str, JsonValue]).validate_json(content)
+                            if self.study_budget is not None and exchange is None:
+                                study_reservation = self.study_budget.reserve(route, None)
+                            if exchange is None:
+                                self.request_count += 1
+                                response = await cancellable(client.request(method, f"{self.connection.base_url}/{route}",
+                                                                            headers=headers, json=payload), cancel)  # pm-lint: allow PM005 -- httpx wire headers and body
+                            else:
+                                exchange.begin_post()
+                                self.request_count += 1
+                                try:
+                                    response = await cancellable(client.request(method, f"{self.connection.base_url}/{route}",
+                                        headers=headers, content=exchange.body.encode("utf-8")), cancel)  # pm-lint: allow PM005 -- httpx wire headers
+                                except (httpx.TransportError, asyncio.CancelledError) as error:
+                                    exchange.finish_post(None, None, type(error).__name__, None)
+                                    raise
+                                cache_status = response.headers.get("X-OpenRouter-Cache-Status")
+                                exchange.finish_post(response.status_code, cache_status, None,
+                                                     response.content if response.is_success else None)
+                                if cache_status and cache_status.upper() == "HIT":
+                                    raise ModelError("The provider returned a cached generation for a fresh request.")
+                        else:
+                            if method == "POST" and self.study_budget is not None:
+                                study_reservation = self.study_budget.reserve(route, None)
                             self.request_count += 1
                             response = await cancellable(client.request(method, f"{self.connection.base_url}/{route}",
                                                                          headers=headers, json=payload), cancel)
-                    else:
-                        self.request_count += 1
-                        response = await cancellable(client.request(method, f"{self.connection.base_url}/{route}",
-                                                                     headers=headers, json=payload), cancel)
+                    if study_reservation is not None and self.study_budget is not None:
+                        if response.is_success:
+                            self.study_budget.settle(study_reservation, response.content)
+                        else:
+                            self.study_budget.uncertain(study_reservation)
                 except httpx.TransportError:
+                    if study_reservation is not None and self.study_budget is not None:
+                        self.study_budget.uncertain(study_reservation)
                     # A transport failure is retryable: the request may never
                     # have reached the model, and the wait has no quota.
                     failure = "Model connection failed. Check the endpoint."
@@ -317,6 +365,7 @@ class JsonClient:
                         if provider_error is not None:
                             raise provider_error
                         if request_hash is not None and self.database is not None:
+                            receipt.response = response.content
                             with closing(sqlite3.connect(self.database)) as db, db:
                                 db.execute("update prompts set completion=? where hash=?", (response.content, request_hash))
                         return TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_python(data)

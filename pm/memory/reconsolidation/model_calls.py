@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from threading import Event
 from dataclasses import dataclass, replace
+from pm.utils.llm_validation import format_error
 from pm.context_render.budget import TokenEstimator
 from pm.llm.generation import GenerationSettings
 from typing import TypeVar
@@ -68,7 +69,7 @@ class ModelCalls:
             try:
                 return parse_response(raw, schema, validation_context=context)
             except (JsonOutputError, ValidationError) as error:
-                diagnostic = corrections.record_rejection(operation, str(error))
+                diagnostic = corrections.record_rejection(operation, format_error(error))
                 if budget.exhausted:
                     raise AnswerAttemptsExhausted(raw, diagnostic) from error
                 input = JsonCorrectionInput(operation, original, raw, diagnostic)

@@ -27,6 +27,7 @@ seed phrases (``_generate_state_seed_phrases``).
 """
 from __future__ import annotations
 
+from pm.utils.llm_validation import format_error
 from workflows.main_cognition.experience_rendering import ExperienceRenderInput, render_experience
 
 from pm.llm.role_model import role_model
@@ -305,7 +306,7 @@ def experience_continuation(context: RoleContext, messages: Sequence[TurnInput])
     try:
         return complete_prose(context, messages)
     except AnswerAttemptsExhausted as error:
-        logging.getLogger(__name__).warning("Using the experience seed without a continuation: %s", error)
+        logging.getLogger(__name__).warning("Using the experience seed without a continuation: %s", format_error(error))
         return ""
 
 

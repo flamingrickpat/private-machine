@@ -1,0 +1,6 @@
+extends: compiler_authored.yaml
+sources:
+  optional_context:
+    assess: null
+    rank:
+      inputs: [{kind: bm25, anchor: task_query}]

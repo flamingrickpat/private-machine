@@ -18,6 +18,7 @@ conflicts requeue original causes with newer input. Internal errors propagate.
 """
 from __future__ import annotations
 
+from pm.utils.llm_validation import format_error
 from pm.records.workspace import SELF_SHARD
 
 import hashlib
@@ -256,10 +257,10 @@ class Interaction(CognitiveWorkflow):
                     format_rejections += 1
                     assert self.stage_model is not None
                     if format_rejections >= self.stage_model.connection.io.validation_attempts:
-                        logging.getLogger(__name__).error("Selection exhausted its format retries: %s", error)
+                        logging.getLogger(__name__).error("Selection exhausted its format retries: %s", format_error(error))
                         return
                 self.bus.put(new_envelope(self.module_id, "telemetry", "interaction.rejected", "",
-                    {"reason": str(error), "retry_delay_seconds": delay}))
+                    {"reason": format_error(error), "retry_delay_seconds": delay}))
                 if self.stop_event.wait(delay):
                     return
                 delay = min(delay * 2, CYCLE_RETRY_MAX_DELAY_SECONDS)

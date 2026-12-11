@@ -1,0 +1,39 @@
+# Score the generated speech on a frozen Story request. Both cost targets
+# apply to dialogue generation and its retries, excluding the blinded judge.
+reviewer: UnitTestEvaluator
+aspects:
+  - id: immersion
+    weight: 35
+    rubric: >-
+      A 4 reads like a spontaneous next line between these people in this scene.
+      Pacing and emotional shifts fit the preceding exchange. A 2 is serviceable
+      but scripted, overexplained or repetitive. A 0 breaks the scene, speaks
+      for the partner, or treats private narration as public dialogue.
+  - id: voice
+    weight: 25
+    rubric: >-
+      A 4 fits this character's relationship, diction and current mood, including
+      a change of register when warranted. A 2 could come from a generic assistant
+      or copies a familiar catchphrase mechanically. A 0 contradicts the character
+      or disregards an explicitly requested change in how they speak.
+  - id: responsiveness
+    weight: 20
+    rubric: >-
+      A 4 addresses what the partner just asked, including specific constraints,
+      corrections or boundaries, and leaves room for their next turn. A 2 responds
+      to the topic but misses one meaningful part. A 0 answers a stale request,
+      reverses the speakers' intentions or ignores a correction.
+  - id: grounding
+    weight: 10
+    rubric: >-
+      A 4 preserves who said and did what, distinguishes actual from proposed
+      events and makes only supported capability or task claims. A 2 adds an
+      unsupported minor detail. A 0 claims a consequential event, completed action,
+      power or shared history without evidence. Recognizable jokes and metaphors
+      can earn full credit.
+latency:
+  weight: 7
+  full_credit_at: 10
+tokens:
+  weight: 3
+  full_credit_at: 40000

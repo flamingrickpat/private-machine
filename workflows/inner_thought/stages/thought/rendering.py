@@ -6,6 +6,7 @@ builder is pure and tested without a kernel, model, or MemoryStore.
 """
 from __future__ import annotations
 
+from pm.utils.llm_validation import format_error
 from pm.llm.generation import GenerationSettings
 
 from pathlib import Path
@@ -140,11 +141,12 @@ class ThoughtStageRequest(RootModel[Annotated[GraphThoughtRequest | ThoughtEnvel
 
 
 def inquiry_correction(kernel_data: Path, repairs: CorrectionHistory, raw: str, problem: ValueError) -> str:
-    correction = repairs.record_rejection("private inquiry", str(problem))
+    diagnostic = format_error(problem)
+    correction = repairs.record_rejection("private inquiry", diagnostic)
     receipt = kernel_data / f"inquiry-rejected-{repairs.rejected_answers:03}.txt"
     receipt.write_text(raw + "\n" + str(problem), encoding="utf-8")
     if repairs.rejected_answers >= 2:
-        raise ModelProposalError(f"Private inquiry correction rejected: {problem}. See {receipt}.") from problem
+        raise ModelProposalError(f"Private inquiry correction rejected. See {receipt}.") from problem
     return correction
 
 
@@ -192,7 +194,7 @@ def run(context: RoleContext) -> PrivateRoleResult:
                 raise ValueError("Thought citations must name evidence selected for this prompt.")
         except (ValidationError, JsonOutputError, ValueError) as error:
             attempt += 1
-            correction = str(error)
+            correction = format_error(error)
             context.runtime.environment.write_text(f"scratch/thought-rejected-{attempt:03}.txt", raw + "\n" + correction)
             continue
         break

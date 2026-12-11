@@ -4,6 +4,7 @@ The monitor identifies evidence. The assessor compares explanations. The guide
 chooses one permitted lifecycle step. Rejected proposals remain in artifacts.
 No role writes accepted memory or performs an external intervention.
 """
+from pm.utils.llm_validation import format_error
 from pm.llm.generation import GenerationSettings
 import json
 from dataclasses import dataclass
@@ -171,7 +172,7 @@ def _call(context: RoleContext, task: str, schema: type[T], call: ReflectionCall
                 raise ValueError("Reflection citations must name evidence selected for this prompt.")
         except (ValidationError, JsonOutputError, ValueError) as error:
             attempt += 1
-            correction = str(error)
+            correction = format_error(error)
             context.runtime.environment.write_text(f"scratch/{schema.__name__}-rejected-{attempt:03}.txt", raw + "\n" + correction)
             continue
         return answer

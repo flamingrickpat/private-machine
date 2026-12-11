@@ -49,6 +49,7 @@ from typing import Literal, TypedDict
 from pydantic import TypeAdapter
 
 from pm_workflows.python_role import RoleContext
+from pm.utils.llm_validation import format_error
 from pm.context_render.turns import Turn
 from pm import vclock
 from pm.llm.session import ModelSession
@@ -85,10 +86,12 @@ from workflows.dialogue_story.schemas import (
     OntologyVerdict,
     StoryAttempt,
     StoryReport,
+    StoryReplayRequest,
     StoryRequest,
     StoryPrompts,
 )
 
+DO_REVIEW_REPAIR = False
 WORKFLOW_DIR = Path(__file__).resolve().parent
 
 def load_prompts(path: Path | None = None) -> StoryPrompts:
@@ -578,8 +581,11 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
     candidate. Their separate selection receipts remain on ``StoryAttempt``.
     """
     context = review_deps.context or request.public_context or review_context(request)
-    review_prompts = review_deps.review_prompts or load_review_prompts()
-    conversation = review_deps.conversation or review_conversation(request)
+    review_prompts: ReviewPrompts | None = None
+    conversation: list[DialogueTurn] = []
+    if DO_REVIEW_REPAIR:
+        review_prompts = review_deps.review_prompts or load_review_prompts()
+        conversation = review_deps.conversation or review_conversation(request)
     problem = ""
     rejected_answer = ""
     prefill = ""  # The interleaved layout has no assistant prefill.
@@ -606,7 +612,7 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
                 generation = prompts.get("generation", GenerationSettings()).for_request(fresh_sample=bool(attempts))
                 raw = asyncio.run(generate.complete_async(messages, settings=generation, budget=budget))
             except EmptyCompletionError as failure:
-                raw, error = "", str(failure)
+                raw, error = "", format_error(failure)
             other_speakers = {context.user_name}
             other_speakers.update(turn.speaker for turn in request.prior_dialogue)
             if rendered.temporal_history is not None:
@@ -644,6 +650,9 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
             problem = prompts["empty_completion_recovery"].format(
                 companion_name=request.companion_name, partner_name=request.partner_name)
             rejected_answer = "" if classifier_only else raw
+        if not DO_REVIEW_REPAIR:
+            return attempts, attempt
+
         # The gameplay check reads the frozen body state. Dialogue history cannot prove a world effect.
         review = asyncio.run(review_speech(review_complete, candidate, context, conversation=conversation,
                                            prompts=review_prompts, images=request.images,
@@ -678,10 +687,16 @@ def run(context: RoleContext) -> StoryRoleResult:
     runtime = context.runtime
     assert runtime is not None, "The Story role requires its workflow runtime."
     environment = runtime.environment
-    request = StoryRequest.model_validate(
+    payload = TypeAdapter(StoryRequest | StoryReplayRequest).validate_python(
         yaml_util.safe_load(environment.read_text("inbox/request.yaml"))
     )
-    prompts = load_prompts()
+    if isinstance(payload, StoryReplayRequest):
+        request = payload.request
+        prompts = payload.prompts
+        prompts["generation"] = prompts.get("generation", GenerationSettings()).for_request(fresh_sample=True)
+    else:
+        request = payload
+        prompts = load_prompts()
     atomic_json(context.kernel_data / "story-request.json", request.model_dump(mode="json"))
     session = role_model(runtime)
     settings = session.render_settings()

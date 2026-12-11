@@ -14,27 +14,26 @@ import asyncio
 import json
 import httpx
 import logging
-from dataclasses import dataclass
+import secrets
+from pm.llm.chat_protocol import ChatProfile, FittedChatRequest, PreparedChat, prepare_chat
+from pm.llm.compiler_exchange import HttpExchange
 from collections.abc import Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Lock
 from typing import TypedDict, Required, Literal
 from collections.abc import Generator
-from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, JsonValue, TypeAdapter
 
 from pm.llm.http_client import EmptyCompletionError, JsonClient, ModelError, RetryableCompletionError, cancellable, EndpointRetry
 from pm.llm.config import Connection
-from pm.llm.multimodal import encode_messages
 from pm.llm.prompt_encoding import TurnInput
 from pm.llm.completion import Completion, Reasoning, ProviderTokenUsage
-from pm.llm.reasoning import ReasoningOptions
 from pm.llm.http_client import TruncatedCompletionError
 from pm.llm.generation import GenerationSettings
 from pm.context_render.turns import Role, Turn, ProviderState, ToolCall
-from pm.context_render.prompt import RenderSettings, RenderedPrompt, require_rendered_prompt
+from pm.context_render.prompt import RenderSettings, require_rendered_prompt
 
 
 class ModelDiscoveryLimits(TypedDict, total=False):
@@ -70,6 +69,7 @@ class ModelDiscoveryEntry(TypedDict, total=False):
     context_length: int
     reasoning: ModelDiscoveryReasoning
     top_provider: ModelDiscoveryProvider
+    supported_parameters: list[str]
     meta: ModelDiscoveryLimits
 
 
@@ -107,19 +107,33 @@ async def run_startup(script: Path, cancel: Event | None = None) -> None:
 class ModelActivation:
     """Own which model this process admits calls for, and who may switch it.
 
-    The owner is process-wide. One activation holds the switch, clears the
-    readiness of every endpoint, and records the served alias and its
-    discovery metadata. A generation group holds one active call, so a switch
-    cannot start while another completion is in flight.
+    Endpoints in one load group share readiness, a switch lock and a load
+    epoch. A generation holds a lease on the observed epoch until the HTTP
+    call finishes. Configured independent load groups can serve concurrently.
     """
 
     def __init__(self, database: Path | None = None) -> None:
         self.database = database
         self._lock = Lock()
+        self.group_id: str | None = None
+        self._groups: dict[str, ModelActivation] = {}  # pm-lint: allow PM004 -- named independent model load groups
+        self.load_epoch = 0
         self._active_calls = 0
         self._switching = False
         self._ready: dict[str, str] = {}
         self._metadata: dict[tuple[str, str], ModelDiscoveryEntry] = {}
+
+    def for_connection(self, connection: Connection) -> ModelActivation:
+        """Return the sole activation owner for all models that can evict each other."""
+        group = connection.load_group_id
+        if group is None or group == self.group_id:
+            return self
+        with self._lock:
+            if group not in self._groups:
+                child = ModelActivation(self.database)
+                child.group_id = group
+                self._groups[group] = child
+            return self._groups[group]
 
     def is_ready(self, connection: Connection) -> bool:
         """Return whether this owner admits calls for the resolved alias."""
@@ -152,6 +166,8 @@ class ModelActivation:
         logger = logging.getLogger(__name__)
         logger.info("Model activation start model=%s endpoint=%s", connection.model, connection.base_url)
         with self._lock:
+            if not self._switching and self._ready.get(connection.base_url) == connection.model:
+                return
             if self._active_calls or self._switching:
                 raise ModelError("A model is in use. Finish active calls before activation.")
             self._switching = True
@@ -168,20 +184,26 @@ class ModelActivation:
             if connection.model not in aliases:
                 raise ModelError("The endpoint does not advertise the configured model alias.")
             with self._lock:
+                self.load_epoch += 1
                 self._ready[connection.base_url] = connection.model
                 # Keep the catalog entry so a later call can read the served
                 # context window and the advertised reasoning support.
                 self._metadata[(connection.base_url, connection.model)] = next(
                     entry for entry in result.data if entry["id"] == connection.model)
+            from pm.llm.workflow_sessions import invalidate_serving_context
+            invalidate_serving_context(connection)
         finally:
             with self._lock:
                 self._switching = False
             logger.info("Model activation exit model=%s ready=%s", connection.model, self.is_ready(connection))
 
     @contextmanager
-    def use(self, connection: Connection) -> Generator[None, None, None]:
+    def use(self, connection: Connection, *, expected_epoch: int | None = None) -> Generator[None, None, None]:
         """Hold one active call so no activation can switch the model meanwhile."""
         with self._lock:
+            if expected_epoch is not None and expected_epoch != self.load_epoch:
+                raise RuntimeError(f"Model {connection.model} was built for load epoch {expected_epoch}, "
+                                   f"but the current epoch is {self.load_epoch}.")
             if self._switching or self._ready.get(connection.base_url) != connection.model:
                 raise ModelError("Activate the configured model before a generation group.")
             self._active_calls += 1
@@ -245,6 +267,7 @@ class ChatResult(BaseModel):
     model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
     model: str
     choices: list[ChatChoice] = Field(min_length=1)
+    provider: str | None = None
 
     @property
     def text(self) -> str:
@@ -275,13 +298,6 @@ OPENROUTER_HOST = "openrouter.ai"
 
 class ModelCatalog(BaseModel):
     data: list[ModelDiscoveryEntry]
-
-
-@dataclass(frozen=True, slots=True)
-class FittedChatRequest:
-    prompt: RenderedPrompt
-    generation: GenerationSettings
-    limits: RenderSettings
 
 
 class ChatClient:
@@ -317,68 +333,25 @@ class ChatClient:
 
     async def _send_fitted(self, request: FittedChatRequest, cancel: Event | None) -> ChatResult:
         """Encode the measured turns with the generation options reserved at preparation."""
-        prompt = request.prompt
+        profile = ChatProfile(endpoint=self.connection.base_url, model=self.connection.model,
+            provider=self.connection.provider, require_reasoning=self.connection.require_reasoning,
+            output_tokens=request.limits.reserved_output_tokens)
+        generation = request.generation.with_default_effort(self.connection.io.reasoning_effort)
+        request = FittedChatRequest(request.prompt, generation, request.limits, request.expected_load_epoch)
+        wire = prepare_chat(request, profile, secrets.randbelow(2**31), canonical=False)
+        return await self.send_prepared(request, wire, cancel)
+
+    async def send_prepared(self, request: FittedChatRequest, wire: PreparedChat, cancel: Event | None,
+                            exchange: HttpExchange | None = None) -> ChatResult:
+        """Send the already encoded request under the shared model lease and admission limit."""
+        payload = TypeAdapter(dict[str, JsonValue]).validate_json(wire.body)
         settings = request.generation
-        limits = request.limits
-        messages = prompt.turns
-        maximum = settings.output_allowance(self.connection.completion_token_limit)
-        reasoning = settings.reasoning
-        tokens = settings.reasoning_tokens or settings.reasoning_budget_tokens
-        if settings.reasoning_tokens is not None and settings.reasoning_budget_tokens is not None:
-            raise ValueError("Specify one reasoning token allowance.")
-        if reasoning is not None and (tokens is not None or settings.reasoning_effort is not None):
-            raise ValueError("Use reasoning options or legacy aliases, not both.")
-        if reasoning is None:
-            thinking = settings.enable_thinking
-            if thinking is None and settings.chat_template_kwargs is not None:
-                thinking = settings.chat_template_kwargs.enable_thinking
-            reasoning = ReasoningOptions(enabled=thinking, max_tokens=tokens, effort=settings.reasoning_effort)
-        budget = settings.reasoning_budget
-        if budget is not None:
-            if settings.reasoning is not None or tokens is not None or settings.reasoning_effort is not None:
-                raise ValueError("Choose a reasoning budget or explicit reasoning controls.")
-            reasoning = budget.generation(context_window=limits.context_window, input_tokens=prompt.estimated_tokens,
-                                          max_output_tokens=maximum)
-        if self.connection.require_reasoning:
-            reasoning = ReasoningOptions(enabled=True, max_tokens=reasoning.max_tokens,
-                effort=None if reasoning.effort == "none" else reasoning.effort, exclude=reasoning.exclude)
-        encoded = encode_messages(messages)
-        outbound = settings.model_dump(mode="json", by_alias=True, exclude_none=True,
-            exclude={"reasoning_budget", "reasoning", "enable_thinking", "reasoning_tokens", "reasoning_budget_tokens",
-                     "reasoning_effort", "chat_template_kwargs"})
-        if not settings.tools:
-            outbound.pop("tools")
-        if settings.max_tokens is None and settings.max_completion_tokens is None:
-            outbound["max_tokens"] = maximum
-        controls = reasoning.model_dump(exclude_none=True)
-        host = (urlsplit(self.connection.base_url).hostname or "").lower()
-        if host == OPENROUTER_HOST:
-            if controls:
-                outbound["reasoning"] = controls
-        else:
-            template = settings.chat_template_kwargs.model_dump(exclude_none=True) if settings.chat_template_kwargs is not None else {}
-            if reasoning.enabled is not None:
-                template["enable_thinking"] = reasoning.enabled
-            elif reasoning.max_tokens is not None:
-                template["enable_thinking"] = True
-            if reasoning.effort is not None:
-                outbound["reasoning_effort"] = reasoning.effort
-                template["enable_thinking"] = reasoning.effort != "none"
-            if template:
-                outbound["chat_template_kwargs"] = template
-            if reasoning.max_tokens is not None:
-                outbound["reasoning_budget_tokens"] = reasoning.max_tokens
-            if reasoning.exclude is not None:
-                outbound["reasoning"] = {"exclude": reasoning.exclude}
-        payload = TypeAdapter(dict[str, JsonValue]).validate_python({
-            **outbound, "model": self.connection.model, **encoded, "stream": False,
-        })
-        with self.activation.use(self.connection):
+        with self.activation.use(self.connection, expected_epoch=request.expected_load_epoch):
             try:
                 response = await self.client.request("POST", "chat/completions", payload=payload, cancel=cancel,
-                                                     fresh_sample=settings.fresh_sample)
+                                                     fresh_sample=settings.fresh_sample, exchange=exchange)
             except TruncatedCompletionError as error:
-                headroom = limits.context_window - prompt.estimated_tokens - limits.protocol_tokens
+                headroom = request.limits.context_window - request.prompt.estimated_tokens - request.limits.protocol_tokens
                 provider = self.activation.metadata(self.connection).get("top_provider", {})
                 error.output_headroom = min(headroom, provider.get("max_completion_tokens") or headroom)
                 raise
@@ -399,7 +372,7 @@ class ChatClient:
                 last_word = words[-1].casefold().strip(".,")
                 if last_word.isalpha() and all(word.casefold().strip(".,") == last_word for word in words[-96:]):
                     raise RetryableCompletionError("The completion ended with 96 repetitions of the same word.")
-        if reasoning.exclude:
+        if wire.reasoning_excluded:
             # Local servers can retain reasoning in their wire response. Hide
             # it here too, while preserving final content, usage and raw logs.
             for choice in result.choices:

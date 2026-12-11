@@ -1,0 +1,25 @@
+extends: compiler_authored_local.yaml
+sources:
+  remembered:
+    from: {kind: authorized_records, pool: memory}
+    where: {test: {field: record_type, op: eq, value: Fact}}
+    order: {by: contract}
+  facts:
+    from: {kind: source_pool, source: remembered}
+    order: {by: contract}
+  context:
+    from: {kind: union, sources: [optional_context, facts]}
+    rank:
+      combine: weighted
+      inputs: [{kind: ontology, anchor: task_query}]
+    order: {by: selection}
+layout:
+  - shared:
+      sources: [required]
+      compatibility_group: prompt-conformance
+      input_max_tokens: 1000
+  - message:
+      role: system
+      segments: [{reuse: global, text: "{{ block.instructions }}"}]
+  - when: {input: use_context}
+    protocol: {source: context}

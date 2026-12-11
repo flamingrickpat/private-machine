@@ -42,6 +42,22 @@ ALLOWED_IN_PM: dict[str, set[str]] = {
 #: Each entry is (file, imported module).
 KNOWN_VIOLATIONS: set[tuple[str, str]] = set()
 
+# The compiler uses these existing contracts at the handoff's three ownership
+# boundaries. Keep the rest of context_render under its original package rule.
+# In particular, selection and presentation cannot acquire a live store or session.
+COMPILER_BOUNDARY_IMPORTS: dict[str, frozenset[str]] = {  # pm-lint: allow PM004 -- allowed contract imports by module path
+    "pm/context_render/compiler/contracts.py": frozenset({
+        "pm.llm.generation", "pm.memory.dependencies", "pm.memory.reconsolidation.cluster_artifact"}),
+    "pm/context_render/compiler/step_contracts.py": frozenset({"pm.llm.generation"}),
+    "pm/context_render/compiler/plan.py": frozenset({
+        "pm.llm.generation", "pm.memory.dependencies", "pm.memory.temporal_context"}),
+    "pm/context_render/compiler/records.py": frozenset({"pm.memory.dependencies"}),
+    "pm/context_render/compiler/preparation.py": frozenset({
+        "pm.llm.compiler_assessment", "pm.memory.reconsolidation.cluster_artifact"}),
+    "pm/context_render/compiler_trace.py": frozenset({
+        "pm.llm.chat_protocol", "pm.llm.compiler_exchange", "pm.llm.completion"}),
+}
+
 
 def imports(path: Path):
     """Yield (line, module) for every absolute import in a file, nested ones included."""
@@ -105,9 +121,19 @@ class RuntimeDependencyTests(unittest.TestCase):
                     continue
                 if package in LEAF_MODULES:
                     problems.append(f"{relative}:{line} leaf module pm.{package} imports {module}")
-                elif head[1] not in ALLOWED_IN_PM.get(package, EVERYTHING_IN_PM) | LEAF_MODULES:
+                elif (head[1] not in ALLOWED_IN_PM.get(package, EVERYTHING_IN_PM) | LEAF_MODULES
+                      and module not in COMPILER_BOUNDARY_IMPORTS.get(relative, frozenset())):
                     problems.append(f"{relative}:{line} pm.{package} imports {module}")
         self.assertEqual(problems, [])
+
+    def test_pure_compiler_transforms_have_no_io_dependencies(self) -> None:
+        compiler = ROOT / "pm/context_render/compiler"
+        transforms = ("plan", "ranking", "graph", "eligibility", "pools", "presentation")
+        for name in transforms:
+            for line, module in imports(compiler / f"{name}.py"):
+                package = module.split(".")[0]
+                self.assertNotIn(package, {"httpx", "requests", "sqlite3", "subprocess", "socket", "threading"},
+                                 f"{name}:{line} imports {module} into pure selection or rendering.")
 
     def test_runtime_never_imports_workflows_or_development_code(self):
         problems = []

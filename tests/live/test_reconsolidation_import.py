@@ -61,6 +61,6 @@ class LiveReconsolidationImportTests(unittest.TestCase):
             record = reopened.get_knoxel_by_id(record_id)
             self.assertIsNotNone(record)
             assert record is not None
-            self.assertTrue(record.embedding)
+            self.assertTrue(reopened.stored_vector(record_id))
         with self.assertRaisesRegex(ValueError, "already imported"):
             import_chat(home, csv, str(config), now=now)

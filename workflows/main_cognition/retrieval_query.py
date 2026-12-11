@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 from pm.llm.completion import AnswerAttemptsExhausted
+from pm.utils.llm_validation import format_error
 from threading import Event
 from pm.constants import Sampler
 from pm.context_render.budget import TokenEstimator, evidence_excerpt
@@ -46,7 +47,7 @@ class QueryRewriter:
             return complete_json(session, prompt.turns, QueryRewrite,
                                  settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
         except AnswerAttemptsExhausted as error:
-            logging.getLogger(__name__).warning("Using the original retrieval query after validation: %s", error)
+            logging.getLogger(__name__).warning("Using the original retrieval query after validation: %s", format_error(error))
             return QueryRewrite(query=input.text, status="original")
 
 

@@ -21,6 +21,7 @@ from typing import TypeVar
 from pm_workflows.python_role import RoleContext
 from pydantic import BaseModel, ValidationError
 
+from pm.utils.llm_validation import format_error
 from pm.constants import Sampler
 from pm.context_render.turns import Role, Turn
 from pm.llm.prompt_encoding import TurnInput, normalize_turns
@@ -112,9 +113,9 @@ def optional_answer(context: RoleContext, messages: Sequence[TurnInput], schema:
                     retained = schema.model_validate(remaining, context=validation_context)  # pm-lint: allow PM005 -- revalidate the retained external JSON
                 except ValidationError:
                     continue
-                logger.warning("Retained %s after omitting optional field %s: %s", schema.__name__, name, error)
+                logger.warning("Retained %s after omitting optional field %s: %s", schema.__name__, name, format_error(error))
                 return retained
-        logger.warning("Omitting %s for phase %s after validation: %s", schema.__name__, context.phase, error)
+        logger.warning("Omitting %s for phase %s after validation: %s", schema.__name__, context.phase, format_error(error))
         return None
 
 

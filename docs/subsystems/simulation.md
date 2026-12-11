@@ -18,6 +18,14 @@ use the virtual clock while Minecraft runs on wall time. A coordinated
 checkpoint records the participants and the controller at a shared boundary.
 Frozen source files and model configuration hashes identify each attempt.
 
+The short capture preset forks the synthetic Spamuel canon and schedules five
+Jesse messages on each of two story days. The memory debugger opens the
+selected participant home. Input triage writes its captured prompts there, and
+optimization reads those captures from the same ghost database. A continuation
+forks the current database, including the adopted recipe. The child’s origin
+receipt identifies the parent run, participant and source checkpoint.
+[Capture and inspect a run](../workflows/simulation-workspace.md)
+
 ## Run a scenario
 
 - [Jesse and Spamuel](../workflows/simulation-jesse-spamuel.md)

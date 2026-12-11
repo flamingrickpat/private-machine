@@ -149,6 +149,18 @@ def _entity_facts(record: RecordBase, record_class: str) -> tuple[list[int], str
     return [], ""
 
 
+def feature_source_label(name: str, feature_type: str) -> str:
+    return name if feature_type == FeatureType.Dialogue.value else f"{name} ({feature_type})"
+
+
+def narrative_source_label(category: str, target_name: str) -> str:
+    return f"narrative ({category}) about {target_name}"
+
+
+def expectation_source_label(category: str) -> str:
+    return f"expectation ({category})"
+
+
 def record_view(record: RecordBase) -> RecordView:
     """Return the view of one memory store record. The host and the agent tool call it.
 
@@ -172,13 +184,13 @@ def record_view(record: RecordBase) -> RecordView:
     if isinstance(record, Feature):
         feature_type = record.feature_type.value
         addressee = record.addressee_entity_id
-        source = record.source if record.feature_type == FeatureType.Dialogue else f"{record.source} ({feature_type})"
+        source = feature_source_label(record.source, feature_type)
     elif isinstance(record, CodeletPercept):
         source = record.codelet_name
     elif isinstance(record, Narrative):
-        source = f"narrative ({category}) about {record.target_name}"
+        source = narrative_source_label(category, record.target_name)
     elif record_class == "ExpectationRecord":
-        source = f"expectation ({category})"
+        source = expectation_source_label(category)
     return RecordView(record_id=record.id, kind=kind, source=source, content=record.content,
                       timestamp=record.timestamp_world_begin, record_class=record_class,
                       entity_ids=entity_ids, category=category, feature_type=feature_type,

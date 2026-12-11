@@ -75,6 +75,17 @@ class GenerationSettings(BaseModel):
             raise ValueError("A model request requires an explicit output allowance.")
         return tokens
 
+    def with_default_effort(self, effort: Literal["off", "low", "high", "xhigh"] | None) -> GenerationSettings:
+        """Keep explicit call budgets and disabled thinking ahead of the configured default."""
+        if (effort is None or self.reasoning_effort is not None or self.reasoning is not None
+                or self.reasoning_budget is not None or self.reasoning_tokens is not None
+                or self.reasoning_budget_tokens is not None or self.enable_thinking is False
+                or (self.chat_template_kwargs is not None and self.chat_template_kwargs.enable_thinking is False)):
+            return self
+        if effort == "off":
+            return self.for_request(disable_reasoning=True)
+        return self.model_copy(update={"reasoning_effort": effort})  # pm-lint: allow PM005 -- typed configuration default
+
     def with_tools(self, tools: tuple[ToolSchema, ...]) -> GenerationSettings:
         return self.for_request(tools=tools)
 

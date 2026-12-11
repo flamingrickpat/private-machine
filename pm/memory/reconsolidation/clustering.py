@@ -1,40 +1,24 @@
-"""Topical clustering of an event sequence, in pure Python.
+"""Build topic partitions from a bounded window of authorized event embeddings.
 
-This is a port of the clustering in ``DynamicMemoryConsolidator``
-(``private-machine-head/pm/memory_consolidation.py``) and of
-``pm/utils/cluster_utils.py``. The old code used numpy and scikit-learn.
-The project locks neither, so these functions use lists of floats.
-
-The steps:
-
-1. :func:`contextual_embeddings` blends each event vector with its
-   neighbors, so a short reply carries the topic of its context.
-2. :func:`average_linkage` builds the dendrogram of the cosine distances
-   once (nearest-neighbor chain, average linkage).
-3. :func:`optimal_labels` cuts the dendrogram at 91 distance thresholds
-   from 1.0 to 0.1 and keeps the cut with the best silhouette score among
-   the allowed cluster counts.
-4. :func:`smooth_labels` gives a single stray event the label of its
-   neighbors.
-5. :func:`topic_blocks` turns the labels into consecutive blocks and splits
-   long blocks into chunks of at least the minimum size.
-
-Every function is deterministic. Ties break by the lower index.
+SciPy builds one average-linkage tree from checked condensed cosine distances.
+The episode policy compares distinct admissible cuts, coarser first. Session
+boundaries, smoothing and chronological chunking remain owned by reconsolidation.
+Tied distances follow the locked SciPy implementation's merge order.
 """
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
 from collections.abc import Sequence
 
+import numpy as np
+from numpy.typing import NDArray
+from scipy.cluster.hierarchy import cut_tree, linkage
+from scipy.spatial.distance import squareform
+# The third-party stubs leave sparse matrices and user-supplied metric callbacks untyped.
+# These calls use dense float64 input and the library's named precomputed metric.
+from sklearn.metrics import silhouette_score  # pyright: ignore[reportUnknownVariableType]
+from sklearn.metrics.pairwise import cosine_similarity  # pyright: ignore[reportUnknownVariableType]
 from pydantic import BaseModel
-
-
-@dataclass(frozen=True, order=True, slots=True)
-class NeighborDistance:
-    distance: float
-    neighbor_id: int
-
 
 class Merge(BaseModel):
     """One merge of the dendrogram: clusters ``left`` and ``right`` form ``merged``.
@@ -49,34 +33,33 @@ class Merge(BaseModel):
     merged: int = 0
 
 
-@dataclass(frozen=True, order=True, slots=True)
-class MergeDistance:
-    distance: float
-    original_index: int
-    merge: Merge = field(compare=False)
+def _vectors(vectors: Sequence[Sequence[float]]) -> NDArray[np.float64]:
+    matrix = np.asarray(vectors, dtype=np.float64)
+    if matrix.ndim != 2 or matrix.shape[1] == 0 or not np.isfinite(matrix).all():
+        raise ValueError("Embedding rows must have the same positive dimension and contain finite values.")
+    return matrix
 
 
-def _norm(vector: Sequence[float]) -> float:
-    return math.sqrt(sum(value * value for value in vector))
+def _distances(distances: Sequence[Sequence[float]]) -> NDArray[np.float64]:
+    matrix = np.asarray(distances, dtype=np.float64)
+    if not len(distances):
+        return np.empty((0, 0), dtype=np.float64)
+    if matrix.shape != (len(distances), len(distances)) or not np.isfinite(matrix).all():
+        raise ValueError("Expected a finite square distance matrix.")
+    if np.any(matrix < 0) or not np.array_equal(matrix, matrix.T) or np.any(matrix.diagonal() != 0):
+        raise ValueError("Distances must be nonnegative and symmetric with a zero diagonal.")
+    return matrix
 
 
 def cosine_distances(vectors: Sequence[Sequence[float]]) -> list[list[float]]:
-    """Return the matrix ``max(0, 1 - cosine similarity)`` with a zero diagonal.
-
-    A zero vector has distance 1 to every other vector.
-    """
-    norms = [_norm(vector) for vector in vectors]
-    size = len(vectors)
-    result = [[0.0] * size for _ in range(size)]
-    for i in range(size):
-        for j in range(i + 1, size):
-            if norms[i] == 0 or norms[j] == 0:
-                distance = 1.0
-            else:
-                dot = sum(a * b for a, b in zip(vectors[i], vectors[j]))
-                distance = max(0.0, 1.0 - dot / (norms[i] * norms[j]))
-            result[i][j] = result[j][i] = distance
-    return result
+    """One minus cosine similarity. Zero vectors have unit distance to every other row."""
+    if len(vectors) == 0:
+        return []
+    matrix = _vectors(vectors)
+    similarities = cosine_similarity(matrix)
+    distances = 1.0 - np.clip((similarities + similarities.T) / 2.0, -1.0, 1.0)
+    np.fill_diagonal(distances, 0.0)
+    return distances.tolist()
 
 
 def contextual_embeddings(vectors: Sequence[Sequence[float]], tokens: Sequence[int], window: int,
@@ -92,6 +75,10 @@ def contextual_embeddings(vectors: Sequence[Sequence[float]], tokens: Sequence[i
     usually ends a topic. Without ``sessions`` all events share one session.
     """
     size = len(vectors)
+    if len(tokens) != size or sessions is not None and len(sessions) != size or window < 0:
+        raise ValueError("Each event requires a token count and session, and a nonnegative neighbor window.")
+    if size:
+        _vectors(vectors)
     result: list[list[float]] = []
     for i in range(size):
         weight = math.log(1 + max(1, tokens[i]))
@@ -108,92 +95,40 @@ def contextual_embeddings(vectors: Sequence[Sequence[float]], tokens: Sequence[i
 
 
 def average_linkage(distances: Sequence[Sequence[float]]) -> list[Merge]:
-    """Return the average-linkage dendrogram, sorted by merge distance.
-
-    The nearest-neighbor chain finds the same merges as the naive
-    algorithm, in O(n^2) time. Average linkage has no inversions, so the
-    merges sorted by distance (stable) form a valid merge order: a child
-    merge always comes before its parent.
-    """
-    size = len(distances)
-    table: dict[int, dict[int, float]] = {i: {j: distances[i][j] for j in range(size) if j != i} for i in range(size)}
-    sizes = {i: 1 for i in range(size)}
-    merges: list[Merge] = []
-    chain: list[int] = []
-    next_id = size
-    while len(sizes) > 1:
-        if not chain:
-            chain.append(min(sizes))
-        current = chain[-1]
-        previous = chain[-2] if len(chain) > 1 else None
-        row = table[current]
-        nearest = min(NeighborDistance(distance, other) for other, distance in row.items()).neighbor_id
-        # Prefer the previous chain element on a tie, so the chain ends.
-        if previous is not None and row[previous] <= row[nearest]:
-            nearest = previous
-        if nearest != previous:
-            chain.append(nearest)
-            continue
-        chain.pop()
-        chain.pop()
-        left, right = sorted((current, nearest))
-        merged = next_id
-        next_id += 1
-        merges.append(Merge(distance=row[nearest], left=left, right=right, merged=merged))
-        left_size, right_size = sizes.pop(left), sizes.pop(right)
-        new_row: dict[int, float] = {}
-        for other in sizes:
-            value = (left_size * table[left][other] + right_size * table[right][other]) / (left_size + right_size)
-            new_row[other] = value
-            del table[other][left]
-            del table[other][right]
-            table[other][merged] = value
-        del table[left]
-        del table[right]
-        table[merged] = new_row
-        sizes[merged] = left_size + right_size
-    ranked = [MergeDistance(merge.distance, index, merge) for index, merge in enumerate(merges)]
-    return [rank.merge for rank in sorted(ranked)]
+    """Compute one SciPy average-linkage tree with leaves numbered by event order."""
+    matrix = _distances(distances)
+    if len(matrix) < 2:
+        return []
+    tree = linkage(squareform(matrix, checks=True), method="average")
+    return [Merge(left=int(row[0]), right=int(row[1]), merged=len(matrix) + i, distance=float(row[2]))
+            for i, row in enumerate(tree)]
 
 
 def cut(merges: Sequence[Merge], size: int, threshold: float) -> list[int]:
-    """Return the labels of the clusters below ``threshold``.
-
-    Like scikit-learn's ``distance_threshold``, a merge applies only when
-    its distance is lower than the threshold. Labels number the clusters in
-    the order of their first event.
-    """
-    members: dict[int, list[int]] = {i: [i] for i in range(size)}
-    for merge in merges:
-        if merge.distance >= threshold:
-            break
-        members[merge.merged] = members.pop(merge.left) + members.pop(merge.right)
-    labels = [0] * size
-    for label, leaves in enumerate(sorted(members.values(), key=min)):
-        for leaf in leaves:
-            labels[leaf] = label
-    return labels
+    """Apply strictly lower merges, then label clusters in first-event order."""
+    if size < 0 or len(merges) != max(0, size - 1):
+        raise ValueError("The merge list does not describe a tree of the requested size.")
+    if size <= 1:
+        return [0] * size
+    counts = [1] * (2 * size - 1)
+    tree = np.empty((size - 1, 4), dtype=np.float64)
+    for index, merge in enumerate(merges):
+        if merge.merged != size + index or not 0 <= merge.left < merge.merged or not 0 <= merge.right < merge.merged:
+            raise ValueError(f"Invalid children or parent at merge {index}.")
+        counts[merge.merged] = counts[merge.left] + counts[merge.right]
+        tree[index] = (merge.left, merge.right, merge.distance, counts[merge.merged])
+    labels = cut_tree(tree, height=[threshold])
+    return labels[:, 0].tolist()
 
 
 def silhouette(distances: Sequence[Sequence[float]], labels: Sequence[int]) -> float:
-    """Return the mean silhouette score of a precomputed distance matrix.
-
-    A member of a single-event cluster scores 0, as in scikit-learn.
-    """
-    clusters: dict[int, list[int]] = {}
-    for index, label in enumerate(labels):
-        clusters.setdefault(label, []).append(index)
-    scores: list[float] = []
-    for index, label in enumerate(labels):
-        own = clusters[label]
-        if len(own) == 1:
-            scores.append(0.0)
-            continue
-        inner = sum(distances[index][other] for other in own if other != index) / (len(own) - 1)
-        outer = min(sum(distances[index][other] for other in members) / len(members)
-                    for key, members in clusters.items() if key != label)
-        scores.append((outer - inner) / max(inner, outer) if max(inner, outer) > 0 else 0.0)
-    return sum(scores) / len(scores)
+    """Score a proper partition; the historical all-singleton diagnostic has value zero."""
+    matrix = _distances(distances)
+    if len(labels) != len(matrix) or not len(labels):
+        raise ValueError("Expected one cluster label per event in a nonempty window.")
+    if len(set(labels)) == len(labels):
+        return 0.0
+    return float(silhouette_score(matrix, labels, metric="precomputed"))
 
 
 def allowed_cluster_counts(size: int) -> range:
@@ -206,37 +141,32 @@ def allowed_cluster_counts(size: int) -> range:
 
 
 def optimal_labels(distances: Sequence[Sequence[float]], fallback: Sequence[int] | None = None) -> list[int]:
-    """Return the cluster label of each event, with the best silhouette score.
-
-    Port of ``_get_optimal_clusters``. The thresholds run from 1.0 down to
-    0.1 in steps of 0.01. Only allowed cluster counts compete. The first
-    best score wins, so a tie keeps the coarser cut.
-
-    New in the port: when no threshold gives an allowed count (fewer than
-    about 24 events), the events get the ``fallback`` labels, for example
-    their session numbers, or label 0. The old code returned no clusters
-    then. :func:`topic_blocks` still splits a long single block.
-    """
-    size = len(distances)
-    default = list(fallback) if fallback is not None else [0] * size
-    if size < 2:
-        return default
-    merges = average_linkage(distances)
+    """Score distinct admissible partitions. The first possible window has 32 events."""
+    matrix = _distances(distances)
+    size = len(matrix)
+    if fallback is not None and len(fallback) != size:
+        raise ValueError("Fallback labels must cover the entire event window.")
+    best = list(fallback) if fallback is not None else [0] * size
     allowed = allowed_cluster_counts(size)
-    best: list[int] | None = None
-    best_score = -1.1
-    seen: set[tuple[int, ...]] = set()
-    for step in range(91):
-        threshold = round(1.0 - step * 0.01, 10)
-        labels = cut(merges, size, threshold)
-        key = tuple(labels)
-        if key in seen or len(set(labels)) not in allowed:
-            continue
-        seen.add(key)
-        score = silhouette(distances, labels)
+    if not allowed:
+        return best
+    tree = linkage(squareform(matrix, checks=True), method="average")
+    # searchsorted(left) excludes equality. Request only distinct admissible
+    # counts from the same tree; each count has one partition.
+    thresholds = np.arange(100, 9, -1) / 100
+    counts = size - np.searchsorted(tree[:, 2], thresholds, side="left")
+    choices = sorted({int(count) for count in counts if count in allowed})
+    if not choices:
+        return best
+    partitions = cut_tree(tree, n_clusters=choices)
+    best_score = -math.inf
+    for column in range(len(choices)):
+        labels = partitions[:, column]
+        score = float(silhouette_score(matrix, labels, metric="precomputed"))
         if score > best_score:
-            best, best_score = labels, score
-    return best if best is not None else default
+            best_score = score
+            best = labels.tolist()
+    return best
 
 
 def smooth_labels(labels: Sequence[int]) -> list[int]:

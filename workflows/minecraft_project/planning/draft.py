@@ -1,10 +1,11 @@
 from __future__ import annotations
+from pm.utils.llm_validation import format_error
 from workflows.minecraft.runtime import require_minecraft_runtime
 
 from dataclasses import dataclass
 from typing import Literal
 from fastmcp import FastMCP
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict
 from pm_workflows.runtime import WorkflowRuntime
 from pm.runs.draft_session import DraftValidation
 from workflows.minecraft_project.schemas import Condition, PlanProposal, Point, TaskTree
@@ -230,10 +231,8 @@ class TaskDraft:
                 return DraftValidation(True, PlanProposal(status="planned", summary=self.summary or response,
                     updates=[node for node in tree.nodes if node.id not in self.restore_nodes], restore_nodes=list(self.restore_nodes)))
             return DraftValidation(True, PlanProposal(status="planned", summary=self.summary or response, tree=tree))
-        except ValidationError as error:
-            return DraftValidation(False, feedback=str(error.errors(include_input=False, include_url=False, include_context=False)))
         except ValueError as error:
-            return DraftValidation(False, feedback=str(error))
+            return DraftValidation(False, feedback=format_error(error))
 
     def server(self) -> FastMCP:
         server = FastMCP("Minecraft task draft")

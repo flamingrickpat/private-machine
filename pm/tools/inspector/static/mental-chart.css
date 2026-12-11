@@ -1,0 +1,73 @@
+@import url("./uPlot-1.6.32.css");
+
+.mental-chart {
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 12px 0;
+  border: 1px solid var(--line, #d3dfe9);
+  border-radius: 5px;
+  background: #fff;
+  color: #172f45;
+}
+.mental-chart [hidden] { display: none !important; }
+.mental-heading, .mental-tools, .mental-legend { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.mental-heading h3 { margin: 0; font-size: 15px; }
+.mental-heading small { flex: 1; min-width: 95px; color: #526579; font-variant-numeric: tabular-nums; }
+.mental-chart button, .mental-chart select { min-height: 28px; padding: 2px 8px; font-size: 12px; }
+.mental-heading button[aria-expanded="true"] { border-color: #427caa; background: #edf5fc; }
+.mental-chooser {
+  color: #172f45; background: white; border: 1px solid #aebfce; border-radius: 6px;
+  width: min(1060px, calc(100vw - 32px)); max-width: none; height: min(740px, 84dvh); max-height: 90dvh;
+  margin: auto; padding: 17px 20px; box-sizing: border-box; box-shadow: 0 16px 75px #172f4540;
+}
+.mental-chooser[open] { display: flex; flex-direction: column; }
+.mental-chooser::backdrop { background: #19344a5c; }
+.mental-dialog-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 12px; margin-bottom: 12px; }
+.mental-dialog-head h2 { font-size: 19px; margin: 0; }
+.mental-dialog-count { margin: 0; color: #526579; font-size: 13px; }
+.mental-dialog-head .mental-done { margin-left: auto; color: white; background: #145f91; min-width: 58px; }
+.mental-tools { margin-bottom: 8px; }
+.mental-tools input { flex: 1; min-width: 140px; width: auto; margin: 0; }
+.mental-chooser-scroll {
+  min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain;
+  padding: 4px 5px 8px 2px; scrollbar-color: #a4b9ca transparent;
+}
+.mental-groups { columns: 270px; column-gap: 22px; }
+.mental-groups fieldset { display: grid; break-inside: avoid; margin: 0 0 13px; min-width: 0; border: 0; padding: 0; }
+.mental-groups legend { padding: 0 0 4px; font-size: 13px; font-weight: 650; color: #294d6b; }
+.mental-groups label { display: flex; align-items: center; gap: 7px; padding: 3px 5px; cursor: pointer; margin: 0; font-size: 13px; border-radius: 3px; }
+.mental-groups label:hover { background: #f0f5f9; }
+.mental-groups label:has(input:checked) { background: #eaf3fb; }
+.mental-groups input[type="checkbox"] { width: 14px; height: 14px; margin: 0; flex: none; accent-color: #176796; }
+.mental-groups small { margin-left: auto; color: #526579; font-variant-numeric: tabular-nums; }
+.mental-legend { margin-top: 4px; gap: 3px 6px; min-height: 22px; }
+.mental-legend button { display: inline-flex; align-items: center; gap: 5px; border: 0; padding: 2px 4px; min-height: 24px; color: #354d63; background: none; }
+.mental-legend button:hover { color: #103955; background: #edf4fa; }
+.mental-legend button[style]::before, .mental-tooltip dt::before { content: ""; display: inline-block; vertical-align: middle; width: 15px; height: 2.5px; background: var(--series); }
+.mental-plot { position: relative; flex: 1; min-height: 0; min-width: 0; }
+.mental-canvas { position: absolute; inset: 0; overflow: hidden; }
+.mental-plot:focus-visible { outline: 2px solid #236f9f; outline-offset: -2px; }
+.mental-plot .u-cursor-x { border-right: 1px dashed #5e7588; }
+.mental-tooltip { pointer-events: none; position: absolute; z-index: 3; top: 4px; right: 12px; max-width: min(265px,70%); max-height: calc(100% - 8px); overflow: auto; padding: 7px 10px; border: 1px solid #aebfcd; border-radius: 4px; background: #fff; box-shadow: 0 3px 12px #163c561c; font-size: 12px; line-height: 1.35; }
+.mental-tooltip.on-left { left: 60px; right: auto; }
+.mental-tooltip.pinned { pointer-events: auto; }
+.mental-pin-hint { margin-top: 3px; }
+.mental-tooltip small { display: block; color: #526579; }
+.mental-tooltip dl { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 2px 12px; margin: 4px 0 0; }
+.mental-tooltip dt { margin: 0; }
+.mental-tooltip dt::before { width: 10px; margin-right: 5px; }
+.mental-tooltip dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.mental-empty { margin: 10px 0 16px; color: #526579; font-size: 13px; }
+@media (max-width: 580px) {
+  .mental-heading small { flex-basis: calc(100% - 105px); }
+  .mental-heading { align-items: baseline; }
+  .mental-chart { padding-inline: 8px; }
+  .mental-chooser { width: calc(100vw - 14px); height: 88dvh; padding: 12px; }
+  .mental-dialog-head { display: grid; grid-template-columns: 1fr auto; row-gap: 2px; }
+  .mental-dialog-head .mental-done { grid-column: 2; grid-row: 1 / span 2; align-self: center; }
+  .mental-dialog-count { grid-row: 2; grid-column: 1; }
+}

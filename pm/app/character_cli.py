@@ -37,6 +37,7 @@ from pm.constants import DEFAULT_SUPPORTED_CAPABILITIES, DEFAULT_UNSUPPORTED_CAP
 from pm.memory.reconsolidation import ReconsolidationReport, reconsolidate
 from pm.records.enums import FeatureType
 from pm.utils import yaml_util
+from pm.utils.yaml_text import LiteralTextDumper
 
 if TYPE_CHECKING:
     from pm.llm.stage_model import LazyStageModel
@@ -125,19 +126,6 @@ class CharacterModels(NamedTuple):
     embeddings: EmbeddingService
 
 
-class _CardDumper(yaml.SafeDumper):
-    """Write multi-line texts as YAML block literals, so the card stays readable and editable."""
-
-
-def _represent_text(_dumper: yaml.SafeDumper, value: str) -> yaml.nodes.ScalarNode:
-    """Write one string, as a YAML block literal when it holds a newline."""
-    style = "|" if "\n" in value else None
-    return yaml.nodes.ScalarNode("tag:yaml.org,2002:str", value, style=style)
-
-
-_CardDumper.add_representer(str, _represent_text)  # pm-lint: allow PM003 -- PyYAML registry adapts multiline card text
-
-
 def fill_names(text: str, companion: str, user: str) -> str:
     """Replace the ``{companion_name}`` and ``{user_name}`` placeholders of a card.
 
@@ -181,7 +169,7 @@ def init_home(home: CharacterHome, *, companion_name: str, user_name: str, card:
     home.runtime_root.mkdir(exist_ok=True)
     home.import_dir.mkdir(exist_ok=True)
     card_data = character.model_dump(mode="json")  # pm-lint: allow PM007 -- character YAML serialization
-    home.character_yaml.write_text(yaml.dump(card_data, Dumper=_CardDumper, sort_keys=False, allow_unicode=True, width=120), encoding="utf-8")
+    home.character_yaml.write_text(yaml.dump(card_data, Dumper=LiteralTextDumper, sort_keys=False, allow_unicode=True, width=120), encoding="utf-8")
     if traits is not None:
         home.personality_json.write_text(traits.model_dump_json(indent=2), encoding="utf-8")  # pm-lint: allow PM007 -- persona file serialization
     home.create_store()

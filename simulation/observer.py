@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+from pm.utils.llm_validation import format_error
 from pm.host.durable_files import atomic_json
 from pm.llm.config import LlmPreset
 from pm.llm.http_client import ModelRequestRejected
@@ -102,7 +103,7 @@ class RunObserver:
         except CancelledError:
             error = "Observer exceeded its 75-second deadline."
         except ModelRequestRejected as failure:
-            error = str(failure)
+            error = format_error(failure)
         finally:
             timer.cancel()
             timer.join()

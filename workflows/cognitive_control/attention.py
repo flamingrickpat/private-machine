@@ -1,6 +1,7 @@
 """Accept temporary focus advice through ordinary attention processing."""
 
 from pm import vclock
+from pm.utils.llm_validation import format_error
 from pm.memory.snapshot import GhostConflict, RecordView, Snapshot
 from pm.memory.store import MemoryStore
 from pm.memory.write_batch import WriteBatch
@@ -177,7 +178,7 @@ def resolve_focus(context: RoleContext, active: FocusState | None, proposals: li
             result = complete_json(session, rendered.turns, FocusDecision,
                                    settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
         except AnswerAttemptsExhausted as error:
-            result = FocusDecision(accept=False, reason=f"No usable focus judgment: {error}")
+            result = FocusDecision(accept=False, reason=f"No usable focus judgment: {format_error(error)}")
         if result.accept:
             effective = FocusState(instruction=proposal.instruction, promote_ids=list(proposal.promote_ids),
                 reduce_ids=list(proposal.reduce_ids), strength=proposal.strength, seconds=proposal.seconds,

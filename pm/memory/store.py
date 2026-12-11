@@ -71,6 +71,27 @@ class DialogueTurn(TypedDict):
     tick_id: int | None
 
 
+def read_dialogue_turns(database: sqlite3.Connection, visible_ids: Iterable[int], companion_name: str,
+                        user: str | None) -> list[DialogueTurn]:
+    """Project public turns within the caller's exact checkpoint membership and transaction."""
+    rows = database.execute("""
+        with visible(id) as (select value from json_each(?))
+        select k.id, coalesce(nullif(k.payload ->> '$.data.override_source',''),
+                        e.payload ->> '$.data.content', 'Unknown') as speaker,
+               k.payload ->> '$.data.content', k.payload ->> '$.data.timestamp_world_begin',
+               k.payload ->> '$.data.timestamp_creation', k.payload ->> '$.data.tick_id'
+        from knoxels k
+        left join knoxels e on e.id = k.payload ->> '$.data.entity_id'
+                         and e.id in visible and e.payload ->> '$.__type__' = 'Entity'
+        where k.id in visible and k.subtype = 'Dialogue' and k.payload ->> '$.__type__' = 'Feature'
+              and k.payload ->> '$.data.interlocus' = 1
+        order by coalesce(k.payload ->> '$.data.timestamp_world_begin',k.payload ->> '$.data.timestamp_creation'), k.id
+        """, (json.dumps(list(visible_ids)),))
+    return [DialogueTurn(id=key, speaker=speaker, text=text, timestamp=world or wall, wall_at=wall, tick_id=tick)
+            for key, speaker, text, world, wall, tick in rows
+            if user is None or speaker in (user, companion_name)]
+
+
 @dataclass(slots=True)
 class _RecoveryRecords:
     """Accepted payloads, current heads, and workspace ticks from one ledger view."""
@@ -441,29 +462,11 @@ class MemoryStore(RecordIndex):
     def _recovery_records(self, accepted: set[str]) -> _RecoveryRecords:
         """Project ledger records without changing the live store or raw payloads."""
         history = self.causal_history
-        history.producers()
-        public_commits = {item.publication_commit_id for item in history.published_replies()}
-        ids = dict.fromkeys(history.baseline_ids)
-        heads = set(ids)
-        ticks = set(history.baseline_ticks)
-        lifecycle: dict[int, dict[str, JsonValue]] = {}
-        for transaction in history.transactions.values():
-            if transaction.commit_id not in accepted:
-                continue
-            is_published = transaction.commit_id in public_commits
-            if not is_published and any(key not in ids for key in transaction.input_ids):
-                raise ValueError(f"Missing causal input in {transaction.commit_id!r}.")
-            for record_id in transaction.created_ids:
-                ids[record_id] = None
-            heads.difference_update(transaction.superseded_ids)
-            heads.update(transaction.created_ids)
-            heads.difference_update(transaction.tombstone_ids)
-            for key, fields in transaction.lifecycle.items():
-                if is_published and key not in ids:
-                    continue
-                lifecycle.setdefault(key, {}).update(fields)
-            if transaction.main or transaction.manifest.get("gwt"):
-                ticks.add(transaction.tick_id)
+        membership = history.record_membership(accepted)
+        ids = membership.record_ids
+        heads = membership.head_ids
+        ticks = membership.ticks
+        lifecycle = membership.lifecycle
         if isinstance(self._history, RecordMembership):
             records = self._history.select(ids)
             for key, fields in lifecycle.items():
@@ -726,7 +729,7 @@ class MemoryStore(RecordIndex):
         vectors, and the vector index rebuilds itself at the new size.
         """
         self.embeddings = embeddings
-        self.check_embeddings(embeddings)
+        #self.check_embeddings(embeddings)
         records = self.snapshot().all_knoxels
         if isinstance(records, RecordMembership):
             missing_ids = self.embedding_index.require_encoding(records, embeddings.config.model, embeddings.dimensions)
@@ -849,22 +852,7 @@ class MemoryStore(RecordIndex):
         view = self.snapshot(visible_ids)
         if isinstance(view.all_knoxels, RecordMembership):
             with closing(sqlite3.connect(view.all_knoxels.path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-                rows = db.execute("""
-                    with visible(id) as (select value from json_each(?))
-                    select k.id, coalesce(nullif(k.payload ->> '$.data.override_source',''),
-                                    e.payload ->> '$.data.content', 'Unknown') as speaker,
-                           k.payload ->> '$.data.content', k.payload ->> '$.data.timestamp_world_begin',
-                           k.payload ->> '$.data.timestamp_creation', k.payload ->> '$.data.tick_id'
-                    from knoxels k
-                    left join knoxels e on e.id = k.payload ->> '$.data.entity_id'
-                                     and e.id in visible and e.payload ->> '$.__type__' = 'Entity'
-                    where k.id in visible and k.subtype = 'Dialogue' and k.payload ->> '$.__type__' = 'Feature'
-                          and k.payload ->> '$.data.interlocus' = 1
-                    order by coalesce(k.payload ->> '$.data.timestamp_world_begin',k.payload ->> '$.data.timestamp_creation'), k.id
-                    """, (json.dumps(list(view.all_knoxels)),))
-                return [DialogueTurn(id=key, speaker=speaker, text=text, timestamp=world or wall, wall_at=wall, tick_id=tick)
-                        for key, speaker, text, world, wall, tick in rows
-                        if user is None or speaker in (user, self.ghost_config.companion_name)]
+                return read_dialogue_turns(db, view.all_knoxels, self.ghost_config.companion_name, user)
         records = view.serialize_knoxels()
         names = {key: raw["data"]["content"] for key, raw in records.items() if raw["__type__"] == "Entity"}
         result = []

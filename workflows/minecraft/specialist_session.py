@@ -1,5 +1,6 @@
 """Run a sustained pm-coder specialist and retain independently read effects."""
 from __future__ import annotations
+from pm.utils.llm_validation import format_error
 from workflows.minecraft.runtime import require_minecraft_runtime
 from pm.runs.managed_boundary import BoundaryReadSettings
 from pm.llm.completion import AnswerAttemptsExhausted
@@ -292,7 +293,7 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
                     cancel=runtime.stop_event)
             except AnswerAttemptsExhausted as error:
                 outcome = ActorOutcome(status="blocked", summary="The actor could not confirm its outcome.",
-                    handoff=f"Reconcile the retained observations and tool receipts before resuming. {error}")
+                    handoff=f"Reconcile the retained observations and tool receipts before resuming. {format_error(error)}")
             final_instruction = require_minecraft_runtime(runtime).instructions(BoundaryReadSettings(close=True))
             if final_instruction["revision"] != gateway.revision:
                 outcome.status = "yield"

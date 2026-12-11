@@ -1,6 +1,8 @@
-# Set endpoint URLs and model IDs for your installation. Keep literal keys in local copies.
+# Local Qwen and Perplexity embedding example. Copy to config.yaml and use the IDs served by your endpoints.
 # minecraft: null disables the body. For a body, set mcp_url, request_timeout_seconds, and probe_timeout_seconds.
 inference_io:
+  max_attempts_before_disable_thinking: 4
+  reasoning_effort: null  # Use the model default. Qwen accepts low, high, xhigh, or "off".
   validation_attempts: 10  # Includes the initial answer.
   completion_cache: true
   cache_directory: ~/.pm/private-machine/cache
@@ -11,9 +13,9 @@ chat:
   Default:
     disable_threading: false
     require_reasoning: false
-    max_concurrent_requests: 1
+    max_concurrent_requests: 4
     request_timeout_seconds: 99999
-    override_context: 65536
+    override_context: 98000
     base_url: http://127.0.0.1:8080/v1
     model: qwen
     api_key: ''
@@ -26,9 +28,9 @@ chat:
   UnitTestEvaluator:
     disable_threading: false
     require_reasoning: false
-    max_concurrent_requests: 1
+    max_concurrent_requests: 4
     request_timeout_seconds: 99999
-    override_context: 65536
+    override_context: 98000
     base_url: http://127.0.0.1:8080/v1
     model: qwen
     api_key: ''
@@ -40,7 +42,7 @@ chat:
     retry_completion_token_limit: null
 embedding:
   base_url: http://127.0.0.1:8081/v1
-  model: qwen3-embedding-0.6b
+  model: pplx-embed-v1-0.6b
   api_key: ''
   dimensions: 1024
   disable_threading: false
@@ -54,9 +56,9 @@ embedding:
   retry_completion_token_limit: null
   max_concurrent_requests: 8
   request_timeout_seconds: null
-  response_model: null
+  response_model: pplx-embed-v1-0.6b
 thought_delay: 180
-profile_cognition: false
+profile_cognition: true
 tool_call:
   model_connection: Default
   timeout_seconds: 1800

@@ -1,5 +1,6 @@
 """Act role: run one specialist session for the selected leaf and record its world effects."""
 from __future__ import annotations
+from pm.utils.llm_validation import format_error
 from workflows.minecraft_project.schemas import ProjectPhaseResult
 from workflows.minecraft.runtime import require_minecraft_runtime
 from pm.runs.managed_boundary import BoundaryReadSettings
@@ -133,7 +134,7 @@ def act(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
     except (ValidationError, json.JSONDecodeError) as error:
         # Native output is untrusted. Cleanup has finished before invoke raises.
         # Keep the rejected candidate and world calls; never invent missing data.
-        attempt.update(state="invalid", summary=f"{type(error).__name__}: {error}",
+        attempt.update(state="invalid", summary=format_error(error),
                        journal=relative + "/scratch/actor-journal.jsonl")
         store.save()
         return ProjectPhaseResult(status="replan", summary="The native completion contract was rejected. "

@@ -28,6 +28,7 @@ expectations at commit and publishes the released dispatches after it.
 """
 from __future__ import annotations
 
+from pm.utils.llm_validation import format_error
 from workflows.main_cognition.prompt_values import RouteTemplateValues
 
 from pm.llm.role_model import role_model
@@ -170,7 +171,7 @@ def route(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix: 
         assert context.runtime is not None
         decision_key = hashlib.sha256(decision.model_dump_json().encode()).hexdigest()[:16]
         context.runtime.environment.write_text(f"scratch/route-rejected-{decision_key}.txt",
-            f"{error}\n\n{error.raw_answer}")
+            f"{format_error(error)}\n\n{error.raw_answer}")
         fallback = retained_route(error.samples, check, partner_reply=bool(check.partner_sources.intersection(decision.stimulus_ids)))
         logging.getLogger(__name__).warning("Route validation exhausted for %s: %s. Using %s %s.",
                                              decision_key, error, fallback.action_type, fallback.workflow_name)

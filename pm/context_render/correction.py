@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pm.context_render.budget import RequiredContextTooLarge, TokenEstimator, evidence_excerpt
 from pm.context_render.prompt import RenderedPrompt, RenderSettings, require_rendered_prompt
 from pm.context_render.turns import Role, Turn
+from pm.utils.llm_validation import readable_diagnostic
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,32 +22,19 @@ class AgentReportCorrectionInput:
     instruction: str
     response_schema: str
     completed_report: str
-    validation_problem: str
 
 
 @dataclass(slots=True)
 class CorrectionHistory:
-    problems: list[str] = field(default_factory=list[str])
     rejected_answers: int = 0
 
     def record_rejection(self, operation: str, problem: str) -> str:
-        """Record one rejected answer and say so in the log while the repair runs.
-
-        Return the correction text for the next answer: the newest problems first,
-        at most eight. The caller decides when a loop has repaired enough, because
-        only the caller knows what one more answer costs. An hour of silent repairs
-        on 2026-11-22 looked like a hang.
-        """
+        """Report only the issues in the answer being repaired. Earlier attempts have their own receipts."""
         self.rejected_answers += 1
-        if problem in self.problems:
-            self.problems.remove(problem)
-        self.problems.append(problem)
-        if len(self.problems) > 8:
-            self.problems.pop(0)
         logging.getLogger(__name__).warning(
             "Answer rejected operation=%s attempt=%s problem=%s",
             operation, self.rejected_answers, problem[:300])
-        return "\n\n".join(reversed(self.problems))
+        return problem
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +45,7 @@ class CorrectionFeedback:
 
 
 def render_regeneration_feedback(operation: str, problem: str, settings: RenderSettings) -> CorrectionFeedback:
+    problem = readable_diagnostic(problem)
     estimator = TokenEstimator(estimate_factor=settings.estimate_factor)
     empty_tokens = estimator.estimate(())
     maximum_diagnostic_characters = settings.correction_tokens * 16

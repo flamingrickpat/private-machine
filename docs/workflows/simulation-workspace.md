@@ -1,19 +1,35 @@
 # Inspect a simulation
 
-Use the workspace to read the conversation and find the cycle that produced a reply.
-
-From the PM checkout, use PowerShell. Install Git, uv, and Node.js 20 or newer first.
+Start the workspace from the PM checkout. The home names the container for character homes and simulation runs.
 
 ```powershell
-uv sync --locked
-if (-not (Test-Path ../pm-minecraft)) {
-    git clone https://github.com/flamingrickpat/pm-minecraft.git ../pm-minecraft
-}
-& ../pm-minecraft/setup.ps1
-if (-not (Test-Path config.yaml)) { Copy-Item config.example.yaml config.yaml }
-& ./.venv/Scripts/python.exe -m simulation --config config.yaml --port 8095
+.\.venv\Scripts\python.exe simulate.py --home .runtime --config config.yaml
 ```
 
-Open [the local workspace](http://127.0.0.1:8095/). Select a run, then open its
-memory debugger. Use the timeline to select a cycle and inspect its records,
-prompt, and timing. See [the simulation subsystem](../subsystems/simulation.md).
+Open [the simulation workspace](http://127.0.0.1:8095/). The default config is `config.yaml` in the current directory. With no model config, the workspace opens read-only.
+
+## Capture ten Jesse messages
+
+1. Select **New simulation**. Under **Start with fresh Spamuel**, describe what Jesse should bring up.
+2. Select **Start 10-turn simulation**. The workspace creates an independent Spamuel home from the synthetic character canon. The first startup may need to compute embeddings for the entire canon.
+3. Follow **Conversation**. Jesse sends five messages on the first story day and five on the next. PM processes each delivery through its ordinary companion runtime. **Script** shows the scene instructions. **Analysis** shows the configured reviewers’ ratings.
+4. When the run finishes, choose the character home and select **Optimize input triage**. The progress display counts completed evaluations. Use **Inspect optimization** to compare candidates. If a candidate wins, select **Use selected recipe** to adopt it for this ghost.
+5. To try it on new input, select **Continue from this ghost**. Enter a new situation. The child simulation receives a SQLite backup of the selected current ghost, including its adopted recipe and captured optimizer history.
+
+**Memory debugger** opens the same ghost inspector as `debug.py`. Choose a participant when a run contains several companions. You can open the selected ghost in a separate tab and keep the conversation visible.
+
+The workspace model config applies to new simulations and optimizer runs. A resumed simulation uses its saved model config. Each adopted recipe belongs to its captured model profile.
+
+## Find the files
+
+For `--home .runtime`, each simulation lives in `.runtime/simulation/runs/<run-id>/`.
+
+| Location inside the run | Contents |
+| --- | --- |
+| `participants/<id>/` | Character home, current ghost database and local optimization exports |
+| `parameters/` | Scenario plan, template and rating settings. The ten-turn preset also freezes its private model config here. |
+| `metadata/` | Public actor grounding. The ten-turn preset records its source checkpoint and parent simulation in `origin.json`. |
+| `attempts/<n>/` | Source revision, model configuration hash, captured evidence and attempt report |
+| `state.json` | Controller state, public deliveries and scenario progress |
+
+Use the participant folder as the `--home` for `debug.py` or `main.py`. See [the simulation subsystem](../subsystems/simulation.md).

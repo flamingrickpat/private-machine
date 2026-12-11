@@ -54,6 +54,13 @@ class FactKind(StrEnum):
     Commitment = "commitment"
 
 
+class SceneCompletion(StrEnum):
+    """A director judges scenario facts; a fixed conversation ends on its last delivered turn."""
+
+    Director = "director"
+    MessageCount = "message_count"
+
+
 class DirectorSettings(BaseModel):
     """Owner guidance for daily planning and natural actor behavior."""
 
@@ -99,6 +106,9 @@ class Step(BaseModel):
     speaker: str = "Jesse"
     review_body_stop: bool = False
     minimum_turns: int = Field(default=1, ge=1, description="Minimum actor turns before the director can finish this scene.")
+    completion_mode: SceneCompletion = SceneCompletion.Director
+    message_interval_seconds: int = Field(default=60, gt=0,
+        description="World-clock interval between deliveries in a counted conversation.")
 
 
 class ScenarioPlan(BaseModel):
@@ -107,7 +117,7 @@ class ScenarioPlan(BaseModel):
     title: str
     brief: str
     start_time: datetime
-    facts: list[Fact] = Field(min_length=1)
+    facts: list[Fact]
     steps: list[Step] = Field(min_length=1)
     director: DirectorSettings = Field(default_factory=DirectorSettings)
     open_ended_minecraft: bool = Field(default=False, description="Keep playing in the same world after each participant's opening invitation.")
@@ -115,6 +125,8 @@ class ScenarioPlan(BaseModel):
     @model_validator(mode="after")
     def complete_chronology(self) -> Self:
         """Reject missing facts, duplicate identities, and ambiguous time zones."""
+        if not self.facts and any(step.completion_mode is SceneCompletion.Director for step in self.steps):
+            raise ValueError("A director-judged plan needs at least one required fact.")
         ids = {item.id for item in self.facts}
         if len(ids) != len(self.facts) or len({item.id for item in self.steps}) != len(self.steps):
             raise ValueError("Fact and stage IDs must be unique.")
@@ -128,6 +140,8 @@ class ScenarioPlan(BaseModel):
             raise ValueError("Scenario stages must follow virtual time order.")
         facts = {item.id: item for item in self.facts}
         for step in self.steps:
+            if step.completion_mode is SceneCompletion.MessageCount and step.fact_ids:
+                raise ValueError("A counted conversation cannot require director-judged facts.")
             for key in step.fact_ids:
                 at = facts[key].at
                 if at is not None and (at.tzinfo is None or at != step.at):

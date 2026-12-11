@@ -39,6 +39,7 @@ from __future__ import annotations
 from time import monotonic
 
 from pm import vclock
+from pm.utils.llm_validation import format_error
 from pm.llm.stage_model import LazyStageModel
 
 from copy import deepcopy
@@ -396,7 +397,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
             diagnostic = {
                 "invocation_id": self.invocation_id,
                 "error_type": type(error).__name__,
-                "reason": str(error),
+                "reason": format_error(error),
             }
             invocation_id = self.invocation_id
             assert invocation_id is not None
@@ -627,7 +628,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
                     companion_name=ghost.get_companion_name(),
                     maximum_focus_bias=self._episode_limits().maximum_focus_bias)
             except ValueError as error:
-                raise ModelProposalError(str(error)) from error
+                raise ModelProposalError("Private reflection proposal failed validation.") from error
 
         episode_metadata = self._next_episode(parsed)
         thought = new_feature(

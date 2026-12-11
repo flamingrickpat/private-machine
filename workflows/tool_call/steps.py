@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import nullcontext
+from pm.utils.llm_validation import format_error
 from workflows.minecraft.runtime import MinecraftWorkflowRuntime
 from workflows.minecraft_body.lease import body_key
 from workflows.minecraft_body.gateway import SessionBodyGateway
@@ -534,7 +535,7 @@ def execute_goal(context: RoleContext, *, private: bool) -> ToolRoleResult:
         report.accepted = False
         report.error_type = type(error).__name__
         report.summary = "The tool session could not confirm its outcome. Its recorded effects are available for inspection."
-        report.rejection_reason = str(error)
+        report.rejection_reason = format_error(error)
     except Exception as error:
         report.outcome = "uncertain"
         report.accepted = False

@@ -12,11 +12,15 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 import shutil
+from tempfile import TemporaryDirectory
+
+from contextlib import closing
 
 import yaml
+from pydantic import BaseModel
 
 from pm.app.character_home import CharacterFile, CharacterHome
-from pm.host.durable_files import atomic_json
+from pm.host.durable_files import ProcessLock, atomic_json
 from pm.memory.store import MemoryStore
 from pm.memory.checkpoint import copy_database
 from pm.paths import REPO_ROOT
@@ -28,20 +32,34 @@ DEFAULT_RUNS = REPO_ROOT / ".runtime" / "simulation"
 CANON = REPO_ROOT / "test_data" / "personas" / "spamuel" / "canon.yaml"
 
 
-def homes(root: Path) -> list[dict[str, str]]:
+class DiscoveredHome(BaseModel):
+    """Browser identity and person names read from one character home."""
+
+    id: str
+    name: str
+    folder: str
+    user: str
+
+
+def homes(root: Path) -> list[DiscoveredHome]:
     """List character homes. Cache, run, and log folders are not personas.
 
     Each row carries the resolved ``id`` path, the companion ``name``, the
     ``folder`` name, and the ``user`` name. A folder without a checkpoint is
     skipped, because a home without a ghost cannot be forked.
     """
-    result: list[dict[str, str]] = []
-    for card in sorted(root.rglob("character.yaml")) if root.exists() else []:
-        home = CharacterHome(card.parent)
+    result: list[DiscoveredHome] = []
+    for folder, directories, files in root.walk():
+        directories.sort()
+        if "character.yaml" not in files:
+            continue
+        # A home may contain thousands of captures. Its descendants belong to the same character.
+        directories.clear()
+        home = CharacterHome(folder)
         if home.ghost_db.exists():
             persona = home.load_character()
-            result.append({"id": str(home.root.resolve()), "name": persona.companion_name,
-                           "folder": home.root.name, "user": persona.user_name})
+            result.append(DiscoveredHome(id=str(home.root.resolve()), name=persona.companion_name,
+                                         folder=home.root.name, user=persona.user_name))
     return result
 
 
@@ -73,6 +91,20 @@ def canon_home(destination: Path, *, cache_root: Path = DEFAULT_RUNS / "seeds") 
     return write_home(store, destination)
 
 
+def fresh_spamuel_source(cache_root: Path) -> CharacterHome:
+    """Keep a private immutable seed derived only from the shipped character canon."""
+    digest = hashlib.sha256(CANON.read_bytes()).hexdigest()
+    seed = CharacterHome(cache_root / digest)
+    if seed.ghost_db.is_file():
+        return seed
+    with closing(ProcessLock(cache_root / ".canon.lock").acquire(wait=True)):
+        if not seed.ghost_db.is_file():
+            with TemporaryDirectory(dir=cache_root) as staging:
+                prepared = canon_home(Path(staging) / "home", cache_root=cache_root)
+                prepared.root.rename(seed.root)
+    return seed
+
+
 def fork_home(source: Path, destination: Path, *, snapshot: Path | None = None) -> CharacterHome:
     """Fork the clean causal view. Preserve the original home and raw history."""
     home = CharacterHome(source)
@@ -83,6 +115,12 @@ def fork_home(source: Path, destination: Path, *, snapshot: Path | None = None) 
         shutil.copyfile(home.character_yaml, created.character_yaml)
     if home.personality_json.exists():
         shutil.copyfile(home.personality_json, created.personality_json)
+    exports = home.root / "optimizations"
+    if checkpoint.resolve() == home.ghost_db.resolve() and exports.is_dir():
+        for recipe in exports.glob("*/*.yaml"):
+            target = created.root / "optimizations" / recipe.relative_to(exports)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(recipe, target)
     clock = (home.root / "runtime/clock.json" if checkpoint.resolve() == home.ghost_db.resolve() else
              checkpoint.with_suffix(".json") if checkpoint.parent.name == "snapshots" else None)
     if clock is not None and clock.exists():

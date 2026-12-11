@@ -171,24 +171,24 @@ def generate_plan(template: SimulationTemplate, agents: Agents, profile: ActorPr
                         facts=facts, steps=steps, director=settings)
 
 
-def create_run(template: SimulationTemplate, root: Path, config: str) -> RunEngine:
+def create_run(template: SimulationTemplate, root: Path, config: str, *, profile_capture: bool = False) -> RunEngine:
     """Create a run from an exact plan or real daily planner calls."""
     template = template.model_copy()
     template.participants = [TemplateParticipant(id=item.id, home=str(Path(item.home).expanduser().resolve()),
         minecraft_mcp_url=item.minecraft_mcp_url) for item in template.participants]
-    profile = load_profile(Path(template.participants[0].home))
     plan = template.plan
     if plan is None:
+        profile = load_profile(Path(template.participants[0].home))
         plan = generate_plan(template, Agents(config, root.parent / "planning" / root.name), profile)
     participants = [ParticipantSelection(id=item.id, home=item.home, minecraft_mcp_url=item.minecraft_mcp_url)
                     for item in template.participants]
     edges = [{"source": item.source, "target": item.target, "name": item.name} for item in template.edges]
     engine = RunEngine.create(root, plan, participants, edges, config, time_multiplier=template.time_multiplier,
-        actor_pacing=template.actor_pacing)
+        actor_pacing=template.actor_pacing, profile_capture=profile_capture)
     retained_template = template.model_copy()
     retained_template.plan = plan
-    atomic_json(root / "template.json", retained_template.model_dump(mode="json"))
-    atomic_json(root / "analysis-settings.json", template.analysis.model_dump(mode="json"))
+    atomic_json(engine.files.parameters / "template.json", retained_template.model_dump(mode="json"))
+    atomic_json(engine.files.parameters / "analysis-settings.json", template.analysis.model_dump(mode="json"))
     return engine
 
 

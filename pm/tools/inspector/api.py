@@ -16,18 +16,20 @@ import traceback
 from contextlib import closing
 import json
 import sqlite3
+from operator import attrgetter
 
 from pm.llm.prompt_images import restore_prompt_images
 from pm.records.media import metadata_media
 
-from pm.tools.inspector.model import MemoryIndex
+from pm.tools.inspector.model import ClusterPage, MemoryIndex
 from pm.tools.inspector.rendering import StoryPrompts, StoryRenderer
 
 #: The most rows one page returns. The page asks for less, never more.
 MAX_PAGE = 500
+QueryParameters = dict[str, list[str]]  # pm-lint: allow PM004 -- urllib.parse.parse_qs request parameters
 
 
-def _int(query: dict, name: str, default: int) -> int:
+def query_integer(query: QueryParameters, name: str, default: int) -> int:
     """Return one integer query value. Raises ``ValueError`` when it is not a number."""
     values = query.get(name)
     if not values or values[0] == "":
@@ -35,15 +37,15 @@ def _int(query: dict, name: str, default: int) -> int:
     return int(values[0])
 
 
-def _text(query: dict, name: str, default: str = "") -> str:
+def query_text(query: QueryParameters, name: str, default: str = "") -> str:
     """Return one optional text query value."""
     values = query.get(name)
     return values[0] if values else default
 
 
-def _page(query: dict, default_limit: int) -> tuple[int, int]:
+def _page(query: QueryParameters, default_limit: int) -> tuple[int, int]:
     """Return the ``(offset, limit)`` of one list request, with the limit capped."""
-    return _int(query, "offset", 0), min(_int(query, "limit", default_limit), MAX_PAGE)
+    return query_integer(query, "offset", 0), min(query_integer(query, "limit", default_limit), MAX_PAGE)
 
 
 class InspectorApi:
@@ -60,7 +62,7 @@ class InspectorApi:
         self.renderer = renderer or StoryRenderer(index, self.prompts)
         self.errors: list[dict] = []
 
-    def get(self, path: str, query: dict) -> tuple[int, object]:
+    def get(self, path: str, query: QueryParameters) -> tuple[int, object]:
         """Return the ``(status, payload)`` for one API path.
 
         ``path`` is the part after ``/api``. ``query`` is the parsed query
@@ -78,7 +80,7 @@ class InspectorApi:
                                 "trace": traceback.format_exc()})
             return 500, {"error": f"{type(error).__name__}: {error}"}
 
-    def _route(self, parts: list[str], query: dict) -> tuple[int, object]:
+    def _route(self, parts: list[str], query: QueryParameters) -> tuple[int, object]:
         """Send one path to its reader."""
         if not parts:
             return 400, {"error": "no endpoint given"}
@@ -88,7 +90,7 @@ class InspectorApi:
         if name == "counts" and not rest:
             kinds, pairs = self.index.counts()
             return 200, {"kinds": [row.model_dump() for row in kinds],
-                         "subtypes": [row.model_dump() for row in pairs[:120]]}
+                         "subtypes": [row.model_dump() for row in pairs]}
         if name == "tree" and not rest:
             return 200, {"tree": self.index.tree()}
         if name == "census" and not rest:
@@ -113,11 +115,20 @@ class InspectorApi:
             return 200, self._records(query)
         if name == "clusters" and not rest:
             offset, limit = _page(query, 300)
+            page = ClusterPage.select(self.index.clusters(), query_text(query, "text"), query_text(query, "sort", "level"),
+                                      query_text(query, "dir", "desc") == "desc", offset, limit)
+            return 200, page.model_dump()  # pm-lint: allow PM007 -- cluster list HTTP response
+        if name == "cluster" and rest:
+            key = int(rest[0])
             rows = self.index.clusters()
-            return 200, {"total": len(rows), "offset": offset, "items": rows[offset:offset + limit]}
+            cluster = next((row for row in rows if row.record_id == key), None)
+            if cluster is None:
+                raise KeyError(f"No cluster {key}")
+            return 200, {"cluster": cluster.model_dump(),  # pm-lint: allow PM007 -- cluster membership HTTP response
+                         "parents": [parent.model_dump() for parent in rows if key in parent.clusters]}
         if name == "timeline" and not rest:
             offset, limit = _page(query, 120)
-            rows = self.index.timeline(slot=_text(query, "slot"), limit=limit, offset=offset)
+            rows = self.index.timeline(slot=query_text(query, "slot"), limit=limit, offset=offset)
             return 200, {"total": len(self.index.tick_ids()), "offset": offset,
                          "items": [row.model_dump() for row in rows]}
         if name == "record" and rest:
@@ -129,8 +140,22 @@ class InspectorApi:
     def _records(self, query: dict) -> dict:
         """Return one page of the record list, filtered by text, kind, and subtype."""
         offset, limit = _page(query, 100)
-        ids = self.index.matching(text=_text(query, "text"), kind=_text(query, "kind"),
-                                  subtype=_text(query, "subtype"))
+        ids = self.index.matching(text=query_text(query, "text"), kind=query_text(query, "kind"),
+                                  subtype=query_text(query, "subtype"))
+        sort = query_text(query, "sort", "record_id")
+        if sort not in {"record_id", "kind", "subtype", "tick_id", "timestamp", "preview", "content_chars"}:
+            raise ValueError(f"Unknown record sort column {sort}")
+        descending = query_text(query, "dir", "desc") == "desc"
+        if sort == "record_id":
+            if not descending:
+                ids.reverse()
+        else:
+            rows = self.index.labels(ids)
+            if sort == "timestamp":
+                rows.sort(key=lambda row: row.timestamp.isoformat() if row.timestamp else "", reverse=descending)
+            else:
+                rows.sort(key=attrgetter(sort), reverse=descending)
+            ids = [row.record_id for row in rows]
         return {"total": len(ids), "offset": offset,
                 "items": [row.model_dump() for row in self.index.labels(ids[offset:offset + limit])]}
 

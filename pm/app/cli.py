@@ -10,10 +10,7 @@ Three ways to start:
 - ``--home DIR``: the character home folder. Memory loads from and saves to
   ``DIR/ghost.db``, which must exist. The runtime root is ``DIR/runtime``.
   The persona comes from the home files. The web chat starts by default.
-- ``--inspector`` with ``--home`` or ``--checkpoint``: no session at all. The
-  memory store is read and served in a browser by
-  :mod:`pm.tools.inspector`. No cycle runs, no model is called, and nothing
-  is saved. See ``--inspector-port``.
+- ``main.py --inspector --home DIR`` opens the same debugger as ``debug.py --home DIR``.
 - ``--embed`` with ``--home`` or ``--checkpoint``: no session at all. Every
   stored embedding vector is recomputed with the configured embedding model
   and saved, after an endpoint quality check. See
@@ -76,9 +73,8 @@ class LaunchPlan(BaseModel):
     ``seed`` is the seed file of the terminal mode; it is None with a home.
     ``checkpoint`` is the accepted Ghost checkpoint; None means an explicit
     in-memory session without persistence (``--ephemeral``). With a home,
-    the checkpoint is ``home/ghost.db``. ``inspector`` serves that
-    checkpoint read-only instead of running a session, so ``cognition``,
-    ``config``, and ``web`` carry no meaning in that mode. ``embed`` instead
+    the checkpoint is ``home/ghost.db``. ``main.py`` routes an ``inspector`` plan to
+    the home debugger and passes the selected model configuration. ``embed``
     recomputes every stored vector of that checkpoint and saves it.
     """
 
@@ -107,7 +103,7 @@ def build_parser(default_seed: Path) -> argparse.ArgumentParser:
     parser.add_argument("--runtime-root", default=None, help="Runtime root. Default: ./.runtime, or <home>/runtime")
     parser.add_argument("--cognition", choices=["real", "dummy"], default="real",
                         help="Real model-backed cognition, or the labeled dummy fixture.")
-    parser.add_argument("--config", default=None, help="Model YAML. Default: config.local.yaml, config.yaml, or config.example.yaml")
+    parser.add_argument("--config", default=None, help="Model YAML. Defaults to config.yaml in the working directory.")
     persistence = parser.add_mutually_exclusive_group()
     persistence.add_argument("--home", type=Path, help="Character home folder. Loads and saves <home>/ghost.db.")
     persistence.add_argument("--checkpoint", type=Path, help="Accepted Ghost checkpoint. Default: <runtime-root>/ghost.db")
@@ -115,7 +111,7 @@ def build_parser(default_seed: Path) -> argparse.ArgumentParser:
     parser.add_argument("--web", action="store_true", help="Start the web chat. Always on with --home.")
     parser.add_argument("--web-port", type=int, default=WEB_CHAT_PORT, help=f"Web chat port. Default: {WEB_CHAT_PORT}")
     parser.add_argument("--inspector", action="store_true",
-                        help="Serve the checkpoint in a browser. Reads only: no cycle, no model, no save.")
+                        help="Open the home memory debugger (also available from debug.py).")
     parser.add_argument("--inspector-port", type=int, default=INSPECTOR_PORT,
                         help=f"Inspector port. Default: {INSPECTOR_PORT}")
     parser.add_argument("--embed", action="store_true",
@@ -141,7 +137,7 @@ def launch_plan(argv: Sequence[str] | None, default_seed: Path) -> LaunchPlan:
     if args.embed and args.ephemeral:
         parser.error("--embed rewrites the vectors stored in a checkpoint; it cannot run with --ephemeral")
     if args.embed and args.inspector:
-        parser.error("--embed writes memory and --inspector reads it. Run one at a time.")
+        parser.error("--embed and --inspector start separate operations. Run one at a time.")
     if args.home is not None:
         if args.seed is not None:
             parser.error("--home excludes --seed: the persona comes from the home folder.")
@@ -192,17 +188,19 @@ def main(argv: Sequence[str] | None = None, *, assembly: TerminalAssembly) -> in
     child process or opens a session, so neither needs the session machinery.
     ``--embed`` is the one place that writes memory outside a session.
     """
-    from pm.host.diagnostics import configure_logging, close_logging
-
     plan = launch_plan(argv, assembly.DEFAULT_SEED)
+    return start_plan(plan, assembly=assembly)
+
+
+def start_plan(plan: LaunchPlan, *, assembly: TerminalAssembly) -> int:
+    """Execute the validated session, inspection or maintenance operation."""
+    from pm.host.diagnostics import configure_logging, close_logging
     if plan.clean is not None:
         from pm.memory.store import MemoryStore
         print(MemoryStore.from_checkpoint(plan.checkpoint).export_clean(plan.clean), flush=True)
         return 0
     if plan.inspector:
-        from pm.tools.inspector import run_inspector
-
-        return run_inspector(home=plan.home, checkpoint=plan.checkpoint, port=plan.inspector_port)
+        raise ValueError("A debugger plan needs a character home with ghost.db. Use debug.py --home DIR.")
     if plan.embed:
         from pm.app.embed_cli import run_embedding_rebuild
 

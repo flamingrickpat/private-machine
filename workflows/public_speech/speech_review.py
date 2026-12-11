@@ -20,6 +20,7 @@ can select a verbatim speech span when narration surrounds it.
 """
 from __future__ import annotations
 
+from pm.utils.llm_validation import format_error
 from pm.context_render.correction import render_regeneration_feedback
 
 from pathlib import Path
@@ -421,7 +422,7 @@ async def review_speech(complete: ModelSession, candidate: str, context: PublicC
                 result.reviewed_evidence_ids = (*result.reviewed_evidence_ids, minecraft_death_record_id)
             return result
         except ValueError as error:
-            problem = str(error)
+            problem = format_error(error)
             correction = render_regeneration_feedback("Minecraft progress check", problem, complete.settings)
             turns = (instruction, draft, Turn(Role.User, correction.text))
             logging.getLogger(__name__).warning("Speech review rejected on attempt %s/%s: %s",

@@ -185,6 +185,47 @@ It expects the in-character exaggeration and tease to pass.
 4. Read `review_reason` for the recorded reason of the accepted reply.
 5. Run `python -m workflows.dialogue_story.run show` to print the fixed situation's rendered messages without generation.
 
+## Compare Story prompts on captured conversations
+
+The Story kernel saves the character, conversation, current message and available world evidence in
+`runtime/kernel/<run>/story-request.json`. To test a prompt edit, give the replay command the
+captured request, its matching ghost database, and both prompt YAML files. It generates a fresh
+reply for each candidate through the same kernel that produces Story speech in a live conversation.
+The [kernel entry point][workflows.dialogue_story.steps.run] uses the supplied trial prompt for that invocation.
+
+```powershell
+.venv/Scripts/python -m simulation.dialogue_replay --ghost ./ghost.db --request ./story-request.json --prompts workflows/dialogue_story/prompts.yaml ./trial.yaml --output .runtime/story-comparison
+```
+
+For several conversations, freeze the development and reserved assignments in a JSON manifest.
+Paths can be absolute or relative to the manifest. Each case needs a distinct name. Give every
+turn from the same conversation the same conversation name and split.
+
+```json
+{
+  "cases": [
+    {"name": "gift-choice", "conversation": "birthday", "reserved": false, "request": "birthday/story-request.json", "ghost": "birthday/ghost.db"},
+    {"name": "phone-rule", "conversation": "evening", "reserved": true, "request": "evening/story-request.json", "ghost": "evening/ghost.db"}
+  ]
+}
+```
+
+```powershell
+.venv/Scripts/python -m simulation.dialogue_replay --manifest ./cases.json --prompts workflows/dialogue_story/prompts.yaml ./trial.yaml --output .runtime/story-batch
+```
+
+Choose a new output directory for each experiment. The batch saves the frozen requests, SQLite
+backups of the ghosts, prompt files and scoring profile before generating the replies. Candidate
+numbers follow the command-line order. The first generation rotates across cases. Each
+`case-N/candidate-N` folder contains the full draft history, provider receipts and judgment.
+
+The default `workflows/dialogue_story/optimization.yaml` scores immersion, voice, responsiveness
+and grounding. Supply `--profile` to choose another rubric, reviewer or set of cost weights.
+The reviewer sees the same conversation evidence for all versions. Its call cost is kept separate
+from the time and tokens used to generate speech. In `result.json`, the shared ranking function
+averages the matched development scores to select the leader. The reserved score reports how that
+version performed on conversations held out from selection.
+
 ## Limits
 
 - Changed evidence and unexpected errors stop execution. Declared model-output failures leave a pending exchange and a diagnostic receipt.

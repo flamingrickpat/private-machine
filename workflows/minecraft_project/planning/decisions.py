@@ -4,6 +4,7 @@ from dataclasses import replace
 import hashlib
 from pm_workflows.python_role import RoleContext
 from pydantic import ValidationError, TypeAdapter, JsonValue
+from pm.utils.llm_validation import format_error
 from pm.constants import Sampler
 from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
 from pm.llm.role_model import role_model
@@ -113,10 +114,11 @@ def reason_once[T: EvidenceDecision](context: RoleContext, store: TreeStore, rol
             break
         except (JsonOutputError, ValidationError) as error:
             attempt += 1
-            store.write(name + f"/rejection-{attempt:02d}.json", RejectedDecision(text=text, error=str(error)))
+            diagnostic = format_error(error)
+            store.write(name + f"/rejection-{attempt:02d}.json", RejectedDecision(text=text, error=diagnostic))
             if budget.exhausted:
-                raise AnswerAttemptsExhausted(text, str(error)) from error
-            input = replace(input, rejected_answer=text, problem=str(error))
+                raise AnswerAttemptsExhausted(text, f"{role.value} exhausted its response validation budget.") from error
+            input = replace(input, rejected_answer=text, problem=diagnostic)
             prompt = render_project_decision(input, settings)
     store.write(name + "/output.json", result)
     return result

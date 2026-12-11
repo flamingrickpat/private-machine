@@ -64,7 +64,7 @@ nav:
   - Subsystems:
       - Simulation and review: subsystems/simulation.md
       - Companion regression campaign: subsystems/baseline-campaign.md
-      - Execution timeline: subsystems/timeline.md
+      - Memory debugger: subsystems/timeline.md
       - Runtime files and recovery: subsystems/runtime-files.md
       - Cognition: subsystems/cognition.md
       - Inference settings and parallel calls: subsystems/inference-settings.md
@@ -120,6 +120,7 @@ nav:
       - Models:
           - Connections and embeddings: models.md
           - Python chat and agent context: subsystems/llm-context.md
+          - Prompt compiler: subsystems/prompt-compiler.md
           - Prompt log: subsystems/prompt-log.md
       - Optional typed decisions:
           - Client boundary: subsystems/decisions/index.md

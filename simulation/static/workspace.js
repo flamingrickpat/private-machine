@@ -89,18 +89,48 @@ function installWorkspace() {
     button.addEventListener("click", () => selectRunTab(id)); tabs.append(button);
     const panel = node("div"); panel.id = id; panel.hidden = true; $("run").append(panel);
   }
-  $("analysis").append(node("div", undefined, "card"));
-  const analysisCard = $("analysis").firstChild;
-  analysisCard.append(node("h2", "Rating agents"), field("Analysis settings JSON", "run-analysis-settings", "", "textarea"));
-  $("run-analysis-settings").rows = 16;
+  const analysisCard = node("div", undefined, "card");
+  const editRatings = node("details");
+  editRatings.append(node("summary", "Edit rating criteria"),
+    field("Review instructions and scoring criteria (JSON)", "run-analysis-settings", "", "textarea"));
   const save = node("button", "Save settings", "secondary"); save.id = "save-analysis-settings";
   const rerun = node("button", "Analyze completed run"); rerun.id = "rerun-analysis";
-  const actions = node("div", undefined, "actions"); actions.append(save, rerun); analysisCard.append(actions);
-  const results = node("div", undefined, "card"); results.id = "analysis-results"; $("analysis").append(results);
-  const help = node("p", "Open a conversation from memory, or select an attempt to inspect its recorded execution.", "muted");
-  const standalone = node("a", "Open debugger in its own tab"); standalone.id = "debugger-link"; standalone.target = "_blank";
+  editRatings.append(save); analysisCard.append(editRatings,rerun);
+  const results = node("div", undefined, "card"); results.id = "analysis-results";
+  $("analysis").append(results,analysisCard);
+  $("run-analysis-settings").rows = 16;
+  const standalone = node("a", "Open this ghost in a separate tab"); standalone.id = "debugger-link"; standalone.target = "_blank"; standalone.rel = "noopener";
   const frame = node("iframe"); frame.id = "debugger-frame"; frame.title = "Memory debugger";
-  $("debugger").append(help, standalone, frame);
+  $("ghost-actions").querySelector(".ghost-buttons").before(standalone);
+  $("debugger").append(frame);
+  $("ghost-participant").addEventListener("change", () => { mountDebugger(); updateGhostActions(selectedRun).catch(notice); });
+  action("start-capture", async () => {
+    const result = await job("/api/capture-runs", {situation: $("capture-situation").value});
+    await refreshCatalog(); await openRun(result.run_id);
+  });
+  action("start-continuation", async () => {
+    const situation = $("next-situation").value.trim();
+    if (!situation) throw new Error("Describe the new situation for Jesse.");
+    const result = await job(`/api/runs/${selectedRun}/continue`, {parent_participant: $("ghost-participant").value, situation});
+    await refreshCatalog(); await openRun(result.run_id);
+  });
+  $("show-continuation").addEventListener("click", () => {
+    $("continuation").hidden = !$("continuation").hidden;
+    if (!$("continuation").hidden) $("next-situation").focus();
+  });
+  action("optimize-ghost", async () => {
+    const id = selectedRun;
+    const status = await api(ghostUrl() + "api/optimization/start", {});
+    if (selectedRun === id) renderOptimizationStatus(status);
+  });
+  action("adopt-ghost", async () => {
+    const url = ghostUrl();
+    const status = await api(url + "api/optimization/adopt", {run_id: $("adopt-ghost").dataset.run});
+    if (ghostUrl() === url) renderOptimizationStatus(status);
+  });
+  $("start-capture").dataset.pending = "Preparing a fresh Spamuel checkpoint and starting the simulation…";
+  $("start-continuation").dataset.pending = "Forking this ghost and its adopted recipe into a new simulation…";
+  $("optimize-ghost").dataset.pending = "Starting input triage optimization…";
   const addScene = node("button", "Add conversation", "secondary"); addScene.id = "add-scene";
   $("plan-preview").after(addScene);
 
@@ -152,7 +182,7 @@ function readTemplate(withPlan) {
   }
   const plan = withPlan ? JSON.parse($("plan-json").value) : null;
   if (plan) { plan.director = director; plan.title = $("scenario-title").value; plan.brief = $("brief").value; }
-  return {schema_id: "pm.simulation-template.v1", title: $("scenario-title").value,
+  return {...importedTemplate, schema_id: "pm.simulation-template.v1", title: $("scenario-title").value,
     time_multiplier: Number($("time-multiplier").value),
     brief: $("brief").value, start_time: $("start-time").value || null, participants, edges, director,
     analysis: {...analysisDefaults, ...(importedTemplate?.analysis || {}), automatic: $("automatic-analysis").checked,
@@ -240,29 +270,117 @@ function selectRunTab(id) {
     rememberView(route);
   }
   if (id === "debugger") mountDebugger();
+  if (runState) $("ghost-actions").hidden = runState.status !== "completed" && id !== "debugger";
+}
+
+function ghostUrl() {
+  const participant = $("ghost-participant").value;
+  return `/ghosts/${encodeURIComponent(selectedRun)}/${encodeURIComponent(participant)}/`;
 }
 
 function mountDebugger() {
-  if (!runState || !runState.reports.length) return;
-  const url = `/debugger/?embedded=1#/run/${selectedRun}/${runState.attempt}/overview`;
-  if ($("debugger-frame").getAttribute("src") !== url) $("debugger-frame").src = url;
-  $("debugger-link").href = `/debugger/#/run/${selectedRun}/${runState.attempt}/overview`;
+  if (!runState || !$("ghost-participant").value) return;
+  const base = ghostUrl();
+  const url = base + "?embedded=1";
+  if (activeTab === "debugger" && $("debugger-frame").getAttribute("src") !== url) $("debugger-frame").src = url;
+  $("debugger-link").href = base;
+}
+
+function renderOptimizationStatus(status) {
+  const progress = $("optimization-progress");
+  const running = status.state === "running";
+  const text = status.state === "idle" ? `${status.captures} captured triage inputs`
+    : `${status.state} · ${status.completed} / ${status.total} evaluations · ${status.adopted ? "Recipe adopted" : status.message}`;
+  if (progress.dataset.summary !== text) {
+    progress.dataset.summary = text;
+    progress.replaceChildren();
+    if (running) {
+      const bar = node("progress");
+      bar.setAttribute("aria-label", "Completed optimization evaluations");
+      if (status.total) { bar.max = status.total; bar.value = status.completed; }
+      progress.append(bar);
+    }
+    progress.append(node("span", text));
+    if (status.run_id) {
+      const link = node("a", "Inspect optimization");
+      link.href = ghostUrl() + "#/optimization?" + new URLSearchParams({agent: status.agent, study: status.run_id});
+      link.target = "_blank"; link.rel = "noopener"; progress.append(link);
+    }
+  }
+  $("optimize-ghost").disabled = !status.configured || !status.captures || running;
+  $("adopt-ghost").hidden = !status.can_adopt;
+  $("adopt-ghost").dataset.run = status.run_id;
+  $("show-continuation").disabled = !status.configured || running;
+  $("start-continuation").disabled = !status.configured || running;
+}
+
+async function updateGhostActions(id) {
+  if (!runState || selectedRun !== id) return;
+  const picker = $("ghost-participant");
+  const participants = runState.participants;
+  const key = JSON.stringify([id, participants.map(item => item.id)]);
+  if (picker.dataset.options !== key) {
+    picker.replaceChildren(...participants.map(item => {
+      const source = catalog.homes.find(home => home.id === item.home);
+      return new Option(source ? `${source.name} (${item.id})` : item.id, item.id);
+    }));
+    picker.dataset.options = key;
+    $("optimization-progress").dataset.summary = "";
+  }
+  const finished = runState.status === "completed";
+  $("ghost-actions").hidden = !finished && activeTab !== "debugger";
+  if (!finished) $("adopt-ghost").hidden = true;
+  $("optimize-ghost").hidden = !finished;
+  $("show-continuation").hidden = !finished;
+  $("optimization-progress").hidden = !finished;
+  mountDebugger();
+  if (!finished) return;
+  const url = ghostUrl();
+  const status = await api(url + "api/optimization/status");
+  if (selectedRun === id && ghostUrl() === url) renderOptimizationStatus(status);
 }
 
 async function loadWorkspaceRun(id) {
   if (id !== selectedRun) return;
-  const template = await api(`/api/runs/${id}/template`);
+  const [template, origin] = await Promise.all([api(`/api/runs/${id}/template`), api(`/api/runs/${id}/origin`)]);
   if (id !== selectedRun) return;
   $("script").replaceChildren();
   const card = node("div", undefined, "card");
-  card.append(node("h2", "Saved simulation template"));
+  card.append(node("h2", template.title), node("p", template.brief));
+  if (origin) {
+    const source = node("div", undefined, "source-origin");
+    if (origin.parent_run) {
+      const link = node("a", "Open parent simulation");
+      link.href = "#run/" + encodeURIComponent(origin.parent_run) + "/conversation";
+      source.append(node("strong","Continued from " + origin.parent_participant), link);
+    } else source.append(node("strong", "Source: fresh Spamuel canon"));
+    const details = node("details");
+    details.append(node("summary", "Checkpoint provenance"), node("p",origin.source_home), node("code",origin.source_checkpoint_sha256));
+    if (origin.fork_checkpoint_sha256) details.append(node("p","Initial fork SHA-256"), node("code",origin.fork_checkpoint_sha256));
+    for (const recipe of origin.inherited_recipes || []) {
+      const link = node("a", "Inherited recipe · " + recipe.agent.replaceAll("_"," "));
+      link.href = ghostUrl() + "#/optimization?" + new URLSearchParams({agent:recipe.agent, study:recipe.run_id});
+      source.append(link);
+      details.append(node("p",recipe.agent + " · bundle " + recipe.bundle_id));
+    }
+    source.append(details); card.append(source);
+  }
+  for (const [index, scene] of (template.plan?.steps || []).entries()) {
+    const section = node("details", undefined, "script-scene");
+    section.open = index === 0;
+    section.append(node("summary", `${scene.at.slice(0,16).replace("T"," ")} · ${scene.speaker} · ${scene.minimum_turns} ${scene.completion_mode === "message_count" ? "messages" : "minimum messages"}`),
+      node("p", scene.instruction), node("strong","Actor intent"), node("p",scene.actor_intent), node("strong","Finish when"), node("p", scene.completion));
+    card.append(section);
+  }
   const download = node("button", "Download template", "secondary"); download.addEventListener("click", () => downloadTemplate(template));
   const reuse = node("button", "Use for a new independent run", "secondary");
   reuse.addEventListener("click", async () => {
     try { selectedRun = null; rememberView(null); history.replaceState(null, "", location.pathname); show("setup", "New simulation"); await applyTemplate(template); }
     catch (error) { notice(error); }
   });
-  card.append(download, reuse, node("pre", JSON.stringify(template, null, 2))); $("script").append(card);
+  const raw = node("details");
+  raw.append(node("summary", "Inspect template JSON"), node("pre", JSON.stringify(template, null, 2)));
+  card.append(download, reuse, raw); $("script").append(card);
   mountDebugger();
 }
 
@@ -274,7 +392,7 @@ async function updateAnalysis(id) {
     analysisLoadedRun = id; analysisRenderKey = "";
     $("run-analysis-settings").value = JSON.stringify(data.settings, null, 2);
   }
-  $("rerun-analysis").disabled = runState.status !== "completed" || manualAnalysisRunning;
+  $("rerun-analysis").disabled = !catalog.config || runState.status !== "completed" || manualAnalysisRunning;
   const key = JSON.stringify([id, data.report?.id, data.report?.status, data.report?.sections.length, data.failure]);
   if (key === analysisRenderKey) return;
   analysisRenderKey = key;
@@ -288,7 +406,14 @@ async function updateAnalysis(id) {
   for (const criterion of report.settings.criteria.filter(item => item.enabled)) {
     const scored = report.sections.filter(section => section.criterion_id === criterion.id && section.result.score !== null);
     const mean = scored.length ? (scored.reduce((sum, section) => sum + section.result.score, 0) / scored.length).toFixed(2) : "unrated";
-    summary.append(node("div", `${criterion.name}: ${mean}${scored.length ? " / 5" : ""} · ${scored.length} sections`, "rating-score"));
+    const item = node("div", undefined, "rating-score");
+    item.append(node("strong",criterion.name),node("span",scored.length ? `${mean} / 5` : "Unrated"));
+    if (scored.length) {
+      const meter = node("meter");
+      meter.min = 1; meter.max = 5; meter.value = Number(mean);
+      meter.setAttribute("aria-label",criterion.name + " rating"); item.append(meter);
+    }
+    summary.append(item);
   }
   panel.append(summary);
   for (const section of report.sections) {
@@ -305,3 +430,27 @@ async function updateAnalysis(id) {
 }
 
 installWorkspace();
+
+$("mobile-nav").addEventListener("click", () => {
+  const expanded = $("mobile-nav").getAttribute("aria-expanded") !== "true";
+  $("mobile-nav").setAttribute("aria-expanded", String(expanded));
+});
+$("workspace-nav").addEventListener("click", event => {
+  if (event.target.closest(".run-link,#new,#homes button")) $("mobile-nav").setAttribute("aria-expanded","false");
+});
+const divider = document.querySelector(".sidebar-resize");
+function setNavigationWidth(width) {
+  const bounded = Math.round(Math.max(174, Math.min(510, width, window.innerWidth * .45)));
+  document.body.style.setProperty("--navigation-width", bounded + "px");
+  divider.setAttribute("aria-valuenow", bounded);
+}
+divider.addEventListener("pointerdown", event => { divider.setPointerCapture(event.pointerId); });
+divider.addEventListener("pointermove", event => {
+  if (divider.hasPointerCapture(event.pointerId)) setNavigationWidth(event.clientX);
+});
+divider.addEventListener("keydown", event => {
+  if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    event.preventDefault();
+    setNavigationWidth(document.querySelector("aside").offsetWidth + (event.key === "ArrowLeft" ? -16 : 16));
+  }
+});

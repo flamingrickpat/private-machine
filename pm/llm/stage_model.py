@@ -20,6 +20,7 @@ import asyncio
 import logging
 from threading import Event, Lock
 from collections.abc import Sequence
+from pm.utils.llm_validation import format_error
 from pm.llm.contracts import ContextMeasurement
 from pm.llm.generation import GenerationSettings
 
@@ -58,7 +59,7 @@ async def complete_chat_with_retry(
             return await client.complete(messages, settings=generation, cancel=cancel)
         except RetryableCompletionError as error:
             if budget.exhausted:
-                raise AnswerAttemptsExhausted("", str(error)) from error
+                raise AnswerAttemptsExhausted("", format_error(error)) from error
             if isinstance(error, TruncatedCompletionError):
                 consecutive_truncations += 1
                 reasoning_truncations = reasoning_truncations + 1 if error.reasoning_dominated else 0
@@ -106,7 +107,9 @@ class LazyStageModel:
         capture_options: RendererCaptureOptions | None = None,
     ) -> None:
         self.connection = connection
-        self.owner = owner
+        self.fallback_models: tuple[LazyStageModel, ...] = ()
+        self.readiness_timeout_seconds: float | None = None
+        self.owner = owner.for_connection(connection)
         self.live_test = live_test
         self.capture_options = capture_options if capture_options is not None else RendererCaptureOptions()
         self.admission = connection_admission(connection)

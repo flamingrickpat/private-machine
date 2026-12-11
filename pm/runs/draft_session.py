@@ -22,6 +22,7 @@ from fastmcp import FastMCP
 from pm_workflows.runtime import WorkflowRuntime, AgentModel
 from pm_workflows.working_target import AgentTarget
 
+from pm.utils.llm_validation import format_error
 from pm.constants import DEFAULT_VALIDATION_ATTEMPTS
 from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
 from pm.llm.concurrency import connection_admission, inference_admission
@@ -72,7 +73,7 @@ class GuardedDraftValidator(Generic[T]):
                 with self.memory.guard():
                     pass
             except GhostConflict as error:
-                return DraftValidation(False, feedback=str(error))
+                return DraftValidation(False, feedback=format_error(error))
         return decision
 
 
@@ -199,10 +200,10 @@ async def _draft_turns(runtime: WorkflowRuntime, agent: Agent[None, str], settin
                 with (artifact_dir / "draft-turns.jsonl").open("a", encoding="utf-8") as journal:
                     journal.write(json.dumps(  # pm-lint: allow PM007 -- native failure receipt on disk
                         {"attempt": attempts + 1, "session_ref": session.run_id,  # pm-lint: allow PM005 -- final JSONL wire record
-                         "error": str(error), "accepted": decision.accepted, "feedback": decision.feedback}) + "\n")
+                         "error": format_error(error), "accepted": decision.accepted, "feedback": decision.feedback}) + "\n")
                 if decision.accepted:
                     return DraftSessionResult(decision.value, session.run_id, attempts + 1)
-                raise AnswerAttemptsExhausted("", f"{error}. {decision.feedback}") from error
+                raise AnswerAttemptsExhausted("", f"{format_error(error)}. {decision.feedback}") from error
             runtime.check_cancelled()
             decision = validator.validate(turn.response)
             runtime.check_cancelled()
