@@ -55,7 +55,6 @@ class SimulationOperation(StrEnum):
     Facts = "scenario_facts"
     Plan = "scenario_plan"
     DayPlan = "plan_day"
-    Rating = "conversation_rating"
     Observation = "run_observation"
     AssessGoal = "assess_run_goal"
 
@@ -189,7 +188,6 @@ class Agents:
 
     def prompt_input(self, operation: SimulationOperation, instruction: str, payload: BaseModel,
                      schema: str) -> rendering.SimulationPromptInput:
-        from simulation.analysis import RatingInput
         from simulation.observer import Observation
         from simulation.templates import DayRequest
         match operation:
@@ -208,16 +206,12 @@ class Agents:
             case SimulationOperation.DayPlan:
                 assert isinstance(payload, DayRequest)
                 return rendering.day_input(payload, instruction, schema)
-            case SimulationOperation.Rating:
-                assert isinstance(payload, RatingInput)
-                return rendering.rating_input(payload, instruction, schema)
             case SimulationOperation.Observation | SimulationOperation.AssessGoal:
                 assert isinstance(payload, Observation)
                 return rendering.observation_input(payload, instruction, schema)
 
     def validate_result(self, operation: SimulationOperation, result: BaseModel, payload: BaseModel) -> BaseModel:
         from pm.llm.structured import JsonOutputError
-        from simulation.analysis import RatingInput, SectionRating
         from simulation.observer import GoalAssessment, Observation, ObservationFinding
         from simulation.templates import DayRequest
         match operation:
@@ -231,12 +225,6 @@ class Agents:
                     raise JsonOutputError("Use exactly the supplied scene_times, one scene per time, in order.")
                 if any(step.speaker != payload.speaker or step.target != payload.target for step in result.steps):
                     raise JsonOutputError("Use the supplied target and speaker for every scene.")
-            case SimulationOperation.Rating:
-                assert isinstance(result, SectionRating) and isinstance(payload, RatingInput)
-                evidence = {row.index: row.delivery.content for row in payload.section}
-                for citation in result.citations:
-                    if citation.index not in evidence or citation.quote not in evidence[citation.index]:
-                        raise JsonOutputError("A rating citation must quote an exact delivery in this section.")
             case SimulationOperation.Actor | SimulationOperation.ReplyTiming | SimulationOperation.Facts:
                 pass
             case SimulationOperation.Observation:

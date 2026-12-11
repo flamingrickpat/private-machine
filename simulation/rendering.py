@@ -262,7 +262,7 @@ def observation_input(request: Observation, instruction: str, schema: str) -> Si
     return SimulationPromptInput("simulation run observation", instruction, schema, required)
 
 
-def rating_input(request: RatingInput, instruction: str, schema: str) -> SimulationPromptInput:
+def rating_input(request: RatingInput) -> SimulationPromptInput:
     required = (f"Criterion: {request.criterion.name}\nInstructions: {request.criterion.instructions}\n"
                 f"Relationship context: {request.context}\nParticipants: {', '.join(request.participants)}\n"
                 "Section to rate:\n")
@@ -276,4 +276,4 @@ def rating_input(request: RatingInput, instruction: str, schema: str) -> Simulat
             f"Preceding [{row.index}] {turn.speaker}: {turn.content}", 3, row.index))
     for index, turn in enumerate(request.historical_reference):
         evidence.append(PromptEvidence(f"memory:{turn.record_id}", historical_text(turn), 1, -1000 + index, turn.record_id))
-    return SimulationPromptInput("simulation conversation rating", instruction, schema, required, tuple(evidence))
+    return SimulationPromptInput("simulation conversation rating", "", None, required, tuple(evidence))
