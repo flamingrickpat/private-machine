@@ -33,7 +33,7 @@ from pm_workflows.runtime import AgentModel, WorkflowRuntime, WorkflowTerminated
 
 from pm.llm.activation import ModelActivation, ModelCatalog
 from pm.llm.http_client import JsonClient, ModelError, cancellable, EndpointRetry
-from pm.llm.config import Connection, LlmPreset, ModelConfig, resolve_connection
+from pm.llm.config import Connection, LlmPreset, ModelConfig, compiler_route, resolve_connection
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -188,16 +188,15 @@ class WorkflowModels:
     def compiler_model(self, prompt_id: str, ghost_name: str, default: LazyStageModel) -> LazyStageModel:
         """Resolve the character-specific route first, then the prompt route, then the configured stage."""
         from pm.llm.stage_model import LazyStageModel
-        for scope in (ghost_name, None):
-            for route in self.compiler_routes:
-                if route.prompt_id == prompt_id and route.ghost_name == scope:
-                    primary = LazyStageModel(self.compiler_endpoints[route.endpoint_id], self.owner,
-                                             live_test=default.live_test, capture_options=default.capture_options)
-                    primary.readiness_timeout_seconds = route.readiness_timeout_seconds
-                    primary.fallback_models = tuple(LazyStageModel(self.compiler_endpoints[key], self.owner,
-                        live_test=default.live_test, capture_options=default.capture_options) for key in route.fallback_endpoint_ids)
-                    return primary
-        return default
+        route = compiler_route(self.compiler_routes, prompt_id, ghost_name)
+        if route is None:
+            return default
+        primary = LazyStageModel(self.compiler_endpoints[route.endpoint_id], self.owner,
+                                 live_test=default.live_test, capture_options=default.capture_options)
+        primary.readiness_timeout_seconds = route.readiness_timeout_seconds
+        primary.fallback_models = tuple(LazyStageModel(self.compiler_endpoints[key], self.owner,
+            live_test=default.live_test, capture_options=default.capture_options) for key in route.fallback_endpoint_ids)
+        return primary
 
     def bind(self, runtime: WorkflowRuntime, receipt_path: Path) -> WorkflowRuntime:
         """Return an invocation copy with a lazy session and local service log.

@@ -144,7 +144,7 @@ class Search:
                         'Example format {"points": 2, "reason": "one specific observation"}.')
             messages = (Turn(Role.System, rules), Turn(Role.User, request))
             judgment = complete_json(self.session(reviewer), messages, Judgment, cancel=self.stop,
-                settings=GenerationSettings(temperature=0.1, enable_thinking=True, fresh_sample=True, max_tokens=3000))
+                settings=GenerationSettings(temperature=0.1, enable_thinking=True, fresh_sample=True))
         else:
             judgment = Judgment(points=0, reason=product.failure)
         split = "confirmation" if case.split_group in self.reserved else "development"

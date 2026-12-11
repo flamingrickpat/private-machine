@@ -29,7 +29,7 @@ from pm.llm.generation import GenerationSettings
 from pm.llm.http_client import ModelError
 from pm.llm.structured import JsonOutputError
 from simulation.actor_writer import ActorWriterRecipe, DEFAULT_ACTOR_RECIPE
-from pm.llm.config import LlmPreset, load_config, resolve_connection
+from pm.llm.config import LlmPreset, ModelConfig, load_config, resolve_connection
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.session import ModelSession
 from pm.context_render.prompt import RendererCaptureOptions
@@ -174,13 +174,16 @@ class Agents:
     """
 
     def __init__(self, config: str, evidence: Path, cancel: threading.Event | None = None,
-                 *, settings: SimulationAgentSettings = SimulationAgentSettings()) -> None:
-        configuration = load_config(config)
+                 *, settings: SimulationAgentSettings = SimulationAgentSettings(),
+                 study_config: ModelConfig | None = None) -> None:
+        configuration = load_config(config) if study_config is None else study_config
         self.capture_options = settings.renderer_capture if settings.renderer_capture is not None else configuration.renderer_capture
         connection = resolve_connection(configuration, preset=settings.preset)
-        # A simulated human, director, or evaluator runs outside the companion.
-        io = connection.io.model_copy(update={"completion_cache": False, "single_slot_lock": None})
-        connection = connection.model_copy(update={"io": io, "max_concurrent_requests": 0})
+        # Simulation actors normally run outside the companion pool. Replays share the optimizer's slots.
+        io = connection.io.model_copy(update={  # pm-lint: allow PM005 -- fresh samples with the study's admission settings
+            "completion_cache": False, "single_slot_lock": connection.io.single_slot_lock if study_config else None})
+        connection = connection.model_copy(update={  # pm-lint: allow PM005 -- typed simulation connection
+            "io": io, "max_concurrent_requests": connection.max_concurrent_requests if study_config else 0})
         self.model: LazyStageModel = LazyStageModel(connection, ModelActivation(evidence / "simulation.db"), capture_options=self.capture_options)
         self.evidence: Path = evidence
         self.cancel: threading.Event | None = cancel

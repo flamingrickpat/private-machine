@@ -117,7 +117,7 @@ class InstructionSearch(GEPAAdapter[StudyCase, Result, Result]):
             request += "\n" + product.outcome + "\n" + result.judgment.reason
         revision = complete_json(self.search.session(self.search.directory / "reflection.db"),
             (Turn(Role.System, rules), Turn(Role.User, request)), Revision, cancel=self.search.stop,
-            settings=GenerationSettings(temperature=0.25, enable_thinking=True, fresh_sample=True, max_tokens=3000))
+            settings=GenerationSettings(temperature=0.25, enable_thinking=True, fresh_sample=True))
         edits = {component: revision.instruction.strip()}
         recipe = self.edited_recipe(f"GEPA proposal {len(self.proposals)+1}", edits[component])
         if recipe.yaml_text != self.baseline.yaml_text and all(p.yaml_text != recipe.yaml_text for p in self.proposals):

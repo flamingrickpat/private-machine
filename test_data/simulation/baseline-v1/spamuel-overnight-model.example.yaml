@@ -5,6 +5,13 @@ inference_io:
   prompt_log: true
   prompt_log_directory: null
 ghost_backups: false
+# Ghost studies inherit the endpoint and credentials. Use optimizer: null for normal chat limits.
+optimizer:
+  override_context: 262144
+  completion_token_limit: 65536
+  require_reasoning: true
+  reasoning_effort: null
+  max_concurrent_requests: null  # Null inherits the endpoint's slots.
 chat:
   Default:
     disable_threading: false

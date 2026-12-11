@@ -16,6 +16,7 @@ for a local endpoint without authentication.
 | `context_window` | Supplies a serving limit when the endpoint cannot report it. |
 | `override_context` | Caps the serving limit. |
 | `context_input_fraction` | Leaves room for framing and output. |
+| `optimizer` | Sets separate chat limits for [ghost studies](subsystems/timeline.md). |
 | `inference_io.completion_cache` | Allows completion replay. Simulations request fresh completions. |
 | `minecraft` | Selects the body endpoint, timeouts, and lease directory. |
 | `tool_call.mcp_servers` | Lists the MCP servers the companion can discover. |
@@ -23,6 +24,23 @@ for a local endpoint without authentication.
 Explicit `--config` takes priority. The terminal and console otherwise try
 `config.local.yaml`, then `config.yaml`, then `config.example.yaml`.
 Relative cache, log, lease, and startup script paths start at the YAML file.
+
+## Optimizer limits
+
+Ghost studies can spend longer reasoning about a decision than the companion can afford during a conversation. The optimizer reads these settings once when the batch starts. It keeps the configured chat models, credentials, compiler routes and embedding service.
+
+```yaml
+optimizer:
+  override_context: 262144
+  completion_token_limit: 65536
+  require_reasoning: true
+  reasoning_effort: null
+  max_concurrent_requests: null
+```
+
+These are the defaults when the section is absent. Set `optimizer: null` to use the normal chat limits. A null slot count inherits each endpoint's limit. The local Qwen example selects two slots. Configure the local server to provide the desired context per slot before starting a study. The override caps the available window and cannot enlarge the server's allocation.
+
+The completion allowance includes reasoning and the final answer. A null reasoning effort leaves the choice to the provider. The local example uses `high` for studies independently of the companion's usual effort. With the settings above, at most 196,608 tokens remain for input before framing and correction reserves. The input fraction can limit this further. A provider with a smaller output ceiling needs a lower completion setting.
 
 ## Move an existing setup
 

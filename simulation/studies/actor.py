@@ -167,7 +167,7 @@ history_turns: 8
             evidence = "\n".join(lines)
 
         settings = SimulationAgentSettings(actor_writer_recipe=recipe)
-        agents = Agents(str(trial.config_path), trial.output, trial.stop, settings=settings)
+        agents = Agents(str(trial.config_path), trial.output, trial.stop, settings=settings, study_config=trial.config)
         client = agents.model.ensure_client(cancel=trial.stop).client
         client.database = trial.output / "replay.db"
         client.study_budget = trial.budget

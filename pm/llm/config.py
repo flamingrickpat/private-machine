@@ -197,6 +197,46 @@ class CompilerRoute(BaseModel):
 
 
 
+def compiler_route(routes: tuple[CompilerRoute, ...], prompt_id: str, ghost_name: str) -> CompilerRoute | None:
+    """Look up a character override before a prompt-wide route without activating any pools."""
+    for scope in (ghost_name, None):
+        for route in routes:
+            if route.prompt_id == prompt_id and route.ghost_name == scope:
+                return route
+    return None
+
+
+class OptimizerConfig(BaseModel):
+    """Chat limits for ghost studies. Keep the chosen model, provider and credentials."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    override_context: StrictInt = Field(default=262144, gt=0, description="Maximum serving context per optimizer slot.")
+    completion_token_limit: StrictInt = Field(default=65536, gt=0, description="Combined reasoning and answer allowance.")
+    max_concurrent_requests: StrictInt | None = Field(default=None, gt=0,
+        description="Optimizer slots. Null inherits each endpoint's normal admission limit.")
+    require_reasoning: bool = Field(default=True, strict=True, description="Keep thinking enabled during study repairs.")
+    reasoning_effort: Literal["low", "high", "xhigh"] | None = Field(default=None,
+        description="Optimizer reasoning effort. Null uses the provider default without a separate reasoning budget.")
+
+    @model_validator(mode="after")
+    def check_headroom(self) -> "OptimizerConfig":
+        if self.completion_token_limit >= self.override_context:
+            raise ValueError("Optimizer completion_token_limit must leave room for input inside override_context.")
+        return self
+
+    def apply(self, endpoint: ConnectionConfig) -> ConnectionConfig:
+        """Override only chat sizing and thinking. Discovery still enforces the real serving limit."""
+        slots = self.max_concurrent_requests if self.max_concurrent_requests is not None else endpoint.max_concurrent_requests
+        io = endpoint.io.model_copy(update={"reasoning_effort": self.reasoning_effort})  # pm-lint: allow PM005 -- study effort
+        configured = endpoint.model_copy(update={  # pm-lint: allow PM005 -- typed optimizer limits
+            "io": io,
+            "override_context": self.override_context, "completion_token_limit": self.completion_token_limit,
+            "require_reasoning": endpoint.require_reasoning or self.require_reasoning,
+            "max_concurrent_requests": slots, "retry_completion_token_limit": None,
+        })
+        return ConnectionConfig.model_validate(configured)
+
+
 class ModelConfig(BaseModel):
     """The model configuration file: chat connections, embeddings, and the companion's MCP tools.
 
@@ -220,6 +260,7 @@ class ModelConfig(BaseModel):
     compiler_endpoints: dict[str, ConnectionConfig] = Field(default_factory=dict)  # pm-lint: allow PM004 -- named compiler endpoints
     compiler_routes: tuple[CompilerRoute, ...] = ()
     inference_io: InferenceIO = Field(default_factory=InferenceIO)
+    optimizer: OptimizerConfig | None = Field(default_factory=OptimizerConfig)
     chat: dict[LlmPreset, ConnectionConfig]
     embedding: EmbeddingConfig
     tool_call: ToolCallConfig = Field(default_factory=ToolCallConfig)
@@ -271,9 +312,11 @@ class ModelConfig(BaseModel):
         return (default.base_url, default.model) == (evaluator.base_url, evaluator.model)
 
 
-def load_config(path: str | Path) -> ModelConfig:
+def load_config(path: str | Path, *, for_optimizer: bool = False) -> ModelConfig:
     """Read and validate one model config file.
 
+    Optimizer batches resolve their chat limits once at startup. Other callers
+    retain the normal endpoints and limits, including during recipe adoption.
     A relative ``startup_script`` resolves against the config file's directory,
     so a config stays valid from any working directory. Invalid YAML raises
     ValueError with a redacted message; schema errors keep their field paths.
@@ -291,21 +334,27 @@ def load_config(path: str | Path) -> ModelConfig:
     single_slot_lock = config.inference_io.single_slot_lock
     if single_slot_lock is not None:
         single_slot_lock = (path.parent / single_slot_lock.expanduser()).resolve()
-    config.inference_io = config.inference_io.model_copy(update={
+    config.inference_io = config.inference_io.model_copy(update={  # pm-lint: allow PM005 -- resolve file-relative I/O settings
         "cache_directory": cache_directory, "prompt_log_directory": prompt_directory, "single_slot_lock": single_slot_lock,
     })
     for preset, connection in config.chat.items():
         script = connection.startup_script
         if script is not None:
             script = (path.parent / script.expanduser()).resolve()
-        config.chat[preset] = connection.model_copy(update={"startup_script": script, "io": config.inference_io})
+        config.chat[preset] = connection.model_copy(update={  # pm-lint: allow PM005 -- resolve chat preset settings
+            "startup_script": script, "io": config.inference_io})
     for endpoint_id, connection in config.compiler_endpoints.items():
         script = connection.startup_script
         if script is not None:
             script = (path.parent / script.expanduser()).resolve()
         config.compiler_endpoints[endpoint_id] = connection.model_copy(update={  # pm-lint: allow PM005 -- resolve file-relative endpoint configuration
             "startup_script": script, "io": config.inference_io})
-    config.embedding = config.embedding.model_copy(update={"io": config.inference_io})
+    config.embedding = config.embedding.model_copy(update={"io": config.inference_io})  # pm-lint: allow PM005 -- resolved I/O settings
+    if for_optimizer and config.optimizer is not None:
+        limits = config.optimizer
+        config.chat = {preset: limits.apply(endpoint) for preset, endpoint in config.chat.items()}
+        config.compiler_endpoints = {key: limits.apply(endpoint) for key, endpoint in config.compiler_endpoints.items()}
+        return ModelConfig.model_validate(config)
     return config
 
 

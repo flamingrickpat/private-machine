@@ -31,7 +31,7 @@ from pm.llm.activation import ModelActivation
 from pm.llm.compiler_exchange import StudyPostBudget
 from pm.context_render.compiler.retrieval import ReviewedRetrieval
 from pm.llm.completion import ProviderTokenUsage
-from pm.llm.config import Connection, EmbeddingConfig, ModelConfig, resolve_connection
+from pm.llm.config import Connection, EmbeddingConfig, ModelConfig, compiler_route, resolve_connection
 from pm.llm.generation import GenerationSettings
 from pm.llm.prompt_log import invocation_scope
 from pm.llm.prompt_compiler import CompilerRuntime
@@ -386,7 +386,7 @@ class EmbeddingUsageReply(BaseModel):
     usage: ProviderTokenUsage | None = None
 
 
-REVIEW_GENERATION = GenerationSettings(temperature=0, enable_thinking=True, fresh_sample=True, max_tokens=1700)
+REVIEW_GENERATION = GenerationSettings(temperature=0, enable_thinking=True, fresh_sample=True)
 
 
 class ReflectionEvidence(BaseModel):
@@ -419,10 +419,12 @@ class StudyRoute(BaseModel):
                    provider=binding.provider_id, require_reasoning=binding.require_reasoning, revision=binding.operator_revision)
 
     def configured(self, config: ModelConfig) -> bool:
-        owner = ModelActivation()
-        default = LazyStageModel(resolve_connection(config), owner)
-        route = WorkflowModels(config, owner).compiler_model("input_triage", self.companion, default)
-        return any(self == self.observed(self.companion, model.connection) for model in (route, *route.fallback_models))
+        """Check adoption compatibility without changing the slots of an active study."""
+        route = compiler_route(config.compiler_routes, "input_triage", self.companion)
+        if route is None:
+            return self == self.observed(self.companion, resolve_connection(config))
+        endpoints = (route.endpoint_id, *route.fallback_endpoint_ids)
+        return any(self == self.observed(self.companion, config.compiler_endpoints[key]) for key in endpoints)
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,7 +434,8 @@ class StudyTarget:
     route: StudyRoute
 
     @classmethod
-    def resolve(cls, database: Path, config: ModelConfig, source_build: str, stop: Event) -> StudyTarget:
+    def resolve(cls, database: Path, config: ModelConfig, source_build: str, stop: Event, *,
+                use_study_limits: bool = False) -> StudyTarget:
         """Use the production workflow contract and serving discovery before sampling or adopting a recipe."""
         store = TraceStore(database)
         first = store.load(source_build)
@@ -443,7 +446,7 @@ class StudyTarget:
         runtime = CompilerRuntime(ModelSession(triage_model, stop), database, embedding=config.embedding)
         target = TriageTarget.for_request(request)
         binding = runtime.bind(target.contract.prompt_id, target.response_schema, first.plan.binding.generation,
-                               context_cap=TRIAGE_CONTEXT_WINDOW_TOKENS)
+                               context_cap=None if use_study_limits else TRIAGE_CONTEXT_WINDOW_TOKENS)
         deployment = runtime.bundles.pin(target.contract.prompt_id, binding.model_profile, target.ghost_id, ResolvedSpec.load(TRIAGE_SPEC),
             contract_hash=target.contract.fingerprint(), response_schema_hash=binding.response_schema_hash)
         return cls(runtime, deployment, StudyRoute.observed(request.cycle.companion_name, runtime.session.model.connection))
@@ -461,11 +464,13 @@ class GhostTrials:
     chronological: ReviewedLayout
     hybrid: ReviewedRetrieval | None
     embedding: EmbeddingConfig
+    use_study_limits: bool
 
     @classmethod
     def prepare(cls, database: Path, config: ModelConfig, history: StudyHistory, stop: Event,
                 budget: StudyPostBudget, cases: list[CapturedTriage]) -> GhostTrials:
-        target = StudyTarget.resolve(database, config, cases[0].source_build, stop)
+        use_study_limits = config.optimizer is not None
+        target = StudyTarget.resolve(database, config, cases[0].source_build, stop, use_study_limits=use_study_limits)
         runtime = target.runtime
         store = runtime.store
         deployment = target.deployment
@@ -489,7 +494,8 @@ class GhostTrials:
         if deployment.spec.projection == "world-history-v2" and not deployment.spec.oracles:
             hybrid = ReviewedRetrieval.from_repository(TRIAGE_SPEC.with_name("hybrid.yaml"), TRIAGE_SPEC.parents[2],
                                                        config.embedding.compiler_profile(), deployment.spec)
-        return cls(database, history, runtime.session.model, stop, budget, deployment, target.route, chronological, hybrid, config.embedding)
+        return cls(database, history, runtime.session.model, stop, budget, deployment, target.route, chronological, hybrid,
+                   config.embedding, use_study_limits)
 
     def prepare_review(self, case: CapturedTriage, split: SampleSplit) -> ReviewPrompt:
         """Retain the complete blinded input and reject any oversized reference prior to inference."""
@@ -579,7 +585,8 @@ class GhostTrials:
         request = InputTriageRequest.model_validate_json(runtime.store.read_input(case.source_build))
         started = monotonic()
         with invocation_scope("input_triage.optimizer.replay", self.history.run_id):
-            result = InputTriageCompiler(runtime).classify(request, spec, fresh_sample=True, seed=seed)
+            result = InputTriageCompiler(runtime).classify(request, spec, fresh_sample=True, seed=seed,
+                                                          use_study_limits=self.use_study_limits)
         elapsed = monotonic() - started
         if result.prompt.binding.model_profile != self.binding.scope.profile_id:
             raise ValueError("The configured model profile changed during the study. Start a new run.")
@@ -678,8 +685,7 @@ class GhostTrials:
         try:
             with invocation_scope("input_triage.optimizer.instruction", self.history.run_id):
                 revision = complete_json(session, (Turn(Role.System, system), Turn(Role.User, user)), ClassificationRevision,
-                    cancel=self.stop, settings=GenerationSettings(temperature=0.25, enable_thinking=True, fresh_sample=True,
-                                                                   max_tokens=1700))
+                    cancel=self.stop, settings=GenerationSettings(temperature=0.25, enable_thinking=True, fresh_sample=True))
         finally:
             transport.study_budget = None
         receipt = ReflectionEvidence(system=system, user=user, response=revision, model=self.model.connection.model)

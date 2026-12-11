@@ -198,7 +198,8 @@ class GhostOptimization:
                     AND json_extract(e.event,'$.kind')='sample' ORDER BY e.id LIMIT 1""", (run_id,)).fetchone()
                 expected = StudyRoute.from_saved_replay(TraceStore(self.database, read_only=True), source, replay)
             if not expected.configured(config):
-                warning = f"This recipe was measured on {expected.model} at {expected.endpoint}. The configured triage route differs."
+                warning = (f"This recipe was measured on {expected.model} at {expected.endpoint}. "
+                           "Check the normal triage route and reasoning settings before adoption.")
         self.checked_route = CheckedRoute(run_id, stamp.st_mtime_ns, stamp.st_size, warning)
         return warning
 
@@ -283,7 +284,7 @@ class GhostOptimization:
                 if run_status.route_warning:
                     run_status.adopted = False
                     run_status.can_adopt = False
-                    run_status.message = run_status.route_warning
+                    run_status.message += " " + run_status.route_warning
             return run_status
 
     def recipe_yaml(self, run_id: str) -> str:
@@ -328,7 +329,7 @@ class GhostOptimization:
             raise ValueError("READ ONLY - NO MODEL CONFIGURED")
         if not agents or len(set(agents)) != len(agents):
             raise ValueError("Select each agent once and at least one agent.")
-        config = load_config(self.config)
+        config = load_config(self.config, for_optimizer=True)
         directory = self.home.root / "optimizations"
         directory.mkdir(exist_ok=True)
         lock = (directory / "worker.lock").open("a+b")

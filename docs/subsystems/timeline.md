@@ -71,6 +71,8 @@ Run `python optimize.py --home PATH --config config.openrouter.yaml --agents all
 
 The terminal shows changed studies. For GEPA proposals and scores, open `optimizations/<run_id>/gepa/run_log.txt` inside the working copy. Press Ctrl+C once to cancel active and queued studies in that terminal. Wait for the process to release the home lock. Completed rankings stay on disk. A new invocation starts fresh studies, so use `--agents` to select just the decisions you want to repeat.
 
+Replay, blind review and instruction revision use the model file's [optimizer limits](../models.md#optimizer-limits). The study can give input triage a larger window and social move review a longer answer than ordinary conversation allows. A result measured with a different serving profile cannot be adopted directly into normal triage. Run a matched comparison with `optimizer: null` before adopting it there.
+
 By default each study samples up to 24 cases and needs at least 12 eligible cases after sampling. Below that threshold it records insufficient evidence without an inference call. Use `--min-replay-cases-for-optimization` to change the threshold.
 
 Up to eight studies share 16 case workers per process. Cases of a fixed recipe can run together. Search rounds remain ordered within a study. Set `--max-concurrent-agent-optimizers 1 --max-concurrent-cases 1` for serial evaluation. The model's finite request limit still applies. Transport retries wait 30 seconds between temporary failures and consume the study's request and time budgets. Set `inference_io.transient_retries: 0` in the supplied model configuration to disable automatic HTTP retries for that configuration.

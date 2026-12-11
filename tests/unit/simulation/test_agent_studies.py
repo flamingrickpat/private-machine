@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from pm.context_render.compiler import ResolvedSpec
 from pm.context_render.turns import Content, Media, MediaKind, Text
-from pm.llm.config import InferenceIO
+from pm.llm.config import CompilerRoute, InferenceIO, OptimizerConfig, compiler_route, load_config, resolve_connection
 from simulation.ghost_optimization import OptimizationSettings
 from simulation.studies.contracts import Delivery, Product, SceneTimeline
 from simulation.studies.gepa_search import StudyLogger
@@ -17,6 +17,47 @@ from simulation.studies.targets import StudyAgent
 
 
 class StudyContractTests(unittest.TestCase):
+    def test_optimizer_limits_leave_the_normal_model_and_embeddings_alone(self) -> None:
+        normal = load_config("config.example.yaml")
+        study = load_config("config.example.yaml", for_optimizer=True)
+        endpoint = resolve_connection(study)
+        self.assertEqual(endpoint.model, resolve_connection(normal).model)
+        self.assertEqual(study.embedding, normal.embedding)
+        self.assertEqual(endpoint.override_context, 262144)
+        self.assertEqual(endpoint.completion_token_limit, 65536)
+        self.assertEqual(endpoint.max_concurrent_requests, 2)
+        self.assertTrue(endpoint.require_reasoning)
+        self.assertEqual(endpoint.io.reasoning_effort, "high")
+        self.assertIsNone(resolve_connection(normal).io.reasoning_effort)
+        self.assertEqual(resolve_connection(normal).max_concurrent_requests, 4)
+        self.assertEqual(resolve_connection(normal).completion_token_limit, 8192)
+        self.assertFalse(resolve_connection(normal).require_reasoning)
+
+    def test_optimizer_defaults_inherit_slots_and_null_disables_overrides(self) -> None:
+        example = Path("config.example.yaml").read_text(encoding="utf-8")
+        before, section = example.split("\noptimizer:\n", 1)
+        _, after = section.split("\nchat:\n", 1)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text(before + "\nchat:\n" + after, encoding="utf-8")
+            endpoint = resolve_connection(load_config(path, for_optimizer=True))
+            self.assertEqual(endpoint.max_concurrent_requests, 4)
+            self.assertEqual(endpoint.override_context, 262144)
+            self.assertEqual(endpoint.completion_token_limit, 65536)
+            self.assertIsNone(endpoint.io.reasoning_effort)
+            path.write_text(before + "\noptimizer: null\nchat:\n" + after, encoding="utf-8")
+            self.assertEqual(load_config(path, for_optimizer=True), load_config(path))
+        with self.assertRaises(ValidationError):
+            OptimizerConfig(override_context=65536, completion_token_limit=65536)
+
+    def test_character_route_precedes_general_compiler_route(self) -> None:
+        general = CompilerRoute(prompt_id="input_triage", endpoint_id="shared")
+        specific = CompilerRoute(prompt_id="input_triage", ghost_name="Spamuel", endpoint_id="local")
+        routes = (general, specific)
+        self.assertEqual(compiler_route(routes, "input_triage", "Spamuel"), specific)
+        self.assertEqual(compiler_route(routes, "input_triage", "Other"), general)
+        self.assertIsNone(compiler_route(routes, "stage_director", "Spamuel"))
+
     def test_interleaved_gepa_logs_leave_process_streams_alone(self) -> None:
         stdout, stderr = sys.stdout, sys.stderr
         with TemporaryDirectory() as directory:

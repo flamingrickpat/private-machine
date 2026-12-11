@@ -88,7 +88,8 @@ class InputTriageCompiler:
 
     def classify(self, request: InputTriageRequest, spec: ResolvedSpec | None = None, *,
                  fresh_sample: bool = False, seed: int | None = None,
-                 experiment_generation: GenerationSettings | None = None) -> ClassifiedInput:
+                 experiment_generation: GenerationSettings | None = None,
+                 use_study_limits: bool = False) -> ClassifiedInput:
         """Run production or a named candidate on the same captured workload and validators."""
         generation = GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=True, fresh_sample=fresh_sample)
         if experiment_generation is not None:
@@ -97,7 +98,10 @@ class InputTriageCompiler:
             generation = experiment_generation.for_request(fresh_sample=True)
         extraction = request.entity_extraction_input
         target = TriageTarget.for_request(request)
-        binding = self.runtime.bind(target.contract.prompt_id, target.response_schema, generation, seed=seed, context_cap=TRIAGE_CONTEXT_WINDOW_TOKENS)
+        if use_study_limits and spec is None:
+            raise ValueError("Study limits require an explicit triage candidate.")
+        context_cap = None if use_study_limits else TRIAGE_CONTEXT_WINDOW_TOKENS
+        binding = self.runtime.bind(target.contract.prompt_id, target.response_schema, generation, seed=seed, context_cap=context_cap)
         if spec is None:
             plan = self.runtime.pin(target.contract, ResolvedSpec.load(TRIAGE_SPEC), binding, target.ghost_id)
         else:

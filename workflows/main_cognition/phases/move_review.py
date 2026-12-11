@@ -213,9 +213,10 @@ class ReviewedMove(BaseModel):
     diagnostic: str = ""
 
 
-def assess_move(runtime: CompilerRuntime, case: MoveCase, recipe: ResolvedSpec | None = None, *, seed: int | None = None) -> ReviewedMove:
+def assess_move(runtime: CompilerRuntime, case: MoveCase, recipe: ResolvedSpec | None = None, *,
+                seed: int | None = None, use_study_limits: bool = False) -> ReviewedMove:
     wire = ResponseSchema(name="MoveAnswer", schema_body=MoveAnswer.model_json_schema())
-    generation = GenerationSettings(enable_thinking=False, max_tokens=1024,
+    generation = GenerationSettings(enable_thinking=use_study_limits, max_tokens=None if use_study_limits else 1024,
         response_format=ResponseFormat(type="json_schema", json_schema=wire))
     binding = runtime.bind(MOVE_TASK.prompt_id, MoveAnswer, generation, seed=seed)
     if recipe is None:

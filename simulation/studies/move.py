@@ -74,7 +74,8 @@ class MoveStudy:
             raise ValueError(f"Empty proposal in {trial.case.key} cannot enter social move review.")
 
         evidence = "\n\n".join(candidate.turn.content.text for candidate in snapshot.candidates)
-        review = assess_move(trial.runtime(), request, trial.recipe.spec(), seed=trial.seed)
+        review = assess_move(trial.runtime(), request, trial.recipe.spec(), seed=trial.seed,
+                             use_study_limits=trial.config.optimizer is not None)
         judgment = review.judgment
         outcome = f"{judgment.verdict.value} — {judgment.reason}"
         if judgment.director_note:
