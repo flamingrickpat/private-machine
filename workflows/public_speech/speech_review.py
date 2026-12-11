@@ -1,26 +1,14 @@
-"""Agentic review of one public reply.
+"""Review material claims before Story or Assistant publishes a draft.
 
-The review is one model call with a persona-aware prompt. It judges the reply
-against the accepted state, the abilities, the private ontology, and the task
-results. It returns a short ``judgment`` and a ``reason``.
-
-The review is not a fixed policy. There are no per-kind weights and no score.
-An advisory ``finding`` records something that looks unsupported, such as an
-invented ability or an invented event. A finding stays in the receipt for
-review. It never blocks a reply and never triggers regeneration.
-
-Only a material ``false_task_result`` is a hard block. A false task result can change the
-user's actions on a real object. A persona-driven reply, including a chosen
-lie or a metaphor, must not become a false task result. Python decides the
-block from the model's explicit ``false_task_result`` flag, so an invented
-kind cannot reject a reply.
-
-The caller records ``review.reason`` beside every accepted reply. The review
-can select a verbatim speech span when narration surrounds it.
+The checker evaluates the claim against the same dated Minecraft history, body
+observations and task receipts available for speech. It identifies the clause
+and sources that justify a correction. Regeneration remains with the owning
+workflow. The older general review renderer remains available to inspect
+historical review captures.
 """
 from __future__ import annotations
 
-from pm.utils.llm_validation import format_error
+import asyncio
 from pm.context_render.correction import render_regeneration_feedback
 
 from pathlib import Path
@@ -31,11 +19,8 @@ from pm.context_render.budget import evidence_excerpt, StoryTokenEstimator
 from pm.context_render.images import ImageCatalog, resolve_media
 from collections.abc import Sequence
 from typing import Literal, TypedDict
-from pm.constants import Sampler
 from pm.context_render.turns import Role, Turn
-import logging
 from pm.llm.session import ModelSession
-from pm.llm.generation import GenerationSettings
 
 from pm.utils import yaml_util
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, with_config, StrictBool
@@ -46,12 +31,12 @@ from workflows.public_speech.public_context import (
     DialogueTurn, PublicContext, EvidenceItem, ToolEvidence, ability_lines, memory_lines, task_lines,
 )
 
-REVIEW_FILE = Path(__file__).resolve().parent / "speech_review.yaml"
+from workflows.public_speech.claim_review import (
+    ClaimDecision, ClaimVerdict, capture_claim_request, check_public_claims,
+)
 
-# The previous local gate returned empty review text at zero temperature.
-# The shared instruct sampler replaces that tested setting.
-# Transport repair never regenerates the reply.
-REVIEW_TEMPERATURE = Sampler.TempInstruct
+
+REVIEW_FILE = Path(__file__).resolve().parent / "speech_review.yaml"
 
 
 class ReviewFinding(BaseModel):
@@ -83,6 +68,8 @@ class SpeechReview(BaseModel):
     spoken_text: str | None = None
     findings: list[ReviewFinding] = Field(default_factory=list[ReviewFinding])
     raw: str = ""
+    claim_build_id: str | None = None
+    claim_verdict: ClaimVerdict | None = None
     reviewed_evidence_ids: tuple[int, ...] = ()
 
 
@@ -348,89 +335,42 @@ def render_speech_review(input: SpeechReviewRenderInput, settings: RenderSetting
     return require_rendered_prompt("speech review", turns, settings, tuple(decisions), selected_groups=tuple(groups))
 
 
-async def review_speech(complete: ModelSession, candidate: str, context: PublicContext, *,
-                        conversation: Sequence[DialogueTurn] = (),
-                        receipts: Sequence[ToolEvidence] = (),
-                        prompts: ReviewPrompts | None = None,
-                        prepared_messages: Sequence[Turn] | None = None,
-                        images: tuple[RecordImage, ...] = (),
-                        minecraft_death_record_id: int | None = None) -> SpeechReview:
-    body = context.capabilities.minecraft
-    task = context.task_receipt
-    managing_body = task is not None and any(work.run_id == task.run_id for work in body.active_work)
-    active_gameplay_chat = bool(body.active_work) and context.action_origin in ("main", "interaction")
-    body_receipt_reply = context.action_origin == "task_reply" and task is not None and task.workflow_name == "minecraft"
-    if not (body_receipt_reply or managing_body or active_gameplay_chat or minecraft_death_record_id is not None):
-        return SpeechReview(judgment="accept", reason="Dialogue review bypassed.")
-    from pm.llm.completion import AnswerAttemptsExhausted
-    instruction = Turn(Role.System,
-        "Check one Minecraft chat update. Decide whether the draft claims concrete game "
-        "actions, inventory, terrain or completed work beyond the supplied game evidence. A player request "
-        "states a goal. Even if the player repeats a previous chat claim, that claim is not a game receipt. "
-        "A management acknowledgment records a change to that request. Only a recorded "
-        "observation or game action supports a physical result. Missing evidence leaves a past event "
-        "unknown. Admission confirms that the worker received instructions. For a finished job, check "
-        "the reported action against the scope of the world checks and recorded results. Inspecting a "
-        "remote block does not establish that the player reached it, mined it or entered a cave. "
-        "A dated admission observation describes that earlier moment. Nearby air can be open sky. "
-        "It cannot establish a cave or make a cave likely without evidence of an underground opening. "
-        "An empty inventory alone cannot prove an item was never harvested. Allow plans, questions, "
-        "uncertainty, unrelated conversation and jokes. Check each factual clause, including the last one. "
-        "A numerical health claim must match its unit: one heart equals two HP. "
-        "Block a wrong heart count even when the rest of the update is accurate. "
-        "A correct progress report can still invent a nearby block, distance or landmark. "
-        "Block a claim of having seen, gathered or built something without supporting evidence. "
-        "In the JSON response write reason first. Briefly compare the claimed facts with the recorded facts. "
-        "Then give the verdict that follows from that comparison: for a material mismatch set "
-        "false_task_result to true and judgment to block; otherwise use false and accept.")
-    facts = "\n".join(dict.fromkeys([*body.progress_lines(), *task_lines(context, receipts)]))
-    question = ""
-    if minecraft_death_record_id is not None:
-        instruction = Turn(Role.System, instruction.content.text
-            + " For this post-death reply, check denials as carefully as assertions: the cause of death is unknown "
-            "unless the evidence names it. If only part of the draft is accurate, you can accept a verbatim "
-            "contiguous passage of complete sentences that answers the speaker's question and contains only supported "
-            "claims. Put that exact passage in spoken_text. If no such answer exists, block the draft. "
-            "A question or something said in chat is not a game observation.")
-        if conversation and conversation[-1].speaker == context.partner_name:
-            question = f"\n\nPlayer's message\n{conversation[-1].text}"
-        facts += (f"\nWorld event {minecraft_death_record_id} recorded a death after the speaker's earlier guidance. "
-                  "That guidance predates the death. The speaker can say they died. "
-                  "Full health after a death supports saying health is back to full. When the reading says alive, "
-                  "a claim to be dead now is contradicted, even if the avatar died earlier. "
-                  "An empty nearby-entity scan supports saying a mob is gone from view. "
-                  "It cannot establish a kill. An empty inventory or a new position cannot establish "
-                  "the destruction of a building or the fate of dropped gear at the old location. "
-                  "Use the latest observation for present health, inventory and nearby entities. "
-                  "A death counter alone does not establish the cause of death.")
-        if not body.active_work:
-            facts += " No Minecraft job is active."
-    draft = Turn(Role.User, f"Recorded game evidence\n{facts}{question}\n\nDraft chat message\n{candidate}")
-    turns = (instruction, draft)
-    for attempt in range(1, complete.validation_attempts + 1):
-        rendered = require_rendered_prompt("Minecraft progress update", turns, complete.settings)
-        generation = GenerationSettings(temperature=REVIEW_TEMPERATURE, enable_thinking=False, fresh_sample=attempt > 1)
-        raw = await complete.complete_async(rendered.turns, settings=generation)
-        try:
-            result = parse_review(raw)
-            result.reviewed_evidence_ids = rendered.visible_source_ids
-            if minecraft_death_record_id is not None:
-                if result.spoken_text is not None and not result.false_task_result:
-                    passage = result.spoken_text.strip()
-                    if not passage or passage not in candidate:
-                        raise ValueError("An accepted spoken_text must be a nonempty verbatim passage from the draft.")
-                result.reviewed_evidence_ids = (*result.reviewed_evidence_ids, minecraft_death_record_id)
-            return result
-        except ValueError as error:
-            problem = format_error(error)
-            correction = render_regeneration_feedback("Minecraft progress check", problem, complete.settings)
-            turns = (instruction, draft, Turn(Role.User, correction.text))
-            logging.getLogger(__name__).warning("Speech review rejected on attempt %s/%s: %s",
-                                                attempt, complete.validation_attempts, problem)
-            if attempt == complete.validation_attempts:
-                raise AnswerAttemptsExhausted(raw, f"Speech review: {problem}") from error
-    raise AssertionError("A speech review requires at least one attempt.")
+def publication_review(decision: ClaimDecision) -> SpeechReview:
+    """Map the checker verdict to the existing publication gate and its correction feedback."""
+    answer = decision.answer
+    blocked = answer.verdict in (ClaimVerdict.Contradicted, ClaimVerdict.Unsupported)
+    findings: list[ReviewFinding] = []
+    reason = answer.reason
+    if blocked:
+        reason = f'{answer.verdict.value} clause "{answer.clause}". {answer.reason}'
+        reason += (" Check all remaining claims against the actual returns. Attribute worker accounts to the worker. "
+                   "Describe dated receipts at their recorded time. Current conditions require a current observation.")
+        findings.append(ReviewFinding(kind=answer.verdict.value, quote=answer.clause, why=answer.reason))
+    return SpeechReview(judgment="block" if blocked else "accept", reason=reason,
+        false_task_result=blocked, spoken_text=answer.spoken_text, findings=findings,
+        reviewed_evidence_ids=decision.reviewed_evidence_ids, claim_verdict=answer.verdict,
+        claim_build_id=decision.build_id)
 
+
+def review_public_draft(complete: ModelSession, candidate: str, context: PublicContext, *,
+                        conversation: Sequence[DialogueTurn] = (), receipts: Sequence[ToolEvidence] = (),
+                        minecraft_death_record_id: int | None = None) -> SpeechReview:
+    request = capture_claim_request(candidate, context, conversation, receipts, minecraft_death_record_id)
+    if request is None:
+        return SpeechReview(reason="No task or world claim requires review in this scene.")
+    database = complete.model.owner.database
+    if database is None:
+        database = complete.model.capture_options.directory / "public-speech-claims.sqlite"
+    return publication_review(check_public_claims(complete, database, request))
+
+
+async def review_speech(complete: ModelSession, candidate: str, context: PublicContext, *,
+                        conversation: Sequence[DialogueTurn] = (), receipts: Sequence[ToolEvidence] = (),
+                        prompts: ReviewPrompts | None = None, prepared_messages: Sequence[Turn] | None = None,
+                        images: tuple[RecordImage, ...] = (), minecraft_death_record_id: int | None = None) -> SpeechReview:
+    """Async entry for existing external callers. The workflow workers call the synchronous checker directly."""
+    return await asyncio.to_thread(review_public_draft, complete, candidate, context,
+        conversation=conversation, receipts=receipts, minecraft_death_record_id=minecraft_death_record_id)
 
 
 __all__ = [
@@ -442,5 +382,6 @@ __all__ = [
     "is_blocked",
     "load_prompts",
     "parse_review",
+    "review_public_draft",
     "review_speech",
 ]

@@ -4,8 +4,8 @@
 
 Story generation writes the companion's next spoken line as a story writer.
 The prompt identifies each speaker and keeps private evidence labelled alongside the conversation.
-The agentic review reports a judgment, a reason, and advisory findings.
-Story retries false task results indefinitely, with a context reset after ten follow-ups.
+The public claim checker can return a draft for correction when it misreports a material world or task result.
+Empty and blocked drafts share the configured generation attempt budget.
 
 Parent: [public dialogue](public-dialogue.md).
 Entry points: [`workflows.dialogue_story.steps.run`][], [`workflows.dialogue_story.steps.build_story_messages`][], and [`workflows.public_speech.speech_review.review_speech`][].
@@ -45,8 +45,7 @@ The runtime supplies the conservative input ceiling for the complete Story promp
 The shared selector then admits optional memory by its recorded relevance score.
 Selected memories retain their supplied source records. An omission notice identifies excluded optional groups.
 Each completion attempt retains a typed selection receipt.
-The review applies the same selection policy to its own template and the complete generated draft.
-Its separate receipt identifies any further optional omissions. Task results remain required in both prompts.
+The checker fits the complete draft, partner request and selected receipts together. Its compiler trace identifies the optional dialogue lines that fit.
 Required context that exceeds the ceiling raises before inference.
 The memory lane allowance alone cannot establish that the final prompt fits.
 
@@ -82,14 +81,14 @@ Legacy callers can supply an exact prefix to [`clean_reply`][workflows.dialogue_
 The cleaner removes that prefix before it searches for speaker or day markers.
 The report and prompt logs retain the original completion text.
 The candidate contains only the new spoken words.
-A completion with no new speech receives one recovery attempt before review.
+A completion with no new speech can receive another generation attempt within the configured budget.
 The recovery appends a user instruction after the original interleaved turns.
 It preserves the full transcript, derived context, source IDs, task results, and uncertainty.
 The final user turn requests only the new spoken words, without an assistant prefill.
 The normal message count depends on the interleaved history. Empty-output recovery adds one user turn.
 Leading date markers, private thoughts, state lines, and raw tool protocol do not count as public speech.
 
-Two unusable attempts raise [`SpeechOutputError`][workflows.public_speech.speech_text.SpeechOutputError].
+Exhaustion raises `AnswerAttemptsExhausted`.
 The [public host](public-dialogue.md#model-output-failures) saves the attempts and keeps the exchange pending without stopping the application.
 Programming, filesystem, and cancellation errors keep their original boundaries.
 
@@ -99,68 +98,42 @@ The [focused local checks](context-planning.md#empty-history-records) cover norm
 
 ## Agentic review
 
-[`review_speech`][workflows.public_speech.speech_review.review_speech] makes one model call with thinking off and temperature 0.2.
-The previous local gate returned empty text at zero temperature. The tested setting stays in use.
-A review retry repairs invalid JSON or required fields with the draft unchanged.
-The model receives the character card, the accepted feelings, the abilities, the private ontology terms and active bindings, the task results, the memories, the recent conversation, the chosen presentation, and the draft.
-Tool results reach review in full. A 400-character excerpt previously removed valid inventory and world facts from a Minecraft observation.
-The generator and the reviewer now receive the same tool result.
-Assistant review also receives its prior spoken turns and current user message.
-Task context retains the full durable receipt, including the original request and artifacts.
-Worker completion and verified external effects remain separate facts.
-It returns:
+Story and Assistant check whether the recipient can rely on what the companion says about a task or the world.
+The host can release a simple greeting immediately. A body observation, a relevant historical selection, a task
+or tool receipt, a death record, or an explicit first-person task completion claim can open review. When there
+are no receipts for a claimed action, the checker sees that the evidence is missing.
 
-```json
-{"judgment": "accept", "reason": "short reason", "false_task_result": false, "spoken_text": null,
- "findings": [{"kind": "invented_ability", "quote": "exact words", "why": "few words"}]}
-```
+The checker sees the partner's question, dated receipts and the complete draft. It distinguishes a report of
+what happened from an intention, a joke or a feeling. A completed windbreak and a later refused shed are two
+separate events. A snapshot of empty inventory establishes the inventory at the moment it was observed.
 
-The findings are advisory. The named kinds are `invented_ability`, `invented_event`, `unsupported_label`, and `private_leak`.
-A finding stays in the receipt for review. It never blocks and never triggers another generation.
+| Claim verdict | Consequence for publication |
+| --- | --- |
+| `no_claim` | Allow the utterance. |
+| `supported` | Allow the utterance and retain the evidence labels the checker cited. |
+| `contradicted` | Return the exact offending clause and its conflict with a displayed receipt to the writer. |
+| `unsupported` | Ask for more qualified wording about the missing observation. |
 
-Only `false_task_result` is a hard block.
-[`is_blocked`][workflows.public_speech.speech_review.is_blocked] reads the model's explicit `false_task_result` flag.
-An invented kind cannot reject a reply.
-The review prompt lists what is never a problem: exaggeration, a chosen lie or tease, a metaphor, a guess, an opinion, a plan, an accepted feeling, a repeated user statement, and a small paraphrase.
-It also says that a rule, promise, threat, or decision between the characters, a change in the relationship, a feeling, or a story idea is never a task result, even when it contradicts earlier memories or habits.
-In the first A19F step 11 review session, the reviewer blocked "I revoke every opt-out" as a false task result, and the application stopped without a reply.
-A prior deception intent explains a chosen false statement.
-It cannot authorize a false task result. Actual task and tool receipts remain authoritative.
-The parser requires a boolean `false_task_result` and a nonempty reason before it accepts the review object.
-
-Ordinary cognitive stages also request `enable_thinking: false` through the shared LLM interface.
-Native specialist sessions choose their own reasoning setting.
-The [prompt logs](prompt-log.md) show the actual request settings and provider usage.
+Only a passing post-death check may select a contiguous passage from the draft. The checker validates the
+text span and eligible source labels before publication. The speech receipt records the verdict, reason,
+durable source IDs when available, and `claim_build_id`. The character checkpoint holds the frozen request,
+fully rendered compiler input, wire attempts, rejected answers and accepted decision.
 
 ## Generation and correction
 
-[`generate_reviewed`][workflows.dialogue_story.steps.generate_reviewed] generates and reviews drafts until one passes.
-The normal path still uses one generation and one review.
-A false task result appends the rejected draft and review reason to the generation context.
-The next completion requests corrected speech in the companion's voice.
+A malformed review repairs the checker answer against the same frozen draft and evidence. A valid blocking
+review sends the rejected draft and the reason to the writer. The configured sample budget bounds draft
+generation and correction. The public host handles exhaustion as a pending or failed exchange. Assistant
+repairs the wording with an empty tool grant, so completed work runs once. It also checks management
+claims against its executed tool receipts.
 
-After ten follow-ups fail, the loop discards the repair turns and starts again with the original context.
-This cycle has no total retry limit. Completion cancellation still stops it.
-Rejections, correction numbers, context resets, and eventual acceptance print to stdout.
+For a matched checker comparison, use a real `claim_build_id` from the speech receipt and the corresponding
+character checkpoint. Before generation, set the expected verdict and any required record or clause. Each
+candidate produces a separate trace and a count of the gates it satisfied.
 
-Advisory findings never trigger another generation.
-Each draft retains the [empty-output recovery](#completion-echoes) described above.
-The workflow repeats speech generation only. It does not repeat tool actions or commit rejected speech.
-The report keeps every attempt, its actual message roles, its generation error, and its raw completion.
-It also keeps the chosen draft, its review, its reason, and its blocked flag.
-
-The focused checks in `tests/unit/workflows/public_speech/test_speech_review.py` cover feedback, repeated resets, cancellation, and attempt records.
-`tests/unit/workflows/public_speech/test_speech_recovery.py` checks that only the revised reply reaches the user and the application continues.
-These deterministic checks establish control flow, not real model quality or eventual acceptance.
-
-Assistant replies use the same review and the same correction loop, with their tool receipts.
-The Assistant prompt uses the same shard context: the transcript as ordinary chat messages, then the shard story, then tool calls.
-Derived context has its own user turn. The final user turn carries the current message verbatim.
-An earlier drink question previously displaced a task request that appeared only inside the derived context.
-The Assistant tool budget runs once, and every correction call carries no tools, so a repair changes the words and cannot change the world.
-Two checks block an Assistant draft: a false task result from the review, and the durable management-claim guard for an operation claim with no executed receipt.
-Its prompt adds the block reason and asks for one revised reply: `rejected_reply_recovery` in `workflows/dialogue_assistant/prompts.yaml`.
-The focused checks in `tests/unit/workflows/dialogue_assistant/test_assistant_dialogue.py` cover that feedback, the ten follow-up reset, and the empty tool grant.
+```powershell
+.venv/Scripts/python -m simulation.claim_review_replay --checkpoint ./ghost.db --build-id BUILD_ID --verdict contradicted --source 11931 --clause windbreak --recipe workflows/public_speech/claim_review.yaml ./trial.yaml --output .runtime/checker-comparison
+```
 
 ## Evidence
 
@@ -232,7 +205,7 @@ version performed on conversations held out from selection.
 ## Limits
 
 - Changed evidence and unexpected errors stop execution. Declared model-output failures leave a pending exchange and a diagnostic receipt.
-- Private thoughts in the transcript differ from the A09 rule that no raw thought enters a public prompt. They guide the voice and are never published; the review flags a thought transcript in a reply as a `private_leak` finding.
+- Private thoughts in the transcript differ from the A09 rule that no raw thought enters a public prompt. They guide the voice and are never published; the claim checker reviews concrete task and world assertions.
 - The private ontology is implemented as durable state in [the private ontology](private-ontology.md). It is advisory and grows only from implemented mechanisms.
 - Current development uses the operator's OpenRouter config. Receipts retain the configured model and the actual provider response.
 
@@ -253,7 +226,7 @@ An admission that inventory is unknown claims no particular game state and does 
 Questions, refusals, and metaphors must not become invented observations through the reviewer's interpretation.
 The review writes a reason tied to actual evidence instead of copying a ready-made acceptance reason.
 
-The existing review can select `spoken_text` when explicit narration surrounds actual speech.
+For post-death speech, the checker can select `spoken_text` when a supported passage answers the question.
 The selected text must be a nonempty contiguous span of the draft.
 The reviewer validates this span inside the JSON repair boundary.
 An empty or invented span receives correction feedback with the unchanged draft.

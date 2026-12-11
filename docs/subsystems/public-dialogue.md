@@ -156,30 +156,15 @@ Public speech remains an attributed communicative event and cannot automatically
 
 ## Agentic review
 
-Both public paths review a draft once with [`workflows.public_speech.speech_review.review_speech`][].
-Story [revises false task results](story-speech.md#generation-and-correction) until a draft passes.
-After ten follow-ups fail, it starts again with the original generation context.
-There is no total retry limit. Retry progress prints to stdout.
-The review is one model call with a persona-aware prompt.
-It judges the draft against the accepted state, the character card, the abilities, the private ontology, and the task results.
-It returns a short `judgment`, a `reason`, and advisory `findings`.
-Its passing judgments are `accept`, `good_enough`, and `equivalent_or_better`.
-An incidental discrepancy can pass with its reason and finding intact.
-[Review materiality](review-materiality.md) explains practical examples and the evidence boundary.
-Findings name an invented ability, an invented event, an unsupported label, or a private leak.
-A finding stays in the receipt for review. It never blocks a reply and never triggers regeneration.
+Story and Assistant share a material-claim checker. It can release simple greetings immediately. When a
+draft concerns the body, current or historical work, or an explicit claimed effect, the checker compares
+its concrete assertions and denials against the supplied observations. The same dated history is available
+to the writer and checker. The checker requires a verbatim clause for a block, and a displayed source for
+a contradiction. Unsupported material claims return to the writer with the missing evidence identified.
+Questions, jokes and intentions can pass. The host retains the review reason beside the accepted utterance.
 
-Story uses the available configured context capacity for relevant evidence.
-Review fits that evidence again against its own complete prompt. Retrieved memories
-remain optional even when generation used them; relevance does not make them required.
-The selector preserves required dialogue, selected action, and workspace shards.
-
-Only a material false task result is a hard block.
-A false task result can change what the user does with a real object.
-Python decides the block from the model's explicit `false_task_result` flag, so an invented kind cannot reject a reply.
-A chosen lie, a tease, an exaggeration, or a metaphor is not a false task result.
-The accepted reply records `review.reason` beside its durable utterance and in the published reply.
-The A09 claim-by-claim review and its grounding recovery were removed on 2026-10-13.
+The [speech review guide](story-speech.md#agentic-review) explains the four verdicts and how to replay
+the checker against a frozen draft. The configured draft budget bounds text-only regeneration.
 
 ## Model-output failures
 
@@ -191,34 +176,18 @@ The shared completion client retries empty, truncated, and other recoverable gen
 It retries only the completion. Any tool effects from earlier turns remain in the transcript.
 HTTP transport retries keep their existing client policy.
 
-Story permits one [empty-output recovery](story-speech.md#completion-echoes) with the original context.
-Review syntax, findings, and speech-span errors enter the existing context-bounded JSON repair loop.
-The draft stays unchanged during review repair.
-When a review exceeds its budget, the renderer can omit the wider situation and character context.
-The full draft, the latest partner message, and the task and tool receipts are required.
-If those cannot fit, the exchange stays pending and the runtime records the failure.
-The standalone Story adapter binds context measurement to the same active client as generation.
-Its reviews can therefore repair invalid JSON or speech spans without a missing-measurement error.
-Assistant stores completed tool receipts before requesting more model output.
-An empty Assistant result cannot cause those tools to run again.
+Story can retry [empty output](story-speech.md#completion-echoes) with the original context and remaining generation budget.
+The checker repairs invalid output against the same frozen draft and observations. It preserves the
+full draft, latest partner message and selected task and tool receipts, then fits optional earlier dialogue.
+A mandatory input that exceeds the model window raises a context error with the required size and ceiling.
+Assistant stores its completed tool receipts before generating any correction. Regeneration changes only speech.
 
-[Reply recovery][workflows.public_speech.reply_recovery.ReplyRecovery] handles only declared model-output exhaustion:
-
-- [`ProviderCompletionError`][pm.llm.http_client.ProviderCompletionError]: the provider failed or filtered generation. Partial text never reaches publication.
-- [`SpeechOutputError`][workflows.public_speech.speech_text.SpeechOutputError]: the speech workflow exhausted its usable-output attempts.
-- [`ModelFormatError`][pm.llm.structured.ModelFormatError]: the model response could not be repaired within the input budget, or the speech review's required evidence exceeded that budget.
-
-The host writes `<runtime>/<module>/<invocation>/speech-failure.json` before it publishes a `generation_failed` action receipt.
-This file retains the request and scratch evidence, including Story attempts or completed Assistant tool receipts.
-No public reply commits. The exchange stays pending for a later action or restart recovery.
-The module continues with the next mailbox action and releases its inference reservation.
-The host does not publish an invented explanation as companion speech.
-
-This boundary does not catch ordinary `TypeError`, `KeyError`, `ValueError`, or filesystem errors.
-Faulty source lookup, broken callbacks, and failed evidence writes still stop the application with their original tracebacks.
-Cancellation also retains its existing signal boundary.
-A valid review that reports a false task result enters a correction loop.
-Story and Assistant each revise their own draft there until one draft passes.
+When the configured validation attempts run out, the
+[public dialogue host][workflows.public_speech.public_dialogue.PublicDialogue] records
+`speech_validation_exhausted`, rejects the action and leaves the exchange without a public utterance.
+Story's per-attempt receipts preserve the drafts and verdicts. The checker build contains the rendered input,
+samples and generation costs. [Task reply recovery][workflows.public_speech.reply_recovery.ReplyRecovery]
+uses durable action and task receipts to resume work that still owes a public reply.
 
 Focused checks:
 

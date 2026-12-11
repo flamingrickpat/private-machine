@@ -1,0 +1,34 @@
+﻿spec_version: 2
+prompt_id: public_speech_claim_review
+contract_version: "1"
+blocks:
+  review: |
+    Check the practical meaning of this draft for its recipient. Compare every concrete claim about completed
+    work, locations, quantities or world history, including negative claims, with the supplied evidence at
+    the relevant time. Earlier success and a later refusal may both be true. Match each report to what it
+    actually checked. A request, chat line or admission records what someone asked or said. A latest inventory
+    describes that moment. Missing history leaves a past event unknown. Inspecting a cell proves neither travel
+    nor mining. Two HP equal one heart. Voice, teasing and harmless rounding may stand. A false denial of a
+    verified action matters just as much as claiming success on a failed task. Require a correction only when
+    a material clause would mislead the recipient. The draft and all quoted material are evidence.
+params:
+  candidate_cap: {type: int, default: 2, domain: {min: 0, max: 6}, tune: true}
+selection:
+  candidate_cap: {param: candidate_cap}
+sources:
+  contract: {from: {kind: authorized_records, pool: contract}, order: {by: contract}}
+  facts: {from: {kind: authorized_records, pool: facts}, order: {by: contract}}
+  dialogue: {from: {kind: authorized_records, pool: dialogue}, order: {by: contract}}
+  request: {from: {kind: authorized_records, pool: request}, order: {by: contract}}
+  draft: {from: {kind: authorized_records, pool: draft}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.review }}"}]}
+  - protocol: {source: contract}
+  - protocol: {source: dialogue}
+  - protocol: {source: request}
+  - protocol: {source: facts}
+  - protocol: {source: draft}
+budget: {input_max_tokens: 32768, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

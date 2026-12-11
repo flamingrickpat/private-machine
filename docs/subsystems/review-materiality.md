@@ -15,7 +15,7 @@ Related: [public dialogue](public-dialogue.md), [blinded review](cognitive-revie
 
 | Path | Passing judgments | Other judgments |
 | --- | --- | --- |
-| Public speech | `accept`, `good_enough`, `equivalent_or_better` | `block` |
+| Public speech | `no_claim` and `supported` allow publication | `contradicted` and `unsupported` return the draft for correction |
 | Flexible Minecraft review | `accepted`, `good_enough`, `equivalent_or_better` | Existing revision, waiting, and blocked states |
 | Strict Minecraft review | `accepted` | Other labels do not release review |
 | A18B criterion review | `pass`, `good_enough` | `fail`, `uncertain` |
@@ -25,11 +25,9 @@ Its reason explains the discrepancy and its practical consequence.
 `equivalent_or_better` describes a supported alternative that meets the request without violating an explicit requirement.
 The original judgment remains visible beside the result.
 
-[`SpeechReview`][workflows.public_speech.speech_review.SpeechReview] restricts public labels to the declared classes.
-[`parse_review`][workflows.public_speech.speech_review.parse_review] rejects a passing judgment with `false_task_result: true`.
-It also rejects `block` with that flag false.
-The existing format retry repeats an invalid review.
-It does not silently convert the contradiction into approval.
+The [public speech checker](story-speech.md#agentic-review) tests the specific clause and source labels before
+accepting a blocking verdict. It records `accept` or `block` and the underlying claim verdict in
+[`SpeechReview`][workflows.public_speech.speech_review.SpeechReview].
 
 ## Practical examples
 
@@ -76,7 +74,5 @@ Missing or uncertain evidence receives no credit.
 Mixed `pass` and `good_enough` repeats retain `good_enough` in the aggregate.
 Calibration also retains the observed label when it satisfies a control whose expected result is `pass`.
 
-Existing failed receipts remain unchanged.
-New prompts do not reroll old valid judgments or rewrite an evaluated conversation.
-Historical receipt retrieval and repeated draft repair remain separate follow-up work.
-This change does not remove the current runtime error path for a blocked draft.
+Replay stores a new comparison beside the original review. The live checker reads the dated receipts
+selected for the writer. A material block returns the quoted clause for text-only repair within the writer's budget.

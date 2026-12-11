@@ -11,15 +11,10 @@ The accepted GWT guidance stays at its snapshot frontier. The partner's
 current message closes the prompt after the evidence and disclosure rules.
 Archived shared-transcript recipes can still render the original layout.
 
-The review (``speech_review.yaml``):
-
-- Empty output, classifier-only output, and blocked speech share one configured draft budget.
-- Each valid companion line receives a review. A false task result receives correction feedback.
-- Each review returns a judgment, a reason, and advisory findings.
-- Only ``false_task_result`` blocks the reply. A finding such as an invented
-  ability or an invented event stays in the receipt for review.
-- The reason of the accepted review is recorded in the report and in the
-  published reply.
+The material-claim checker compiles ``public_speech/claim_review.yaml`` against
+the frozen receipts. A contradicted or unsupported task claim receives
+text-only correction feedback. Empty and blocked drafts share one generation
+budget. The report retains the checked clause, verdict and compiler build ID.
 
 The workflow never stores a model-invented next user utterance. No tool call
 is requested from the generation model. ``build_story_messages`` is pure and
@@ -65,8 +60,8 @@ from workflows.public_speech.speech_text import (
     CLASSIFIER_OUTPUT_ERROR, contains_tool_protocol, strip_classifier_report, strip_narrator_setup,
 )
 from workflows.public_speech.speech_review import (
-    block_reason, finding_summary, is_blocked, load_prompts as load_review_prompts, review_speech,
-    select_spoken_text, ReviewPrompts,
+    block_reason, finding_summary, is_blocked, review_public_draft,
+    select_spoken_text,
 )
 
 from workflows.dialogue_story.schemas import (
@@ -79,7 +74,6 @@ from workflows.dialogue_story.schemas import (
     StoryPrompts,
 )
 
-DO_REVIEW_REPAIR = False
 WORKFLOW_DIR = Path(__file__).resolve().parent
 
 def load_prompts(path: Path | None = None) -> StoryPrompts:
@@ -558,7 +552,6 @@ class StoryReviewDependencies:
     """Explicit review inputs supplied by standalone generation and runtime capture."""
 
     context: PublicContext | None = None
-    review_prompts: ReviewPrompts | None = None
     conversation: tuple[DialogueTurn, ...] = ()
     recorder: StoryAttemptRecorder | None = None
 
@@ -578,11 +571,7 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
     candidate. Their separate selection receipts remain on ``StoryAttempt``.
     """
     context = review_deps.context or request.public_context or review_context(request)
-    review_prompts: ReviewPrompts | None = None
-    conversation: list[DialogueTurn] = []
-    if DO_REVIEW_REPAIR:
-        review_prompts = review_deps.review_prompts or load_review_prompts()
-        conversation = list(review_deps.conversation) if review_deps.conversation else review_conversation(request)
+    conversation = list(review_deps.conversation) if review_deps.conversation else review_conversation(request)
     problem = ""
     rejected_answer = ""
     prefill = ""  # The interleaved layout has no assistant prefill.
@@ -647,13 +636,8 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
             problem = prompts["empty_completion_recovery"].format(
                 companion_name=request.companion_name, partner_name=request.partner_name)
             rejected_answer = "" if classifier_only else raw
-        if not DO_REVIEW_REPAIR:
-            return attempts, attempt
-
-        # The gameplay check reads the frozen body state. Dialogue history cannot prove a world effect.
-        review = asyncio.run(review_speech(review_complete, candidate, context, conversation=conversation,
-                                           prompts=review_prompts, images=request.images,
-                                           minecraft_death_record_id=request.minecraft_death_record_id))
+        review = review_public_draft(review_complete, candidate, context, conversation=conversation,
+                                     minecraft_death_record_id=request.minecraft_death_record_id)
         candidate = select_spoken_text(candidate, review)
         attempt.candidate = candidate
         attempt.review = review

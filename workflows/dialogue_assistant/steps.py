@@ -40,7 +40,7 @@ from workflows.public_speech.speech_text import (
     SpeechOutputError, strip_classifier_report, strip_narrator_setup, validate_public_speech,
 )
 from workflows.public_speech.speech_review import (
-    SpeechReview, block_reason, is_blocked, load_prompts as load_review_prompts, review_speech,
+    SpeechReview, block_reason, is_blocked, review_public_draft,
     select_spoken_text,
 )
 
@@ -52,7 +52,6 @@ from workflows.dialogue_assistant.schemas import (
     McpEndpoint as McpEndpoint,
 )
 
-DO_REVIEW_REPAIR = False
 WORKFLOW_DIR = Path(__file__).resolve().parent
 
 class ToolExecutionError(RuntimeError):
@@ -324,11 +323,7 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
     Return the accepted utterance, its review, and every rejected draft with
     its correction request, oldest first, for the report transcript.
     """
-    if not DO_REVIEW_REPAIR:
-        return candidate, None, []
-
     context = request.public_context
-    review_prompts = load_review_prompts()
     conversation = review_conversation(request)
     receipt_payloads = tuple(item.evidence() for item in receipts)
     retained = tuple(messages)
@@ -345,8 +340,7 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
         else:
             if context is None:
                 return text, None, trail
-            review = asyncio.run(review_speech(review_complete, text, context, prompts=review_prompts,
-                                               conversation=conversation, receipts=receipt_payloads, images=request.images))
+            review = review_public_draft(review_complete, text, context, conversation=conversation, receipts=receipt_payloads)
             text = select_spoken_text(text, review)
             claims = [] if request.task_result_supplied else unsupported_management_claims(text, receipts)
             if is_blocked(review):
