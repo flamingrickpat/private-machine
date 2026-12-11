@@ -1,0 +1,35 @@
+spec_version: 2
+prompt_id: cycle_memory_selection
+contract_version: "1"
+blocks:
+  decision: |
+    Choose the memories that would help the companion interpret the new events in character.
+    When asked about an earlier outcome, prefer the original episode or observed result.
+    A plan, expectation, earlier request or repeated claim cannot show that something happened.
+    Distinguish success, failure and supersession. An old world observation describes its own time.
+    A character may recall nothing relevant. Select inputs by label, keeping only useful evidence.
+params:
+  candidate_cap: {type: int, default: 24, domain: {min: 1, max: 64}, tune: true}
+  lexical_weight: {type: float, default: 0.2, domain: {min: 0, max: 1}, tune: true}
+  salience_weight: {type: float, default: 0.8, domain: {min: 0, max: 1}, tune: true}
+selection:
+  candidate_cap: {param: candidate_cap}
+  lexical_weight: {param: lexical_weight}
+  salience_weight: {param: salience_weight}
+sources:
+  frame: {from: {kind: authorized_records, pool: frame}, order: {by: contract}}
+  rules: {from: {kind: authorized_records, pool: rules}, order: {by: contract}}
+  background: {from: {kind: authorized_records, pool: background}, order: {by: contract}}
+  history: {from: {kind: authorized_records, pool: history}, order: {by: contract}}
+  memories: {from: {kind: authorized_records, pool: memories}, order: {by: contract}}
+  events: {from: {kind: authorized_records, pool: events}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.decision }}"}, {reuse: call, text: "{{ source.frame }}"}]}
+  - protocol: {source: rules}
+  - protocol: {source: background}
+  - chronological: {sources: [history, memories]}
+  - protocol: {source: events}
+budget: {input_max_tokens: 32768, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

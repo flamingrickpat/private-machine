@@ -251,30 +251,6 @@ class GoalsTemplateValues:
 
 
 @dataclass(frozen=True, slots=True)
-class RetrievalTemplateValues:
-    state_summary: Content | str
-    appraisal_summary: Content | str
-    active_goals: Content | str
-    memory_candidates: Content | str
-    guidance: Content | str
-
-    def field_value(self, name: str) -> Content | str | int | float:
-        match name:
-            case "state_summary":
-                return self.state_summary
-            case "appraisal_summary":
-                return self.appraisal_summary
-            case "active_goals":
-                return self.active_goals
-            case "memory_candidates":
-                return self.memory_candidates
-            case "guidance":
-                return self.guidance
-            case _:
-                raise KeyError(f"Unknown RetrievalTemplateValues field: {name}")
-
-
-@dataclass(frozen=True, slots=True)
 class RouteTemplateValues:
     part: Content | str
     decision: Content | str

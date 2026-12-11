@@ -453,49 +453,14 @@ class BeliefUpdate(BaseModel):
     correction_target_ids: list[str] = Field(default_factory=list[str])
 
 
-class RecallValidationContext(BaseModel):
-    """The memory candidates that one recall answer may select.
-
-    The retrieve phase passes this as the pydantic validation context of
-    :class:`ContextResult`. A selected id outside the supplied candidates is
-    then a schema violation, so :func:`pm.llm.structured.complete_json` rejects
-    the answer and asks the model again in its own repair loop. The phase does
-    not run a separate check afterwards, which would end the cycle.
-    """
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    candidate_ids: frozenset[int]
-
-
 class ContextResult(BaseModel):
-    """One model answer to the retrieval prompt."""
+    """Resolved recall result preserved in a checkpoint and read by the CSM and host."""
 
     memories: list[str] = Field(default_factory=list[str])
     active_goals: list[str] = Field(default_factory=list[str])
     capabilities: list[str] = Field(default_factory=list[str])
     candidate_ids: list[int] = Field(default_factory=list[int])
     belief_updates: list[BeliefUpdate] = Field(default_factory=list[BeliefUpdate], max_length=4)
-
-    @model_validator(mode="after")
-    def check_candidate_ids(self, info: ValidationInfo) -> Self:
-        """Reject a selected id that was never offered as a candidate.
-
-        The recall prompt shows many record ids that are not selectable, so
-        copying an id out of the story is a common answer. The message names
-        the offending id and the marker to copy, because the repair turn shows
-        the model this exact problem.
-        """
-        context = info.context
-        if isinstance(context, RecallValidationContext):
-            for candidate_id in self.candidate_ids:
-                if candidate_id not in context.candidate_ids:
-                    raise ValueError(
-                        f"candidate_ids contains {candidate_id}, which is not a supplied memory candidate. Copy"
-                        " each id from the 'candidate_id=' marker that opens a memory. Numbers elsewhere, inside a"
-                        " memory's text or in the story, are evidence sources and record references, not"
-                        " selectable candidates.")
-        return self
 
 
 class VariantPercept(BaseModel):

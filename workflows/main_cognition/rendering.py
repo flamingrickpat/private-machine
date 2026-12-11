@@ -9,7 +9,7 @@ from pm.context_render.prompt import RenderedPrompt, RenderSettings
 from pm.context_render.story import RecordView, ShardLabels
 from pm.context_render.shards import ShardRenderInput as CognitionShardInput, ShardPromptInput, shard_prompt_turns, render_shard_prompt
 from pm.context_render.turns import Role, Turn
-from workflows.main_cognition.schemas import AppraisalView, GoalsResult, ManagedRunView, MemoryCandidate, ReflectionGuidance
+from workflows.main_cognition.schemas import AppraisalView, GoalsResult, ManagedRunView, ReflectionGuidance
 from workflows.public_speech.situational_guidance import SituationSource, SituationalGuidance
 
 
@@ -110,50 +110,6 @@ def render_appraisal(appraisal: AppraisalView) -> str:
 def render_reflection_guidance(guidance: list[ReflectionGuidance]) -> str:
     return "\n".join(f"[experiment {item.experiment_id}; {item.status}; scope {item.scope}] {item.instruction}"
                      for item in guidance)
-
-
-def memory_candidate_text(candidate: MemoryCandidate) -> str:
-    """Render one recall candidate with its selectable id on its own marker line.
-
-    The id leads as ``candidate_id=<integer>`` instead of a bare bracketed
-    ``[15377; ...]``. The story prefix, the state of mind, and the body of a
-    memory all print record ids in brackets, and a candidate body can cite
-    other records. A distinct marker keeps the one number the model may copy
-    apart from every id it may not, which is what
-    :class:`workflows.main_cognition.schemas.ContextResult` refuses otherwise.
-    """
-    status = "historical" if candidate.historical else "current"
-    marker = (f"candidate_id={candidate.knoxel_id} | revision {candidate.revision} | {candidate.memory_kind}"
-              f" | {candidate.evidence_role} | {status}")
-    return f"{marker}\n{candidate.text}"
-
-
-@dataclass(frozen=True, slots=True, order=True)
-class RankedMemoryCandidate:
-    negative_score: float
-    record_id: int
-    candidate: MemoryCandidate = field(compare=False)
-
-
-def select_recall_candidates(candidates: list[MemoryCandidate], settings: RenderSettings) -> list[MemoryCandidate]:
-    estimator = TokenEstimator(estimate_factor=settings.estimate_factor)
-    budget = settings.input_ceiling // 4
-    selected: list[MemoryCandidate] = []
-    texts: list[str] = []
-    seen: set[str] = set()
-    ranked = sorted(RankedMemoryCandidate(-candidate.score, candidate.knoxel_id, candidate) for candidate in candidates)
-    for item in ranked:
-        candidate = item.candidate
-        if candidate.text.strip() in seen:
-            continue
-        text = memory_candidate_text(candidate)
-        trial = "\n".join([*texts, text])
-        if estimator.estimate((Turn(Role.User, trial),)) > budget:
-            continue
-        selected.append(candidate)
-        texts.append(text)
-        seen.add(candidate.text.strip())
-    return selected
 
 
 @dataclass(frozen=True, slots=True)

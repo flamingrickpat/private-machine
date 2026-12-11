@@ -1,7 +1,7 @@
 """Triage phase: rate each stimulus and each stimulus group.
 
-The call is story-framed (A19F step 7): it starts with the shared story
-prefix and ends with the triage instruction. The model classifies each
+The story-frame fitter bounds the evidence before the cycle event compiler
+offers E event labels and H history labels. The model classifies each
 stimulus by relevance, urgency, and input kind, and sets the codelet budget
 of the cycle. This decides how much effort the rest of the cycle spends.
 The phase then gives each stimulus group the highest category of its
@@ -23,7 +23,8 @@ the same fitting.
 """
 from __future__ import annotations
 
-from pm.utils.llm_validation import format_error
+from workflows.main_cognition.phases.event_selection import classify_events
+from workflows.main_cognition.phases.selection_input import CycleDecisionInput, EVENT_TRIAGE, cycle_compiler
 from workflows.main_cognition.prompt_values import TriageTemplateValues
 
 from collections.abc import Sequence
@@ -38,7 +39,6 @@ from pm.context_render.budget import evidence_excerpt, ContextBudget, ContextGro
 from pm.context_render.images import ImageCatalog, resolve_media
 from pm.context_render.story import fill_story_names
 from pm.context_render.turns import Content, Role, Turn, format_content
-from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.structured import JsonOutputError, extract_json
 from pm.llm.role_model import role_model
 from pm.context_render.prompt import RenderSettings,  require_rendered_prompt
@@ -47,7 +47,7 @@ from pm.records.workspace import WorkspaceShard
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.intake import group_key, group_stimuli
-from workflows.main_cognition.phases.model import complete, grounding_turn, phase_prompts
+from workflows.main_cognition.phases.model import grounding_turn, phase_prompts
 from workflows.main_cognition.schemas import TriageCheck, TRIAGE_CATEGORIES, TriageResult, TriageItem
 from workflows.main_cognition.story_prefix import StoryPrefix, shard_label, shown_shards, story_entities
 
@@ -501,13 +501,13 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
         pending.state.stimulus_groups = group_stimuli(pending.request)
         prompt = fit_messages(context, pending)
         work.receipt("triage-context", prompt.summary())
-        check = TriageCheck(stimulus_ids=tuple(item.knoxel_id for item in pending.request.stimuli),
-                            shown_evidence_ids=frozenset(prompt.selection.source_ids))
-        try:
-            batch_result = complete(context, prompt.turns, TriageResult, validation_context=check)
-        except AnswerAttemptsExhausted as error:
-            work.receipt("triage-validation", format_error(error))
-            batch_result = retained_triage(error.samples, check)
+        request = CycleDecisionInput.from_cycle(pending, recall=False, shown_events=prompt.shown_stimulus_texts(pending),
+            history_ids=set(prompt.selection.source_ids))
+        assessment = classify_events(cycle_compiler(context, EVENT_TRIAGE.prompt_id), request)
+        work.receipt("triage-build", assessment.build_id)
+        if assessment.exhaustion:
+            work.receipt("triage-validation", assessment.exhaustion)
+        batch_result = assessment.result
         items.extend(batch_result.items)
         codelet_budget = max(codelet_budget, batch_result.codelet_budget)
     result = TriageResult(items=items, codelet_budget=codelet_budget)

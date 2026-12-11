@@ -1,0 +1,33 @@
+spec_version: 2
+prompt_id: cycle_event_triage
+contract_version: "1"
+blocks:
+  decision: |
+    Classify each new event from the companion's point of view. Insignificant means background noise,
+    Moderate an ordinary occurrence, Significant a meaningful change or feeling the companion can
+    already act on. Critical means the accepted guidance would lead to the wrong action or reply
+    until reconsidered. A joke, hypothetical, or vivid wording alone does not require that hold.
+params:
+  candidate_cap: {type: int, default: 24, domain: {min: 1, max: 64}, tune: true}
+  lexical_weight: {type: float, default: 0.2, domain: {min: 0, max: 1}, tune: true}
+  salience_weight: {type: float, default: 0.8, domain: {min: 0, max: 1}, tune: true}
+selection:
+  candidate_cap: {param: candidate_cap}
+  lexical_weight: {param: lexical_weight}
+  salience_weight: {param: salience_weight}
+sources:
+  frame: {from: {kind: authorized_records, pool: frame}, order: {by: contract}}
+  rules: {from: {kind: authorized_records, pool: rules}, order: {by: contract}}
+  background: {from: {kind: authorized_records, pool: background}, order: {by: contract}}
+  history: {from: {kind: authorized_records, pool: history}, order: {by: contract}}
+  events: {from: {kind: authorized_records, pool: events}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.decision }}"}, {reuse: call, text: "{{ source.frame }}"}]}
+  - protocol: {source: rules}
+  - protocol: {source: background}
+  - chronological: {sources: [history]}
+  - protocol: {source: events}
+budget: {input_max_tokens: 32768, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

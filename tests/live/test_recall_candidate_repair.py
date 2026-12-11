@@ -1,22 +1,4 @@
-"""Real-endpoint gate for the recall candidate-id rule of main cognition.
-
-The retrieve phase offers memory candidates and validates the model's answer
-against exactly those ids (``RecallValidationContext``). A selected id outside
-them is a rejected answer, so ``pm.llm.structured.complete_json`` asks the
-model again with the problem text instead of ending the cognitive cycle.
-
-The first sample of this gate is the real answer that killed Emmy's live run
-on 2026-11-23: the model copied id 15368, a dialogue record id shown in the
-same prompt as the candidates but never offered as one. That captured answer
-is the initial sample, so the rejection and the repair turn are real, and the
-repair answer comes from the real configured model. A captured answer is a
-regression input, not a substitute endpoint.
-
-Prerequisite: a reachable model endpoint. ``PM_MODEL_CONFIG`` names the model
-config file, which is how Emmy runs locally; without it the gate uses the repo
-``config.local.yaml`` or ``config.example.yaml``. With no reachable endpoint
-the activation fails and the gate fails. It does not pass.
-"""
+"""Use an archived wrong answer as a regression input and ask real Qwen to repair its memory labels."""
 from __future__ import annotations
 
 import asyncio
@@ -31,7 +13,6 @@ from uuid import uuid4
 
 from tests.live.configuration import live_model_config
 from pm.constants import Sampler
-from pm.context_render.turns import Role, Turn, format_content
 from pm.llm.activation import ModelActivation
 from pm.llm.config import load_config, resolve_connection
 from pm.llm.generation import GenerationSettings
@@ -40,11 +21,11 @@ from pm.llm.stage_model import LazyStageModel
 from pm.llm.structured import InitialResponse, complete_json
 from pm.memory.evidence import EvidenceItem as MemoryCandidate
 from pm.utils.operating_system import OperatingSystem
-from workflows.main_cognition.codelet_registry import fill
-from workflows.main_cognition.phases.model import phase_prompts
-from workflows.main_cognition.phases.retrieve import render_memories
-from workflows.main_cognition.prompt_values import RetrievalTemplateValues
-from workflows.main_cognition.schemas import ContextResult, RecallValidationContext
+from pm.context_render.compiler import ResolvedSpec
+from pm.llm.prompt_compiler import CompilerRuntime
+from workflows.main_cognition.phases import memory_selection
+from workflows.main_cognition.phases.memory_selection import RecallAnswer, RecallGrant
+from workflows.main_cognition.phases.selection_input import CycleDecisionInput, CycleEvent, MEMORY_SELECTION
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -57,23 +38,6 @@ def _candidate(knoxel_id: int, text: str) -> MemoryCandidate:
     """One memory candidate in the shape the retrieve phase renders."""
     return MemoryCandidate(knoxel_id=knoxel_id, text=text, revision=1, memory_kind="Dialogue",
                            evidence_role="user_report", historical=False, score=1.0)
-
-
-def _recall_instruction(candidates: list[MemoryCandidate]) -> str:
-    """Fill the real retrieve instruction turn with these candidates.
-
-    The phase prompt is the thing that has to be unambiguous, so the gate uses
-    it byte for byte. Only the story prefix and the affect summary are
-    simulated, because the prefix comes from the frozen snapshot of a cycle.
-    """
-    template = fill(phase_prompts("retrieve").user_template, "Emmy", "Rick")
-    values = RetrievalTemplateValues(
-        state_summary="Rick restarted the machine, then moved the talk to the Minecraft server.",
-        appraisal_summary="Judgment: interested. Feeling: warm and curious.",
-        active_goals="- answer Rick about the Minecraft body",
-        memory_candidates=render_memories(candidates),
-        guidance="")
-    return format_content(template, values).text
 
 
 class LiveRecallCandidateRepairTests(unittest.TestCase):
@@ -102,23 +66,26 @@ class LiveRecallCandidateRepairTests(unittest.TestCase):
                               "i told you i would give you a virtual body :3"),
         ]
         offered_ids = frozenset(candidate.knoxel_id for candidate in candidates)
-        offered = RecallValidationContext(candidate_ids=offered_ids)
-        instruction = _recall_instruction(candidates)
-        turns = (Turn(Role.System, "You are the recall mechanism of one character."),
-                 Turn(Role.User, instruction))
-        wrong_answer = json.dumps({"memories": [], "active_goals": [],
-                                   "candidate_ids": [15377, UNOFFERED_STORY_ID], "belief_updates": []},
-                                  separators=(",", ":"))
-
+        event = CycleEvent(record_id=15369, source="Rick", kind="user.input", reported=True, timestamp=None,
+            original="What body did you find?", displayed="What body did you find?")
+        request = CycleDecisionInput(invocation="recall-repair", ghost="Emmy", tick=1, frame="Companion: Emmy; partner: Rick.",
+            background=(), goals=(), entities={}, claims=(), events=(event,), history=(), memories=tuple(candidates), images=())
         cancel = Event()
         model = LazyStageModel(self.connection, self.owner, live_test=True)
-        result = complete_json(ModelSession(model, cancel), turns, ContextResult, validation_context=offered,
-            initial=InitialResponse(wrong_answer), cancel=cancel,
-            settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
-
-        self.assertTrue(result.candidate_ids, "The repair answer selected no memory at all.")
-        self.assertNotIn(UNOFFERED_STORY_ID, result.candidate_ids)
-        self.assertLessEqual(set(result.candidate_ids), set(offered_ids))
+        session = ModelSession(model, cancel)
+        runtime = CompilerRuntime(session, self.receipts)
+        settings = GenerationSettings(temperature=Sampler.TempInstruct)
+        binding = runtime.bind(MEMORY_SELECTION.prompt_id, RecallAnswer, settings)
+        recipe = ResolvedSpec.load(memory_selection.SPEC)
+        plan = runtime.candidate_plan(MEMORY_SELECTION, recipe, binding)
+        built = runtime.build(plan, request.snapshot(MEMORY_SELECTION, memory_selection.RULES))
+        grant = RecallGrant.from_display(request, set(built.presentation.displayed_keys))
+        wrong_answer = '{"memory_labels":["M1","15368"],"goal_labels":[],"belief_updates":[]}'
+        answer = complete_json(session, built.rendered.turns, RecallAnswer, validation_context=grant,
+            initial=InitialResponse(wrong_answer), cancel=cancel, settings=settings)
+        result = answer.resolve(grant)
+        self.assertIn(15342, result.candidate_ids, "The original user report must be recalled for this question.")
+        self.assertLessEqual(set(result.candidate_ids), offered_ids)
 
         # The rejected sample is replayed from the capture, so only the repair
         # answer reaches the endpoint. The logged repair call proves the model,
@@ -133,7 +100,7 @@ class LiveRecallCandidateRepairTests(unittest.TestCase):
             """).fetchall()
         self.assertTrue(turns, "No completed repair call was recorded.")
         correction: str = turns[0][0]
-        self.assertEqual(correction.count("not a supplied memory candidate"), 1)
+        self.assertIn("Choose each displayed label at most once", correction)
         self.assertNotIn("errors.pydantic.dev", correction)
 
         evidence = {
