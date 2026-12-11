@@ -45,7 +45,7 @@ class RecallGrant(BaseModel):
         goals = {f"G{i}": goal for i, goal in enumerate(request.goals, 1)}
         reports = {f"E{i}": ev for i, ev in enumerate(request.events, 1) if ev.reported and f"E{i}" in displayed}
         claims = {f"C{i}": row for i, row in enumerate(request.claims, 1) if f"C{i}" in displayed}
-        return cls(memories=memories, goals=goals, reports=reports, subjects=frozenset(request.entities), claims=claims)
+        return cls(memories=memories, goals=goals, reports=reports, subjects=frozenset(request.entities), claims=claims)  # pm-lint: allow PM005 -- label maps for the fitted grant
 
 
 class ReportedBelief(BaseModel):
@@ -73,7 +73,7 @@ class RecallAnswer(BaseModel):
         for labels, options in ((self.memory_labels, grant.memories.keys()), (self.goal_labels, grant.goals.keys())):
             if len(set(labels)) != len(labels) or not set(labels) <= options:
                 raise ValueError(f"Choose each displayed label at most once from {list(options)}, or choose [].")
-        for update in self.belief_updates:
+        for index, update in enumerate(self.belief_updates):
             if update.event not in grant.reports:
                 raise ValueError(f"Take reports only from partner events {list(grant.reports)}.")
             event = grant.reports[update.event]
@@ -81,10 +81,14 @@ class RecallAnswer(BaseModel):
                 raise ValueError(f"Copy a nonempty exact passage from {update.event}.")
             if update.subject_entity_id is not None and update.subject_entity_id not in grant.subjects:
                 raise ValueError(f"Choose a displayed subject {sorted(grant.subjects)} or null.")
+            if not update.correction and update.correction_targets:
+                raise ValueError(f"belief_updates[{index}] has correction=false. Set correction_targets to [] "
+                                 "for this and every other non-correction. Related claims are not targets.")
             for label in update.correction_targets:
-                if (not update.correction or label not in grant.claims
-                        or grant.claims[label].subject_id != update.subject_entity_id):
-                    raise ValueError("A correction target must be a displayed claim for the named subject.")
+                if label not in grant.claims or grant.claims[label].subject_id != update.subject_entity_id:
+                    raise ValueError(f"belief_updates[{index}].correction_targets contains {label!r}. "
+                                     f"Use only displayed C labels for subject {update.subject_entity_id} "
+                                     "that this report explicitly replaces, or use [].")
         return self
 
     def resolve(self, grant: RecallGrant) -> ContextResult:
@@ -148,11 +152,11 @@ def select_memories(runtime: CompilerRuntime, request: CycleDecisionInput,
                     if field in fields:
                         trial = {**clean, field: fields[field]}
                         try:
-                            RecallAnswer.model_validate(trial, context=grant)
+                            RecallAnswer.model_validate(trial, context=grant)  # pm-lint: allow PM005 -- validate untrusted model fields
                         except ValidationError:
                             continue
                         clean = trial
-                partial = RecallAnswer.model_validate(clean, context=grant)
+                partial = RecallAnswer.model_validate(clean, context=grant)  # pm-lint: allow PM005 -- deserialize the retained model fields
                 return RecallSelection(build_id=built.build_id, disposition=RecallDisposition.Retained,
                     rejection=str(error), displayed_ids=tuple(row.knoxel_id for row in grant.memories.values()),
                     result=partial.resolve(grant))

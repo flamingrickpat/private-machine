@@ -67,7 +67,9 @@ On **Overview**, expand **Replay settings** to choose the recent captures, round
 
 ### Concurrent studies
 
-Run `python optimize.py --home PATH --config config.openrouter.yaml --agents all` in a separate terminal for each **working copy**. One process locks a home until all its studies finish. Each study has its own cancellation signal, clock, budget and journal. Ctrl+C cancels the batch. The CLI defaults to input triage when you omit `--agents`.
+Run `python optimize.py --home PATH --config config.openrouter.yaml --agents all` in a separate terminal for each **working copy**. One process locks a home until all its studies finish. Each study has its own cancellation signal, clock, budget and journal. The CLI defaults to input triage when you omit `--agents`.
+
+The terminal shows changed studies. For GEPA proposals and scores, open `optimizations/<run_id>/gepa/run_log.txt` inside the working copy. Press Ctrl+C once to cancel active and queued studies in that terminal. Wait for the process to release the home lock. Completed rankings stay on disk. A new invocation starts fresh studies, so use `--agents` to select just the decisions you want to repeat.
 
 By default each study samples up to 24 cases and needs at least 12 eligible cases after sampling. Below that threshold it records insufficient evidence without an inference call. Use `--min-replay-cases-for-optimization` to change the threshold.
 

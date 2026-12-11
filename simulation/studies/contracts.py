@@ -13,6 +13,7 @@ from typing import Self
 from pydantic import BaseModel
 
 from pm.context_render.compiler import ResolvedSpec
+from pm.context_render.turns import Content
 from pm.llm.activation import ModelActivation
 from pm.llm.compiler_exchange import StudyPostBudget
 from pm.llm.config import ModelConfig, resolve_connection
@@ -148,10 +149,10 @@ class Trial:
         return runtime  # pm-lint: allow PM003 -- concrete CompilerRuntime instance
 
 
-class Product(BaseModel, frozen=True):
+class Product(BaseModel, frozen=True, ser_json_bytes="base64", val_json_bytes="base64"):
     """Evidence and consumer-visible effect for a blind judgment, including host exhaustion."""
 
-    evidence: str
+    evidence: str | Content
     outcome: str
     rubric: str
     valid: bool

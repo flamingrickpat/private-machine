@@ -7,6 +7,7 @@ the proposals and authored alternatives on matched full splits.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import TypedDict
 
 from gepa.api import optimize  # pyright: ignore[reportUnknownVariableType] -- GEPA 0.1.4 leaves unused sampler generics unbound
@@ -16,7 +17,7 @@ from gepa.utils.stop_condition import MaxCandidateProposalsStopper
 from pydantic import BaseModel, Field
 
 from pm.context_render.compiler.overlay import SparseOverlay
-from pm.context_render.turns import Role, Turn
+from pm.context_render.turns import Content, Role, Turn
 from pm.llm.generation import GenerationSettings
 from pm.llm.structured import complete_json
 from simulation.studies.actor import ActorStudy
@@ -30,7 +31,19 @@ class Revision(BaseModel, extra="forbid"):
 
 
 class Example(TypedDict):
-    feedback: str
+    folder: str
+
+
+class StudyLogger:
+    """Keep GEPA output in this run without redirecting process-wide stdout or stderr."""
+
+    def __init__(self, directory: Path) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
+        self.path = directory / "run_log.txt"
+
+    def log(self, message: str) -> None:
+        with self.path.open("a", encoding="utf-8") as stream:
+            print(message, file=stream)
 
 
 class InstructionSearch(GEPAAdapter[StudyCase, Result, Result]):
@@ -57,12 +70,13 @@ class InstructionSearch(GEPAAdapter[StudyCase, Result, Result]):
             original = next(block.text for block in self.baseline.spec().instructions
                             if block.source == self.baseline.editable)
         seed = {self.baseline.editable: original}
+        directory = self.search.directory / "gepa"
         optimize(seed_candidate=seed, trainset=ListDataLoader(development), adapter=self,  # pm-lint: allow PM005 -- GEPA seed map
                  custom_candidate_proposer=self.reflect,  # pm-lint: allow PM003 -- GEPA requires an external proposer
                  stop_callbacks=MaxCandidateProposalsStopper(rounds),
                  max_metric_calls=len(development) + rounds * (len(development) + 2),
                  reflection_minibatch_size=1, skip_perfect_score=False, cache_evaluation=False,
-                 run_dir=str(self.search.directory / "gepa"), seed=42, raise_on_exception=True)
+                 run_dir=str(directory), logger=StudyLogger(directory), seed=42, raise_on_exception=True)
         return self.proposals
 
     def evaluate(self, batch: list[StudyCase], candidate: dict[str, str],  # pm-lint: allow PM004 -- GEPA component map
@@ -77,11 +91,8 @@ class InstructionSearch(GEPAAdapter[StudyCase, Result, Result]):
     def make_reflective_dataset(self, candidate: dict[str, str],  # pm-lint: allow PM004 -- GEPA component map
                                 eval_batch: EvaluationBatch[Result, Result],
                                 components_to_update: list[str]) -> Mapping[str, Sequence[Example]]:  # pm-lint: allow PM004 -- GEPA dataset
-        examples: list[Example] = []
-        for result in eval_batch.outputs:
-            product = result.product
-            feedback = "\n".join((product.rubric, product.evidence, product.outcome, result.judgment.reason))
-            examples.append(Example(feedback=feedback))
+        # GEPA needs JSON-safe examples. Keep media in the original replay receipt.
+        examples = [Example(folder=result.folder) for result in eval_batch.outputs]
         return {self.baseline.editable: examples}  # pm-lint: allow PM005 -- GEPA dataset
 
     def reflect(self, candidate: dict[str, str],  # pm-lint: allow PM004 -- GEPA component map
@@ -95,8 +106,15 @@ class InstructionSearch(GEPAAdapter[StudyCase, Result, Result]):
                  "facts, names and quotes. Return JSON with one string field instruction.")
         if isinstance(self.search.target, StoryStudy):
             rules += " Write one short additional private director note without template placeholders or dialogue."
-        feedback = "\n".join(item["feedback"] for item in reflective_dataset[component])
-        request = f"Current instruction\n{candidate[component]}\nDevelopment evidence and feedback\n{feedback}"
+        request = Content(f"Current instruction\n{candidate[component]}\nDevelopment evidence and feedback")
+        for item in reflective_dataset[component]:
+            receipt = self.search.directory / item["folder"] / "result.json"
+            result = Result.model_validate_json(receipt.read_bytes())
+            if result.split != "development":
+                raise ValueError(f"Confirmation case in GEPA reflection: {receipt}")
+            product = result.product
+            request += "\n" + product.rubric + "\n" + product.evidence
+            request += "\n" + product.outcome + "\n" + result.judgment.reason
         revision = complete_json(self.search.session(self.search.directory / "reflection.db"),
             (Turn(Role.System, rules), Turn(Role.User, request)), Revision, cancel=self.search.stop,
             settings=GenerationSettings(temperature=0.25, enable_thinking=True, fresh_sample=True, max_tokens=3000))

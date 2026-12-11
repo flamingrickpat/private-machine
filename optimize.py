@@ -5,7 +5,7 @@ import argparse
 from pathlib import Path
 from time import sleep
 
-from simulation.ghost_optimization import GhostOptimization, OptimizationSettings
+from simulation.ghost_optimization import GhostOptimization, OptimizationSettings, OptimizationStatus
 from simulation.studies.targets import StudyAgent
 
 
@@ -43,23 +43,27 @@ def main() -> int:
             state = "eligible" if job.count >= settings.min_replay_cases_for_optimization else "insufficient evidence"
             print(f"{job.agent} {job.count} cases, {state}")
         return 0
-    statuses = ghost.start_many(agents, settings)
+    previous: dict[str, OptimizationStatus] = {}  # pm-lint: allow PM004 -- last printed status by run ID
+    finished = False
     try:
+        statuses = ghost.start_many(agents, settings)
         while True:
             for status in statuses:
-                print(f"{status.agent} {status.run_id} {status.completed}/{status.total} {status.message}", flush=True)
+                if previous.get(status.run_id) != status:
+                    print(f"{status.run_id} {status.completed}/{status.total} {status.message}", flush=True)
+                    previous[status.run_id] = status
             if all(status.state != "running" for status in statuses):
+                finished = True
                 break
-            previous = statuses
-            while statuses == previous:
-                sleep(0.75)
-                statuses = [ghost.status(item.run_id) for item in previous]
+            sleep(0.75)
+            statuses = [ghost.status(item.run_id) for item in statuses]
     except KeyboardInterrupt:
-        for status in statuses:
-            ghost.cancel(status.run_id)
         return 130
     finally:
         if ghost.batch is not None:
+            if not finished:
+                ghost.batch.cancel()
+                print("Cancellation requested. Waiting for model calls and queued studies to stop.", flush=True)
             ghost.batch.join()
     for status in statuses:
         if status.ranking_path:

@@ -1,19 +1,43 @@
 """Deterministic checks on authored search domains, scene boundaries and admission settings."""
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
 from pydantic import ValidationError
 
 from pm.context_render.compiler import ResolvedSpec
+from pm.context_render.turns import Content, Media, MediaKind, Text
 from pm.llm.config import InferenceIO
 from simulation.ghost_optimization import OptimizationSettings
-from simulation.studies.contracts import Delivery, SceneTimeline
+from simulation.studies.contracts import Delivery, Product, SceneTimeline
+from simulation.studies.gepa_search import StudyLogger
 from simulation.studies.targets import StudyAgent
 
 
 class StudyContractTests(unittest.TestCase):
+    def test_interleaved_gepa_logs_leave_process_streams_alone(self) -> None:
+        stdout, stderr = sys.stdout, sys.stderr
+        with TemporaryDirectory() as directory:
+            first = StudyLogger(Path(directory) / "first")
+            second = StudyLogger(Path(directory) / "second")
+            first.log("proposal")
+            second.log("score")
+            first.log("result")
+            self.assertIs(sys.stdout, stdout)
+            self.assertIs(sys.stderr, stderr)
+            self.assertEqual(first.path.read_text(encoding="utf-8"), "proposal\nresult\n")
+            self.assertEqual(second.path.read_text(encoding="utf-8"), "score\n")
+
+    def test_receipt_preserves_binary_evidence_between_labels(self) -> None:
+        attachment = Media(MediaKind.File, "application/octet-stream", data=b"\xff\x00")
+        evidence = Content((Text("M1"), attachment, Text("M2")))
+        product = Product(evidence=evidence, outcome="M1", rubric="Recall", valid=True)
+        encoded = product.model_dump_json()  # pm-lint: allow PM007 -- replay receipt serialization
+        restored = Product.model_validate_json(encoded)
+        self.assertEqual(restored.evidence, evidence)
+
     def test_authored_alternatives_are_distinct_and_compiled_exports_round_trip(self) -> None:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "recipe.yaml"

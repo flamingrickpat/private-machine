@@ -473,6 +473,12 @@ class StudyBatch(Thread):
         self.jobs = jobs
         self.lock = lock
 
+    def cancel(self) -> None:
+        """Signal active monitors and queued studies together, scoped to this batch."""
+        with closing(sqlite3.connect(self.home.ghost_db, timeout=30)) as db, db:
+            db.executemany("""UPDATE ghost_optimizations SET cancel_requested=1,message='Cancelling model calls.'
+                              WHERE run_id=? AND state='running'""", [(job.run_id,) for job in self.jobs])
+
     def run(self) -> None:
         connection = resolve_connection(self.config)
         agent_limit = self.settings.max_concurrent_agent_optimizers
@@ -548,11 +554,11 @@ class OptimizationWorker:
             detail = format_error(error, full=True)
             if monitor.failure is not None:
                 detail += "\nOptimization monitor traceback\n" + format_error(monitor.failure, full=True)
-            if state == "failed":
-                print(detail, file=sys.stderr)
             with closing(sqlite3.connect(self.database, timeout=30)) as db, db:
                 db.execute("UPDATE ghost_optimizations SET state=?,message=? WHERE run_id=?", (state, message, self.run_id))
             StudyHistory(self.database, self.run_id).append(StudyEvent(run_id=self.run_id, kind=state, title=message), detail)
+            if state == "failed":
+                print(detail, file=sys.stderr)
         finally:
             monitor.finished.set()
             monitor.join()
@@ -590,6 +596,7 @@ class OptimizationWorker:
                 for future in as_completed(futures):
                     review = future.result()
                     self.reviews[review.source_record] = review
+                    self.progress(f"Reviewed {len(self.reviews)}/{len(review_prompts)} frozen inputs before candidate replay.")
             except BaseException:
                 self.stop.set()
                 for future in futures:

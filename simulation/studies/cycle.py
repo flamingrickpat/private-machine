@@ -12,6 +12,7 @@ from pm.constants import CSM_CANDIDATE_ACTIVATION, CSM_SELECTED_MEMORY_ACTIVATIO
 from pm.context_render.compiler import ResolvedSpec, TaskContract
 from pm.context_render.compiler.overlay import SparseOverlay
 from pm.context_render.compiler_trace import TraceStore
+from pm.context_render.turns import Content
 from pm.llm.completion import AnswerAttemptsExhausted
 from simulation.studies.contracts import Product, Recipe, StudyCase, StudySource, Trial
 from workflows.main_cognition.phases import event_selection, memory_selection
@@ -23,7 +24,7 @@ class CycleCapture:
     """Keep the original event, history and recall pools fixed across recipes."""
 
     request: CycleDecisionInput
-    evidence: str
+    evidence: Content
 
     @classmethod
     def load(cls, trial: Trial, contract: TaskContract, rules: str) -> Self:
@@ -33,8 +34,11 @@ class CycleCapture:
         snapshot = request.snapshot(contract, rules)
         if capture.plan.contract != contract or snapshot != capture.snapshot:
             raise ValueError(f"Cycle evidence does not match the authorized {contract.prompt_id} build {trial.case.key}.")
-        facts = [row.turn.content.text for row in snapshot.candidates if row.source != "rules"]
-        return cls(request, "\n\n".join(facts))
+        evidence = Content()
+        for row in snapshot.candidates:
+            if row.source != "rules":
+                evidence += "\n\n" + row.turn.content
+        return cls(request, evidence.strip())
 
 
 class EventStudy:
