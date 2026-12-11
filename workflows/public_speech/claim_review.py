@@ -220,8 +220,14 @@ def check_public_claims(model: ModelSession, database: Path, request: ClaimReque
                        recipe: ResolvedSpec | None = None, *, seed: int | None = None,
                        max_attempts: int | None = None) -> ClaimDecision:
     runtime = CompilerRuntime(model, database)
+    return review_claim_request(runtime, request, recipe, seed=seed, max_attempts=max_attempts)
+
+
+def review_claim_request(runtime: CompilerRuntime, request: ClaimRequest, recipe: ResolvedSpec | None,
+                         *, seed: int | None, max_attempts: int | None = None) -> ClaimDecision:
+    """Run the same evidence, formatting and attempt policy in live and budgeted study sessions."""
     generation = GenerationSettings(temperature=Sampler.TempInstruct).with_default_effort(
-        model.model.connection.io.reasoning_effort)
+        runtime.session.model.connection.io.reasoning_effort)
     binding = runtime.bind(CLAIM_TASK.prompt_id, ClaimAnswer, generation, seed=seed)
     if recipe is None:
         plan = runtime.pin(CLAIM_TASK, ResolvedSpec.load(CLAIM_SPEC), binding, request.character)

@@ -147,7 +147,7 @@ class StudyIndex:
             CASE WHEN json_valid(d.body) THEN json_extract(d.body,'$.valid') END
             FROM compiler_study_events e LEFT JOIN compiler_builds b ON b.build_id=json_extract(e.event,'$.build_id')
             LEFT JOIN compiler_blobs d ON d.digest=e.detail AND json_extract(e.event,'$.kind') IN
-                ('sample','baseline','context proposal','layout proposal','instruction proposal','reflection','request preview',
+                ('sample','agent replay','baseline','context proposal','layout proposal','instruction proposal','reflection','request preview',
                  'request sample','preview','selection')
             WHERE e.run_id=? ORDER BY e.id""", (run,))
         summary_rows: list[EventSummary] = []
@@ -178,7 +178,7 @@ class StudyIndex:
             json_extract(event,'$.build_id') FROM compiler_study_events WHERE run_id=?
             AND json_extract(event,'$.candidate')=? ORDER BY id""", (run, candidate))
         for kind, digest, build_id in rows:
-            if kind in ("baseline", "context proposal", "layout proposal", "instruction proposal", "reflection"):
+            if kind in ("baseline", "agent recipe", "context proposal", "layout proposal", "instruction proposal", "reflection"):
                 return recorded_recipe(ResolvedSpec.model_validate_json(self.store.artifact_body(self.database, digest)), candidate)
             if kind in ("request preview", "request sample", "preview", "context score"):
                 return recorded_recipe(RecipeEnvelope.model_validate_json(self.store.artifact_body(self.database, digest)).spec, candidate)

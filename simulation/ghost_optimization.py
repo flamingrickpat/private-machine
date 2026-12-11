@@ -12,7 +12,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from enum import StrEnum
 from pathlib import Path
 import sqlite3
 from threading import Event, Thread
@@ -34,6 +33,9 @@ from pm.llm.compiler_exchange import StudyPostBudget
 from pm.context_render.compiler.retrieval import ReviewedRetrieval
 from pm.llm.config import ModelConfig, load_config, resolve_connection
 from pm.utils.operating_system import OperatingSystem
+from simulation.studies.contracts import StudyCase, StudySource, build_scenes
+from simulation.studies.search import Search
+from simulation.studies.targets import StudyAgent, Target
 from simulation.ghost_trials import (
     CandidateRating, CaptureCounts, CapturedTriage, CaseReview, GhostTrials, ReplayMetrics, ReplaySample, ReviewPrompt,
     StudyRoute, StudyTarget,
@@ -43,17 +45,12 @@ from simulation.ghost_trials import (
 type RunState = Literal["idle", "running", "completed", "failed", "cancelled", "interrupted", "budget_exhausted", "insufficient_evidence"]
 
 
-class StudyAgent(StrEnum):
-    """The decision under study, which can be narrower than its owning workflow."""
-
-    Triage = "input_triage"
-
-
 class OptimizationSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     max_concurrent_agent_optimizers: int = Field(default=8, ge=1, description="Concurrent studies on this home.")
     max_concurrent_cases: int = Field(default=16, ge=1, description="Shared workers for independent case evaluations.")
     min_replay_cases_for_optimization: int = Field(default=12, ge=1, description="Minimum eligible cases after sampling.")
+    gepa: bool = Field(default=True, description="Propose edits to compiled instructions before the matched comparison.")
     max_cases: int = Field(default=24, ge=1, le=100)
     max_minutes: float = Field(default=30, gt=0, le=1440)
     rounds: int = Field(default=1, ge=1, le=20, description="Compare authored layouts and hybrid retrieval, then vary packing, ranking and instructions.")
@@ -77,6 +74,7 @@ class OptimizationStatus(BaseModel):
     agent: str = "input_triage"
     candidate_bundle: str = ""
     yaml_path: str = ""
+    ranking_path: str = ""
     adopted: bool = False
     can_adopt: bool = False
     route_warning: str = ""
@@ -228,7 +226,9 @@ class GhostOptimization:
                 if run_id:
                     row = db.execute("SELECT * FROM ghost_optimizations WHERE run_id=?", (run_id,)).fetchone()
                 else:
-                    row = db.execute("SELECT * FROM ghost_optimizations ORDER BY created_utc DESC LIMIT 1").fetchone()
+                    columns = {entry[1] for entry in db.execute("PRAGMA table_info(ghost_optimizations)")}
+                    where = " WHERE agent='input_triage'" if "agent" in columns else ""
+                    row = db.execute("SELECT * FROM ghost_optimizations" + where + " ORDER BY created_utc DESC LIMIT 1").fetchone()
             counts = self.count_observations(db)
             if row is None:
                 if run_id:
@@ -258,6 +258,12 @@ class GhostOptimization:
                 if abandoned:
                     run_status.state = "interrupted"
                     run_status.message = "The optimization worker stopped. Start a new run to collect fresh samples."
+            if run_status.agent != StudyAgent.Triage:
+                run_status.captures = row["captures"]
+                run_status.validated_captures = run_status.fallback_captures = 0
+                run_status.capture_scope = "Frozen inputs for this decision. See the run folder for split and matched results."
+                if run_status.state == "completed":
+                    run_status.ranking_path = str(self.home.root / "optimizations" / run_status.run_id / "ranking.json")
             if row["selection"]:
                 selected = Selection.model_validate_json(row["selection"])
                 run_status.candidate_bundle = selected.candidate_bundle
@@ -294,6 +300,28 @@ class GhostOptimization:
     def start(self, settings: OptimizationSettings | None = None) -> OptimizationStatus:
         return self.start_many([StudyAgent.Triage], settings or OptimizationSettings())[0]
 
+    def plan(self, agents: list[StudyAgent], settings: OptimizationSettings, config_path: Path) -> list[StudyJob]:
+        """Read eligible inputs without starting a worker or contacting a model."""
+        jobs: list[StudyJob] = []
+        for agent in agents:
+            run_id = agent.value + "-" + uuid4().hex
+            if agent == StudyAgent.Triage:
+                with closing(sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
+                    cases = captured_cases(db, settings.max_cases)
+                jobs.append(StudyJob(agent, run_id, cases, None))
+            else:
+                target = agent.target()
+                source = StudySource(self.database, self.home.root / "optimization-inputs" / agent.value)
+                inputs = target.cases(source)[:settings.max_cases]
+                if agent in (StudyAgent.Binder, StudyAgent.Percept, StudyAgent.Claim,
+                             StudyAgent.Event, StudyAgent.Memory, StudyAgent.Move, StudyAgent.Vignette):
+                    scenes = build_scenes(self.database, [case.key for case in inputs])
+                    for index, case in enumerate(inputs):
+                        if case.key in scenes:
+                            inputs[index] = StudyCase(key=case.key, group=case.group, packet=case.packet, scene=scenes[case.key])
+                jobs.append(StudyJob(agent, run_id, [], AgentInputs(target, source, inputs, config_path)))
+        return jobs
+
     def start_many(self, agents: list[StudyAgent], settings: OptimizationSettings) -> list[OptimizationStatus]:
         """Hold the native home lock until every queued study and its replays have joined."""
         if self.config is None or not self.config.is_file():
@@ -301,11 +329,6 @@ class GhostOptimization:
         if not agents or len(set(agents)) != len(agents):
             raise ValueError("Select each agent once and at least one agent.")
         config = load_config(self.config)
-        jobs: list[StudyJob] = []
-        with closing(sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
-            for agent in agents:
-                cases = captured_cases(db, settings.max_cases)
-                jobs.append(StudyJob(agent, "triage-" + uuid4().hex, cases))
         directory = self.home.root / "optimizations"
         directory.mkdir(exist_ok=True)
         lock = (directory / "worker.lock").open("a+b")
@@ -318,6 +341,7 @@ class GhostOptimization:
                 raise ValueError("An optimization is already running on this ghost.") from error
             raise
         try:
+            jobs = self.plan(agents, settings, self.config)
             with closing(sqlite3.connect(self.database, timeout=30)) as db, db:
                 db.executescript(SCHEMA)
                 if "agent" not in {entry[1] for entry in db.execute("PRAGMA table_info(ghost_optimizations)")}:
@@ -328,14 +352,17 @@ class GhostOptimization:
                 for job in jobs:
                     state = "running"
                     message = "Queued for study."
-                    if len(job.cases) < settings.min_replay_cases_for_optimization:
+                    total = 0
+                    if job.count < settings.min_replay_cases_for_optimization:
                         state = "insufficient_evidence"
-                        message = f"Only {len(job.cases)} eligible cases, need {settings.min_replay_cases_for_optimization}."
+                        message = f"Insufficient evidence. Eligible cases {job.count}, minimum {settings.min_replay_cases_for_optimization}."
+                    elif job.inputs is None:
+                        total = settings.candidate_limit * job.count
                     db.execute("""INSERT INTO ghost_optimizations
                         (run_id,created_utc,state,message,completed,total,captures,settings,heartbeat,agent)
                         VALUES(?,?,?,?,0,?,?,?,?,?)""",
-                        (job.run_id, datetime.now(timezone.utc).isoformat(), state, message, settings.candidate_limit*len(job.cases),
-                         len(job.cases), encoded, time(), job.agent.value))
+                        (job.run_id, datetime.now(timezone.utc).isoformat(), state, message, total,
+                         job.count, encoded, time(), job.agent.value))
             self.batch = StudyBatch(self.home, config, settings, jobs, lock)
             self.batch.start()
         except BaseException:
@@ -415,10 +442,23 @@ class RunMonitor(Thread):
 
 
 @dataclass(frozen=True, slots=True)
+class AgentInputs:
+    target: Target
+    source: StudySource
+    cases: list[StudyCase]
+    config_path: Path
+
+
+@dataclass(frozen=True, slots=True)
 class StudyJob:
     agent: StudyAgent
     run_id: str
     cases: list[CapturedTriage]
+    inputs: AgentInputs | None
+
+    @property
+    def count(self) -> int:
+        return len(self.cases) if self.inputs is None else len(self.inputs.cases)
 
 
 class StudyBatch(Thread):
@@ -443,7 +483,7 @@ class StudyBatch(Thread):
             agent_limit = case_limit = 1
         with self.lock, ThreadPoolExecutor(case_limit, thread_name_prefix="case") as cases:
             with ThreadPoolExecutor(agent_limit, thread_name_prefix="agent") as agents:
-                eligible = [job for job in self.jobs if len(job.cases) >= self.settings.min_replay_cases_for_optimization]
+                eligible = [job for job in self.jobs if job.count >= self.settings.min_replay_cases_for_optimization]
                 futures = [agents.submit(self.study, job, cases) for job in eligible]  # pm-lint: allow PM003 -- executor worker
                 for future in as_completed(futures):
                     future.result()
@@ -466,6 +506,7 @@ class OptimizationWorker:
         self.database = home.ghost_db
         self.config = config
         self.settings = settings
+        self.inputs = job.inputs
         self.cases = job.cases
         self.run_id = job.run_id
         self.pool = pool
@@ -481,15 +522,27 @@ class OptimizationWorker:
             # Ensure blob and journal tables exist before any durable start/failure event.
             TraceStore(self.database)
             history = StudyHistory(self.database, self.run_id)
-            self.optimize(history, monitor)
+            if self.inputs is None:
+                self.optimize(history, monitor)
+            else:
+                rounds = self.settings.rounds if self.settings.gepa else 0
+                maximum = (len(self.inputs.cases) * (8 + 4 * rounds) + 6 * rounds)
+                budget = StudyPostBudget(self.database, self.run_id,
+                                         maximum * self.config.inference_io.validation_attempts, self.deadline)
+                search = Search(self.inputs.target, self.inputs.source, self.inputs.cases,
+                                self.home.root / "optimizations" / self.run_id, self.config,
+                                self.inputs.config_path, budget, history, self.stop, self.pool)
+                search.compare(rounds)
         except (Exception, asyncio.CancelledError) as error:
             self.stop.set()
+            if isinstance(error, TimeoutError) and not monitor.reason and time() >= self.deadline:
+                monitor.reason = "Elapsed-time budget reached."
             stopped = isinstance(error, (asyncio.CancelledError, TimeoutError)) and bool(monitor.reason)
             state = "cancelled" if stopped else "failed"
             message = monitor.reason if stopped else format_error(error)
             if stopped and monitor.reason == "Elapsed-time budget reached.":
                 state = "budget_exhausted"
-                message += " A complete baseline and comparison were required for selection."
+                message += " Incomplete comparisons remain in the journal. No recipe selected."
             if monitor.failure is not None:
                 state, message = "failed", f"Optimization monitor failed: {format_error(monitor.failure)}"
             detail = format_error(error, full=True)
@@ -511,7 +564,13 @@ class OptimizationWorker:
         budget = StudyPostBudget(self.database, self.run_id, post_limit, self.deadline)
         # Captures arrive newest first. The reserve is fixed before reference labels or replays exist.
         holdout_count = max(1, len(self.cases)//5) if len(self.cases) > 1 else 0
-        confirmation = tuple(case.source_record for case in self.cases[:holdout_count])
+        scenes = build_scenes(self.database, [case.source_build for case in self.cases])
+        if scenes:
+            groups = list(dict.fromkeys(scenes.values()))
+            reserved = groups[:max(1, len(groups)//5)] if len(groups) > 1 else []
+            confirmation = tuple(case.source_record for case in self.cases if scenes.get(case.source_build) in reserved)
+        else:
+            confirmation = tuple(case.source_record for case in self.cases[:holdout_count])
         inputs = StudyInputs(settings=self.settings, cases=self.cases, confirmation_records=confirmation)
         manifest = inputs.model_dump_json()  # pm-lint: allow PM007 -- immutable control commits, observations and study settings
         history.append(StudyEvent(run_id=self.run_id, kind="study", title="Input triage · blinded decision review and replay cost"), manifest)
@@ -650,7 +709,7 @@ class OptimizationWorker:
         confirmation = best.rating.confirmation
         original_confirmation = baseline.rating.confirmation
         if confirmation is None:
-            confirmation_result = "Only one capture was available. All scores are development evidence."
+            confirmation_result = "No separate confirmation group was available. All scores are development evidence."
         elif best is baseline:
             confirmation_result = "No development candidate displaced the baseline. Confirmation captures stayed outside selection."
         elif original_confirmation is not None and confirmation.preserves_decisions(original_confirmation):

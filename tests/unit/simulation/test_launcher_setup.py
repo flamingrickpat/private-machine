@@ -63,7 +63,7 @@ class LauncherSetupTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "config_simulation.yaml"
             with self.assertRaisesRegex(SetupError, "Copy config_simulation.yaml.example"):
-                launch(path, Path("unused"), "probe", True, False)
+                launch(path, Path("unused"), "probe", True, False, resume=False)
             self.assertFalse(path.exists())
 
     def test_rerun_preserves_user_template_and_rejects_a_shared_world(self) -> None:

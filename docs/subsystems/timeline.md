@@ -73,9 +73,43 @@ By default each study samples up to 24 cases and needs at least 12 eligible case
 
 Up to eight studies share 16 case workers per process. Cases of a fixed recipe can run together. Search rounds remain ordered within a study. Set `--max-concurrent-agent-optimizers 1 --max-concurrent-cases 1` for serial evaluation. The model's finite request limit still applies. Transport retries wait 30 seconds between temporary failures and consume the study's request and time budgets. Set `inference_io.transient_retries: 0` in the supplied model configuration to disable automatic HTTP retries for that configuration.
 
+Before spending model calls, run `python optimize.py --home PATH --agents all --inventory`. Use the printed decision names with `--agents` to choose a subset. Run this on a working copy containing `ghost.db` and the character files. Put the matching controller's `simulation.db` and run's `state.json` beside the working database. These files supply the actor and director evidence and the times of actual stage deliveries. The model comes from your supplied config. Set its context window for the **reviewer's** input as well as the writer's. The full triage review can exceed the window needed to answer the original prompt.
+
+| Study input | What the comparison measures |
+| --- | --- |
+| Committed input triage | Classification, holds, dispatch and claim handling |
+| Structure binding, percept conversion and theory-of-mind vignette | Groups offered to attention, cues delivered to the situational model, and a private reading offered for conversion |
+| Event triage, memory selection and social inhibition | Priority and evidence, memories offered for activation, and whether to reconsider a proposed move |
+| Minecraft history, goal handoff and terminal report | Dated evidence available for speech, the worker's proposed checks, and the report grounded in host receipts. No world action is repeated. |
+| Public speech claim review and Story | Publication decision and director notes, or a spoken candidate from the frozen Story kernel |
+| Scenario writer, draft checker and stage director | The draft, rewrite decision and facts established by a delivery. A delivery alone cannot establish that the companion helped. |
+
+A provider call may lack the authorized input needed to replay a decision. For Story, retain the kernel's `story-request.json` under `optimization-inputs/dialogue_story/`. For a terminal formatter, retain the full terminal report case under `optimization-inputs/tool_terminal_report/`. Each directory is relative to the working home. [Decision owners][simulation.studies.targets.StudyAgent] ? [Frozen cases][simulation.studies.contracts.StudySource]
+
+The CLI compares the authored alternatives and uses GEPA to propose instruction changes on eligible targets. `--no-gepa` keeps the authored comparison. Minecraft history varies deterministic selection settings. The input-triage search uses its own instruction editor and selection rule.
+
+```mermaid
+flowchart LR
+    Capture[Authorized inputs] --> Split[Freeze related cases]
+    Split --> Dev[Development replay]
+    Dev --> Edit[Instruction proposal]
+    Edit --> Dev
+    Dev --> Rank[Rank by failures and quality]
+    Split --> Reserve[Reserved cases]
+    Rank --> Compare[Check against source]
+    Reserve --> Compare
+    Compare --> Files[Ranking and case receipts]
+```
+
+With a matching timeline, the optimizer groups many workflow calls by the last stage delivered when the prompt was built. Body sessions, private packets and other decisions use their own group identities. A single group supplies development evidence only. A reserved scene within one conversation is weaker evidence than an independent conversation. If a case influenced an authored edit, treat that comparison as development evidence even when the mechanical split reserved it.
+
+For the additional targets, open `optimizations/<run_id>/ranking.json` and follow each split's result folders to `result.json`. Read the frozen evidence, consumer outcome, judgment and actual charges together. Missing usage stays unknown. The replay and reviewer databases retain the model requests and failures. The reviewer sees one anonymous product at a time and scores it from zero to four. Failed outputs score zero. Fewer failures take priority over mean quality. A winner with confirmation failures or lower confirmation quality keeps the baseline selected. Review these exports manually. Automatic activation is disabled for these studies. [Comparison and ranking][simulation.studies.search.Search.compare]
+
+### Input triage selection
+
 The optimizer compares development recipes on validity, valid replies with no discarded claims, and reviewer agreement on category, hold and dispatch. When these measures tie, it prefers fewer discarded claims, more first-pass successes, fewer calls, then lower measured token cost. Historical agreement helps explain behavior changes.
 
-In a study with confirmation captures, the optimizer sets aside the most recent part of the batch before reviewing the inputs. The instruction editor receives development cases. If the development winner loses ground to the baseline on the reserved validity, claim or reviewer measures, the baseline stays selected. Both groups can belong to the same conversation, so inspect their size and the situations they cover. [Selection rule][simulation.ghost_optimization.OptimizationWorker.select_result]
+In a study with confirmation captures, the optimizer reserves recent scenes, or the newest captures when scene metadata is unavailable, before reviewing the inputs. The instruction editor receives development cases. If the development winner loses ground to the baseline on the reserved validity, claim or reviewer measures, the baseline stays selected. Both groups can belong to the same conversation, so inspect their size and the situations they cover. [Selection rule][simulation.ghost_optimization.OptimizationWorker.select_result]
 
 The operator decides whether to use the selected candidate on this ghost. The result and YAML live in the checkpoint. Copying that checkpoint carries the active recipe and its provenance into a continuation. A new triage call identifies the recipe it actually used. [Optimizer][simulation.ghost_optimization.GhostOptimization] · [Input triage compiler][workflows.input_triage.compiler.InputTriageCompiler] · [Simulation walkthrough](../workflows/simulation-workspace.md)
 

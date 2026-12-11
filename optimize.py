@@ -5,7 +5,8 @@ import argparse
 from pathlib import Path
 from time import sleep
 
-from simulation.ghost_optimization import GhostOptimization, OptimizationSettings, StudyAgent
+from simulation.ghost_optimization import GhostOptimization, OptimizationSettings
+from simulation.studies.targets import StudyAgent
 
 
 def main() -> int:
@@ -16,12 +17,14 @@ def main() -> int:
     parser.add_argument("--min-replay-cases-for-optimization", type=int, default=12)
     parser.add_argument("--rounds", type=int, default=1, help="Rounds of context selection and instruction revision.")
     parser.add_argument("--max-minutes", type=float, default=30)
+    parser.add_argument("--inventory", action="store_true", help="Count cases after sampling without starting any study.")
+    parser.add_argument("--no-gepa", action="store_true", help="Compare authored alternatives only on new study targets.")
     parser.add_argument("--agents", nargs="+", choices=[*StudyAgent, "all"], default=[StudyAgent.Triage])
     parser.add_argument("--max-concurrent-agent-optimizers", type=int, default=8)
     parser.add_argument("--max-concurrent-cases", type=int, default=16)
     parser.add_argument("--adopt", metavar="RUN_ID", help="Use a reviewed study selection on this ghost.")
     args = parser.parse_args()
-    if not args.config.is_file():
+    if not args.inventory and not args.config.is_file():
         parser.exit(2, "READ ONLY - NO MODEL CONFIGURED\n")
     ghost = GhostOptimization(args.home, args.config)
     if args.adopt:
@@ -29,10 +32,17 @@ def main() -> int:
         print(f"Using {result.candidate_bundle} from {result.run_id} on this ghost.")
         return 0
     settings = OptimizationSettings(max_cases=args.max_cases, max_minutes=args.max_minutes, rounds=args.rounds,
-        min_replay_cases_for_optimization=args.min_replay_cases_for_optimization,
+        gepa=not args.no_gepa, min_replay_cases_for_optimization=args.min_replay_cases_for_optimization,
         max_concurrent_agent_optimizers=args.max_concurrent_agent_optimizers,
         max_concurrent_cases=args.max_concurrent_cases)
+    if "all" in args.agents and args.agents != ["all"]:
+        parser.error("Choose either all or a list of agent names.")
     agents = list(StudyAgent) if args.agents == ["all"] else [StudyAgent(name) for name in args.agents]
+    if args.inventory:
+        for job in ghost.plan(agents, settings, args.config):
+            state = "eligible" if job.count >= settings.min_replay_cases_for_optimization else "insufficient evidence"
+            print(f"{job.agent} {job.count} cases, {state}")
+        return 0
     statuses = ghost.start_many(agents, settings)
     try:
         while True:
@@ -52,6 +62,8 @@ def main() -> int:
         if ghost.batch is not None:
             ghost.batch.join()
     for status in statuses:
+        if status.ranking_path:
+            print(status.ranking_path)
         if status.yaml_path:
             print(status.yaml_path)
     if not any(status.state == "completed" for status in statuses):

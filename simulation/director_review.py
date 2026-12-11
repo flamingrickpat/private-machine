@@ -99,7 +99,7 @@ class ReviewCase(BaseModel):
     allowed_evidence: tuple[FactDeliveries, ...] = ()
     directions: tuple[str, ...] = ()
     verbatim_repeat: VerbatimRepeat | None = None
-    earlier_source_by_delivery: dict[str, str] = Field(default_factory=dict)
+    earlier_source_by_delivery: dict[str, str] = Field(default_factory=dict)  # pm-lint: allow PM004 -- delivery ID to history candidate key
 
     @classmethod
     def capture(cls, task: ReviewTask, subject: str, prompt: SimulationPromptInput,
@@ -168,17 +168,17 @@ class ReviewAnswer(BaseModel):
         return tuple(finding for finding in self.findings if finding.effective_severity.material)
 
     def notes(self, case: ReviewCase) -> tuple[str, ...]:
-        notes: list[str] = []
+        directions: list[str] = []
         for finding in self.blocking_findings():
             if finding.direction_id is not None and finding.kind in (Issue.Identity, Issue.Event, Issue.Constraint):
                 note = case.directions[finding.direction_id - 1]
             else:
                 note = finding.director_note()
-            if note not in notes:
-                notes.append(note)
-            if len(notes) == 2:
+            if note not in directions:
+                directions.append(note)
+            if len(directions) == 2:
                 break
-        return tuple(notes)
+        return tuple(directions)
 
 
 class RepeatedDraftAnswer(ReviewAnswer):
@@ -212,7 +212,7 @@ class StageAnswer(ReviewAnswer):
                         or not set(row.delivery_ids).issubset(allowed[row.fact_id])):
                     raise ValueError("Cite an eligible delivery ID for each distinct newly supported fact.")
                 seen.add(row.fact_id)
-            if set(allowed) - seen:
+            if allowed.keys() - seen:
                 self.step_complete = False  # Pending mandatory facts always keep the stage open.
         return self
 
@@ -231,12 +231,14 @@ class SimulationReviewers:
         self.evidence = evidence
         self.recipes = recipes
 
-    def evaluate(self, case: ReviewCase, *, candidate: Path | None = None, seed: int | None = None) -> ReviewResult:
+    def evaluate(self, case: ReviewCase, *, candidate: Path | None = None, seed: int | None = None,
+                 study_runtime: CompilerRuntime | None = None) -> ReviewResult:
+        """Study calls keep the trial's isolated trace and POST budget, including repairs."""
         task = TaskContract(prompt_id=case.task.value, contract_version="1",
                             required_sources=("contract", "scene"), optional_sources=("history",), citation_fields=())
         baseline = self.recipes / (case.task.value + ".yaml")
         spec = ResolvedSpec.load(candidate if candidate is not None else baseline)
-        runtime = CompilerRuntime(self.session, self.evidence / "simulation.db")
+        runtime = study_runtime or CompilerRuntime(self.session, self.evidence / "simulation.db")
         schema: type[ReviewAnswer] = ReviewAnswer
         if case.task is ReviewTask.Stage:
             schema = StageAnswer
@@ -261,7 +263,7 @@ class SimulationReviewers:
                                   director_notes=answer.notes(case))
         except AnswerAttemptsExhausted as error:
             result = ReviewResult(build_id=built.build_id, samples=2, answer=None, diagnostic=str(error))
-            if case.task is ReviewTask.Stage:
+            if case.task is ReviewTask.Stage and study_runtime is None:
                 atomic_json(capture / "result.json", result.model_dump(mode="json"))  # pm-lint: allow PM007 -- replay file
                 raise  # An unreadable certificate cannot establish a delivery.
         atomic_json(capture / "result.json", result.model_dump(mode="json"))  # pm-lint: allow PM007 -- replay file

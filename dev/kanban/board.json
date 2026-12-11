@@ -4,7 +4,7 @@
     {
       "id": 17,
       "title": "Run concurrent per-agent studies on working ghosts",
-      "description": "One process per ghost, independent studies and shared replay capacity. Check the two archived Spamuel conversations under .runtime/agent-studies and record missing evidence per decision.",
+      "description": "Core in 6d99ccd. Fifteen study targets across thirteen ranked areas. Live Qwen smoke results and remaining checks in .runtime/agent-studies/review.md. Twelve-case minimum leaves Story, terminal report, body handoff and vignette short on both ghosts. Terminal report still requires a complete replay packet. Full paired search and independent review remain open.",
       "status": "doing"
     },
     {

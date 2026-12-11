@@ -97,14 +97,14 @@ class TerminalReportResult(BaseModel):
 
 
 def assess_terminal_report(case: TerminalReportCase, runtime: CompilerRuntime,
-                           recipe: ResolvedSpec | None = None) -> TerminalReportResult:
+                           recipe: ResolvedSpec | None = None, *, seed: int | None = None) -> TerminalReportResult:
     runtime.session.check_cancelled()
     build_id: str | None = None
     try:
         assessment = AgentOutcome.model_validate_json(case.worker_return)
     except ValidationError:
         generation = GenerationSettings(response_format=ResponseFormat(type="json_object"))
-        binding = runtime.bind(TERMINAL_TASK.prompt_id, TerminalAssessment, generation)
+        binding = runtime.bind(TERMINAL_TASK.prompt_id, TerminalAssessment, generation, seed=seed)
         if recipe is None:
             plan = runtime.pin(TERMINAL_TASK, ResolvedSpec.load(TERMINAL_RECIPE), binding, case.companion)
         else:
@@ -116,7 +116,7 @@ def assess_terminal_report(case: TerminalReportCase, runtime: CompilerRuntime,
         build_id = prompt.build_id
         assessment = result.outcome_record()
 
-    files: dict[Path, ArtifactEvidence] = {}
+    files: dict[Path, ArtifactEvidence] = {}  # pm-lint: allow PM004 -- inventory keyed by outbox path
     for item in case.outbox:
         if item.claim.path is None:
             raise ValueError("An inspected outbox entry must have a local path.")

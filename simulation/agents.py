@@ -113,6 +113,12 @@ class ActorWritingCase(BaseModel):
     future_facts: list[Fact]
 
 
+class FittedActorEvidence(BaseModel, frozen=True):
+    """The entire recorded user turn when only the writer's fitted request survives."""
+
+    text: str = Field(min_length=1)
+
+
 class ActorWritingResult(BaseModel):
     draft: ActorTurn
     review: ActorDraftReview
@@ -189,6 +195,9 @@ class Agents:
         from simulation.templates import DayRequest
         match operation:
             case SimulationOperation.Actor:
+                if isinstance(payload, FittedActorEvidence):
+                    return rendering.SimulationPromptInput("simulation actor writer",
+                        self.actor_writer_recipe.instruction, None, payload.text)
                 assert isinstance(payload, DraftRequest)
                 return rendering.actor_writer_input(payload, self.actor_writer_recipe)
             case SimulationOperation.ReplyTiming:
