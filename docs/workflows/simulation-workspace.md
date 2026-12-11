@@ -32,4 +32,4 @@ For `--home .runtime`, each simulation lives in `.runtime/simulation/runs/<run-i
 | `attempts/<n>/` | Source revision, model configuration hash, captured evidence and attempt report |
 | `state.json` | Controller state, public deliveries and scenario progress |
 
-Use the participant folder as the `--home` for `debug.py` or `main.py`. See [the simulation subsystem](../subsystems/simulation.md).
+Use the participant folder as the `--home` for `debug.py`, `optimize.py` or `main.py`. See [the simulation subsystem](../subsystems/simulation.md).

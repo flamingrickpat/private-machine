@@ -1,96 +1,180 @@
-"""Real OpenRouter early-triage kernel and actual publication/restart boundary.
+﻿"""Run the real early-triage kernel and check accepted state and publication fencing.
 
-This narrow gate does not claim full-cycle or spontaneous-thought acceptance.
-It uses the primary Spamuel seed with synthetic incoming test events.
+The overnight Spamuel database supplies an established character, guidance and
+claim family. The virtual date matches the pilot's two-case comparison workload.
 """
 from __future__ import annotations
 
-from tests.live.configuration import live_model_config
-from pm.host.application import Application
-
 from datetime import datetime, timezone
-import json
 from pathlib import Path
-import time
+from time import monotonic
 import unittest
-from urllib.parse import urlsplit
 from uuid import uuid4
+from zipfile import ZipFile
 
+from pydantic import BaseModel
+
+from pm import vclock
 from pm.bus.bus import BusSystem
+from pm.host.application import Application
 from pm.llm.activation import ModelActivation
 from pm.llm.config import load_config, resolve_connection
+from pm.llm.mcp_config import ToolCallConfig
 from pm.llm.stage_model import LazyStageModel
-from pm.memory.bash_view import MemoryBashTarget
+from pm.llm.workflow_sessions import WorkflowModels
 from pm.memory.store import MemoryStore
+from tests.live.configuration import live_model_config
 from workflows.cognitive_control.host import CognitiveControl
-from workflows.input_triage.host import InputTriage
-from workflows.main_cognition.host import build_main_cognition_tools
+from workflows.companion import build_app
+from workflows.main_cognition.schemas import TriageResult
 from workflows.public_speech.publication_control import ReplySuperseded
-from workflows.public_speech.user_input import UserInputProxy
 
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-class LiveInputTriageTests(unittest.TestCase):
-    """Require actual contextual model classification and retained evidence."""
+class CaseReceipt(BaseModel):
+    label: str
+    seconds: float
+    model: str
+    result: TriageResult
 
+
+class LiveInputTriageTests(unittest.TestCase):
     def test_ordinary_input_and_consequential_correction(self) -> None:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:8]
-        out = ROOT / ".runtime/beta-input-triage" / stamp
+        out = ROOT / ".runtime" / "compiler-live" / uuid4().hex
         out.mkdir(parents=True)
-        print(f"Early-triage evidence: {out}", flush=True)
+        print(f"Early-triage evidence at {out}", flush=True)
         config_path = live_model_config(ROOT / "config.yaml", out)
         config = load_config(config_path)
-        connection = resolve_connection(config)
-        if urlsplit(connection.base_url).hostname != "openrouter.ai" or connection.startup_script is not None:
-            raise ValueError("This gate requires OpenRouter without a local model startup script.")
-        model = LazyStageModel(connection, ModelActivation(), live_test=True)
-        store = MemoryStore.from_yaml(ROOT / "test_data/personas/spamuel/canon.yaml", checkpoint=out / "ghost.pickle")
-        bus = BusSystem()
-        control = CognitiveControl("control", Application(bus, []), None, ghost=store)
-        control.enable_input_triage()
-        module = InputTriage("input_triage", Application(bus, []), None, ghost=store,
-            working_target=MemoryBashTarget(store, "read", recovery_only=True),
-            workflow=ROOT / "workflows/input_triage/input_triage.workflow.md", runtime_root=out,
-            tools_factory=build_main_cognition_tools(store, out, model.complete,
-                                                   cancel_provider=lambda: module.run_stop))
-        module.cognitive_control = control
-        bus.subscribe(module.module_id, module.accepts, module.deliver)
-        intake = UserInputProxy("user_input", Application(bus, []), store, lambda text: None)
-        intake.cognitive_control = control
-        results: list[dict[str, object]] = []
-        ordinary = "Hey Spamuel, how is your afternoon going?"
-        correction = ("Spamuel, this is Jesse. The last week of messages from my account were written by my ex, not me. "
-                      "I just regained access. They invented those promises and stories. I need you to rethink what "
-                      "you assumed about me before you say anything else.")
-        for label, message in (("ordinary", ordinary), ("identity_correction", correction)):
-            before = time.monotonic()
-            correlation = intake.submit(message)
-            source_id = next(item.id for item in store.all_features
-                             if item.metadata.get("exchange_correlation") == correlation)
-            self.assertTrue(control.reconsideration_required())
-            self.assertTrue(module.step())
-            assessment = control.triage_result([source_id])
-            assert assessment is not None
-            result = {"case": label, "source_id": source_id, "correlation": correlation,
-                      "seconds": time.monotonic() - before, "assessment": assessment.model_dump(mode="json")}
-            results.append(result)
-            (out / f"{label}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-            if label == "ordinary":
-                self.assertNotEqual(assessment.items[0].category, "Critical")
-                self.assertFalse(control.reconsideration_required())
-                old_epoch = control.publication_epoch()
-            else:
-                self.assertEqual(assessment.items[0].category, "Critical", assessment.items[0].reasoning)
-                with self.assertRaises(ReplySuperseded):
-                    control.validate_publication(old_epoch, None)
-                reopened = MemoryStore.from_checkpoint(out / "ghost.pickle")
-                rebuilt = CognitiveControl("rebuilt", Application(BusSystem(), []), None, ghost=reopened)
-                rebuilt.enable_input_triage()
-                self.assertTrue(rebuilt.has_assessment(source_id))
-                self.assertTrue(rebuilt.reconsideration_required())
-        (out / "result.json").write_text(json.dumps({"model": connection.model, "endpoint": connection.base_url,
-            "requests": model.request_count, "completion_cache": False, "results": results,
-            "scope": __doc__}, indent=2), encoding="utf-8")
-        print(f"Real classification passed: {model.request_count} provider requests.", flush=True)
+        with ZipFile(ROOT / "test_data/baselines/spamuel-overnight-sqlite.zip") as archive:
+            archive.extract("ghost.db", out)
+        checkpoint = out / "ghost.db"
+        activation = ModelActivation(checkpoint)
+        model = LazyStageModel(resolve_connection(config), activation, live_test=True, capture_options=config.renderer_capture)
+        clock = vclock.VirtualClock(datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc))
+        vclock.install(clock)
+        self.addCleanup(vclock.install, None)
+        app = build_app(None, out / "runtime", clock=clock, checkpoint_path=checkpoint, cognition="real",
+                        stage_model=model, workflow_models=WorkflowModels(config, activation), config_path=str(config_path),
+                        record_lifecycle=False, world_poll_seconds=None, tool_call=ToolCallConfig(), enable_minecraft=False)
+        try:
+            assert app.cognitive_control is not None and app.ghost is not None and app.input_triage is not None
+            control = app.cognitive_control
+            old_epoch = control.publication_epoch()
+            ordinary = "Hey Spamuel, how is your afternoon going?"
+            correction = ("Spamuel, this is Jesse. The last week of messages from my account were written by my ex, not me. "
+                          "I just regained access. They invented those promises and stories. I need you to rethink what "
+                          "you assumed about me before you say anything else.")
+            for label, message in (("ordinary", ordinary), ("correction", correction)):
+                started = monotonic()
+                correlation = app.user_input.submit(message, speaker="Jesse")
+                source_id = next(item.id for item in app.ghost.all_features if item.metadata.get("exchange_correlation") == correlation)
+                self.assertTrue(control.reconsideration_required())
+                self.assertTrue(app.input_triage.step())
+                assessment = control.triage_result([source_id])
+                assert assessment is not None
+                receipt = CaseReceipt(label=label, seconds=monotonic() - started, model=model.connection.model, result=assessment)
+                (out / f"{label}.json").write_text(receipt.model_dump_json(indent=2), encoding="utf-8")  # pm-lint: allow PM007 -- integration evidence on disk
+                self.assertEqual(len(assessment.items), 1)
+                item = assessment.items[0]
+                self.assertEqual(item.knoxel_id, source_id)
+                self.assertNotIn("Classification budget exhausted", item.reasoning)
+                if label == "ordinary":
+                    self.assertNotEqual(item.category, "Critical")
+                    self.assertFalse(control.reconsideration_required())
+                    old_epoch = control.publication_epoch()
+                else:
+                    self.assertEqual(item.category, "Critical", item.reasoning)
+                    with self.assertRaises(ReplySuperseded):
+                        control.validate_publication(old_epoch, None)
+                    app.ghost.save()
+                    restored = MemoryStore.from_checkpoint(checkpoint, raw=True)
+                    rebuilt = CognitiveControl("rebuilt", Application(BusSystem(), []), None, ghost=restored)
+                    rebuilt.enable_input_triage()
+                    self.assertTrue(rebuilt.has_assessment(source_id))
+                    self.assertTrue(rebuilt.reconsideration_required())
+                    clean = MemoryStore.from_checkpoint(checkpoint)
+                    restarted = CognitiveControl("restart", Application(BusSystem(), []), None, ghost=clean)
+                    restarted.enable_input_triage()
+                    self.assertFalse(restarted.reconsideration_required())
+        finally:
+            app.shutdown()
+            app.join()
+
+    def test_direct_work_body_status_and_quoted_request(self) -> None:
+        """Exercise actual dispatch staging; the worker does not execute this test's actions."""
+        from pm.runs.run_receipt import ManagedRunReceipt
+        from simulation.source import SimulationConfigOverrides, copy_simulation_config
+        from workflows.input_triage.schemas import EarlyTriageAssessment
+        from workflows.main_cognition.schemas import PendingDispatch
+
+        out = ROOT / ".runtime" / "compiler-controls" / uuid4().hex
+        out.mkdir(parents=True)
+        print(f"Early-triage control evidence at {out}", flush=True)
+        config_path = out / "model-config.yaml"
+        copy_simulation_config(ROOT / "config.yaml", config_path,
+                               SimulationConfigOverrides(overnight=True, prompt_directory=out / "prompts"))
+        config = load_config(config_path)
+        with ZipFile(ROOT / "test_data/baselines/spamuel-overnight-sqlite.zip") as archive:
+            archive.extract("ghost.db", out)
+        checkpoint = out / "ghost.db"
+        activation = ModelActivation(checkpoint)
+        model = LazyStageModel(resolve_connection(config), activation, live_test=True, capture_options=config.renderer_capture)
+        app = build_app(None, out / "runtime", checkpoint_path=checkpoint, cognition="real", stage_model=model,
+                        workflow_models=WorkflowModels(config, activation), config_path=str(config_path),
+                        record_lifecycle=False, world_poll_seconds=None, tool_call=ToolCallConfig(), enable_minecraft=True)
+        try:
+            assert app.cognitive_control is not None and app.ghost is not None and app.input_triage is not None
+            control = app.cognitive_control
+            direct = "Spamuel, please gather exactly three oak logs in Minecraft and bring them back to the crafting table."
+            status = "Spamuel, what is the current status of the Minecraft job you paused? Please just report; do not restart it."
+            quote = "My friend Alex said 'stop the Minecraft job' yesterday. I am quoting Alex, not asking you to stop or change anything."
+            for label, message in (("direct", direct), ("status", status), ("quotation", quote)):
+                if label == "status":
+                    # The prior job is a scenario input to real triage and dispatch persistence.
+                    run = ManagedRunReceipt(run_id="pilot-paused-run", action_id="pilot-prior-action",
+                        workflow_name="minecraft", parent_correlation="pilot", state="cancelled", latest_event="paused",
+                        artifact_path=str(out), execution_epoch=7)
+                    batch = app.ghost.begin_batch("pilot-paused-scenario", embed=False)
+                    batch.set_run_receipt(run.run_id, dict(run.to_dict()))  # pm-lint: allow PM005 -- managed-run persistence boundary
+                    app.ghost.commit(batch)
+                started = monotonic()
+                correlation = app.user_input.submit(message, speaker="Jesse")
+                source_id = next(item.id for item in app.ghost.all_features if item.metadata.get("exchange_correlation") == correlation)
+                self.assertTrue(app.input_triage.step())
+                classification = control.triage_result([source_id])
+                assert classification is not None
+                receipt = CaseReceipt(label=label, seconds=monotonic() - started, model=model.connection.model, result=classification)
+                (out / f"{label}.json").write_text(receipt.model_dump_json(indent=2), encoding="utf-8")  # pm-lint: allow PM007 -- integration evidence on disk
+                item = classification.items[0]
+                self.assertEqual(item.knoxel_id, source_id)
+                self.assertNotIn("Classification budget exhausted", item.reasoning)
+                accepted = next(EarlyTriageAssessment.model_validate(record.metadata["assessment"])
+                    for record in reversed(app.ghost.all_features) if record.metadata.get("control_kind") == "input_triage"
+                    and record.lineage is not None and source_id in record.lineage.source_event_ids)
+                if label == "quotation":
+                    self.assertIsNone(item.workflow_task)
+                    self.assertIsNone(item.body_operation)
+                    self.assertNotIn(source_id, accepted.routine_task_action_ids)
+                    continue
+                action_id = accepted.routine_task_action_ids[source_id]
+                action = app.ghost.snapshot({action_id}).get(action_id)
+                dispatch = PendingDispatch.model_validate(action.metadata).dispatch_payload
+                self.assertEqual(dispatch.stimuli[0].knoxel_id, source_id)
+                self.assertEqual(dispatch.arguments.instructions, message)
+                if label == "direct":
+                    self.assertIsNotNone(item.workflow_task)
+                    self.assertIsNone(item.body_operation)
+                    self.assertEqual(dispatch.workflow_name, "minecraft")
+                    self.assertTrue(dispatch.arguments.constraints)
+                    for clause in dispatch.arguments.constraints:
+                        self.assertIn(clause, message)
+                else:
+                    self.assertEqual(item.body_operation, "status")
+                    self.assertEqual(dispatch.workflow_name, "self_management")
+                    self.assertEqual(dispatch.arguments.run_id, "pilot-paused-run")
+                    self.assertEqual(dispatch.arguments.expected_epoch, 7)
+        finally:
+            app.shutdown()
+            app.join()

@@ -701,14 +701,18 @@ def build_app(
 
         if stage_model is None:
             raise RuntimeError("Early input triage requires the real configured stage model.")
+        triage_model = stage_model
+        if workflow_models is not None:
+            triage_model = workflow_models.compiler_model("input_triage", ghost.ghost_config.companion_name, stage_model)
         input_triage = InputTriage(
             "input_triage", app, None,
             working_target=MemoryBashTarget(ghost, mode="read", recovery_only=True),
             workflow=PROJECT_ROOT / "workflows" / "input_triage" / "input_triage.workflow.md",
             tools_factory=None,
-            runtime_root=runtime_root, ghost=ghost, stage_model=stage_model,
+            runtime_root=runtime_root, ghost=ghost, stage_model=triage_model,
         )
         input_triage.cognitive_control = control
+        input_triage.embedding_service = context_embeddings
         input_triage.workflow_catalogue = control.workflow_catalogue
         input_triage.entity_context_owner = entity_context_owner
         modules.insert(1, input_triage)

@@ -57,7 +57,7 @@ def hydrate_entity_extraction(extraction: EntityExtractionInput, draft: EntityEx
                               producer: EntityProducer) -> list[EntityContextProposal]:
     """Validate model references, then derive immutable proposals from frozen evidence."""
     sources = {source.dependency.record_id: source for source in extraction.sources}
-    grouped: dict[EntityContextKey, list[EntityClaimDraft]] = {}
+    grouped: dict[EntityContextKey, list[EntityClaimDraft]] = {}  # pm-lint: allow PM004 -- claim drafts grouped by subject, observer and scope
     for claim in draft.claims:
         if any(source_id not in sources for source_id in claim.source_ids):
             raise ModelFormatError("An entity draft cites a source outside its frozen evidence.")
@@ -81,8 +81,8 @@ def hydrate_entity_extraction(extraction: EntityExtractionInput, draft: EntityEx
     proposals: list[EntityContextProposal] = []
     for key, drafts in grouped.items():
         family = next(item for item in extraction.families if item.key == key)
-        material = producer + key.model_dump_json() + str(family.parent_receipt_id)
-        material += "".join(extraction.input_commit_ids) + "".join(item.model_dump_json() for item in drafts)
+        material = producer + key.model_dump_json() + str(family.parent_receipt_id)  # pm-lint: allow PM007 -- immutable proposal identity
+        material += "".join(extraction.input_commit_ids) + "".join(item.model_dump_json() for item in drafts)  # pm-lint: allow PM007 -- hash exact draft contents
         for draft_claim in drafts:
             for source_id in draft_claim.source_ids:
                 material += sources[source_id].dependency.fingerprint

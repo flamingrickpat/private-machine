@@ -5,16 +5,19 @@ The host overview explains acceptance and publication ordering.
 from __future__ import annotations
 
 import logging
-from typing import Annotated
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, WithJsonSchema, field_validator
+from typing import Annotated, Literal, Self
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, ValidationInfo, WithJsonSchema, field_validator, model_validator
 from datetime import datetime
 
+from pm.utils.llm_validation import format_error
+from pm.context_render.compiler.records import ReadGrant, RecordEnvelope
+from pm.context_render.provenance import RuleReturn
 from pm.memory.dependencies import SourceDependency
 from pm.records.base import RecordScope
 from workflows.entity_context.schemas import EntityClaimDraft, EntityContextKey, EntityContextProposal, EntityContextView, EntityExtractionDraft, EntityUpdateResult
 
 from workflows.main_cognition.cycle_work import CycleRequest
-from workflows.main_cognition.schemas import TriageResult, WorkflowOption
+from workflows.main_cognition.schemas import TriageCheck, TriageResult, WorkflowOption
 
 
 class InputSourcePayload(BaseModel):
@@ -27,7 +30,7 @@ class TriageEvidence(BaseModel):
     """Exact source meanings and accepted commits supplied to classification."""
 
     model_config = ConfigDict(extra="forbid")
-    record_fingerprints: dict[int, str]
+    record_fingerprints: dict[int, str]  # pm-lint: allow PM004 -- captured record fingerprints by knoxel ID
     commit_ids: list[str]
     current_head_ids: list[int]
 
@@ -59,31 +62,76 @@ class EntityExtractionInput(BaseModel):
     input_commit_ids: list[str]
 
 
-class InputTriageAnswer(TriageResult):
+class InputTriageCheck(TriageCheck):
+    """Authority to cite a visible record in the frame of a particular event."""
+
+    record_scopes: dict[int, RecordScope] = Field(default_factory=dict[int, RecordScope])  # pm-lint: allow PM004 -- captured scopes by record ID
+    shown_input_parts: dict[int, list[str]]  # pm-lint: allow PM004 -- each independently displayed source passage by event alias
+    malformed_claims: list[str] = Field(default_factory=list[str])
+
+
+class InputClassification(TriageResult):
+    """Enforce the early-input contract at the model-response boundary."""
+
+    @model_validator(mode="after")
+    def check_grants(self, info: ValidationInfo) -> Self:
+        if info.context is None:
+            return self
+        if not isinstance(info.context, InputTriageCheck):
+            raise TypeError("Input classification requires InputTriageCheck.")
+        check = info.context
+        for item in self.items:
+            if not (0 <= item.urgency <= 1 and 0 <= item.relevance <= 1):
+                raise ValueError("Urgency and relevance must each be between 0 and 1.")
+            if item.body_operation is not None and not check.classify_body_operation:
+                raise ValueError("Body operations require an offered body target.")
+            if item.workflow_task is not None:
+                for clause in item.workflow_task.constraints:
+                    if not any(clause in part for part in check.shown_input_parts[item.knoxel_id]):
+                        raise ValueError("A workflow constraint must quote one displayed passage of the current input.")
+            if item.knoxel_id in check.record_scopes:
+                scope = check.record_scopes[item.knoxel_id]
+                for evidence_id in item.evidence_ids:
+                    if check.record_scopes.get(evidence_id) != scope:
+                        raise ValueError(f"Evidence {evidence_id} is outside the frame of input {item.knoxel_id}.")
+        return self
+
+
+class InputTriageAnswer(InputClassification):
     """One model call classifies input and proposes at most four entity claims."""
 
-    # Validate optional claims independently after JSON repair. A malformed claim
-    # must never cause the shared JSON repairer to discard a valid classification.
-    entity_extraction: Annotated[EntityExtractionDraft, WithJsonSchema({})] = Field(default_factory=EntityExtractionDraft)
+    # A rejected optional claim cannot discard a valid classification. Its
+    # explanation travels with the accepted proposal and trace.
+    entity_extraction: Annotated[EntityExtractionDraft, WithJsonSchema({})] = Field(
+        default_factory=EntityExtractionDraft, validate_default=True)
 
     @field_validator("entity_extraction", mode="before")
     @classmethod
-    def read_optional_claims(cls, value: JsonValue | EntityExtractionDraft) -> EntityExtractionDraft:
+    def read_optional_claims(cls, value: JsonValue | EntityExtractionDraft, info: ValidationInfo) -> EntityExtractionDraft:
+        diagnostics: list[str] = []
+        if isinstance(info.context, InputTriageCheck):
+            diagnostics = info.context.malformed_claims
+            diagnostics.clear()
         if isinstance(value, EntityExtractionDraft):
             return value
         if not isinstance(value, dict):
-            logging.getLogger(__name__).warning("Omitting malformed optional triage extraction.")
+            diagnostics.append("Optional claim extraction is not an object.")
+            logging.getLogger(__name__).warning(diagnostics[-1])
             return EntityExtractionDraft()
         claims = value.get("claims", [])
         if not isinstance(claims, list) or len(claims) > 4:
-            logging.getLogger(__name__).warning("Omitting extraction outside the four-claim budget.")
+            diagnostics.append("Optional claim extraction requires a list of at most four claims.")
+            logging.getLogger(__name__).warning(diagnostics[-1])
             return EntityExtractionDraft()
         accepted: list[EntityClaimDraft] = []
-        for raw_claim in claims:
+        decoder: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+        for index, raw_claim in enumerate(claims):
             try:
-                accepted.append(EntityClaimDraft.model_validate(raw_claim))
+                encoded = decoder.dump_json(raw_claim)
+                accepted.append(EntityClaimDraft.model_validate_json(encoded, strict=True))
             except ValidationError as error:
-                logging.getLogger(__name__).warning("Omitting malformed optional triage claim: %s", error)
+                diagnostics.append(f"Optional claim {index + 1}: {format_error(error)}")
+                logging.getLogger(__name__).warning(diagnostics[-1])
         return EntityExtractionDraft(claims=accepted)
 
 
@@ -93,17 +141,49 @@ class BodyRunTarget(BaseModel):
     state: str
 
 
+class TriageSource(BaseModel):
+    """Provenance of a record offered to the compiler by the frozen host view."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    dependency: SourceDependency
+    scope: RecordScope
+    evidence_role: str
+    record_type: str | None = None
+    envelope: RecordEnvelope | None = None
+    time_provenance: Literal["record_world_time", "seed_record_time"] = "record_world_time"
+
+
 class InputTriageRequest(BaseModel):
     """A lightweight cycle view without retrieval, embeddings, or appraisal."""
 
     model_config = ConfigDict(extra="forbid")
+    renderer_returns: tuple[RuleReturn, ...] = ()
+    tracing_warning: str = ""
     body_target: BodyRunTarget | None = None
     cycle: CycleRequest
-    source_fingerprints: dict[int, str]
+    source_fingerprints: dict[int, str]  # pm-lint: allow PM004 -- original input fingerprints by knoxel ID
     guidance_tick: int | None
     evidence: TriageEvidence
+    compiler_sources: tuple[TriageSource, ...] = ()
+    compiler_grant: ReadGrant | None = None
     direct_workflows: list[WorkflowOption] = Field(default_factory=list[WorkflowOption])
     entity_extraction_input: EntityExtractionInput | None = None
+
+
+class TriageCompilationReceipt(BaseModel):
+    """Link the accepted assessment to the model attempt and its exact compiler trace."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    build_id: str
+    snapshot_id: str
+    attempt_id: str
+    retained_after_rejection: bool
+    omitted_claims: tuple[str, ...]
+    acceptance_deadline_utc: datetime | None = None
+
+    def check_deadline(self, now_utc: datetime) -> None:
+        if self.acceptance_deadline_utc is not None and now_utc >= self.acceptance_deadline_utc:
+            raise TimeoutError(f"Triage build {self.build_id} reached its acceptance deadline {self.acceptance_deadline_utc}.")
 
 
 class EarlyTriageAssessment(BaseModel):
@@ -115,7 +195,7 @@ class EarlyTriageAssessment(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     source_ids: list[int] = Field(min_length=1)
-    source_fingerprints: dict[int, str]
+    source_fingerprints: dict[int, str]  # pm-lint: allow PM004 -- accepted input fingerprints by knoxel ID
     guidance_tick: int | None
     body_target: BodyRunTarget | None = None
     result: TriageResult
@@ -125,3 +205,4 @@ class EarlyTriageAssessment(BaseModel):
         description="Input knoxel to the durable action committed for its explicit workflow request.")
     entity_proposals: list[EntityContextProposal] | None = None
     entity_outcomes: list[EntityUpdateResult] | None = None
+    compilation: TriageCompilationReceipt | None = None

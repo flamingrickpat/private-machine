@@ -12,14 +12,15 @@ Start with the simulation workspace to create a fresh Spamuel and talk to Jesse 
 .\.venv\Scripts\python.exe simulate.py --home .runtime
 ```
 
-Open [the workspace](http://127.0.0.1:8095/), choose **Start 10-turn simulation**, and enter a situation. At the end, open **Memory debugger**. [Simulation walkthrough](docs/workflows/simulation-workspace.md)
+Open [the workspace](http://127.0.0.1:8095/), choose **Start 10-turn simulation**, and enter a situation. At the end, open **Memory debugger**. From **Overview**, optimize input triage. In **Optimization**, compare versions and choose **Use on this ghost** to adopt a selected change. Back in the simulation, **Continue from this ghost** creates a child with the saved recipe. [Simulation walkthrough](docs/workflows/simulation-workspace.md)
 
-The other two commands operate on a character home. Use the actual participant folder printed by the workspace, or an existing home of your own.
+The other three commands operate on a character home. Use the actual participant folder printed by the workspace, or an existing home of your own.
 
 ```powershell
 $character = '.runtime\characters\jesse-spamuel'
 .\.venv\Scripts\python.exe main.py --home $character
 .\.venv\Scripts\python.exe debug.py --home $character
+.\.venv\Scripts\python.exe optimize.py --home $character
 ```
 
 Each command reads `config.yaml` in the working directory. Pass `--config PATH` to select another model configuration. Without a model configuration, the browser opens in read-only mode. [Memory debugger](docs/subsystems/timeline.md)

@@ -8,7 +8,7 @@ private work. Bus publication alone is not an acknowledgment.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 from threading import Condition, Event
 from time import monotonic
@@ -163,6 +163,8 @@ class CognitiveControl(BusModule):
         """Commit classification before releasing its unknown-input barrier."""
         critical = {item.knoxel_id for item in assessment.result.items if item.category == "Critical"}
         with self.ghost.lock, ReadScope() as acceptance_reads:
+            if assessment.compilation is not None:
+                assessment.compilation.check_deadline(datetime.now(timezone.utc))
             # A control receipt preserves its exact supplied evidence, not
             # speculative branches captured by the surrounding workflow view.
             acceptance_reads.collecting = False
@@ -215,6 +217,8 @@ class CognitiveControl(BusModule):
                 metadata={"control_kind": "input_triage", "assessment": accepted.model_dump(mode="json")},
                 lineage=RecordLineage(episode_id=batch.commit_id, operation="input_triage",
                                      source_event_ids=assessment.source_ids)))
+            if assessment.compilation is not None:
+                assessment.compilation.check_deadline(datetime.now(timezone.utc))
             self.ghost.commit(batch)
             self._reconsideration_epoch = epoch
             self._critical_sources.update(critical)

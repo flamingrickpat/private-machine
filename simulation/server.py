@@ -162,6 +162,10 @@ class Simulation:
     def read_inspector(self, run_id: str, participant_id: str, path: str, query: QueryParameters) -> InspectorResponse:
         """Keep the current reader warm. Polling a background study leaves that choice alone."""
         inspector = self.inspector(run_id, participant_id)
+        if path == "/api/optimization/status":
+            status = inspector.optimization.status(query_text(query, "run_id"))
+            status.start_blocked_reason = self.optimization_start_restriction(run_id)
+            return InspectorResponse.document(status)
         if not path.startswith("/api/") or path.startswith("/api/optimization/"):
             return inspector.get(path, query)
         with self._lock:
@@ -272,6 +276,8 @@ class Simulation:
                 if previous.view()["status"] != "completed":
                     raise ValueError("Finish the parent simulation before continuing from its ghost.")
                 source = self.participant_home(parent.run_id, parent.participant)
+                if self.inspector(parent.run_id, parent.participant).optimization.status().state == "running":
+                    raise ValueError("Wait for this ghost's optimization to finish before continuing.")
             else:
                 source = fresh_spamuel_source(self.runs_root / "seeds").root
             run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-") + uuid4().hex[:8]

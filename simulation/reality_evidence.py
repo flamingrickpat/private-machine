@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
 from pm.context_render.compiler_trace import AttemptReceipt, TraceStore
 from pm.tools.timeline.studio_history import StudyIndex
+from simulation.ghost_trials import CandidateRating
 
 
 class RealityTarget(BaseModel):
@@ -221,6 +222,21 @@ class RealityEvidence:
                     scored = sum(event.quality is not None for event in group)
                     coverage.append(f"{version}, {split}: {len(group)} replay samples, {validated} valid "
                                     f"({reported} validation statuses recorded), {scored} scored against the historical decision.")
+            if "ghost_optimizations" in tables:
+                ratings = db.execute("""SELECT value FROM ghost_optimizations, json_each(selection,'$.ranking')
+                                        WHERE run_id=?""", (self.target.key,))
+                for row in ratings:
+                    rating = CandidateRating.model_validate_json(row[0])
+                    if not rating.review_items:
+                        continue
+                    version = versions[rating.candidate]
+                    for label, score in (("all", rating), ("development", rating.development), ("held out", rating.confirmation)):
+                        if score is None or score.review_category_agreement is None:
+                            continue
+                        matches = round(score.review_items * score.review_category_agreement)
+                        coverage.append(f"{version}, {label}: {matches}/{score.review_items} categories matched the blinded reviewer, "
+                                        f"{score.clean_samples}/{score.samples} valid with no discarded claims, "
+                                        f"{score.model_calls} model calls, {score.omitted_claims} discarded claims.")
             if coverage:
                 coverage.insert(0, "Historical agreement uses only scorable captured decisions. Blinded category agreement uses every reviewed incoming item, including live fallback cases. A difference in these denominators is expected.")
                 self.sections["coverage"] = EvidenceSection("Replay counts by version and recorded split", "text",

@@ -29,9 +29,10 @@ from pm.tools.inspector.relations import NeighborhoodQuery, neighborhood
 from pm.tools.inspector.model import MemoryIndex
 from pm.tools.inspector.assets import STATIC_ROOT, CONTENT_TYPES
 from pm.tools.timeline.studio import StudioQuery
-from simulation.prompt_debugger import DebuggerError, Playground
+from simulation.prompt_debugger import CancelRequest, CancellationResult, DebuggerError, Experiment, ExperimentResult, Playground
 from simulation.ghost_reviews import GhostReviews, ReviewId, ReviewQuestion
 from simulation.reality_evidence import CallDetail, RealityEvidence, RealityTarget
+from simulation.ghost_optimization import GhostOptimization, OptimizationSettings
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +79,7 @@ class GhostInspector:
         self.activity = GhostActivity(self.database)
         self.catalog = GhostCatalog(self.database)
         self.playground = Playground(self.database, config)
+        self.optimization = GhostOptimization(self.home, config)
         self.reviews = GhostReviews(self.database)
 
     def memory_api(self) -> InspectorApi:
@@ -127,6 +129,11 @@ class GhostInspector:
             return InspectorResponse.document(self.reviews.history(target))
         if path == "/api/reality/session":
             return InspectorResponse.document(self.reviews.thread(UUID(query_text(query, "id"))))
+        if path == "/api/optimization/status":
+            return InspectorResponse.document(self.optimization.status(query_text(query, "run_id")))
+        if path == "/api/optimization/recipe":
+            content = self.optimization.recipe_yaml(query_text(query, "run_id"))
+            return InspectorResponse(200, "text/yaml; charset=utf-8", content.encode())
         if path == "/api/agents":
             rows = self.activity.agents()
             return InspectorResponse(200, "application/json", TypeAdapter(list[InspectorAgent]).dump_json(rows))
@@ -238,4 +245,16 @@ class GhostInspector:
             review = ReviewId.model_validate_json(body)
             self.reviews.close(review.session_id)
             return InspectorResponse.document(review)
+        if path == "/api/optimization/start":
+            return InspectorResponse.document(self.optimization.start(OptimizationSettings.model_validate_json(body)), 202)
+        if path == "/api/optimization/cancel":
+            return InspectorResponse.document(self.optimization.cancel(RunChoice.model_validate_json(body).run_id))
+        if path == "/api/optimization/adopt":
+            return InspectorResponse.document(self.optimization.adopt(RunChoice.model_validate_json(body).run_id))
+        if path == "/api/studio/experiment":
+            build = self.playground.execute(Experiment.model_validate_json(body))
+            return InspectorResponse.document(ExperimentResult(build=build))
+        if path == "/api/studio/cancel":
+            self.playground.cancel(CancelRequest.model_validate_json(body).operation_id)
+            return InspectorResponse.document(CancellationResult(cancelled=True))
         return InspectorResponse.document(DebuggerError(error=f"Unknown action {path}"), 404)

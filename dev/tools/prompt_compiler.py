@@ -179,6 +179,10 @@ def main(argv: list[str]) -> int:
     if argv and argv[0] == "calibrate-tokens":
         from dev.tools.compiler_token_calibration import main as calibration_main
         return calibration_main(argv[1:])
+    from dev.tools.compiler_study import STUDY_COMMANDS
+    if argv and argv[0] in STUDY_COMMANDS:
+        from dev.tools.compiler_study import main as study_main
+        return study_main(argv)
     request = inspection_request(argv)
     output = inspection(request)
     if request.output is None:

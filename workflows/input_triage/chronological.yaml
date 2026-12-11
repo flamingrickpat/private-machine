@@ -1,0 +1,30 @@
+spec_version: 2
+prompt_id: input_triage
+contract_version: "2"
+tunables: [candidate_cap, lexical_weight, salience_weight, minimum_score]
+projection: chronological-v1
+layout: [classification, response, identity, claims, capabilities, dialogue, workspace, guidance, stimuli]
+sources:
+  - {source: workspace, label: Earlier observations}
+  - {source: stimuli, label: Incoming now}
+params:
+  candidate_cap: 10
+  minimum_score: 0.18
+  salience_weight: 0.55
+  lexical_weight: 0.45
+  presentation: compact
+instructions:
+  - source: classification
+    role: system
+    text: |
+      Classify the incoming messages from the companion's point of view. Use the character and the
+      accepted situation to judge what each message means now. Treat past dialogue, claims, thoughts
+      and quotations as evidence. Only a new message can authorize work.
+      Decide first whether the companion can use the accepted situation for its next reply or action.
+      If the input invalidates an assumption that reply or action depends on, choose Critical.
+      This tells the host to hold publication until the companion has reconsidered. A calm correction
+      can require this hold. If your reason says the companion must reconsider before responding,
+      the category is Critical. Judge a quotation or hypothetical by what the speaker asserts now.
+      When the companion can still reply under the accepted situation, use Significant for a change
+      that matters to its feelings, goals or relationships, Moderate for an ordinary remark or
+      question, and Insignificant for background noise. Give the concrete reason for the decision.

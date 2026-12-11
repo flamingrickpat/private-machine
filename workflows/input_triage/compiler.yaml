@@ -1,0 +1,50 @@
+spec_version: 2
+prompt_id: input_triage
+contract_version: "2"
+projection: world-history-v2
+blocks:
+  classification: |
+    Classify the incoming messages from the companion's point of view. Use the character and the
+    accepted situation to judge what each message means now. Treat past dialogue, claims, thoughts
+    and quotations as evidence. Only a new message can authorize work.
+    Decide first whether the companion can use the accepted situation for its next reply or action.
+    If the input invalidates an assumption that reply or action depends on, choose Critical.
+    This tells the host to hold publication until the companion has reconsidered. A calm correction
+    can require this hold. If your reason says the companion must reconsider before responding,
+    the category is Critical. Judge a quotation or hypothetical by what the speaker asserts now.
+    When the companion can still reply under the accepted situation, use Significant for a change
+    that matters to its feelings, goals or relationships, Moderate for an ordinary remark or
+    question, and Insignificant for background noise. Give the concrete reason for the decision.
+params:
+  candidate_cap: {type: int, default: 10, domain: {min: 1, max: 30}, tune: true}
+  lexical_weight: {type: float, default: 0.45, domain: {min: 0, max: 1}, tune: true}
+  salience_weight: {type: float, default: 0.55, domain: {min: 0, max: 1}, tune: true}
+  minimum_score: {type: float, default: 0.18, domain: {min: 0, max: 1}, tune: true}
+# Global packing compares the normalized BM25 and activation scores across all pools.
+selection:
+  candidate_cap: {param: candidate_cap}
+  lexical_weight: {param: lexical_weight}
+  salience_weight: {param: salience_weight}
+  minimum_score: {param: minimum_score}
+sources:
+  classification: {from: {kind: authorized_records, pool: classification}, order: {by: contract}}
+  identity: {from: {kind: authorized_records, pool: identity}, order: {by: contract}}
+  response: {from: {kind: authorized_records, pool: response}, order: {by: contract}}
+  capabilities: {from: {kind: authorized_records, pool: capabilities}, order: {by: contract}}
+  dialogue: {from: {kind: authorized_records, pool: dialogue}, order: {by: contract}}
+  workspace: {from: {kind: authorized_records, pool: workspace}, order: {by: contract}}
+  guidance: {from: {kind: authorized_records, pool: guidance}, order: {by: contract}}
+  claims: {from: {kind: authorized_records, pool: claims}, order: {by: contract}}
+  stimuli: {from: {kind: authorized_records, pool: stimuli}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.classification }}"}, {reuse: call, text: "{{ source.classification }}"}]}
+  - protocol: {source: identity}
+  - protocol: {source: response}
+  - protocol: {source: capabilities}
+  - chronological: {sources: [dialogue, workspace, guidance, claims]}
+  - citations: true
+  - protocol: {source: stimuli}
+budget: {input_max_tokens: 32768, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

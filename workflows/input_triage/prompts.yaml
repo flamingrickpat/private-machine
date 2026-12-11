@@ -11,6 +11,9 @@ workflow_requests: |
   Use the current speaker's words. Do not take an earlier request, private thought, or persona
   idea as permission. Do not add, relax, or infer requirements. Use the workflow's exact name.
   The task object has the fields workflow_name and constraints.
+  For a new task, set body_operation to null. When a current run is shown, an explicit
+  progress question has body_operation: status and workflow_task: null. Reporting status
+  leaves the run in its current state.
   In workflow_task.constraints, copy exact quotes from that input for explicit quantities,
   items, locations, return conditions, and other task boundaries. Use [] if there are none.
   The worker receives the whole original message, including any requirements you do not quote.
