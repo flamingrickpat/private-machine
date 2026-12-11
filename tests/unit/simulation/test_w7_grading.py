@@ -29,4 +29,3 @@ class ConversationEvidenceTests(unittest.TestCase):
         self.assertIn("Jesse: current user\nSpamuel: current reply", context)
         self.assertIn('"state":"failed"', context)
         self.assertIn("backend failed", context)
-

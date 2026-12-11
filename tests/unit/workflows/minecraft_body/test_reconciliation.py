@@ -225,5 +225,3 @@ class ReconciliationTests(unittest.TestCase):
         supervisor.join_all()
         self.assertEqual(supervisor.status(run["run_id"])["state"], "cancelled")
         self.assertTrue((root / "outbox/world.yaml").exists())
-
-
