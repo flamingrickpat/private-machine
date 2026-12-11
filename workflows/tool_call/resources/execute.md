@@ -40,32 +40,16 @@ Do not invent human ratings.
 
 Write a short account of the result to scratch/result.md.
 Stop after success, an unsatisfactory result, a concrete blocker, or an unresolved effect.
-Return only one JSON object with these fields:
+Return one JSON object with `outcome` and `summary`. Use `succeeded`, `failed`,
+`blocked`, or `uncertain`. Name the observed change or the reason work stopped.
+Include an `uncertainty` list for unresolved effects. Python inventories the local
+outbox and attaches sizes and digests. If you expected a local artifact and it
+is missing, name it as a claim in `artifacts` and report the failure.
+For an external artifact, include an entry in `artifacts` with its `uri`,
+description and server. An external reference remains unverified.
+
+Example for a completed observation:
 
 ```json
-{
-  "outcome": "succeeded",
-  "summary": "A concise account for the companion, with useful artifact references.",
-  "artifacts": [
-    {
-      "path": "outbox/skiing-cat.png",
-      "media_type": "image/png",
-      "description": "The selected generated image.",
-      "server": "image_gen"
-    }
-  ],
-  "observations": [],
-  "quality_assessment": "A personal assessment, or an empty string without a basis.",
-  "uncertainty": []
-}
+{"outcome":"succeeded","summary":"The inspected cell contained sand."}
 ```
-
-Use succeeded, failed, blocked, or uncertain for outcome.
-For each artifact, supply exactly one path or uri.
-Use paths directly inside outbox for local files.
-Use uri for external references.
-Set server to the name of the MCP server that made the artifact, or leave it empty.
-If no artifact exists, return an empty artifacts list.
-If the attempt produced no satisfactory result, use failed.
-If a missing capability or prerequisite prevents useful work, use blocked.
-If the evidence cannot establish the result, use uncertain.

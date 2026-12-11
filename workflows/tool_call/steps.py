@@ -24,6 +24,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import mimetypes
 from pathlib import Path
 from typing import TypedDict, cast
 from collections.abc import Sequence
@@ -46,7 +47,10 @@ from pm_workflows.inputs import InputError
 from pm_workflows.runtime import WorkflowTerminated
 
 from pm.llm.completion import AnswerAttemptsExhausted
-from pm.llm.structured import repair_agent_result
+from pm.llm.structured import agent_report_session
+from pm.llm.prompt_compiler import CompilerRuntime
+from pm.host.durable_files import atomic_json
+from workflows.tool_call.terminal_report import TerminalReportCase, assess_terminal_report
 from pm.llm.multimodal import ImageAttachment
 from pm.constants import CYCLE_RETRY_DELAY_SECONDS, CYCLE_RETRY_MAX_DELAY_SECONDS
 from pm.llm.mcp_config import ToolCallConfig
@@ -54,7 +58,7 @@ from pm.records.media import IMAGE_TYPES
 
 from workflows.tool_call.report import dump_report
 from workflows.tool_call.schemas import (
-    REPORT_PATH, AgentOutcome, ArtifactClaim, ArtifactEvidence, ToolCallReport, ToolCallRequest, ToolCallSeen,
+    REPORT_PATH, ArtifactClaim, ArtifactEvidence, ToolCallReport, ToolCallRequest, ToolCallSeen,
     ToolImage,
 )
 
@@ -126,6 +130,17 @@ def probe_mcp_servers(servers: list[McpServerConfig], settings: McpProbeSettings
     return McpProbeResult(tuple(live), tuple(dead))
 
 
+def inspect_outbox(environment: FolderEnvironment) -> list[ArtifactEvidence]:
+    """Inventory the direct output files after the worker and its tool listeners have stopped."""
+    files: list[ArtifactClaim] = []
+    for path in environment.list_files("outbox"):
+        if path.casefold() == REPORT_PATH.casefold():
+            continue
+        media_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        files.append(ArtifactClaim(path=path, media_type=media_type))
+    return inspect_artifacts(environment, files)
+
+
 def inspect_artifacts(environment: FolderEnvironment, claims: list[ArtifactClaim]) -> list[ArtifactEvidence]:
     """Read local file metadata after the agent stops. Never fetch external URIs.
 
@@ -145,6 +160,8 @@ def inspect_artifacts(environment: FolderEnvironment, claims: list[ArtifactClaim
         else:
             try:
                 environment.check_file_boundary(claim.path, "outbox")
+                if environment.canonical_relative_path(claim.path).casefold() == REPORT_PATH.casefold():
+                    raise ValueError("The host report cannot supply artifact bytes.")
                 metadata = environment.file_metadata(claim.path)
                 item.size_bytes = metadata.size_bytes
                 item.sha256 = metadata.content_sha256
@@ -470,16 +487,26 @@ def _execute(context: RoleContext, report: ToolCallReport, *, private: bool) -> 
         report.rejection_reason = report.summary
         return
 
-    outcome = repair_agent_result(session_result, AgentOutcome, model, instruction=prompt, cancel=runtime.stop_event)
+    inspected = inspect_outbox(environment)
+    worker_return = session_result.stdout
+    if session_result.result_json is not None:
+        worker_return = json.dumps(session_result.result_json, ensure_ascii=False)  # pm-lint: allow PM007 -- exact native wire result
+    case = TerminalReportCase(run_id=request.run_id, companion=tool_context.companion_name,
+        revision=report.instruction_revision, instruction=report.instruction, tool_goal=request.tool_goal,
+        worker_return=worker_return, calls=tuple(report.tool_calls), outbox=tuple(inspected))
+    atomic_json(context.kernel_data / "terminal-report-case.json", case.model_dump(mode="json"))  # pm-lint: allow PM007 -- frozen repair and replay evidence
+    report_session = agent_report_session(model, runtime.stop_event)
+    journal = report_session.model.owner.database or context.kernel_data / "terminal-report.sqlite"
+    embedding = runtime.embedding_service.config if runtime.embedding_service is not None else None
+    compiler = CompilerRuntime(report_session, journal, embedding=embedding)
+    result = assess_terminal_report(case, compiler)
+    outcome = result.assessment
     report.agent_outcome = outcome
-    report.artifacts = inspect_artifacts(environment, outcome.artifacts)
-    report.outcome = outcome.outcome
+    report.artifacts = result.artifacts
+    report.outcome = result.inspected_outcome()
     report.summary = outcome.summary
-    if outcome.outcome == "succeeded" and any(
-        item.claim.path not in {None, REPORT_PATH} and not item.file_verified for item in report.artifacts
-    ):
-        report.outcome = "uncertain"
-        report.summary = "The agent reported success. At least one claimed local file did not pass host inspection."
+    if report.outcome != outcome.outcome:
+        report.summary = "The agent reported success. Host inspection could not verify " + ", ".join(result.missing_claimed_files())
 
     runtime.check_cancelled()
     final = boundary.read(BoundaryReadSettings(close=True))

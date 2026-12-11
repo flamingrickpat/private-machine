@@ -87,13 +87,22 @@ The MCP file of the session holds resolved headers. It is deleted when the sessi
 
 After the session, the host writes `outbox/report.yaml` with the schema `pm.tool-call-report.v1` ([`ToolCallReport`][workflows.tool_call.schemas.ToolCallReport]).
 
+Once tool execution ends, the host inspects each direct outbox file and freezes
+the worker’s final words, assigned goal, recorded calls and file evidence in
+`terminal-report-case.json` in the kernel data directory. A valid assessment
+passes directly to consolidation after the host checks the instruction revision.
+When the assessment needs formatting, a separate model request reads this
+snapshot without tools. Its recipe is `workflows/tool_call/terminal_report.yaml`.
+Use `python -m simulation.terminal_report_replay --help` to compare recipes
+against the same stopped worker and inspect their decisions.
+
 | Field | Meaning |
 | --- | --- |
 | `outcome` | `succeeded`, `failed`, `blocked`, `uncertain`, `cancelled`, or `interrupted` |
 | `accepted` | The agent reported success, and every claimed local file passed host inspection |
 | `verified` | Always false. No generic verifier exists for a tool goal |
-| `agent_outcome` | The agent's own assessment, unchanged |
-| `artifacts` | Each claimed file or URI, with host evidence: size and SHA-256 of local bytes |
+| `agent_outcome` | The accepted native assessment or the formatter’s assessment of the completed work |
+| `artifacts` | Direct outbox files with measured size and SHA-256, missing file claims, and unverified external references |
 | `tool_calls` | The MCP calls in the session record |
 | `tool_images` | The images that tools returned, kept as `outbox/tool-image-<digest>.<ext>` |
 | `action_id`, `action_schema_id`, `source_tick_id`, `correlation_id`, `stimulus_ids` | The links to the source action |

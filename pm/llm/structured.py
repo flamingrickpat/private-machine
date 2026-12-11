@@ -200,6 +200,25 @@ async def complete_json_async(session: ModelSession, messages: Sequence[TurnInpu
             prompt = render_json_correction(correction, render_settings)
 
 
+def agent_report_session(model: AgentModel, cancel: Event | None) -> ModelSession:
+    """Open no-tools inference on the native worker's model and activation owner."""
+    from pm.llm.activation import ModelActivation
+    from pm.llm.config import Connection
+    from pm.llm.stage_model import LazyStageModel
+    # The session hands over a plain secret string; the connection field owns
+    # the masking, so wrap it here instead of keeping a bare string around.
+    if isinstance(model, ConfiguredAgentModel):
+        connection = model.connection
+        activation = model.activation
+    else:
+        # Standalone native callers supply their endpoint directly, without a PM preset.
+        connection = Connection(base_url=model.base_url, model=model.model, api_key=SecretStr(model.api_key),
+                                context_window=model.context_window)
+        activation = ModelActivation()
+    stage = LazyStageModel(connection, activation, live_test=model.live_test)
+    return ModelSession(stage, cancel)
+
+
 def repair_agent_result(result: AgentResult, schema: type[T], model: AgentModel, *, instruction: str,
                         cancel: Event | None = None, budget: SampleBudget | None = None) -> T:
     """Validate an agent's final answer without replay of its tool actions.
@@ -217,21 +236,7 @@ def repair_agent_result(result: AgentResult, schema: type[T], model: AgentModel,
         return parse_response(raw, schema)
     except (JsonOutputError, ValidationError) as error:
         initial_problem = format_error(error)
-    from pm.llm.activation import ModelActivation
-    from pm.llm.config import Connection
-    from pm.llm.stage_model import LazyStageModel
-    # The session hands over a plain secret string; the connection field owns
-    # the masking, so wrap it here instead of keeping a bare string around.
-    if isinstance(model, ConfiguredAgentModel):
-        connection = model.connection
-        activation = model.activation
-    else:
-        # Standalone native callers supply their endpoint directly, without a PM preset.
-        connection = Connection(base_url=model.base_url, model=model.model, api_key=SecretStr(model.api_key),
-                                context_window=model.context_window)
-        activation = ModelActivation()
-    stage = LazyStageModel(connection, activation, live_test=model.live_test)
-    session = ModelSession(stage, cancel)
+    session = agent_report_session(model, cancel)
     generation = GenerationSettings(enable_thinking=model.enable_thinking)
     render_settings = session.renderer_settings_for(generation)
     input = AgentReportCorrectionInput(schema.__name__, instruction,
