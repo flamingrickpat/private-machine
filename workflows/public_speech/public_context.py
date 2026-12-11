@@ -5,6 +5,7 @@ but does not grant disclosure or establish an external event.
 """
 from __future__ import annotations
 
+from workflows.public_speech.minecraft_history import MinecraftHistorySelection, select_minecraft_history
 from workflows.minecraft_body.capabilities import CapabilitySnapshot, CapabilityEvidenceLimit
 from workflows.public_speech.task_receipts import TaskReceipt, render_task_receipt, read_optional_task_receipt
 
@@ -190,6 +191,7 @@ class PublicContext(BaseModel):
     user_frontier: int | None = None
     stimulus_user_ids: list[int] = Field(default_factory=list[int])
     task_receipt: TaskReceipt | None = None
+    minecraft_history: MinecraftHistorySelection | None = None
 
     @field_validator("task_receipt", mode="before")
     @classmethod
@@ -418,6 +420,9 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
                 and record.interlocus == InterlocusType.Public and record.provenance is not None
                 and record.provenance.source_kind in {SourceKind.User, SourceKind.Agent}):
             partner_inputs.append(key)
+    history = select_minecraft_history(view, max(partner_inputs)) if partner_inputs else None
+    if history is not None:
+        ids.update(record.record_id for record in history.records)
     interaction_dependencies: WorkDependencies | None = None
     if request.interaction_dependencies is not None:
         prior = request.interaction_dependencies
@@ -447,7 +452,7 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         head_ids=sorted(ids & set(view.all_knoxels)),
         source_fingerprints={key: source_fingerprint(view.get(key)) for key in ids if key in view.revisions},
         user_frontier=max(users, default=None), task_receipt=request.task_receipt.model_copy(deep=True) if request.task_receipt is not None else None,
-        stimulus_user_ids=partner_inputs,
+        stimulus_user_ids=partner_inputs, minecraft_history=history,
         state_tick=state.tick_id if state is not None else None,
         situational_guidance=guidance,
         action_origin=request.action_origin,
@@ -655,13 +660,15 @@ class ToolEvidence:
     source: str = ""
 
 
-def task_lines(context: PublicContext, receipts: Sequence[ToolEvidence] = ()) -> list[str]:
+def task_lines(context: PublicContext, receipts: Sequence[ToolEvidence] = (), *, include_history: bool = True) -> list[str]:
     """Render task and tool results without removing their verification facts.
 
     The review receives the same result as the generator. A clipped result
     cannot establish whether a claimed file or world fact was returned.
     """
     lines: list[str] = []
+    if include_history and context.minecraft_history is not None:
+        lines.extend(context.minecraft_history.lines())
     task = context.task_receipt
     if task:
         body = context.capabilities.minecraft

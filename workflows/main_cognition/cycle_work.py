@@ -64,6 +64,7 @@ from workflows.main_cognition.schemas import (
     TriageResult,
     WorkflowOption,
 )
+from workflows.public_speech.minecraft_history import MinecraftHistorySelection
 from workflows.public_speech.public_context import PublicContext
 from workflows.main_cognition.interval_review import IntervalReview
 from pm.memory.reconsolidation.assessment import MemoryWorkAssessment
@@ -124,6 +125,7 @@ class CycleRequest(BaseModel):
     stimuli: list[Stimulus] = Field(default_factory=list[Stimulus])
     memory_candidates: list[MemoryCandidate] = Field(default_factory=list[MemoryCandidate])
     memory_trace: RetrievalTrace | None = None
+    minecraft_histories: tuple[MinecraftHistorySelection, ...] = ()
     latest_body_observation: str = ""
     latest_body_observation_id: int | None = None
     runtime_orientation: str = ""

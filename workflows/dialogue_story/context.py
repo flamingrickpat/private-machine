@@ -68,7 +68,8 @@ def render_story(input: StoryRenderInput, settings: RenderSettings) -> RenderedP
         story = input.request
         public = story.public_context
         if (story.minecraft_death_record_id is not None and input.rejected_answer and story.current_message_id is not None
-                and public is not None and public.task_receipt is None and not public.capabilities.minecraft.active_work
+                and public is not None and public.task_receipt is None and public.minecraft_history is None
+                and not public.capabilities.minecraft.active_work
                 and not story.images and not story.required_evidence_ids):
             system = Turn(Role.System, f"Revise {story.companion_name}'s reply to {story.partner_name} after a Minecraft death. "
                 "Keep the character's voice and answer the player's actual question in one or two spoken sentences. "
@@ -97,10 +98,16 @@ def render_story(input: StoryRenderInput, settings: RenderSettings) -> RenderedP
                            for item in planned.history.items)
         decisions += tuple(EvidenceDecision(record_id, 0.0, False, "coarsest lifetime cover exceeds actual prompt headroom")
                            for record_id in planned.history.omitted_feature_ids)
+    public = planned.request.public_context
+    historical_ids: tuple[int, ...] = ()
+    if public is not None and public.minecraft_history is not None:
+        historical_ids = tuple(row.record_id for row in public.minecraft_history.records)
+        decisions += tuple(EvidenceDecision(key, 1.0, True, "dated Minecraft receipt") for key in historical_ids)
     rendered = require_rendered_prompt("story generation", planned.selection.turns, settings, decisions,
         selected_groups=planned.selection.included)
     return replace(rendered, temporal_history=planned.history, temporal_history_measurement=planned.history_measurement,
-                   visible_source_ids=planned.selection.source_ids, required_source_ids=planned.request.required_evidence_ids)
+                   visible_source_ids=tuple(dict.fromkeys((*planned.selection.source_ids, *historical_ids))),
+                   required_source_ids=tuple(dict.fromkeys((*planned.request.required_evidence_ids, *historical_ids))))
 
 
 def select_story_prompt(

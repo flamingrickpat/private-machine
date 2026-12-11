@@ -172,6 +172,7 @@ from workflows.main_cognition.story_prefix import shard_label
 from workflows.main_cognition.cycle_commits import (
     active_goal_texts, active_intentions, apply_appraisal, apply_goal_changes,
 )
+from workflows.public_speech.minecraft_history import MinecraftHistorySelection, select_minecraft_history
 from workflows.public_speech.public_context import build_public_context
 from workflows.public_speech.dependencies import latest_partner_input
 from workflows.public_speech.situational_guidance import build_situational_guidance
@@ -827,7 +828,14 @@ class MainCogLoop(CognitiveWorkflow):
         memory_work = None
         if any(option.name == "memory_reconsolidation" for option in available_workflows):
             memory_work = self.memory_work_reader.assess(memory_view, source_scopes, cycle_time)
+        histories: list[MinecraftHistorySelection] = []
+        for stimulus in stimuli:
+            if stimulus.source == "user_input" and stimulus.knoxel_id in memory_view.revisions:
+                history_selection = select_minecraft_history(memory_view, stimulus.knoxel_id)
+                if history_selection is not None:
+                    histories.append(history_selection)
         request = CycleRequest(
+            minecraft_histories=tuple(histories),
             images=tuple(captured_images[key] for key in sorted(captured_images)),
             interaction_source_ids=interaction_sources,
             workflow_request_source_ids=sorted(task_sources),
@@ -1129,6 +1137,9 @@ class MainCogLoop(CognitiveWorkflow):
         changes.expect_metadata_version("control_kind", "attention_focus", self._focus_family_revisions)
         for dependency in self._stimulus_dependencies.values():
             changes.expect_source(dependency)
+        for selection in request.minecraft_histories:
+            for record in selection.records:
+                changes.expect_source(capture_source(self._memory_view, record.record_id, current_head=False))
         for source_id, revision in self._focus_source_revisions.items():
             changes.expect_revision(source_id, revision)
         # Guidance presents current interpretations and purposes. A historical

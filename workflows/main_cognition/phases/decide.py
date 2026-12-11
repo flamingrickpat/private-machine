@@ -170,6 +170,11 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
     instruction = fit_shard_instruction(template, values,
         frozenset({"stimuli", "affect", "experience", "impulses", "goals", "managed_runs"}),
         work.request.images, prefix.settings)
+    for selection in reversed(work.request.minecraft_histories):
+        if selection.source_id in group.stimulus_ids:
+            # Append frozen evidence as text after substituting task placeholders.
+            instruction += "\n\n" + "\n".join(selection.lines())
+            break
     return prefix.ask(instruction)
 
 

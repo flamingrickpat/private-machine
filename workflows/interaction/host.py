@@ -55,6 +55,7 @@ from workflows.main_cognition.action_request import partner_key, request_shards
 from workflows.main_cognition.cycle_commits import active_intentions
 from workflows.main_cognition.schemas import ActionDispatch, ActionMetadata, ActionRequest
 from workflows.main_cognition.story_prefix import shard_label
+from workflows.public_speech.minecraft_history import select_minecraft_history
 from workflows.public_speech.dependencies import InteractionContextChanged, capture_dependencies, validate_dependencies
 from workflows.public_speech.publication_control import ReplySuperseded
 
@@ -287,7 +288,12 @@ class Interaction(CognitiveWorkflow):
             base.cycle.capabilities = list(self.ghost.ghost_config.supported_capabilities)
             partner = base.cycle.stimuli[0].entity_id
             base.cycle.managed_runs = self.main_cognition.partner_managed_runs(partner, view.get(source_ids[0]).scope)
-            dependencies = capture_dependencies(view, sorted(base.evidence.record_fingerprints),
+            selection = select_minecraft_history(view, max(source_ids))
+            source_dependencies = set(base.evidence.record_fingerprints)
+            if selection is not None:
+                base.cycle.minecraft_histories = (selection,)
+                source_dependencies.update(record.record_id for record in selection.records)
+            dependencies = capture_dependencies(view, sorted(source_dependencies),
                 guidance_tick=previous.tick_id, critical_epoch=self.cognitive_control.publication_epoch(),
                 partner_entity_id=partner, scopes=[view.get(key).scope for key in source_ids],
                 entity_contexts=[context for guidance in base.cycle.situational_guidance
