@@ -803,7 +803,8 @@ class RunEngine:
                 self.state["status"] = "running"
                 self.save()
                 recipe = self.plan.director.actor_writer_recipe or ActorWriterRecipe.load(source.source / "simulation/actor_writer.yaml")
-                agent_settings = SimulationAgentSettings(actor_writer_recipe=recipe)
+                agent_settings = SimulationAgentSettings(actor_writer_recipe=recipe,
+                    review_recipes=source.source / "simulation/review_recipes")
                 agents = Agents(str(source.config), attempt, cancel=self.request, settings=agent_settings)
                 while not self.request.is_set() and (self.plan.open_ended_minecraft or self.state["step_index"] < len(self.plan.steps)):
                     try:

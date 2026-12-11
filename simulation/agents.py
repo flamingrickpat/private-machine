@@ -28,15 +28,13 @@ from pm.llm.activation import ModelActivation
 from pm.llm.generation import GenerationSettings
 from pm.llm.http_client import ModelError
 from pm.llm.structured import JsonOutputError
-from pm.context_render.correction import render_regeneration_feedback
-from pm.context_render.turns import Role, Turn
-from pm.context_render.prompt import require_rendered_prompt
 from simulation.actor_writer import ActorWriterRecipe, DEFAULT_ACTOR_RECIPE
 from pm.llm.config import LlmPreset, load_config, resolve_connection
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.session import ModelSession
 from pm.context_render.prompt import RendererCaptureOptions
 from simulation import rendering
+from simulation.director_review import FactDeliveries, Issue, ReviewCase, ReviewResult, ReviewTask, SimulationReviewers, StageAnswer, VerbatimRepeat
 from pm.host.durable_files import atomic_json
 from simulation.plans import ScenarioPlan, ExtractedFacts, ActorTurn, ActorDraftReview, Fact, Step, StageJudgment
 from simulation.actors import ActorIdentity, ActorProfile, ConversationTurn, DeliveryEvidence, HistoricalTurn
@@ -54,12 +52,9 @@ T = TypeVar("T", bound=BaseModel)
 class SimulationOperation(StrEnum):
     ReplyTiming = "actor_reply_timing"
     Actor = "participant_actor"
-    ActorReview = "actor_draft_check"
     Facts = "scenario_facts"
     Plan = "scenario_plan"
-    PlanReview = "scenario_plan_check"
     DayPlan = "plan_day"
-    Stage = "stage_director"
     Rating = "conversation_rating"
     Observation = "run_observation"
     AssessGoal = "assess_run_goal"
@@ -109,7 +104,9 @@ class DraftRequest(BaseModel):
     """Actor input with a bounded window of correction feedback."""
 
     context: ActorContext
+    # Legacy captured cases may contain rejected prose; it is audit-only.
     rejected_drafts: list[RejectedDraft] = Field(default_factory=list[RejectedDraft])
+    director_notes: tuple[str, ...] = ()
 
 
 class ActorWritingCase(BaseModel):
@@ -139,7 +136,7 @@ class PlanRequest(BaseModel):
     start_time: datetime
     speaker_name: str
     companion_name: str
-    correction: str = ""
+    director_notes: tuple[str, ...] = ()
 
 
 class PlanningRequest(PlanRequest):
@@ -158,18 +155,12 @@ class StageContext(BaseModel):
     delivered_fact_ids: list[str]
 
 
-class PlanDraftReview(BaseModel):
-    """Semantic scene review before any actor can see the plan."""
-
-    accepted: bool
-    reason: str
-
-
 @dataclass(frozen=True, slots=True)
 class SimulationAgentSettings:
     preset: LlmPreset = LlmPreset.Default
     renderer_capture: RendererCaptureOptions | None = None
     actor_writer_recipe: ActorWriterRecipe | None = None
+    review_recipes: Path = Path(__file__).with_name("review_recipes")
 
 
 class Agents:
@@ -194,6 +185,7 @@ class Agents:
         self.actor_writer_recipe = settings.actor_writer_recipe or ActorWriterRecipe.load(DEFAULT_ACTOR_RECIPE)
         self._history: dict[str, HistoryIndex] = {}
         self.session = ModelSession(self.model, cancel)
+        self.reviewers = SimulationReviewers(self.session, evidence, settings.review_recipes)
 
     def prompt_input(self, operation: SimulationOperation, instruction: str, payload: BaseModel,
                      schema: str) -> rendering.SimulationPromptInput:
@@ -207,24 +199,15 @@ class Agents:
             case SimulationOperation.ReplyTiming:
                 assert isinstance(payload, DraftRequest)
                 return rendering.actor_draft_input(payload, instruction, schema)
-            case SimulationOperation.ActorReview:
-                assert isinstance(payload, ReviewRequest)
-                return rendering.actor_review_input(payload, instruction, schema)
             case SimulationOperation.Facts:
                 assert isinstance(payload, PlanRequest)
                 return rendering.facts_input(payload, instruction, schema)
             case SimulationOperation.Plan:
                 assert isinstance(payload, PlanningRequest)
                 return rendering.planning_input(payload, instruction, schema)
-            case SimulationOperation.PlanReview:
-                assert isinstance(payload, ScenarioPlan)
-                return rendering.plan_review_input(payload, instruction, schema)
             case SimulationOperation.DayPlan:
                 assert isinstance(payload, DayRequest)
                 return rendering.day_input(payload, instruction, schema)
-            case SimulationOperation.Stage:
-                assert isinstance(payload, StageContext)
-                return rendering.stage_input(payload, instruction, schema)
             case SimulationOperation.Rating:
                 assert isinstance(payload, RatingInput)
                 return rendering.rating_input(payload, instruction, schema)
@@ -254,27 +237,7 @@ class Agents:
                 for citation in result.citations:
                     if citation.index not in evidence or citation.quote not in evidence[citation.index]:
                         raise JsonOutputError("A rating citation must quote an exact delivery in this section.")
-            case SimulationOperation.Stage:
-                assert isinstance(result, StageJudgment) and isinstance(payload, StageContext)
-                facts = {fact.id: fact for fact in payload.scenario.facts}
-                delivered = set(payload.delivered_fact_ids)
-                supported = set(result.supported_fact_ids)
-                unknown = supported - set(facts)
-                if unknown:
-                    raise JsonOutputError(f"Unknown supported facts: {sorted(unknown)}.")
-                outside = supported - set(payload.stage.fact_ids) - delivered
-                if outside:
-                    raise JsonOutputError(f"Facts outside this stage: {sorted(outside)}.")
-                messages = {turn.delivery_id: turn for turn in payload.conversation if turn.kind == "actor"}
-                for fact_id in sorted(supported - delivered):
-                    for delivery_id in result.fact_evidence[fact_id]:
-                        message = messages.get(delivery_id)
-                        if message is None or message.target != payload.stage.target:
-                            raise JsonOutputError(f"{delivery_id!r} is not an actor delivery to {payload.stage.target}.")
-                        at = facts[fact_id].at
-                        if at is not None and message.timestamp != at:
-                            raise JsonOutputError(f"{delivery_id!r} was not delivered at {at.isoformat()}.")
-            case SimulationOperation.Actor | SimulationOperation.ReplyTiming | SimulationOperation.ActorReview | SimulationOperation.Facts | SimulationOperation.PlanReview:
+            case SimulationOperation.Actor | SimulationOperation.ReplyTiming | SimulationOperation.Facts:
                 pass
             case SimulationOperation.Observation:
                 assert isinstance(result, ObservationFinding) and isinstance(payload, Observation)
@@ -315,10 +278,6 @@ class Agents:
         frozen = rendering.render_simulation_prompt(prompt_input, settings)
         correction = ""
         rejected_answer = ""
-        if writer and isinstance(payload, DraftRequest) and payload.rejected_drafts:
-            previous = payload.rejected_drafts[-1]
-            correction = previous.reason
-            rejected_answer = previous.draft.content
         rejected_diagnostics: list[str] = []
         failure_delay = AGENT_RETRY_DELAY_SECONDS
         generation = GenerationSettings()
@@ -327,10 +286,9 @@ class Agents:
         while True:
             call_id = uuid4().hex
             if writer and correction:
-                feedback = render_regeneration_feedback(prompt_input.operation, correction, settings)
-                repaired = (*frozen.turns, Turn(Role.Assistant, rejected_answer), Turn(Role.User, feedback.text))
-                rendered = require_rendered_prompt(prompt_input.operation, repaired,
-                    settings.without_correction_reserve(), frozen.evidence)
+                repaired = replace(prompt_input, director_notes=(*prompt_input.director_notes,
+                    "The next output is a single in-character chat message."))
+                rendered = rendering.render_simulation_prompt(repaired, settings.without_correction_reserve())
             elif correction:
                 captured_input = replace(prompt_input, correction=correction, rejected_answer=rejected_answer)
                 rendered = rendering.render_simulation_prompt(captured_input, settings)
@@ -390,38 +348,29 @@ class Agents:
                                "output": output, "result": result.model_dump(mode="json")})
             return result
 
-    def review(self, context: ActorContext, draft: ActorTurn, future_facts: list[Fact], *,
-               actor_case: Path | None = None) -> ActorDraftReview:
-        """Require historical voice, correct identity, natural chat, and consistency."""
-        return self.call(SimulationOperation.ActorReview,
-            "Review the user's next message to their AI companion. Immersion is the highest priority. "
-            "Compare with the exact public history: cadence, informality, emotional stance and relationship. "
-            "Before any shared history exists, judge voice against the human's guidance and allow first-contact uncertainty. "
-            "If the previous turn was the user's, reject a near-repeat of their unanswered request unless the scene explicitly calls for repetition. "
-            "Reject parser diagnostics or model/transport error messages presented as the user's own dialogue. "
-            "Reject logbook reports, checklist recitation, evaluator language, robotic commitments, or addressing PM "
-            "as a name when the companion has another name. They are user and AI companion; do not invent physical "
-            "co-presence. Names are context.identity.speaker_name and context.identity.companion_name. Natural unnamed address is fine. "
-            "When a Minecraft recipient is specified, use identity_correct=false if the draft addresses another "
-            "player directly or divides instructions between addressees. Mentioning teammates or asking the "
-            "recipient to coordinate with them is appropriate. "
-            "Facts are semantic constraints, not required wording. A commitment can be a choice or stance, not an oath. "
-            "Time is established by context.at; the speaker need not announce the date or exact clock time. "
-            "Facts may emerge across several turns. Missing facts in this one draft are not a reason to reject. "
-            "Check who owns each action against the scene and private intent. If the user is asking the "
-            "companion to do a job, reject a draft that assigns that job to the user. Read first-person "
-            "job descriptions as the speaker's own unless the draft actually asks the other person to act. "
-            "Quote the draft's wording when judging disputed ownership. In a game scene, "
-            "check the user's claimed actions and discoveries against their role and the supplied evidence. "
-            "When the scene asks for work in a live game, reject wording that turns the request into pretend play. "
-            "A claim to have scouted a site or seen terrain requires support even when the detail is plausible. "
-            "For either mismatch set scenario_consistent=false and identify the conflicting claim. "
-            "Reject contradictions or a future scheduled event claimed to have already happened. Plausible incidental "
-            "details and future intentions such as buying a litter box are allowed. Do not reject ordinary "
-            "figurative speech or playful personification already present in this relationship. "
-            "Return four independent checks and accepted=true only when all pass, with a specific reason.",
-            ReviewRequest(context=context, draft=draft, future_facts=future_facts), schema=ActorDraftReview,
-            actor_case=actor_case)
+    def review(self, context: ActorContext, draft: ActorTurn, future_facts: list[Fact]) -> ActorDraftReview:
+        """Only actionable, quoted findings can request a private rewrite."""
+        request = ReviewRequest(context=context, draft=draft, future_facts=future_facts)
+        prompt = rendering.actor_review_input(request)
+        directions = (context.intent, *(fact.text for fact in context.current_facts))
+        case = ReviewCase.capture(ReviewTask.Actor, draft.content, prompt, directions=directions)
+        last = context.conversation[-1] if context.conversation else None
+        words = draft.content.casefold().split()
+        # Short echoes and laughter can be natural; the host certifies only a complete repeated sentence.
+        if (last is not None and last.speaker == context.identity.speaker_name and len(words) >= 8
+                and words == last.text.casefold().split()):
+            case.verbatim_repeat = VerbatimRepeat(excerpt=draft.content[:120])
+        result = self.reviewers.evaluate(case)
+        blocked = result.answer.blocking_findings() if result.answer is not None else ()
+        issues = {finding.kind for finding in blocked}
+        reason = "; ".join(f"{finding.effective_severity.value} {finding.kind.value}: {finding.quote}" for finding in blocked)
+        review = ActorDraftReview(accepted=not blocked, voice_faithful=Issue.OutOfCharacter not in issues,
+            identity_correct=Issue.Identity not in issues,
+            natural_dialogue=not bool(issues & {Issue.Repetition, Issue.Gibberish}),
+            scenario_consistent=not bool(issues & {Issue.Event, Issue.Future, Issue.Constraint}),
+            reason=reason or result.diagnostic or "No actionable finding.", director_notes=result.director_notes,
+            review_build_id=result.build_id, scored=result.answer is not None)
+        return review
 
     def _history_index(self, profile: ActorProfile, home: Path) -> HistoryIndex:
         """Build one in-memory index per source checkpoint and reuse it."""
@@ -452,14 +401,14 @@ class Agents:
               profile: ActorProfile, home: Path) -> ActorTurn:
         """Sample grounded user speech until the immersion check accepts it."""
         context = self._prepare_context(context, profile, home)
-        rejected: list[RejectedDraft] = []
+        director_notes: tuple[str, ...] = ()
         while True:
-            case = ActorWritingCase(request=DraftRequest(context=context, rejected_drafts=rejected[-3:]),
+            case = ActorWritingCase(request=DraftRequest(context=context, director_notes=director_notes),
                                     future_facts=future_facts)
             outcome = self.evaluate_actor_draft(case)
             if outcome.review.accepted:
                 return outcome.draft
-            rejected.append(RejectedDraft(draft=outcome.draft, reason=outcome.review.reason))
+            director_notes = outcome.review.director_notes
 
     def evaluate_actor_draft(self, case: ActorWritingCase) -> ActorWritingResult:
         """Write and review one draft. An isolated replay uses this path without delivery."""
@@ -468,17 +417,17 @@ class Agents:
         atomic_json(capture / "recipe.json", self.actor_writer_recipe.model_dump(mode="json"))  # pm-lint: allow PM007 -- frozen actor evidence file
         draft = self.call(SimulationOperation.Actor, self.actor_writer_recipe.instruction, case.request,
                           schema=ActorTurn, actor_case=capture)
-        review = self.review(case.request.context, draft, case.future_facts, actor_case=capture)  # pm-lint: allow PM003 -- typed fact list for the reviewer
+        review = self.review(case.request.context, draft, case.future_facts)  # pm-lint: allow PM003 -- typed fact list for the reviewer
         outcome = ActorWritingResult(draft=draft, review=review)
         atomic_json(capture / "result.json", outcome.model_dump(mode="json"))  # pm-lint: allow PM007 -- frozen actor evidence file
         return outcome
 
     def plan(self, brief: str, start_time: datetime, profile: ActorProfile) -> ScenarioPlan:
         """Extract semantic facts, then plan scenes without prescribing dialogue."""
-        correction = ""
+        director_notes: tuple[str, ...] = ()
         while True:
             payload = PlanRequest(brief=brief, start_time=start_time, speaker_name=profile.speaker_name,
-                                  companion_name=profile.companion_name, correction=correction)
+                                  companion_name=profile.companion_name, director_notes=director_notes)
             facts = self.call(SimulationOperation.Facts,
                 "Extract mandatory events and commitments. kind is event or commitment. Keep semantic meaning, "
                 "not required wording. Use string IDs and ISO timestamps with explicit UTC offsets. Interpret "
@@ -501,44 +450,44 @@ class Agents:
                 "Retain timed events exactly; no model-call or execution-time limits. Apply correction feedback.",
                 PlanningRequest(brief=payload.brief, start_time=payload.start_time,
                     speaker_name=payload.speaker_name, companion_name=payload.companion_name,
-                    correction=payload.correction, extracted=facts), schema=ScenarioPlan)
-            review = self.call(SimulationOperation.PlanReview,
-                "Check a text-based companion simulation plan for immersive execution. Public user messages "
-                "are how the harness represents every event and commitment; requiring semantic public evidence "
-                "is correct. A natural report or choice counts. Do not reject 'tell', 'make clear', or 'report' "
-                "alone. Reject prescribed wording, formal declarations, or additional scenario requirements. "
-                "Reject any fact or scene that exposes later "
-                "events before their time, including a future setback merged into an initial commitment. "
-                "Initial keeping and still keeping after a setback must have separate scene facts. "
-                "Reject invented mandatory details, exact wording, formal oaths, a recipient named PM when the "
-                "brief names someone else, or completion dependent on companion agreement. "
-                "A choice already firm in the brief must not become undecided. Every requested event and "
-                "continued commitment must remain required at the appropriate scene time. "
-                "This is a text conversation: events are represented by natural messages, not verified physical "
-                "actions. A goodnight or going-to-bed message establishes the sleep transition; do not demand "
-                "physical proof of sleep or a literal 'I am asleep' utterance. Timing is delivery metadata. "
-                "Instructions are current circumstances and private goals, not evaluation dialogue scripts. "
-                "Return accepted and a specific correction reason.", plan, schema=PlanDraftReview)
-            if review.accepted:
+                    director_notes=director_notes, extracted=facts), schema=ScenarioPlan)
+            review = self.review_plan(plan)
+            if not review.director_notes:
                 return plan
-            correction = review.reason
+            director_notes = review.director_notes
+
+    def review_plan(self, plan: ScenarioPlan) -> ReviewResult:
+        """Review the plan against its original brief and return private scene directions."""
+        prompt = rendering.plan_review_input(plan)
+        material = "\n".join([*(fact.text for fact in plan.facts), *(rendering.scene_text(step) for step in plan.steps)])
+        case = ReviewCase.capture(ReviewTask.Plan, material, prompt, directions=tuple(plan.brief.splitlines()))
+        return self.reviewers.evaluate(case)
 
     def judge(self, context: StageContext) -> StageJudgment:
-        """Judge semantic facts against recorded public deliveries and their times.
-
-        ``check`` validates the cited facts and deliveries against the run; a
-        rule it breaks is re-asked inside the call.
-        """
-        return self.call(SimulationOperation.Stage, "Review this stage against the actual delivered messages and PM replies. "
-            "Return {step_complete:boolean,supported_fact_ids:[string],fact_evidence:{fact_id:[delivery_id]},reason:string,failure:string|null}. "
-            "Facts need semantic evidence in delivered conversation. Time is delivery metadata, not required spoken wording. "
-            "Commitments are natural choices or stance, not formal oaths. The companion is named companion_name, not PM. "
-            "Plausible incidental details and future intentions are allowed. A missing reply alone is not failure. "
-            "Only cite fact IDs assigned to this stage or already delivered earlier. "
-            "Cite the exact delivery_id of the actor message that supports each fact. Companion speech is not actor evidence. "
-            "Never skip mandatory facts. Request more conversation by returning step_complete:false. "
-            "Companion disagreement is allowed; the actor must retain the scenario's commitments. "
-            "Failure means the actor contradicts the required facts or an engineering failure prevents execution. "
-            "A timed future event must not be introduced before its stage time. "
-            "Do not rate companion quality; human review remains separate.",
-            context, schema=StageJudgment)
+        """Count semantic delivery against recorded IDs, target and fact time."""
+        eligible: list[FactDeliveries] = []
+        for fact in context.scenario.facts:
+            if fact.id not in context.stage.fact_ids or fact.id in context.delivered_fact_ids:
+                continue
+            delivery_ids = tuple(row.delivery_id for row in context.conversation if row.kind == "actor"
+                                 and row.target == context.stage.target and row.delivery_id
+                                 and (fact.at is None or row.timestamp == fact.at))
+            eligible.append(FactDeliveries(fact_id=fact.id, delivery_ids=delivery_ids))
+        if eligible and not any(row.delivery_ids for row in eligible):
+            return StageJudgment(step_complete=False, supported_fact_ids=[], fact_evidence={},
+                                 reason="No actor delivery to this target at an eligible time.")
+        messages = "\n".join(turn.content for turn in context.conversation
+                             if turn.kind == "actor" and turn.timestamp >= context.stage.at and turn.target == context.stage.target)
+        case = ReviewCase.capture(ReviewTask.Stage, messages, rendering.stage_input(context), tuple(eligible))
+        case.earlier_source_by_delivery = {turn.delivery_id: f"delivery:{index}"
+            for index, turn in enumerate(context.conversation) if turn.delivery_id and turn.timestamp < context.stage.at}
+        result = self.reviewers.evaluate(case)
+        answer = result.answer
+        if not isinstance(answer, StageAnswer):
+            raise TypeError("Stage review requires a validated delivery certificate.")
+        evidence = {row.fact_id: list(row.delivery_ids) for row in answer.supported}
+        failures = answer.blocking_findings()
+        reason = "; ".join(f"{row.fact_id}: {', '.join(row.delivery_ids)}" for row in answer.supported)
+        failure = "; ".join(f"{finding.kind.value}: {finding.quote}" for finding in failures) or None
+        return StageJudgment(step_complete=answer.step_complete, supported_fact_ids=list(evidence),
+                             fact_evidence=evidence, reason=reason or "No new fact deliveries.", failure=failure)

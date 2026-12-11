@@ -1,0 +1,31 @@
+spec_version: 2
+prompt_id: stage_director
+contract_version: "1"
+blocks:
+  review: |
+    Decide which mandatory facts this actor has publicly communicated. Cite a recorded actor
+    delivery to this recipient at the eligible time. A natural invitation establishes an invitation;
+    it cannot establish a companion reply or a completed world action. Recognize natural reports and
+    commitments without demanding oaths, formal diction or spoken clock times. A missing reply or
+    an unmentioned fact remains pending, not a finding. Do not veto semantic completion for sarcasm
+    or irony (info) or approximation, omissions and small human slips (warning). A materially
+    contradicted mandatory commitment is error. Actual gibberish or out-of-character system text
+    is critical. Restrict findings to actor deliveries. When facts are still pending, set
+    step_complete false. Keep unsupported facts out of supported.
+params:
+  candidate_cap: {type: int, default: 6, domain: {min: 0, max: 32}, tune: true}
+selection:
+  candidate_cap: {param: candidate_cap}
+sources:
+  contract: {from: {kind: authorized_records, pool: contract}, order: {by: contract}}
+  history: {from: {kind: authorized_records, pool: history}, order: {by: contract}}
+  scene: {from: {kind: authorized_records, pool: scene}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.review }}"}]}
+  - protocol: {source: contract}
+  - protocol: {source: history}
+  - protocol: {source: scene}
+budget: {input_max_tokens: 32768, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

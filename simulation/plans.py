@@ -201,6 +201,9 @@ class ActorDraftReview(BaseModel):
     natural_dialogue: bool
     scenario_consistent: bool
     reason: str
+    director_notes: tuple[str, ...] = ()
+    review_build_id: str | None = None
+    scored: bool = True
 
     @model_validator(mode="after")
     def consistent_verdict(self) -> Self:

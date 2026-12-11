@@ -15,7 +15,7 @@ from simulation.agents import Agents, ActorWritingCase, ActorWritingResult, Simu
 class ActorCandidate(BaseModel):
     recipe: Path
     result: ActorWritingResult
-    checks_passed: int
+    checks_passed: int | None
     elapsed_seconds_including_review: float
 
 
@@ -37,7 +37,7 @@ def compare_actor_recipes(case_path: Path, recipes: list[Path], config: Path, ou
         seconds = monotonic() - started
         review = result.review
         checks = (review.voice_faithful, review.identity_correct, review.natural_dialogue, review.scenario_consistent)
-        comparison.candidates.append(ActorCandidate(recipe=recipe_path, result=result, checks_passed=sum(checks),
+        comparison.candidates.append(ActorCandidate(recipe=recipe_path, result=result, checks_passed=sum(checks) if review.scored else None,
                                                     elapsed_seconds_including_review=seconds))
         atomic_json(output / "comparison.json", comparison.model_dump(mode="json"))  # pm-lint: allow PM007 -- replay comparison file
     return comparison
