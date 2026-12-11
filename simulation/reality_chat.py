@@ -12,16 +12,19 @@ from hashlib import sha256
 from pathlib import Path
 from threading import Event, Lock
 from uuid import UUID
+from typing import Literal
 
 from pm_coder import (
     ModelRequestPolicy, SessionStore, build_settings, connected_agent, is_openrouter_endpoint, make_model, owned_model_client,
     run_turn, thinking_body,
 )
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+import yaml
 from pydantic_ai import Agent, ModelRetry, Tool
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.openai import OpenAIChatModelSettings
 
+from pm.host.durable_files import atomic_json
 from pm.utils.llm_validation import format_error
 from pm.llm.concurrency import connection_admission
 from pm.llm.config import Connection
@@ -46,6 +49,21 @@ Point out missing evidence, uncertainty and counterexamples. Keep observations s
 The only material you can inspect is the evidence provided for this conversation."""
 
 
+class RealityChatRecipe(BaseModel):
+    """The operator-facing prose calibration, recorded alongside the native tool transcript."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    version: Literal[1]
+    prose_review: str = Field(min_length=1)
+
+    @classmethod
+    def load(cls, path: Path) -> RealityChatRecipe:
+        return cls.model_validate(yaml.safe_load(path.read_text(encoding="utf-8-sig")))
+
+
+DEFAULT_RECIPE = Path(__file__).with_name("review_recipes") / "reality_chat.yaml"
+
+
 class ReviewExchange(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     question: str
@@ -54,12 +72,21 @@ class ReviewExchange(BaseModel):
 
 class RealityChat:
     def __init__(self, evidence: RealityEvidence, connection: Connection, transcript_root: Path, session_id: UUID,
-                 prior_turns: tuple[ReviewExchange, ...] = ()) -> None:
+                 prior_turns: tuple[ReviewExchange, ...] = (), *, recipe: RealityChatRecipe | None = None) -> None:
         self.evidence = evidence
         self.connection = connection
         self.stop = Event()
         self.turn_lock = Lock()
         self.session = SessionStore.open(transcript_root, session_id.hex, log_root=transcript_root)
+        # Pin the operator rubric for follow-ups. An isolated comparison uses a fresh session ID.
+        recipe_path = self.session.path / "operator-recipe.json"
+        if recipe_path.exists():
+            self.recipe = RealityChatRecipe.model_validate_json(recipe_path.read_bytes())
+            if recipe is not None and recipe != self.recipe:
+                raise ValueError("A different operator rubric requires a new review session.")
+        else:
+            self.recipe = recipe if recipe is not None else RealityChatRecipe.load(DEFAULT_RECIPE)
+            atomic_json(recipe_path, self.recipe.model_dump(mode="json"))  # pm-lint: allow PM007 -- frozen operator calibration
         self.exchanges = prior_turns
         self.checkpoint_path = self.session.path / "operator-history.sha256"
 
@@ -145,7 +172,7 @@ class RealityChat:
         # pm-coder's default build_agent also registers filesystem readers.
         evidence_tool = Tool(self.read_evidence, name="read_evidence")  # pm-lint: allow PM003 -- Pydantic AI registers this scoped read as its only tool
         agent: Agent[None, str] = Agent(model=make_model(settings, "reality-check", session=self.session),
-            instructions=INSTRUCTIONS, tools=[evidence_tool], model_settings=model_settings,
+            instructions=INSTRUCTIONS + "\n\n" + self.recipe.prose_review, tools=[evidence_tool], model_settings=model_settings,
             retries=policy.validation_attempts - 1, max_concurrency=1)
         if not self.exchanges:
             question = self.first_question(question)
