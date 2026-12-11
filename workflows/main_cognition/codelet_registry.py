@@ -68,7 +68,7 @@ class CodeletDefinition(BaseModel):
     """One registered codelet, as data. Port of ``SimpleCodelet`` and ``CodeletSignature``.
 
     Texts can hold the placeholders ``{companion_name}`` and
-    ``{entity_name}``. ``execution`` is ``chain``, ``agent``, or empty. An
+    ``{entity_name}``. ``execution`` is ``chain``, ``agent``, ``vignette``, or empty. An
     empty value selects ``agent`` when ``MemoryAccessors`` is the first
     family, else ``chain``. ``stimulus_kinds`` lists the stimulus kinds that match the codelet. An
     empty list matches every stimulus.
@@ -81,11 +81,11 @@ class CodeletDefinition(BaseModel):
     families: list[CodeletFamily] = Field(default_factory=list[CodeletFamily])
     data_aquisation: list[str] = Field(default_factory=list)
     prompt: str = ""
-    execution: Literal["", "chain", "agent"] = ""
+    execution: Literal["", "chain", "agent", "vignette"] = ""
     stimulus_kinds: list[str] = Field(default_factory=list)
 
     def mode(self) -> str:
-        """Return the execution mode: ``chain`` or ``agent``."""
+        """Return the configured mode or the family default."""
         if self.execution:
             return self.execution
         return "agent" if self.families[:1] == [CodeletFamily.MemoryAccessors] else "chain"

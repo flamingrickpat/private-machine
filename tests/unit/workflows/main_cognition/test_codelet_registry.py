@@ -139,8 +139,8 @@ class DefinitionTests(unittest.TestCase):
         }
         self.assertTrue(original_names.issubset(names), original_names.difference(names))
         agents = sorted(name for name, item in names.items() if item.mode() == "agent")
-        self.assertEqual(agents, ["AbandonmentFearAppraisal", "AnalogousEpisodeRecall", "IdentitySpecialNarrative",
-                                  "ToMVignetteSimulator"])
+        self.assertEqual(agents, ["AbandonmentFearAppraisal", "AnalogousEpisodeRecall", "IdentitySpecialNarrative"])
+        self.assertEqual(names["ToMVignetteSimulator"].mode(), "vignette")
         text = " ".join(item.prompt + item.description + " ".join(item.data_aquisation) for item in names.values())
         for name in ("Spamuel", "Jesse", "{user_name}"):
             self.assertNotIn(name, text)

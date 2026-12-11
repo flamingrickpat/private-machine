@@ -22,7 +22,8 @@ Port of the codelet part of ``GhostCodelets.cognitive_cycle`` in
 5. Each codelet sees its own view of the CSM (``SituationalModel.snapshot_for``).
    A ``chain`` codelet makes two calls: prose, then typed percepts. An
    ``agent`` codelet runs one pm-coder session through the ``codelet_agent``
-   tool, then the same percept call.
+   tool, then the same percept call. A ``vignette`` reads new partner speech
+   and offers a private possibility to the converter only when it has a cue.
 6. Mini-appraisal: each percept copies the current mental state, sets its
    appraisal axes, and runs ``compute_state_delta``. The percept stores both
    vectors. It does not change the mental state until attention puts it into
@@ -81,6 +82,7 @@ from workflows.inference_settings import CODELET_WORKERS
 from workflows.main_cognition.affect import percept_affect
 from workflows.main_cognition.codelet_percepts import CodeletPerceptType, sample_percept_types
 from workflows.main_cognition.percept_conversion import PerceptEvidence, PerceptRequest, convert_recommendation
+from workflows.main_cognition.vignette import VignetteRequest, consider_partner, new_partner_speech_ids
 from pm.llm.prompt_compiler import CompilerRuntime
 from workflows.main_cognition.codelet_registry import (
     CodeletDefinition, activation_score, add_rating, apply_pathway_boost, fill,
@@ -127,6 +129,7 @@ class JobResult(BaseModel):
     validation_failure: str = ""
     quiet_variants: int = 0
     unavailable_variants: int = 0
+    without_partner_cue: int = 0
     variants: list[CodeletVariant] = Field(default_factory=list[CodeletVariant])
     records: list[RecordView] = Field(default_factory=list[RecordView])
     calls: int = 0
@@ -210,7 +213,6 @@ def evaluate_job(context: RoleContext, work: CycleWork, frame: CodeletFrame, def
     """Evaluate the selected concern and collect its percept variants for integration."""
     started = time.perf_counter()
     result = JobResult()
-    asked = frame.ask(definition, job)
     runtime = cognition_runtime(context.runtime)
     session = role_model(runtime)
     trace_file = session.model.owner.database or context.kernel_data.parent / "percept-conversion.sqlite"
@@ -230,7 +232,23 @@ def evaluate_job(context: RoleContext, work: CycleWork, frame: CodeletFrame, def
             prose = answer.recommendation.strip()
             result.records.extend(answer.records)
             result.calls += 1
+        elif job.mode == "vignette":
+            vignette_request = VignetteRequest.from_cycle(work, job.view_ids)
+            compiler = CompilerRuntime(session, trace_file, embedding=embedding)
+            reading = consider_partner(compiler, vignette_request)
+            if reading is None:
+                result.without_partner_cue += 1
+                continue
+            result.calls += reading.samples
+            result.input_tokens += reading.prompt.budget.estimated_tokens
+            result.output_tokens += tokens([Turn(Role.Assistant, reading.answer.model_dump_json(exclude_unset=True))])  # pm-lint: allow PM007 -- estimate serialized answer tokens
+            if reading.answer.decision == "quiet":
+                result.quiet_variants += 1
+                continue
+            agent_evidence_ids = list(reading.evidence_ids)
+            prose = reading.recommendation
         else:
+            asked = frame.ask(definition, job)
             prose = complete_prose(context, asked)
             result.calls += 1
             result.input_tokens += tokens(asked)
@@ -376,12 +394,14 @@ def integrate(work: CycleWork, embedder: Embedder, definition: CodeletDefinition
         status = "ran"
     elif result.quiet_variants:
         status = "quiet"
-    elif result.unavailable_variants:
+    elif result.unavailable_variants or result.without_partner_cue:
         status = "unavailable"
     else:
         raise RuntimeError(f"No recorded conversion decision for {job.codelet}.")
     reason = (f"{len(result.variants)} active, {result.quiet_variants} quiet, "
               f"{result.unavailable_variants} without eligible kinds")
+    if result.without_partner_cue:
+        reason += f", {result.without_partner_cue} without new partner speech"
     codelets.runs.append(CodeletRun(codelet=definition.name, mode=job.mode, wave=job.wave, reason=reason,
                                     status=status, score=job.score, view_ids=job.view_ids,
                                     precursor_ids=job.precursor_ids, calls=result.calls, seconds=result.seconds))
@@ -397,6 +417,13 @@ def collect(context: RoleContext, work: CycleWork, prompts: PhasePrompts) -> Cod
     loaded = load_definitions(request.codelet_definitions or None)
     definitions = loaded.by_name()
     registered = set(definitions)
+    has_partner_speech = bool(new_partner_speech_ids(request))
+    eligible = [name for name, definition in definitions.items()
+                if definition.mode() != "vignette" or has_partner_speech]
+    codelets = CodeletsResult(definitions_version=loaded.definitions.version, definitions_digest=loaded.digest,
+                              budget=work.triage.codelet_budget)
+    if not eligible:
+        return codelets
     session = role_model(context.runtime)
     story = StoryPrefix(work, settings=session.render_settings(),
                         capture_settings=session.capture_settings("main-cognition"))
@@ -409,11 +436,8 @@ def collect(context: RoleContext, work: CycleWork, prompts: PhasePrompts) -> Cod
     situation = embedder.text(render_story(
         work.records, [*request.recent_dialogue_ids[-4:], *(item.knoxel_id for item in request.stimuli)],
         with_id=False) or "(nothing happens)")
-    vectors = embedder.prefetch(item.signature_text(frame.companion, frame.entity) for item in definitions.values())
-    signatures = {name: vectors[item.signature_text(frame.companion, frame.entity)]
-                  for name, item in definitions.items()}
-    codelets = CodeletsResult(definitions_version=loaded.definitions.version, definitions_digest=loaded.digest,
-                              budget=work.triage.codelet_budget)
+    vectors = embedder.prefetch(definitions[name].signature_text(frame.companion, frame.entity) for name in eligible)
+    signatures = {name: vectors[definitions[name].signature_text(frame.companion, frame.entity)] for name in eligible}
 
     def score(names: list[str]) -> list[ActivationScore]:
         return ranked([activation_score(definitions[name], registry.runtime(name), tick=tick,
@@ -421,7 +445,7 @@ def collect(context: RoleContext, work: CycleWork, prompts: PhasePrompts) -> Cod
                                         similarity=cosine(signatures[name], situation), rng=rng)
                        for name in names])
 
-    codelets.scores = score(list(definitions))
+    codelets.scores = score(eligible)
     candidates = [definitions[item.codelet] for item in codelets.scores[:CODELET_SELECTOR_CANDIDATES]]
     codelets.echo_ids = echoes(work, embedder)
     answer = select(context, work, frame, candidates, codelets.echo_ids)
@@ -435,7 +459,7 @@ def collect(context: RoleContext, work: CycleWork, prompts: PhasePrompts) -> Cod
     ran: list[str] = []
     bias = compute_attention_bias(work.state.mental_state)
     for wave, size in enumerate(wave_sizes(codelets.budget, CODELET_WAVES), start=1):
-        waiting = [name for name in definitions if name not in ran]
+        waiting = [name for name in eligible if name not in ran]
         chosen = score(waiting)[:size]
         embedder.prefetch_records(work.state.csm.items)
         jobs: list[CodeletJob] = []

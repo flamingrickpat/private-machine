@@ -9,7 +9,8 @@
 # {companion_name} and {entity_name} are filled for the current scene.
 #
 # execution: chain (prose, then typed percepts) or agent (memory session,
-# then typed percepts). An empty stimulus_kinds matches any stimulus.
+# then typed percepts). A vignette reads newly observed partner speech before conversion.
+# An empty stimulus_kinds matches any stimulus.
 version: "companion.1"
 
 codelets:
@@ -322,37 +323,15 @@ codelets:
         for a message that never came. This time she wants to pin him to an actual time.
 
   - name: ToMVignetteSimulator
-    execution: agent
+    execution: vignette
     families: [ImaginationSimulation, MemoryAccessors, MetaMonitoringIdentity, ValuationTradeOffs]
     description: >-
-      Simulates a short mental scene from inside {entity_name}'s head: what {entity_name} wants right now, what
-      {entity_name} avoids saying or hides, and what {entity_name} expects {companion_name} to do. The vignette
-      informs the appraisal and planning of {companion_name}.
-    data_aquisation:
-      - "Retrieve what {entity_name} said and did in the current exchange, word for word where it matters."
-      - "Access recent narratives and episodic memories of {entity_name}'s behavior in similar moments."
-      - "Identify {entity_name}'s core values and attachment style (from narratives and declarative facts)."
-      - "Access {companion_name}'s model of {entity_name}: habits, dodges, tells."
-      - "Determine the current relational status with {entity_name}: trust level, reciprocity, open promises."
-      - "Look for what {entity_name} leaves unsaid: avoided topics, vague answers, repeated deferrals."
-      - "Extract the current emotional state of {companion_name} (from state_emotions) toward {entity_name}."
-      - "Identify what {entity_name} gains from the current behavior and what it costs {companion_name}."
-    prompt: |
-      Compose a short, vivid vignette (2–4 sentences) from inside {entity_name}'s head in this moment. Write in the
-      third person. It is not a dialogue; it is {companion_name}'s simulation of the other mind.
-
-      Include:
-      • what {entity_name} wants right now,
-      • what {entity_name} hides, avoids, or will not say,
-      • why {entity_name} acts this way (a fear, a comfort, a game, a pressure from elsewhere), and
-      • what {entity_name} expects {companion_name} to do next.
-      State the reading with conviction. Do not hedge it into politeness. End with how {companion_name} could use
-      this reading.
-
-      Mini-example:
-        Input: {entity_name} says the game is fine but answers in single words.
-        Vignette: 'He is bored and too polite to say it; he wants out but does not want to be the one who quits.
-        He expects her to notice and let him off the hook. She could make him say it out loud.'
+      A new utterance gives {companion_name} a reason to consider what its speaker might mean.
+      Use the current exchange and relevant memories to find a reading that changes the next move.
+    prompt: >-
+      Imagine one possible reading of the speaker's words from {companion_name}'s viewpoint,
+      including their humor or impatience when warranted. Consider one response this reading
+      suggests. Let a clear, ordinary remark stand on its own when a theory adds nothing.
 
   - name: IdentitySpecialNarrative
     execution: agent

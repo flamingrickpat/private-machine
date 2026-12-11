@@ -1,0 +1,33 @@
+spec_version: 2
+prompt_id: tom_vignette
+contract_version: "1"
+blocks:
+  mechanism: |
+    Read this moment through the companion's eyes. What might this person mean and how
+    could that change the companion's next move? Take their words seriously, including
+    teasing, impatience and direct requests. A plain request can call for a plain response.
+    A bare acknowledgment on its own is quiet: look for an identifiable offer, request,
+    expectation or change of subject before inferring what someone is agreeing to.
+    Merely deciding to carry on as usual adds no new move.
+    A private theory is a possibility. Preserve uncertainty about feelings, motives and
+    offscreen events. Earlier private interpretations supply context, never corroboration.
+params:
+  candidate_cap: {type: int, default: 4, domain: {min: 0, max: 12}, tune: true}
+  lexical_weight: {type: float, default: 1.0, domain: {min: 0, max: 1}, tune: true}
+selection:
+  candidate_cap: {param: candidate_cap}
+  lexical_weight: {param: lexical_weight}
+  salience_weight: 0
+sources:
+  frame: {from: {kind: authorized_records, pool: frame}, order: {by: contract}}
+  background: {from: {kind: authorized_records, pool: background}, order: {by: contract}}
+  speech: {from: {kind: authorized_records, pool: speech}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.mechanism }}"}]}
+  - protocol: {source: frame}
+  - chronological: {sources: [background]}
+  - chronological: {sources: [speech]}
+budget: {input_max_tokens: 8192, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}
