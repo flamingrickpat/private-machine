@@ -125,21 +125,6 @@ class CodeletJobTemplateValues:
 
 
 @dataclass(frozen=True, slots=True)
-class CodeletConversionTemplateValues:
-    schema: Content | str
-    targets: Content | str
-
-    def field_value(self, name: str) -> Content | str | int | float:
-        match name:
-            case "schema":
-                return self.schema
-            case "targets":
-                return self.targets
-            case _:
-                raise KeyError(f"Unknown CodeletConversionTemplateValues field: {name}")
-
-
-@dataclass(frozen=True, slots=True)
 class CodeletSelectionTemplateValues:
     candidates: Content | str
     echoes: Content | str

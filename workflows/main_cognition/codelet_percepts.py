@@ -1,24 +1,8 @@
-"""Typed codelet percepts and the percept type sample.
+"""The named percept kinds and the families that offer them to codelets.
 
-Port of ``private-machine-head/pm/codelets/codelet_percepts.py``. A codelet
-first writes its recommendation as prose. A second model call converts that
-prose into typed percepts. Each percept type has one pydantic model. The
-second call offers a few types that fit the codelet families
-(:func:`sample_percept_types`).
-
-Every percept starts with :class:`PerceptHeader`: salience, valence, and the
-appraisal axes that the mini-appraisal of the codelets phase reads.
-
-Two old bugs are fixed here:
-
-- ``model_for_percept`` built an overrides dictionary and discarded it. Then
-  it matched every type to some model by fuzzy name similarity. The table
-  :data:`MODEL_BY_TYPE` now maps each type explicitly.
-- ``FeelingSocial`` had no model, so the fuzzy match picked an unrelated one.
-  :class:`FeelingSocialPercept` is its model now.
-
-Percept fields that the old models typed as numbers in strings stay strings.
-They are story text for later prompts. Only the header values are numbers.
+The catalog retains the type-specific descriptions used when explaining a kind.
+The live converter in ``percept_conversion`` selects a supported passage of
+the recommendation, assigns a kind, and validates its affect and grounding.
 """
 from __future__ import annotations
 
@@ -27,7 +11,7 @@ from collections import defaultdict
 from enum import StrEnum
 from typing import ClassVar, Self
 
-from pydantic import BaseModel, Field, ValidationInfo, create_model, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from pm.records.mental_state import AppraisalGeneral, AppraisalSocial
 
@@ -1052,110 +1036,8 @@ def sample_percept_types(families: list[CodeletFamily], k: int, temperature: flo
     return selected
 
 
-def _percept_names(model: type[BaseModel]) -> list[str]:
-    """Return the field names of ``model`` that name a percept type, in field order."""
-    types = {item.value for item in CodeletPerceptType}
-    return [name for name in model.model_fields if name in types]
-
-
-class PerceptConversionCheck(BaseModel):
-    allowed_ids: frozenset[int]
-
-
-class PerceptConversionBase(BaseModel):
-    target: str = "self"
-    about_ids: list[int] = Field(default_factory=list[int])
-
-    @model_validator(mode="after")
-    def validate_conversion(self, info: ValidationInfo) -> Self:
-        check = info.context
-        if not isinstance(check, PerceptConversionCheck):
-            raise TypeError("Percept conversion requires PerceptConversionCheck.")
-        self.about_ids = [key for key in self.about_ids if key in check.allowed_ids]
-        filled = percept_items(self)
-        if not filled:
-            raise ValueError("Fill at least one of the offered percept types.")
-        for kind, percept in filled:
-            if not any(percept.story_fields().values()):
-                raise ValueError(f"The {kind.value} percept has no story text. Fill its text fields.")
-        return self
-
-
-def container_model(types: list[CodeletPerceptType], name: str) -> type[PerceptConversionBase]:
-    percepts = {percept.value: (MODEL_BY_TYPE[percept] | None, None) for percept in types}
-    # Pydantic requires keyword field definitions at its dynamic-schema boundary.
-    return create_model(name, __base__=PerceptConversionBase, __config__=None, __doc__=None,
-                        __module__=__name__, __validators__=None, __cls_kwargs__=None,
-                        __qualname__=name, **percepts)
-
-
-def percept_items(container: BaseModel) -> list[tuple[CodeletPerceptType, PerceptHeader]]:
-    """Return the filled percepts of a container in field order."""
-    filled: list[tuple[CodeletPerceptType, PerceptHeader]] = []
-    for name in _percept_names(type(container)):
-        # Pydantic creates these optional fields for the sampled schema.
-        percept: PerceptHeader | None = getattr(container, name)
-        if percept is not None:
-            filled.append((CodeletPerceptType(name), percept))
-    return filled
-
-
-def percept_text(percept_type: CodeletPerceptType, percept: PerceptHeader) -> str:
-    """Render the story fields of one percept as text. Header fields stay out."""
-    parts = []
-    for name, value in percept.story_fields().items():
-        text = "; ".join(value) if isinstance(value, list) else value
-        if text:
-            parts.append(f"{name.replace('_', ' ')}: {text}")
-    return f"{percept_type.value}. " + ". ".join(parts)
-
-
-def _bounds(model: type[BaseModel], name: str) -> str:
-    """Return the value range of one appraisal axis as ``low..high``."""
-    low, high = 0.0, 1.0
-    for item in model.model_fields[name].metadata:
-        low = item.ge if hasattr(item, "ge") else low
-        high = item.le if hasattr(item, "le") else high
-    return f"{low:g}..{high:g}"
-
-
-def schema_text(types: list[CodeletPerceptType], companion_name: str) -> str:
-    """Describe the offered percept types for the conversion prompt.
-
-    Each type lists its purpose and its story fields. The header fields and
-    the appraisal axis names follow once for all types.
-    """
-    lines = []
-    for percept in types:
-        model = MODEL_BY_TYPE[percept]
-        doc = " ".join((model.__doc__ or "").split())
-        lines.append(f'- "{percept.value}": {doc}')
-        for name in model.story_names:
-            field = model.model_fields[name]
-            kind = "list of strings" if field.annotation == list[str] else "string"
-            lines.append(f"    - {name} ({kind}): {field.description or ''}")
-    header = PerceptHeader.model_fields
-    lines.append("Every percept object also has these fields:")
-    for name in ("salience", "valence"):
-        lines.append(f"    - {name} (number): {header[name].description}")
-    lines.append("    - appraisal_general (object; give only the 2 to 4 axes that matter most): " + ", ".join(
-        f"{name} {_bounds(AppraisalGeneral, name)}" for name in GENERAL_AXES))
-    lines.append("    - appraisal_social (object; give only the 0 to 4 axes that matter most): " + ", ".join(
-        f"{name} {_bounds(AppraisalSocial, name)}" for name in SOCIAL_AXES))
-    return "\n".join(lines).replace("{companion_name}", companion_name)
-
-
 __all__ = [
-    "CodeletFamily",
-    "CodeletPerceptType",
-    "HEADER_FIELDS",
-    "MODEL_BY_TYPE",
-    "PERCEPT_TYPES_BY_FAMILY",
-    "PerceptHeader",
-    "codelet_families_to_percept_types",
-    "container_model",
-    "percept_items",
-    "percept_text",
+    "CodeletFamily", "CodeletPerceptType", "HEADER_FIELDS", "MODEL_BY_TYPE",
+    "PERCEPT_TYPES_BY_FAMILY", "PerceptHeader", "codelet_families_to_percept_types",
     "sample_percept_types",
-    "schema_text",
 ]

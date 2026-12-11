@@ -34,13 +34,13 @@ Port of the codelet part of ``GhostCodelets.cognitive_cycle`` in
 
 Model calls run in worker threads. Embeddings and every change of the CSM or
 the codelet state happen in the phase thread, in run order, so results are
-repeatable. Exhausted repairs raise ``ModelFormatError``, and the host
-retries the whole cycle.
+repeatable. An exhausted codelet is recorded as rejected. A deliberate quiet conversion
+consumes activation without creating a percept or boosting a pathway.
 """
 from __future__ import annotations
 
 from pm.utils.llm_validation import format_error
-from workflows.main_cognition.prompt_values import CodeletViewTemplateValues, CodeletJobTemplateValues, CodeletConversionTemplateValues, CodeletSelectionTemplateValues
+from workflows.main_cognition.prompt_values import CodeletViewTemplateValues, CodeletJobTemplateValues, CodeletSelectionTemplateValues
 
 from workflows.main_cognition.runtime import cognition_runtime
 
@@ -79,9 +79,9 @@ from pm.records.workspace import ShardKey
 
 from workflows.inference_settings import CODELET_WORKERS
 from workflows.main_cognition.affect import percept_affect
-from workflows.main_cognition.codelet_percepts import (
-    PerceptConversionCheck, CodeletPerceptType, container_model, percept_items, percept_text, sample_percept_types, schema_text,
-)
+from workflows.main_cognition.codelet_percepts import CodeletPerceptType, sample_percept_types
+from workflows.main_cognition.percept_conversion import PerceptEvidence, PerceptRequest, convert_recommendation
+from pm.llm.prompt_compiler import CompilerRuntime
 from workflows.main_cognition.codelet_registry import (
     CodeletDefinition, activation_score, add_rating, apply_pathway_boost, fill,
     load_definitions, mark_fired, pathway_boosts, ranked, wave_sizes,
@@ -90,12 +90,12 @@ from workflows.main_cognition.csm_view import Embedder, csm_protected, render_st
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.appraise import partner_entity
-from workflows.main_cognition.phases.model import complete, optional_answer, complete_prose, phase_prompts
+from workflows.main_cognition.phases.model import optional_answer, complete_prose, phase_prompts
 from workflows.main_cognition.schemas import (
     ActivationScore, AgentCodeletJob, CodeletOutput, CodeletRatings, CodeletRun, CodeletsResult, CodeletVariant,
-    RecordView, VariantPercept,
+    RecordView,
 )
-from workflows.main_cognition.story_prefix import StoryPrefix, resolve_target
+from workflows.main_cognition.story_prefix import StoryPrefix
 
 #: Percept type name of the record that holds a variant recommendation.
 RECOMMENDATION = "Recommendation"
@@ -125,6 +125,8 @@ class JobResult(BaseModel):
     """The model output of one codelet run, before it changes any state."""
 
     validation_failure: str = ""
+    quiet_variants: int = 0
+    unavailable_variants: int = 0
     variants: list[CodeletVariant] = Field(default_factory=list[CodeletVariant])
     records: list[RecordView] = Field(default_factory=list[RecordView])
     calls: int = 0
@@ -154,7 +156,7 @@ class CodeletFrame:
         self.story: StoryPrefix = story
         #: The prefix as plain text, for agent sessions.
         self.story_text = story.story_text
-        self.targets: dict[str, ShardKey] = story.targets
+        self.targets: dict[str, ShardKey] = story.targets  # pm-lint: allow PM004 -- shard labels in this cycle
 
     def fill(self, text: str) -> str:
         """Replace the name placeholders of a definition text."""
@@ -175,34 +177,6 @@ class CodeletFrame:
     def ask(self, definition: CodeletDefinition, job: CodeletJob) -> list[Turn]:
         """Return the turns of call 1: the prefix, then the view and the instruction."""
         return self.story.ask_with_shared_evidence(f"{self.view_text(job.view)}\n\n{self.job_text(definition)}")
-
-    def conversion_text(self, types: list[CodeletPerceptType]) -> str:
-        """Return the instruction of call 2."""
-        return format_content(self.fill(self.prompts.conversion_template), CodeletConversionTemplateValues(
-        schema=schema_text(types, self.companion),
-        targets=", ".join(f'"{label}"' for label in self.targets))).text.strip()
-
-
-def convert(context: RoleContext, work: CycleWork, frame: CodeletFrame, asked: list[Turn], prose: str,
-            types: list[CodeletPerceptType], allowed_ids: set[int]) -> tuple[CodeletVariant, int, int]:
-    """Convert one recommendation into typed percepts (call 2).
-
-    Port of the second half of ``AgentSimpleCodelet``. The call continues
-    the conversation of call 1: the recommendation is the assistant turn.
-    Returns the variant and the estimated input and output tokens.
-    """
-    messages = [*asked, Turn(Role.Assistant, prose), Turn(Role.User, frame.conversion_text(types))]
-    answer = complete(context, messages, container_model(types, "PerceptConversion"),
-                      validation_context=PerceptConversionCheck(allowed_ids=frozenset(allowed_ids)))
-    percepts = [VariantPercept(percept_type=kind.value, text=percept_text(kind, percept),
-                               details=percept.story_fields(),
-                               salience=percept.salience, valence=percept.valence,
-                               appraisal_general=percept.general(), appraisal_social=percept.social())
-                for kind, percept in percept_items(answer)]
-    target, corrected = resolve_target(answer.target, frame.targets)
-    variant = CodeletVariant(recommendation=prose, percepts=percepts, target_shard=frame.targets[target],
-                             target_note=corrected, about_ids=list(dict.fromkeys(answer.about_ids)))
-    return variant, tokens(messages), tokens([Turn(Role.Assistant, answer.model_dump_json())])
 
 
 def execute(context: RoleContext, work: CycleWork, frame: CodeletFrame, definition: CodeletDefinition,
@@ -237,18 +211,23 @@ def evaluate_job(context: RoleContext, work: CycleWork, frame: CodeletFrame, def
     started = time.perf_counter()
     result = JobResult()
     asked = frame.ask(definition, job)
+    runtime = cognition_runtime(context.runtime)
+    session = role_model(runtime)
+    trace_file = session.model.owner.database or context.kernel_data.parent / "percept-conversion.sqlite"
+    embedding = runtime.embedding_service.config if runtime.embedding_service is not None else None
     for types in job.percept_types:
-        allowed = set(job.view_ids)
+        if not types:
+            result.unavailable_variants += 1
+            continue
         agent_evidence_ids: list[int] = []
         if job.mode == "agent":
-            answer = cognition_runtime(context.runtime).codelet_agent.execute(context, AgentCodeletJob(
+            answer = runtime.codelet_agent.execute(context, AgentCodeletJob(
                 codelet=definition.name, story=frame.story_text,
                 instruction=frame.job_text(definition),
                 retrieval_plan=[frame.fill(item) for item in definition.data_aquisation],
                 view=frame.view_text(job.view), view_ids=list(job.view_ids), known_ids=list(work.records)))
             agent_evidence_ids = list(answer.evidence_ids)
             prose = answer.recommendation.strip()
-            allowed |= set(answer.evidence_ids)
             result.records.extend(answer.records)
             result.calls += 1
         else:
@@ -256,13 +235,28 @@ def evaluate_job(context: RoleContext, work: CycleWork, frame: CodeletFrame, def
             result.calls += 1
             result.input_tokens += tokens(asked)
             result.output_tokens += tokens([Turn(Role.Assistant, prose)])
-        variant, used, produced = convert(context, work, frame, asked, prose, types, allowed)
-        if job.mode == "agent":
-            variant.about_ids = list(dict.fromkeys([*variant.about_ids, *agent_evidence_ids]))
-        result.variants.append(variant)
-        result.calls += 1
-        result.input_tokens += used
-        result.output_tokens += produced
+        evidence = [PerceptEvidence.from_record(work.records[key]) for key in job.view_ids]
+        shown_ids = set(job.view_ids)
+        retrieved = {record.record_id: record for record in result.records}
+        for key in agent_evidence_ids:
+            if key not in shown_ids:
+                record = retrieved[key] if key in retrieved else work.records[key]
+                evidence.append(PerceptEvidence.from_record(record))
+                shown_ids.add(key)
+        ghost_id = str(work.request.self_entity_id) if work.request.self_entity_id is not None else "unidentified"
+        request = PerceptRequest(invocation_id=work.request.run_id,
+            ghost_id=ghost_id, tick=provisional_tick(work), companion=frame.companion, mechanism=job.codelet,
+            recommendation=prose, kinds=tuple(types), targets=frame.targets, evidence=tuple(evidence),
+            agent_evidence_ids=tuple(agent_evidence_ids))
+        compiler = CompilerRuntime(session, trace_file, embedding=embedding)
+        conversion = convert_recommendation(compiler, request)
+        if conversion.variant is None:
+            result.quiet_variants += 1
+        else:
+            result.variants.append(conversion.variant)
+        result.calls += conversion.samples
+        result.input_tokens += conversion.prompt.budget.estimated_tokens
+        result.output_tokens += tokens([Turn(Role.Assistant, conversion.answer.model_dump_json(exclude_unset=True))])  # pm-lint: allow PM007 -- estimate serialized answer tokens
     result.seconds = round(time.perf_counter() - started, 3)
     return result
 
@@ -372,15 +366,25 @@ def integrate(work: CycleWork, embedder: Embedder, definition: CodeletDefinition
                                                    activation=CSM_SELECTED_MEMORY_ACTIVATION),
                                    definition.name, embedder.comparison_vectors(state.csm, record_id))
     mark_fired(state.codelets.runtime(definition.name), tick, produced)
-    for boost in pathway_boosts(definition.name, registered):
-        boost.precursor_ids = list(produced)
-        apply_pathway_boost(state.codelets, boost)
-        codelets.pathway_boosts.append(boost)
-    codelets.outputs.append(CodeletOutput(codelet=definition.name, mode=job.mode, wave=job.wave,
-                                          variants=result.variants))
-    codelets.runs.append(CodeletRun(codelet=definition.name, mode=job.mode, wave=job.wave, reason="scheduled",
-                                    score=job.score, view_ids=job.view_ids, precursor_ids=job.precursor_ids,
-                                    calls=result.calls, seconds=result.seconds))
+    if produced:
+        for boost in pathway_boosts(definition.name, registered):
+            boost.precursor_ids = list(produced)
+            apply_pathway_boost(state.codelets, boost)
+            codelets.pathway_boosts.append(boost)
+        codelets.outputs.append(CodeletOutput(codelet=definition.name, mode=job.mode, wave=job.wave,
+                                              variants=result.variants))
+        status = "ran"
+    elif result.quiet_variants:
+        status = "quiet"
+    elif result.unavailable_variants:
+        status = "unavailable"
+    else:
+        raise RuntimeError(f"No recorded conversion decision for {job.codelet}.")
+    reason = (f"{len(result.variants)} active, {result.quiet_variants} quiet, "
+              f"{result.unavailable_variants} without eligible kinds")
+    codelets.runs.append(CodeletRun(codelet=definition.name, mode=job.mode, wave=job.wave, reason=reason,
+                                    status=status, score=job.score, view_ids=job.view_ids,
+                                    precursor_ids=job.precursor_ids, calls=result.calls, seconds=result.seconds))
     codelets.cost.llm_calls += result.calls
     codelets.cost.input_tokens_estimate += result.input_tokens
     codelets.cost.output_tokens_estimate += result.output_tokens
@@ -483,7 +487,6 @@ __all__ = [
     "JobResult",
     "RECOMMENDATION",
     "collect",
-    "convert",
     "echoes",
     "enter",
     "execute",

@@ -1,0 +1,30 @@
+spec_version: 2
+prompt_id: codelet_percept_conversion
+contract_version: "1"
+blocks:
+  conversion: |
+    Translate the mechanism's finished recommendation into private impressions the companion can
+    attend to. For content, copy a short consecutive passage verbatim from the recommendation.
+    Choose one passage per distinct cue. Its words already express the reaction. A literal scene restatement with no reaction is a quiet concern. Keep a real
+    impulse expressive, including frustration or humor. Use the background lines to resolve
+    attribution. Preserve uncertainty and the distinction between an impulse and an actual event.
+params:
+  candidate_cap: {type: int, default: 4, domain: {min: 0, max: 12}, tune: true}
+  lexical_weight: {type: float, default: 1.0, domain: {min: 0, max: 1}, tune: true}
+selection:
+  candidate_cap: {param: candidate_cap}
+  lexical_weight: {param: lexical_weight}
+  salience_weight: 0
+sources:
+  contract: {from: {kind: authorized_records, pool: contract}, order: {by: contract}}
+  mind: {from: {kind: authorized_records, pool: mind}, order: {by: contract}}
+  recommendation: {from: {kind: authorized_records, pool: recommendation}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.conversion }}"}]}
+  - protocol: {source: contract}
+  - chronological: {sources: [mind]}
+  - protocol: {source: recommendation}
+budget: {input_max_tokens: 8192, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}
