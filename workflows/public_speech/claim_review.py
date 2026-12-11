@@ -23,6 +23,7 @@ from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.generation import GenerationSettings
 from pm.llm.prompt_compiler import CompilerRuntime
 from pm.llm.session import ModelSession
+from pm.runs.review import FindingSeverity as FindingSeverity
 from workflows.public_speech.public_context import DialogueTurn, PublicContext, ToolEvidence, task_lines
 
 CLAIM_SPEC = Path(__file__).with_name("claim_review.yaml")
@@ -36,13 +37,6 @@ _SOCIAL_ONLY = re.compile(
 _PRECISION_CUE = re.compile(
     r"\b(exact(?:ly)?|precise(?:ly)?|specific|biome|coordinates?|which (?:block|cell)|"
     r"what (?:block|cell)|how many|how much|count|number|timestamp)\b", re.I)
-
-
-class FindingSeverity(StrEnum):
-    Info = "info"
-    Warning = "warning"
-    Error = "error"
-    Critical = "critical"
 
 
 class FindingKind(StrEnum):

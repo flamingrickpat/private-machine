@@ -5,7 +5,7 @@ Review unfinished work and current integration. Do not reopen accepted attainmen
 accepted_dependencies and historical preceding_reviews preserve that proof; original full contracts remain retrievable.
 Current material provenance and final world truth have separate independent guards. Request their original sources when needed.
 
-Return one JSON object with status, summary, and target_id.
+Assess this node. Use evidence_requests for additional catalog reads, then return the graded findings.
 Review only the selected node. If you need an existing observation or the original request,
 issue an evidence_requests entry now and read it yourself. Reserve caller questions for a choice
 the caller actually needs to make. A plan that requires an unsupported measurement must report
@@ -132,7 +132,7 @@ Check assumptions on ancestors and leaves against the expected final state. Revi
 For random drops the actor can report a zero inventory change. Require a particular drop only if the user requested that result.
 Request refinement only when separate outcomes need independent scheduling or a demonstrated failure needs a smaller scope.
 Tool-call count alone does not make a leaf oversized.
-Select one target_id for controlled refinement.
+The host attaches the selected node to a material finding.
 Accept a tree whose leaves express meaningful outcomes and whose criteria cover the request.
 Use waiting for missing user intent, configuration, or unavailable external evidence that this workflow cannot obtain.
 For repairable names, criteria, and methods, use revise with the actual missing fact or mismatch.
