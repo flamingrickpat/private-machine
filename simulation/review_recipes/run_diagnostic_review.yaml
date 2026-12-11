@@ -1,0 +1,20 @@
+spec_version: 2
+prompt_id: run_diagnostic_review
+contract_version: "1"
+blocks:
+  review: |
+    Distinguish a deadline that expired from an interval check during ongoing work. A lone retry or normal shutdown drain can show progress. A missing log entry does not prove a missing reply or process exit. Report an actual exit, repeated failed operation or missed deadline only when the supplied evidence supports it. Use info for routine activity, warning for mild concern, error or critical for a demonstrated operational failure. Suggestions are for the harness operator.
+params: {}
+selection: {}
+sources:
+  rules: {from: {kind: authorized_records, pool: rules}, order: {by: contract}}
+  context: {from: {kind: authorized_records, pool: context}, order: {by: contract}}
+  evidence: {from: {kind: authorized_records, pool: evidence}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.review }}"}, {reuse: global, text: "{{ source.rules }}"}]}
+  - protocol: {source: context}
+  - protocol: {source: evidence}
+budget: {input_max_tokens: 30000, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

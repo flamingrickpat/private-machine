@@ -55,8 +55,6 @@ class SimulationOperation(StrEnum):
     Facts = "scenario_facts"
     Plan = "scenario_plan"
     DayPlan = "plan_day"
-    Observation = "run_observation"
-    AssessGoal = "assess_run_goal"
 
 
 class ActorContext(BaseModel):
@@ -188,7 +186,6 @@ class Agents:
 
     def prompt_input(self, operation: SimulationOperation, instruction: str, payload: BaseModel,
                      schema: str) -> rendering.SimulationPromptInput:
-        from simulation.observer import Observation
         from simulation.templates import DayRequest
         match operation:
             case SimulationOperation.Actor:
@@ -206,13 +203,9 @@ class Agents:
             case SimulationOperation.DayPlan:
                 assert isinstance(payload, DayRequest)
                 return rendering.day_input(payload, instruction, schema)
-            case SimulationOperation.Observation | SimulationOperation.AssessGoal:
-                assert isinstance(payload, Observation)
-                return rendering.observation_input(payload, instruction, schema)
 
     def validate_result(self, operation: SimulationOperation, result: BaseModel, payload: BaseModel) -> BaseModel:
         from pm.llm.structured import JsonOutputError
-        from simulation.observer import GoalAssessment, Observation, ObservationFinding
         from simulation.templates import DayRequest
         match operation:
             case SimulationOperation.Plan:
@@ -227,20 +220,6 @@ class Agents:
                     raise JsonOutputError("Use the supplied target and speaker for every scene.")
             case SimulationOperation.Actor | SimulationOperation.ReplyTiming | SimulationOperation.Facts:
                 pass
-            case SimulationOperation.Observation:
-                assert isinstance(result, ObservationFinding) and isinstance(payload, Observation)
-                supplied = {item.id for item in payload.evidence}
-                cited = set(result.evidence_ids)
-                if not cited.issubset(supplied):
-                    raise JsonOutputError("Only cite evidence IDs supplied in the observation.")
-            case SimulationOperation.AssessGoal:
-                assert isinstance(result, GoalAssessment) and isinstance(payload, Observation)
-                quote = result.evidence_quote
-                if result.satisfied:
-                    if not quote or not quote.strip() or quote not in payload.evidence[-1].text:
-                        raise JsonOutputError("A satisfied goal needs an exact quote from the final evidence item.")
-                elif quote is not None:
-                    raise JsonOutputError("Return a null quote when the goal is unmet.")
         return result
 
     def call(self, role: SimulationOperation, instruction: str, payload: BaseModel, *, schema: type[T],
@@ -269,8 +248,6 @@ class Agents:
         rejected_diagnostics: list[str] = []
         failure_delay = AGENT_RETRY_DELAY_SECONDS
         generation = GenerationSettings()
-        if role in {SimulationOperation.Observation, SimulationOperation.AssessGoal}:
-            generation = GenerationSettings(enable_thinking=False, max_tokens=1024)
         while True:
             call_id = uuid4().hex
             if writer and correction:
