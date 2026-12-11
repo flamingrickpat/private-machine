@@ -1,0 +1,3 @@
+interface:
+  display_name: "Optimize a Private Machine agent"
+  short_description: "Refactor an agent and evaluate its real outcomes"

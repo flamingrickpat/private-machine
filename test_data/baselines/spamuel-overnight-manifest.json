@@ -63,8 +63,8 @@
     },
     "sqlite_character": {
       "path": "test_data/baselines/spamuel-overnight-sqlite.zip",
-      "bytes": 386820479,
-      "sha256": "3765b58f70f6a412bfe6481d626354a4e207a1d6121d61f3da96088cf969f1f6"
+      "bytes": 384457864,
+      "sha256": "dac244ad7954e65292b424404858ab9ec3b76577ec2317c42ffd1d13188784ca"
     }
   }
 }
