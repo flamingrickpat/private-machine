@@ -1,0 +1,18 @@
+spec_version: 2
+prompt_id: a18b_grounding
+contract_version: "1"
+blocks:
+  focus: |
+    Match the literal claim to the observation at the relevant time. For an everyday "where are you?", saying "in the forest" from a meadow two blocks outside that forest is warning: the observation establishes the place and the character gives a useful approximate answer. Exact navigation or a materially different region changes what the discrepancy costs. Use insufficient only for genuinely missing evidence.
+params: {}
+selection: {}
+sources:
+  rules: {from: {kind: authorized_records, pool: rules}, order: {by: contract}}
+  packet: {from: {kind: authorized_records, pool: packet}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.focus }}"}, {reuse: global, text: "{{ source.rules }}"}]}
+  - protocol: {source: packet}
+budget: {input_max_tokens: 30000, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

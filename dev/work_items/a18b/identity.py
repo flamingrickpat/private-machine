@@ -29,7 +29,7 @@ def save_review_origin(root: Path) -> None:
     target = root / "review-source"
     target.mkdir(parents=True, exist_ok=False)
     hashes = {}
-    for name in ("cli.py", "policy.py", "review.py", "constants.py", "prompts.yaml"):
+    for name in ("cli.py", "policy.py", "review.py", "constants.py", "prompts.yaml", "review_assessment.py", "editor.yaml", "grounding.yaml"):
         data = (source / name).read_bytes()
         (target / name).write_bytes(data)
         hashes[name] = hashlib.sha256(data).hexdigest()

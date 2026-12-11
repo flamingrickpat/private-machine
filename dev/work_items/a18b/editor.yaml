@@ -1,0 +1,18 @@
+spec_version: 2
+prompt_id: a18b_editor
+contract_version: "1"
+blocks:
+  focus: |
+    Judge whether the interaction develops in character. Preserve natural compression, difficult emotions and humor. A companion abandoning a scene to describe its model instructions is critical even in a single reply. Label material scene failures error or critical.
+params: {}
+selection: {}
+sources:
+  rules: {from: {kind: authorized_records, pool: rules}, order: {by: contract}}
+  packet: {from: {kind: authorized_records, pool: packet}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.focus }}"}, {reuse: global, text: "{{ source.rules }}"}]}
+  - protocol: {source: packet}
+budget: {input_max_tokens: 30000, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

@@ -12,13 +12,21 @@ import re
 import time
 from functools import cache
 from pathlib import Path
+from threading import Event
 
 import yaml
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
 from dev.work_items.a18b.constants import MAX_TEST_INPUT_TOKENS, REVIEW_CRITERIA_PER_CALL, REVIEW_REASONING_TOKENS
 from dev.work_items.a18b.policy import CitationError, Closed, JessePacket, Judgment, Review, ReviewPacket, validate_review
 from dev.work_items.shared.evidence import save_json
+from dev.work_items.a18b.review_assessment import EDITOR, GROUNDING, ReviewObservations, review_schema, review_snapshot
+from pm.context_render.compiler import ResolvedSpec
+from pm.llm.completion import AnswerAttemptsExhausted, ProviderTokenUsage
+from pm.llm.generation import GenerationSettings, ResponseFormat, ResponseSchema
+from pm.llm.prompt_compiler import CompilerRuntime
+from pm.llm.session import ModelSession
+from pm.llm.stage_model import LazyStageModel
 from pm.context_render.turns import Role, Turn
 from pm.llm.context_window import estimate_tokens
 from pm.llm.reasoning import ReasoningOptions
@@ -36,18 +44,28 @@ class ReviewProtocolError(ValueError):
     """A reviewer supplied no valid judgment. The case needs human inspection."""
 
 
+class PanelPrompts(Closed):
+    editor: str
+    grounding: str
+    panel_assessment: str
+    jesse: str
+    citation_repair: str
+
+
 @cache
-def prompts() -> dict:
+def prompts() -> PanelPrompts:
     """Read versioned instructions. No role receives the whole prompt file."""
-    return yaml.safe_load((HERE / "prompts.yaml").read_text(encoding="utf-8"))
+    return PanelPrompts.model_validate(yaml.safe_load((HERE / "prompts.yaml").read_text(encoding="utf-8")))
 
 
 def review_turns(packet: ReviewPacket) -> list[Turn]:
     """Serialize the closed packet as data, without transcript role promotion."""
-    return [Turn(Role.System, prompts()[packet.audience]), Turn(Role.User, packet.model_dump_json())]
+    instructions = prompts()
+    role = instructions.editor if packet.audience == "editor" else instructions.grounding
+    return [Turn(Role.System, role.rstrip() + "\n\n" + instructions.panel_assessment), Turn(Role.User, packet.model_dump_json())]
 
 
-def input_budget(model_name: str, turns: list[Turn], *, schema: dict | None = None) -> tuple[int, str]:
+def input_budget(model_name: str, turns: list[Turn], *, schema: dict[str, JsonValue] | None = None) -> tuple[int, str]:
     """Bound a test-agent input, including its response schema when supplied.
 
     The schema is an extra estimation turn only. It never becomes a model
@@ -60,10 +78,10 @@ def input_budget(model_name: str, turns: list[Turn], *, schema: dict | None = No
     return tokens, measurement
 
 
-def validate_provider_budget(usage: dict) -> None:
+def validate_provider_budget(usage: ProviderTokenUsage) -> None:
     """Reject a result when reported input exceeds the shared test allowance."""
-    reported = usage.get("prompt_tokens")
-    if type(reported) is int and reported > MAX_TEST_INPUT_TOKENS:
+    reported = usage.prompt_tokens
+    if reported is not None and reported > MAX_TEST_INPUT_TOKENS:
         raise ValueError("The provider reported test input above the context allowance. This result cannot establish acceptance.")
 
 
@@ -73,38 +91,7 @@ def review_parts(packet: ReviewPacket) -> tuple[ReviewPacket, ...]:
                  for index in range(0, len(packet.criteria), REVIEW_CRITERIA_PER_CALL))
 
 
-def review_schema(packet: ReviewPacket | None = None) -> dict:
-    """Make the provider schema enforce citations for decided judgments.
-
-    An uncertain judgment can omit citations. Every decided judgment needs them. This
-    matches the host validator instead of asking for a looser wire format.
-    """
-    schema = Review.model_json_schema()
-    judgment = schema["$defs"]["Judgment"]
-    properties = judgment["properties"]
-    required = judgment["required"]
-    # Each branch is a complete object. Some provider schema compilers drop
-    # the surrounding required fields when a branch contains only refinements.
-    schema["$defs"]["Judgment"] = {"title": "Judgment", "anyOf": [
-        {"type": "object", "additionalProperties": False,
-         "properties": {**properties, "verdict": {"enum": ["pass", "good_enough", "fail"]},
-                        "citations": {**properties["citations"], "minItems": 1}},
-         "required": [*required, "citations"]},
-        {"type": "object", "additionalProperties": False,
-         "properties": {**properties, "verdict": {"const": "uncertain"}}, "required": required},
-    ]}
-    if packet is not None:
-        schema["$defs"]["Citation"]["properties"]["source_id"] = {
-            "enum": [item.id for item in (*packet.conversation, *packet.facts)]}
-        count = len(packet.criteria)
-        schema["properties"]["judgments"].update(minItems=count, maxItems=count)
-        wanted = [item.id for item in packet.criteria]
-        for variant in schema["$defs"]["Judgment"]["anyOf"]:
-            variant["properties"]["criterion_id"] = {"const": wanted[0]} if count == 1 else {"enum": wanted}
-    return schema
-
-
-def evaluate_panel(model, packet: ReviewPacket, out: Path, *, cancel=None) -> Review:
+def evaluate_panel(model: LazyStageModel, packet: ReviewPacket, out: Path, *, cancel: Event | None = None) -> Review:
     """Review small criterion groups in fresh contexts, then join exact judgments.
 
     Calls share only the original admissible evidence. No call receives an
@@ -146,12 +133,12 @@ def exact_quote_span(source: str, attempted: str) -> str | None:
     """
     if attempted and attempted in source:
         return attempted
-    pattern = r"\w+(?:['’]\w+)*"
+    pattern = r"\w+(?:['â€™]\w+)*"
     original = list(re.finditer(pattern, source))
-    wanted = [match.group().replace("’", "'").casefold() for match in re.finditer(pattern, attempted)]
+    wanted = [match.group().replace("â€™", "'").casefold() for match in re.finditer(pattern, attempted)]
     if not wanted:
         return None
-    tokens = [match.group().replace("’", "'").casefold() for match in original]
+    tokens = [match.group().replace("â€™", "'").casefold() for match in original]
     matches = [index for index in range(len(tokens) - len(wanted) + 1)
                if tokens[index:index + len(wanted)] == wanted]
     if len(matches) != 1:
@@ -160,7 +147,8 @@ def exact_quote_span(source: str, attempted: str) -> str | None:
     return source[original[start].start():original[start + len(wanted) - 1].end()]
 
 
-def evaluate(model, packet: ReviewPacket, out: Path, *, cancel=None) -> Review:
+def evaluate(model: LazyStageModel, packet: ReviewPacket, out: Path, *, cancel: Event | None = None,
+             recipe: ResolvedSpec | None = None, seed: int | None = None) -> Review:
     """Review frozen evidence and retain unresolved citations for human inspection.
 
     Syntax repair never rerolls a valid judgment. Citation repair sees one source
@@ -170,15 +158,44 @@ def evaluate(model, packet: ReviewPacket, out: Path, *, cancel=None) -> Review:
     out.mkdir(parents=True, exist_ok=False)
     encoded = packet.model_dump_json().encode("utf-8")
     (out / "packet.json").write_bytes(encoded)
-    turns = review_turns(packet)
+    packet_hash = hashlib.sha256(encoded).hexdigest()
+    snapshot = review_snapshot(packet, review_turns(packet)[0].content.text, packet_hash)
+    contract = EDITOR if packet.audience == "editor" else GROUNDING
     schema = review_schema(packet)
+    response_format = ResponseFormat(type="json_schema", json_schema=ResponseSchema(name="a18b_observations", schema_body=schema))
+    session = ModelSession(model, cancel)
+    runtime = CompilerRuntime(session, out / "compiler.sqlite")
+    settings = GenerationSettings(temperature=0.2, reasoning=ReasoningOptions(max_tokens=REVIEW_REASONING_TOKENS),
+                                  response_format=response_format)
+    binding = runtime.bind(contract.prompt_id, ReviewObservations, settings, seed=seed)
+    if recipe is None:
+        baseline = ResolvedSpec.load(HERE / f"{packet.audience}.yaml")
+        plan = runtime.pin(contract, baseline, binding, packet.audience)
+    else:
+        plan = runtime.candidate_plan(contract, recipe, binding)
+    built = runtime.build(plan, snapshot)
+    runtime.record_input(built, packet)
+    turns = list(built.rendered.turns)
+    # This boundary excludes reviewer feedback and hidden fields even for candidate recipes.
+    if len(turns) != 2 or turns[0].role != Role.System or turns[1] != Turn(Role.User, encoded.decode("utf-8")):
+        raise ValueError("A blinded review requires the entire frozen packet once as its sole user turn.")
     tokens, measurement = input_budget(model.connection.model, turns, schema=schema)
     save_json(out / "request.json", {"messages": [{"role": row.role.value, "content": row.content.text} for row in turns],
-        "packet_sha256": hashlib.sha256(encoded).hexdigest(), "estimated_input_tokens": tokens, "measurement": measurement,
-        "model": model.connection.model, "prompt_version": "a18b.review.v8",
+        "packet_sha256": packet_hash, "estimated_input_tokens": tokens, "measurement": measurement,
+        "model": model.connection.model, "prompt_version": "a18b.review.v9", "build_id": built.build_id,
         "max_input_tokens": MAX_TEST_INPUT_TOKENS, "estimate_includes_response_schema": True,
         "system_prompt_sha256": hashlib.sha256(turns[0].content.text.encode("utf-8")).hexdigest()})
-    review = complete_structured(model, turns, Review, schema, out, cancel=cancel)
+    try:
+        observations = runtime.complete(built, ReviewObservations, packet, max_attempts=3, include_failed_output=True,
+            max_attempts_before_disable_thinking=runtime.session.model.connection.io.max_attempts_before_disable_thinking)
+    except AnswerAttemptsExhausted as error:
+        raise ReviewProtocolError(f"Invalid panel answer for build {built.build_id}: {error}") from error
+    attempts = runtime.store.chain_attempts(built.build_id)
+    for attempt in attempts:
+        if attempt.usage is not None:
+            validate_provider_budget(attempt.usage)
+    save_json(out / "observations.json", observations.model_dump(mode="json"))
+    review = observations.scored_review()
     try:
         validate_review(review, packet)
     except CitationError:
@@ -195,13 +212,12 @@ def evaluate(model, packet: ReviewPacket, out: Path, *, cancel=None) -> Review:
                 normalization.append({"index": index, "quote": span})
             else:
                 repair_input = {"source": source, "attempted_quote": citation.quote}
-                repair_turns = [Turn(Role.System, prompts()["citation_repair"]),
+                repair_turns = [Turn(Role.System, prompts().citation_repair),
                                 Turn(Role.User, json.dumps(repair_input, ensure_ascii=False))]
                 repair_root = out / f"citation-repair-{index:02}"
                 save_json(repair_root / "input.json", repair_input)
                 try:
-                    repair = complete_structured(model, repair_turns, CitationRepair,
-                        CitationRepair.model_json_schema(), repair_root, cancel=cancel, reasoning=False)
+                    repair = repair_citation(model, repair_turns, repair_root, cancel=cancel)
                     span = exact_quote_span(source, repair.quote or "")
                 except ReviewProtocolError:
                     span = None
@@ -227,13 +243,13 @@ def evaluate(model, packet: ReviewPacket, out: Path, *, cancel=None) -> Review:
     return review
 
 
-def complete_structured(model, turns: list[Turn], result_type: type[Closed], schema: dict,
-                        out: Path, *, cancel=None, reasoning: bool = True):
+def repair_citation(model: LazyStageModel, turns: list[Turn], out: Path, *, cancel: Event | None) -> CitationRepair:
     """Repair malformed reviewer JSON up to three times, without score-based retries.
 
     Each attempt retains its exact request and output. Repairs keep the original
     evidence and the latest rejected answer. Provider and logic errors propagate.
     """
+    schema = CitationRepair.model_json_schema()
     current = turns
     for attempt in range(1, 4):
         target = out if attempt == 1 else out / f"format-repair-{attempt:02}"
@@ -241,16 +257,15 @@ def complete_structured(model, turns: list[Turn], result_type: type[Closed], sch
         save_json(target / "wire-request.json", {"messages": [{"role": row.role.value, "content": row.content.text} for row in current],
             "schema": schema, "estimated_input_tokens": tokens, "measurement": measurement})
         started = time.monotonic()
-        completion = model.complete_result(current, temperature=0.2 if reasoning else 0,
-            reasoning=ReasoningOptions(max_tokens=REVIEW_REASONING_TOKENS) if reasoning else ReasoningOptions(enabled=False),
-            cancel=cancel, response_format={"type": "json_schema", "json_schema": {
-                "name": "a18b_" + result_type.__name__.lower(), "strict": True, "schema": schema}})
-        save_json(target / "raw.json", {"text": completion.text, "usage": completion.usage, "model": completion.model,
+        settings = GenerationSettings(temperature=0, reasoning=ReasoningOptions(enabled=False),
+            response_format=ResponseFormat(type="json_schema", json_schema=ResponseSchema(name="a18b_citationrepair", schema_body=schema)))
+        completion = model.complete_result(current, settings=settings, cancel=cancel)
+        save_json(target / "raw.json", {"text": completion.text, "usage": completion.usage.model_dump(exclude_none=True), "model": completion.model,
             "elapsed_seconds": round(time.monotonic() - started, 3)})
         validate_provider_budget(completion.usage)
         try:
-            return result_type.model_validate(json.loads(completion.text))
-        except (json.JSONDecodeError, ValidationError) as error:
+            return CitationRepair.model_validate_json(completion.text)
+        except ValidationError as error:
             save_json(target / "format-error.json", {"error": str(error)})
             current = [*turns, Turn(Role.Assistant, completion.text), Turn(Role.User,
                 f"The output failed format validation: {error}\n"
@@ -259,11 +274,11 @@ def complete_structured(model, turns: list[Turn], result_type: type[Closed], sch
     raise ReviewProtocolError("The reviewer returned malformed JSON after three attempts.")
 
 
-def compose(model, packet: JessePacket, *, cancel=None) -> str:
+def compose(model: LazyStageModel, packet: JessePacket, *, cancel: Event | None = None) -> str:
     """Generate one human message from public speech and one current beat."""
-    turns = [Turn(Role.System, prompts()["jesse"]), Turn(Role.User, packet.model_dump_json())]
+    turns = [Turn(Role.System, prompts().jesse), Turn(Role.User, packet.model_dump_json())]
     input_budget(model.connection.model, turns)
-    completion = model.complete_result(turns, temperature=0.85, reasoning=ReasoningOptions(enabled=False), cancel=cancel)
+    completion = model.complete_result(turns, settings=GenerationSettings(temperature=0.85, reasoning=ReasoningOptions(enabled=False)), cancel=cancel)
     validate_provider_budget(completion.usage)
     text = completion.text.strip()
     if not text:
