@@ -306,22 +306,11 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
                       receipts: list[ToolReceipt], prompts: AssistantPrompts,
                       complete: ModelSession,
                       review_complete: ModelSession, budget: SampleBudget | None = None) -> tuple[str, SpeechReview | None, list[AssistantMessage]]:
-    """Revise a blocked reply until one draft passes the evidence review.
+    """Keep prior tool effects and give a fresh text generation only the serious director notes.
 
-    Two checks block a draft. The agentic review blocks a false task result.
-    ``unsupported_management_claims`` blocks a management claim with no
-    executed tool receipt behind it; a supplied task receipt already carries
-    that support, so the claim check stands aside there. Every other review
-    finding stays advisory.
-
-    Each block appends the rejected words and the block reason to the
-    conversation and asks for one new completion. That follow-up call carries
-    no tools: the tool budget ran once in the caller, so a repair can change
-    the words and can never change the world. Each attempt uses the retained
-    transcript and the latest review diagnostic. The capture retains the rejected answer.
-
-    Return the accepted utterance, its review, and every rejected draft with
-    its correction request, oldest first, for the report transcript.
+    The report trail retains rejected speech for inspection outside the writer prompt. Host
+    checks for malformed public speech and unexecuted management operations also supply
+    short directions. The no-tools retry uses the original transcript.
     """
     context = request.public_context
     conversation = review_conversation(request)
@@ -337,6 +326,7 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
             text = final_public_speech(text, request)
         except SpeechOutputError as error:
             reason = format_error(error)
+            notes = (f"{request.companion_name} speaks directly to {request.partner_name} in character.",)
         else:
             if context is None:
                 return text, None, trail
@@ -345,20 +335,22 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
             claims = [] if request.task_result_supplied else unsupported_management_claims(text, receipts)
             if is_blocked(review):
                 reason = block_reason(review)
+                notes = review.director_notes
             elif claims:
                 reason = "unsupported management claim: " + ", ".join(claims)
+                notes = ("Execution of the management action is unconfirmed.",)
             else:
                 return text, review, trail
         print(f"[dialogue_assistant] Reply rejected (attempt {attempts}): {reason}", flush=True)
         if budget.exhausted:
             raise AnswerAttemptsExhausted(text, reason)
-        problem = prompts["rejected_reply_recovery"].format(reason=reason)
+        direction = "Director's notes:\n" + "\n".join(notes)
         trail.append(AssistantMessage(role=Role.Assistant, content=text))
-        trail.append(AssistantMessage(role=Role.User, content=problem))
+        trail.append(AssistantMessage(role=Role.User, content=direction))
         generation = prompts.get("generation", GenerationSettings()).for_request(fresh_sample=True)
         repair_input = AssistantContinuationInput(
             messages=retained, tools=(), images=request.images, generation=generation,
-            problem=problem, rejected_answer=text,
+            director_notes=notes,
         )
         rendered = capture_assistant_continuation(complete, repair_input)
         raw = asyncio.run(complete.complete_tools_async(rendered.turns, tools=(), settings=generation, budget=budget))

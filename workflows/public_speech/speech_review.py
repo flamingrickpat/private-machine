@@ -32,7 +32,7 @@ from workflows.public_speech.public_context import (
 )
 
 from workflows.public_speech.claim_review import (
-    ClaimDecision, ClaimVerdict, capture_claim_request, check_public_claims,
+    ClaimDecision, ClaimVerdict, FindingKind, FindingSeverity, capture_claim_request, check_public_claims,
 )
 
 
@@ -40,28 +40,26 @@ REVIEW_FILE = Path(__file__).resolve().parent / "speech_review.yaml"
 
 
 class ReviewFinding(BaseModel):
-    """One advisory observation about the reply. It never blocks publication."""
+    """A retained diagnostic; old capture rows can omit severity."""
 
     model_config = ConfigDict(extra="ignore")
 
     kind: str = ""
     quote: str = ""
     why: str = ""
+    severity: FindingSeverity | None = None
 
 
 class SpeechReview(BaseModel):
-    """The result of one agentic review.
+    """A publication decision and the private scene notes permitted on a fresh generation.
 
-    ``judgment`` distinguishes supported, sufficient, equivalent, and blocked
-    replies. Minor discrepancies retain their findings and permit publication.
-    ``blocked`` is the runtime's
-    decision and depends only on ``false_task_result``. ``findings`` are
-    advisory and stay visible for human review.
+    Historical captures can include a spoken span and advisory diagnostics. A new review
+    always preserves the complete passing draft. Only serious findings supply director notes.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: str = "pm.speech-review.v2"
+    schema_version: str = "pm.speech-review.v3"
     judgment: Literal["accept", "good_enough", "equivalent_or_better", "block"] = "accept"
     reason: str = ""
     false_task_result: bool = False
@@ -71,6 +69,8 @@ class SpeechReview(BaseModel):
     claim_build_id: str | None = None
     claim_verdict: ClaimVerdict | None = None
     reviewed_evidence_ids: tuple[int, ...] = ()
+    director_notes: tuple[str, ...] = ()
+    review_diagnostic: str = ""
 
 
 def select_spoken_text(candidate: str, review: SpeechReview) -> str:
@@ -192,12 +192,14 @@ def parse_review(raw: str) -> SpeechReview:
 
 
 def is_blocked(review: SpeechReview) -> bool:
-    """Return True only for a false task result. Findings never block."""
-    return bool(review.false_task_result)
+    """Read the current publication decision, including legacy false-task receipts."""
+    return review.judgment == "block" or review.false_task_result
 
 
 def block_reason(review: SpeechReview) -> str:
-    """Return a short reason for a blocking receipt."""
+    """Return a human-facing diagnostic; the writer receives only director_notes."""
+    if review.director_notes:
+        return "; ".join(f"{finding.kind}: {finding.quote}" for finding in review.findings)
     if review.reason:
         return review.reason
     for finding in review.findings:
@@ -336,20 +338,33 @@ def render_speech_review(input: SpeechReviewRenderInput, settings: RenderSetting
 
 
 def publication_review(decision: ClaimDecision) -> SpeechReview:
-    """Map the checker verdict to the existing publication gate and its correction feedback."""
+    """Discard minor findings. Keep diagnostic quotes separate from the next writer's director notes."""
     answer = decision.answer
-    blocked = answer.verdict in (ClaimVerdict.Contradicted, ClaimVerdict.Unsupported)
+    if answer is None:
+        return SpeechReview(reason="Review produced no usable judgment. Original draft accepted.",
+                            review_diagnostic=decision.diagnostic, claim_build_id=decision.build_id)
     findings: list[ReviewFinding] = []
-    reason = answer.reason
-    if blocked:
-        reason = f'{answer.verdict.value} clause "{answer.clause}". {answer.reason}'
-        reason += (" Check all remaining claims against the actual returns. Attribute worker accounts to the worker. "
-                   "Describe dated receipts at their recorded time. Current conditions require a current observation.")
-        findings.append(ReviewFinding(kind=answer.verdict.value, quote=answer.clause, why=answer.reason))
-    return SpeechReview(judgment="block" if blocked else "accept", reason=reason,
-        false_task_result=blocked, spoken_text=answer.spoken_text, findings=findings,
-        reviewed_evidence_ids=decision.reviewed_evidence_ids, claim_verdict=answer.verdict,
-        claim_build_id=decision.build_id)
+    notes: list[str] = []
+    verdict = ClaimVerdict.Supported if answer.supported_by else ClaimVerdict.NoClaim
+    false_task_result = False
+    for finding in answer.findings:
+        severity = finding.effective_severity(decision.request)
+        if severity not in (FindingSeverity.Error, FindingSeverity.Critical):
+            continue
+        note = finding.director_note(decision.request.character)
+        if note not in notes:
+            notes.append(note)
+        findings.append(ReviewFinding(kind=finding.kind.value, quote=finding.clause, severity=severity))
+        if finding.kind in (FindingKind.ContradictedEvent, FindingKind.ExactValue):
+            verdict = ClaimVerdict.Contradicted
+            false_task_result = True
+        elif finding.kind == FindingKind.InventedEvent and verdict != ClaimVerdict.Contradicted:
+            verdict = ClaimVerdict.Unsupported
+            false_task_result = True
+    return SpeechReview(judgment="block" if findings else "accept", false_task_result=false_task_result,
+                        reason="Serious findings recorded." if findings else "Draft accepted.",
+                        findings=findings, director_notes=tuple(notes), claim_verdict=verdict,
+                        reviewed_evidence_ids=decision.reviewed_evidence_ids, claim_build_id=decision.build_id)
 
 
 def review_public_draft(complete: ModelSession, candidate: str, context: PublicContext, *,
@@ -357,7 +372,7 @@ def review_public_draft(complete: ModelSession, candidate: str, context: PublicC
                         minecraft_death_record_id: int | None = None) -> SpeechReview:
     request = capture_claim_request(candidate, context, conversation, receipts, minecraft_death_record_id)
     if request is None:
-        return SpeechReview(reason="No task or world claim requires review in this scene.")
+        return SpeechReview(reason="Ordinary greeting accepted.")
     database = complete.model.owner.database
     if database is None:
         database = complete.model.capture_options.directory / "public-speech-claims.sqlite"

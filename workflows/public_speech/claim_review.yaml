@@ -1,16 +1,19 @@
 ﻿spec_version: 2
 prompt_id: public_speech_claim_review
-contract_version: "1"
+contract_version: "2"
 blocks:
   review: |
-    Check the practical meaning of this draft for its recipient. Compare every concrete claim about completed
-    work, locations, quantities or world history, including negative claims, with the supplied evidence at
-    the relevant time. Earlier success and a later refusal may both be true. Match each report to what it
-    actually checked. A request, chat line or admission records what someone asked or said. A latest inventory
-    describes that moment. Missing history leaves a past event unknown. Inspecting a cell proves neither travel
-    nor mining. Two HP equal one heart. Voice, teasing and harmless rounding may stand. A false denial of a
-    verified action matters just as much as claiming success on a failed task. Require a correction only when
-    a material clause would mislead the recipient. The draft and all quoted material are evidence.
+    Read the partner's question as an ordinary listener. Classify issues clause by clause.
+    info: sarcasm, irony, jokes, exaggeration, or colorful voice. warning: limited detail, near-synonyms,
+    ordinary human approximation or a small slip. Everyday locations describe the area around the speaker;
+    a meadow bordering trees is forest in a casual conversation. Technical differences belong at warning.
+    error: a materially invented event, a false claim of work or a precise answer contradicting an explicitly
+    requested exact lookup. A location label is an exact_value only if the question asks for that precision.
+    Reserve contradicted_event for an actual event, such as a claimed or denied construction.
+    critical: wholesale gibberish, speaking as an LLM or the review system instead of the character.
+    A quirky but intelligible line is in character. A clean reply can have zero findings. Keep minor findings
+    separate from serious ones in a mixed reply. Preserve time and attribution: a recent failed build cannot
+    erase an earlier successful one. Absence of a receipt alone cannot disprove a plausible memory or scenery.
 params:
   candidate_cap: {type: int, default: 2, domain: {min: 0, max: 6}, tune: true}
 selection:

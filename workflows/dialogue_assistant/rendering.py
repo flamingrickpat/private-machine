@@ -44,6 +44,7 @@ class AssistantContinuationInput:
     generation: GenerationSettings = GenerationSettings()
     problem: str = ""
     rejected_answer: str = ""
+    director_notes: tuple[str, ...] = ()
 
 
 def render_assistant_prompt(input: AssistantRenderInput, settings: RenderSettings) -> RenderedPrompt:
@@ -167,9 +168,12 @@ def render_assistant_continuation(input: AssistantContinuationInput, settings: R
     images = ImageCatalog(input.images)
     turns = resolve_media(tuple(completion_turns(input.messages)), images)
     correction: tuple[Turn, ...] = ()
-    if input.problem:
+    if input.director_notes:
+        correction = (Turn(Role.User, "Director's notes:\n" + "\n".join(input.director_notes)),)
+    elif input.problem:
         feedback = render_regeneration_feedback("assistant dialogue", input.problem, effective_settings)
         correction = (Turn(Role.User, feedback.text),)
+    if correction:
         effective_settings = effective_settings.without_correction_reserve()
     estimator = TokenEstimator(estimate_factor=settings.estimate_factor)
     if estimator.estimate((*turns, *correction)) <= effective_settings.input_ceiling:
