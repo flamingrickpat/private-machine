@@ -1,14 +1,10 @@
 # Story speech and the agentic review
 
-## Summary
+## Permanent Story writer contract
 
-Story generation writes the companion's next spoken line as a story writer.
-The prompt identifies each speaker and keeps private evidence labelled alongside the conversation.
-The public claim checker can return a draft for correction when it misreports a material world or task result.
-Empty and blocked drafts share the configured generation attempt budget.
+The model is the writer of **all** the dialogue. Jesse's and Spamuel's delivered words share the assistant role. Private Machine is the director. It puts the character card, perceptions, memories, feelings, intentions, GWT shards and scene directions in the user role. This lets the model learn the public voice from the conversation and use cognition to decide what the character says next. The contract applies to ordinary generation, regeneration, and every prompt recipe used in replay.
 
-Parent: [public dialogue](public-dialogue.md).
-Entry points: [`workflows.dialogue_story.steps.run`][], [`workflows.dialogue_story.steps.build_story_messages`][], and [`workflows.public_speech.speech_review.review_speech`][].
+Parent: [public dialogue](public-dialogue.md). Entry points: [`build_story_messages`][workflows.dialogue_story.steps.build_story_messages], [`generate_reviewed`][workflows.dialogue_story.steps.generate_reviewed], and [`review_public_draft`][workflows.public_speech.speech_review.review_public_draft].
 
 ## Why the design changed
 
@@ -24,19 +20,17 @@ The voice therefore read like a careful witness instead of the character.
 
 ## Message layout
 
-[`build_story_messages`][workflows.dialogue_story.steps.build_story_messages] interleaves speech and artifacts in world-time order:
+The wire roles have these meanings.
 
-| Role | Content | Source |
-| --- | --- | --- |
-| system | Story-writer instruction, architecture, abilities, and ontology | [`build_system_text`][workflows.dialogue_story.steps.build_system_text] |
-| opening user | Character card, story instruction, and time | [`build_opening_text`][workflows.dialogue_story.steps.build_opening_text] |
-| alternating assistant and user | The companion's public speech appears in assistant turns. Other speakers' labelled speech, dated memories and private thoughts appear in user turns. | [`render_interleaved_story`][workflows.public_speech.story_rendering.render_interleaved_story] |
-| final user | The partner's current message follows the evidence and any instructions for this reply. A proactive reply can have no incoming message. | [`build_story_messages`][workflows.dialogue_story.steps.build_story_messages] |
+| Role | What goes there |
+| --- | --- |
+| System | Instructions for writing the companion's next spoken line in character. |
+| First user | Stable character frame, including the character card, selected enduring facts and self-narratives. |
+| Chronological assistant | Verbatim, attributed public speech by any entity, including Jesse's current question. Consecutive utterances by different speakers can occupy the same message. |
+| Chronological user | Dated events, attachments, summaries, thoughts and the GWT frame at its snapshot frontier. An intervention from the director changes the role back to user. |
+| Last user | Private direction for the next utterance. A correction adds a short director's note at the end of this message. The next assistant turn is generated. |
 
-An accepted GWT snapshot appears before the subsequent conversation. This lets the writer see when later speech already fulfilled a planned move.
-A memory that repeats a transcript line or the current message stays outside the artifact blocks.
-The prompt has no assistant prefill.
-[`clean_reply`][workflows.dialogue_story.steps.clean_reply] cuts the completion at an invented next user turn.
+For example, the director describes the skeleton fight in a user message. The next assistant message contains Jesse and Spamuel's actual exchange. Another user message supplies Spamuel's recollection of the safehouse and his current GWT state. The writer now speaks as Spamuel. The same role boundaries apply when the partner is another companion or when a proactive utterance has no incoming question.
 
 ### Context capacity
 
@@ -70,8 +64,8 @@ The reply addresses the partner of the action request. All `{partner_name}` text
 A reply to a second companion therefore reads "<that companion> says: …" lines and is cut at that companion's next line.
 The [shard context](context-planning.md#shard-context) supplies the partner's dialogue and the companion's private thoughts from that exchange.
 It retains at most `DIALOGUE_THOUGHT_LIMIT` thoughts, in recorded time order.
-Consecutive lines from other speakers retain their names within a user turn. Private thoughts enter user artifact blocks.
-A thought renders as `<companion> thinks: *...*`. A day marker such as `*(30 May 2026)*` starts each new day in the window.
+Consecutive spoken lines retain their names within an assistant turn. Private thoughts enter user artifact blocks.
+Thoughts and day markers are private director material.
 A standalone situation has no shards. Its context plan fills the transcript and the memory sections.
 
 ### Completion echoes
@@ -82,10 +76,7 @@ The cleaner removes that prefix before it searches for speaker or day markers.
 The report and prompt logs retain the original completion text.
 The candidate contains only the new spoken words.
 A completion with no new speech can receive another generation attempt within the configured budget.
-The recovery appends a user instruction after the original interleaved turns.
-It preserves the full transcript, derived context, source IDs, task results, and uncertainty.
-The final user turn requests only the new spoken words, without an assistant prefill.
-The normal message count depends on the interleaved history. Empty-output recovery adds one user turn.
+An empty or unusable completion uses the same fitted scene and a private direction to speak in character. Each retry starts from the original fitted turns. The final user turn carries the additional direction.
 Leading date markers, private thoughts, state lines, and raw tool protocol do not count as public speech.
 
 Exhaustion raises `AnswerAttemptsExhausted`.
@@ -98,34 +89,20 @@ The [focused local checks](context-planning.md#empty-history-records) cover norm
 
 ## Agentic review
 
-Story and Assistant check whether the recipient can rely on what the companion says about a task or the world.
-The host can release a simple greeting immediately. A body observation, a relevant historical selection, a task
-or tool receipt, a death record, or an explicit first-person task completion claim can open review. When there
-are no receipts for a claimed action, the checker sees that the evidence is missing.
+Story and Assistant share a reviewer. Greetings can pass immediately. For other drafts the reviewer sees the partner's question, the complete draft and available observations. It can classify several findings on one line. The publication decision uses each finding's effective severity.
 
-The checker sees the partner's question, dated receipts and the complete draft. It distinguishes a report of
-what happened from an intention, a joke or a feeling. A completed windbreak and a later refused shed are two
-separate events. A snapshot of empty inventory establishes the inventory at the moment it was observed.
+| Severity | Example | Effect on the draft |
+| --- | --- | --- |
+| `info` | Irony, teasing, figurative speech | Discard the finding. |
+| `warning` | Calling a meadow beside the treeline a forest in casual conversation, or omitting incidental detail | Discard the finding. |
+| `error` | Reporting a refused placement as completed, or giving the wrong biome when asked for the exact block | Return the relevant scene fact to the director. |
+| `critical` | Unintelligible output or a model speaking out of character | Return a short private instruction to speak as the character. |
 
-| Claim verdict | Consequence for publication |
-| --- | --- |
-| `no_claim` | Allow the utterance. |
-| `supported` | Allow the utterance and retain the evidence labels the checker cited. |
-| `contradicted` | Return the exact offending clause and its conflict with a displayed receipt to the writer. |
-| `unsupported` | Ask for more qualified wording about the missing observation. |
-
-Only a passing post-death check may select a contiguous passage from the draft. The checker validates the
-text span and eligible source labels before publication. The speech receipt records the verdict, reason,
-durable source IDs when available, and `claim_build_id`. The character checkpoint holds the frozen request,
-fully rendered compiler input, wire attempts, rejected answers and accepted decision.
+A quoted request for precision and a cited observation can substantiate an exact-value error. The source of a material contradiction must be visible to the reviewer. A missing observation can support a direction that a result is unconfirmed. Minor findings stay in the review trace for diagnosis. They have no effect on the generated utterance. An unusable model judgment passes the original draft with a diagnostic.
 
 ## Generation and correction
 
-A malformed review repairs the checker answer against the same frozen draft and evidence. A valid blocking
-review sends the rejected draft and the reason to the writer. The configured sample budget bounds draft
-generation and correction. The public host handles exhaustion as a pending or failed exchange. Assistant
-repairs the wording with an empty tool grant, so completed work runs once. It also checks management
-claims against its executed tool receipts.
+Story fits the scene once. A serious finding appends an observed fact or a host-written instruction to the final director turn. For example, the note might read *The current block is meadow. The forest begins two blocks east.* The rejected words, correction rationale and severity labels stay in the diagnostic record. Only published dialogue can enter a later assistant turn. The generation budget applies across drafts. Assistant also retains its empty tool grant during a wording repair.
 
 For a matched checker comparison, use a real `claim_build_id` from the speech receipt and the corresponding
 character checkpoint. Before generation, set the expected verdict and any required record or clause. Each
@@ -165,9 +142,7 @@ The Story kernel saves the character, conversation, current message and availabl
 captured request, its matching ghost database, and both prompt YAML files. It generates a fresh
 reply for each candidate through the same kernel that produces Story speech in a live conversation.
 The [kernel entry point][workflows.dialogue_story.steps.run] uses the supplied trial prompt for that invocation.
-The `dialogue_layout` recipe field selects `speaker_turns` for the current layout.
-Use `shared_transcript` to compare the same input with all public speech grouped into assistant turns.
-Historical recipes without this field use the shared transcript.
+Role ownership is fixed in the renderer. Older captured recipes follow the same transcript and director roles when replayed.
 
 ```powershell
 .venv/Scripts/python -m simulation.dialogue_replay --ghost ./ghost.db --request ./story-request.json --prompts workflows/dialogue_story/prompts.yaml ./trial.yaml --output .runtime/story-comparison
@@ -205,14 +180,14 @@ version performed on conversations held out from selection.
 ## Limits
 
 - Changed evidence and unexpected errors stop execution. Declared model-output failures leave a pending exchange and a diagnostic receipt.
-- Private thoughts in the transcript differ from the A09 rule that no raw thought enters a public prompt. They guide the voice and are never published; the claim checker reviews concrete task and world assertions.
+- Private thoughts in the director turns guide the voice. The writer chooses what the companion says aloud.
 - The private ontology is implemented as durable state in [the private ontology](private-ontology.md). It is advisory and grows only from implemented mechanisms.
-- Current development uses the operator's OpenRouter config. Receipts retain the configured model and the actual provider response.
+- Receipts retain the configured model and the actual provider response.
 
 ## Attribution and narration boundaries
 
 The host resolves current speakers from accepted stimulus records.
-Only user-origin dialogue enters the current user line.
+An incoming partner line is an attributed assistant utterance in the Story transcript.
 Private thoughts, lifecycle events, and action intent remain context.
 A proactive speaking action can have no current user line.
 Several user messages in one batch retain their order.
@@ -224,16 +199,7 @@ The review treats factual game status as an external result even when humor surr
 Concrete inventory items need a supplied observation. A claim that inventory is empty also needs one.
 An admission that inventory is unknown claims no particular game state and does not establish a task result.
 Questions, refusals, and metaphors must not become invented observations through the reviewer's interpretation.
-The review writes a reason tied to actual evidence instead of copying a ready-made acceptance reason.
+A post-death update uses the same severity rules and preserves the same transcript. The accepted words come from the writer. A recorded death establishes that it occurred. A claim about its cause needs more evidence.
 
-For post-death speech, the checker can select `spoken_text` when a supported passage answers the question.
-The selected text must be a nonempty contiguous span of the draft.
-The reviewer validates this span inside the JSON repair boundary.
-An empty or invented span receives correction feedback with the unchanged draft.
-Invalid findings must also receive repair feedback instead of causing an iteration error in the host.
-[`workflows.public_speech.speech_review.select_spoken_text`][] rejects invented or paraphrased replacements.
-The raw completion, review, and advisory finding remain in the report.
-This selection adds no generation call or tool execution.
-The review remains model-dependent; inspect retained findings during human review.
 [`workflows.public_speech.speech_text.strip_narrator_setup`][] also removes the narrow detached setup form observed in the retained failures.
 It preserves the original completion in the report.

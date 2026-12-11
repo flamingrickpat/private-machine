@@ -54,7 +54,7 @@ After each run, inspect `.runtime/simulation/runs/<run-id>/` for the controller 
 | Minecraft worker and handoff | Body owner, goal revision, before/after observations, actual effects and terminal disposition. Count waits, attempted mutations, and text-only repairs separately. | `simulation.minecraft_handoff_replay` |
 | General terminal report | Native return, observed tool returns, inspected outbox and final report. Match output files or rolls to the independent service log. Count native acceptance and subsequent formatter calls. | `simulation.terminal_report_replay` |
 | Jesse’s writer | Compare the writer’s last public exchange, spoken draft, checker decision and delivered user message ID. A delivery proves Jesse spoke. Check separately whether Spamuel helped. | `simulation.actor_replay` |
-| Story dialogue | Check public speakers, current question, private guidance and factual receipts at the final wire. Read the actual delivered words for responsiveness and voice. | `simulation.dialogue_replay` |
+| Story dialogue | On the wire, verify that all spoken lines, including the current question, are in assistant history. Look for GWT and director notes in user turns. Check the original and a retry. Read the actual delivered words for responsiveness and voice. | `simulation.dialogue_replay` |
 
 Open each module with `.venv/Scripts/python -m <module> --help` for its capture format. The replay runners have different inputs because their decisions have different consumers. A source comparison must use the same frozen request, eligible records and model profile. Use the original simulation for the downstream effect when the replay stops at a private judgment or draft. A workflow that never ran is an uncovered case. Successful fast paths and quiet decisions may legitimately issue zero model calls.
 
@@ -71,7 +71,7 @@ The following checks used local Qwen on port 8080, the local embedding endpoint 
 | 6 · Minecraft worker | The source reported a refused placement and preserved uncertainty about death. A candidate denied a death without evidence. A check added after reading that candidate scored it 2/3 and the source 3/3. The live world and missing archived overlap fixture still need coverage. | `ranked-agent-smoke/body-handoff/case-review.json` |
 | 7 · General terminal report | The complete windbreak case recovered a qualified success with three host-confirmed file records. Removing evidence produced uncertainty. A native report with a real local file verified its SHA-256 without a formatter call. | `ranked-eight/terminal/receipts/candidate-1/result.json` |
 | 8 · Jesse’s writer | One plain spoken draft passed all four existing reviewer checks. Generating and reviewing it took two model calls. | `ranked-eight/actor/local-check/comparison.json` |
-| 9 · Story dialogue | The kernel received the current Jesse message once as its final user turn. Qwen answered on the first attempt. | `ranked-agent-smoke/story-speaker-turns/report.json` |
+| 9 · Story dialogue | This historical smoke exposed a role regression: Jesse was incorrectly put in the final user turn. The permanent Story contract puts Jesse in assistant history. | `ranked-agent-smoke/story-speaker-turns/report.json` |
 
 These are individual cases. Combined delivery, world behavior, and the share of cases each change improves remain open for the five runs.
 

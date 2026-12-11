@@ -1,5 +1,7 @@
 # Where the integration lives
 
+**Permanent owner instruction for Dialogue Story.** The assistant is the writer of all entity dialogue. Only real, attributed utterances go in assistant turns, including the newest line from the partner. The user is the director. Put the stable character frame in the first user turn. Interleave subsequent speech with world-time-ordered user turns for private features, memories and GWT. On a Story retry, reuse the fitted original scene and append only concise director notes at the end of the last user turn. The rejected draft and reviewer's reasoning are diagnostic records. Verify these boundaries on the provider wire for every Story recipe.
+
 Use paths from the repository root. Start with `git diff 4fb59ed bd6037e -- workflows/input_triage workflows/companion.py workflows/cognitive_control/host.py`. The first revision supplies the compiler and dashboard with the old triage workflow intact. The second connects one real workflow. Inspect a narrow diff for the problem at hand; use current symbols if the branch has moved.
 
 | Responsibility | Read in this checkout | What to verify for the new agent |

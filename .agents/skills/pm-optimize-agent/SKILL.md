@@ -25,6 +25,8 @@ Python should attach known source identities, digests, timestamps, routes and de
 
 ## 3. Establish the baseline through the real entry point
 
+**Dialogue Story has a permanent owner-defined wire contract.** All real entity utterances belong to the assistant transcript. The user role directs the story with PM's private cognition. This includes the partner's latest question in assistant and the final GWT direction in user. A Story retry keeps the original scene and appends only short private director notes. Follow the [Story-specific integration rule](references/integration.md) when applying the general repair guidance below.
+
 Refactor the owning workflow, its typed consumer and validation together. Keep the concrete request, selected evidence, rendered input, output and commit inspectable in the IDE. Build the whole prompt for a real turn before asking a model to improve a sentence.
 
 - Put the task and stable character frame first. Select time-varying evidence within the authorized snapshot, then order it by in-world event time. Keep the new stimulus clearly identified and last when it is the thing to answer. Preserve speaker, private versus public status, attribution, uncertainty and elapsed time wherever they change meaning. A dated line such as “16:23 Jesse: …” usually needs only one speaker label. Preserve actual tool/message protocol where required.

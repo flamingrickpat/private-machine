@@ -92,7 +92,7 @@ fits right now and shows its fit score. The review may report an
 Run a console exchange, then read the Story or Assistant report and the public
 reply Feature.
 
-- The report's `speech_review.findings` records any advisory finding.
+- The report's `speech_review.findings` records the serious findings that requested a rewrite. The checker trace retains its classifications, including informational findings and warnings.
 - The report's `review_reason` records the reason of the accepted review.
 - The public reply Feature's `review_reason` and `review_judgment` carry the
   same values beside the durable utterance.

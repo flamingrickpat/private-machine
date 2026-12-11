@@ -15,7 +15,7 @@ Related: [public dialogue](public-dialogue.md), [blinded review](cognitive-revie
 
 | Path | Passing judgments | Other judgments |
 | --- | --- | --- |
-| Public speech | `no_claim` and `supported` allow publication | `contradicted` and `unsupported` return the draft for correction |
+| Public speech | `info`, `warning`, or no findings pass the original words | `error` and `critical` supply private direction for regeneration |
 | Flexible Minecraft review | `accepted`, `good_enough`, `equivalent_or_better` | Existing revision, waiting, and blocked states |
 | Strict Minecraft review | `accepted` | Other labels do not release review |
 | A18B criterion review | `pass`, `good_enough` | `fail`, `uncertain` |
@@ -75,4 +75,4 @@ Mixed `pass` and `good_enough` repeats retain `good_enough` in the aggregate.
 Calibration also retains the observed label when it satisfies a control whose expected result is `pass`.
 
 Replay stores a new comparison beside the original review. The live checker reads the dated receipts
-selected for the writer. A material block returns the quoted clause for text-only repair within the writer's budget.
+selected for the writer. A serious finding retains the quote in the diagnostic receipt. Story receives only a short scene fact or private voice instruction at the end of the director's turn.

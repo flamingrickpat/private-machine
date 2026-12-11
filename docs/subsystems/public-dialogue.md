@@ -75,8 +75,7 @@ The selected workspace guides speech but does not grant raw thought disclosure.
 
 ## Two generation paths
 
-Story uses three messages: a story-writer system message, a user message with all derived context, and an assistant message with only verbatim dialogue and the open companion prefill.
-[Story speech](story-speech.md) describes the layout and the one agentic review.
+Story is directed fiction. Every entity's public utterance goes into assistant history. The opening user turn gives a stable character frame. Later user turns supply the dated features, GWT and private direction. Read [Story speech](story-speech.md) for the role contract and retry example.
 Earlier generated speech cannot independently establish its described event.
 
 Assistant preserves normal user, assistant, and tool messages.
@@ -156,15 +155,7 @@ Public speech remains an attributed communicative event and cannot automatically
 
 ## Agentic review
 
-Story and Assistant share a material-claim checker. It can release simple greetings immediately. When a
-draft concerns the body, current or historical work, or an explicit claimed effect, the checker compares
-its concrete assertions and denials against the supplied observations. The same dated history is available
-to the writer and checker. The checker requires a verbatim clause for a block, and a displayed source for
-a contradiction. Unsupported material claims return to the writer with the missing evidence identified.
-Questions, jokes and intentions can pass. The host retains the review reason beside the accepted utterance.
-
-The [speech review guide](story-speech.md#agentic-review) explains the four verdicts and how to replay
-the checker against a frozen draft. The configured draft budget bounds text-only regeneration.
+Story and Assistant share a reviewer for speech quality and material claims. Informational findings and warnings leave the spoken words intact. An error or critical finding supplies a private factual or voice direction for another sample. Story preserves the original scene and adds that direction only at the end of the last user turn. The diagnostic receipt retains the serious finding separately. See the [severity examples and replay instructions](story-speech.md#agentic-review).
 
 ## Model-output failures
 
