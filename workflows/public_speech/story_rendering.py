@@ -1,20 +1,24 @@
-"""Render dated public speech and private artifacts into the Story chat protocol.
+"""OWNER CONTRACT: STORY WRITER WIRE ROLES
 
-The recipe selects either a shared transcript or speaker-attributed chat turns.
-An accepted main snapshot separates the dialogue it saw from subsequent speech.
-Adjacent lines with the same protocol role share one message.
+Every entity's actual spoken words, including the partner's current input, belong in
+assistant turns. The writer learns its prose from this lane. All private state,
+memories, timestamps and director's notes belong in user turns. Use the first
+user turn for stable character material. From there, alternate roles whenever
+the chronological stream changes between speech and features. Generation
+starts after the final private direction. This contract also applies to every
+retry and replay, independent of the selected prompt recipe.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, date
+from datetime import UTC, datetime, date
 from typing import Literal, Sequence, TypedDict
 
 from pm.context_render.turns import Role, Turn
 from pm.memory.retrieval import utc_time
 from workflows.public_speech.public_context import DialogueTurn
 
-_EPOCH = datetime(2000, 1, 1)
+_UNDATED = datetime.min.replace(tzinfo=UTC)
 
 
 @dataclass(frozen=True)
@@ -23,8 +27,9 @@ class DialogueLine:
 
     timestamp: datetime | None
     record_id: int
+    speaker: str
     text: str
-    role: Role = Role.Assistant
+    current: bool = False
 
 
 @dataclass(frozen=True)
@@ -75,34 +80,15 @@ class DialogueTemplates(TypedDict, total=False):
     dialogue_layout: Literal["shared_transcript", "speaker_turns"]
 
 
-def dialogue_lines(turns: Sequence[DialogueTurn], prompts: DialogueTemplates, *, companion_name: str) -> list[DialogueLine]:
-    """Return one renderable line per dialogue turn, with day markers attached.
-
-    A day marker belongs to the first turn of that day, so a block boundary
-    never separates a marker from its line.
-    """
-    speech = prompts.get("speaker_line", '{speaker} says: "{text}"')
-    thought = prompts.get("thought_line", "{speaker} thinks: *{text}*")
-    marker = prompts.get("day_marker", "*({date})*")
+def dialogue_lines(turns: Sequence[DialogueTurn], *, current: bool = False) -> list[DialogueLine]:
+    """Keep the attributed, verbatim content of each spoken entity turn."""
     lines: list[DialogueLine] = []
-    day: date | None = None
     for turn in turns:
-        ts = utc_time(turn.timestamp) if turn.timestamp else None
-        prefix = ""
-        if ts and (day is None or ts.date() != day):
-            day = ts.date()
-            prefix = marker.format(date=f"{ts.day} {ts.strftime('%B %Y')}") + "\n"
-        template = thought if turn.kind == "thought" else speech
-        text = prefix + template.format(speaker=turn.speaker, text=turn.text)
-        role = Role.Assistant
-        if prompts.get("dialogue_layout") == "speaker_turns" and turn.speaker != companion_name:
-            role = Role.User
-        lines.append(DialogueLine(
-            timestamp=ts,
-            record_id=turn.knoxel_id or 0,
-            text=text,
-            role=role,
-        ))
+        if turn.kind != "speech":
+            raise ValueError(f"Only actual speech belongs in the Story transcript: {turn.kind}")
+        timestamp = utc_time(turn.timestamp) if turn.timestamp else None
+        lines.append(DialogueLine(timestamp, turn.knoxel_id or 0, turn.speaker, turn.text,
+                                  current=current))
     return lines
 
 
@@ -112,21 +98,12 @@ def render_interleaved_story(
     opening_text: str,
     dialogue: Sequence[DialogueLine],
     artifacts: Sequence[ArtifactLine],
-    directive_text: str | None,
+    directive_text: str,
     guidance_frontier: int | None = None,
 ) -> list[Turn]:
-    """Return the interleaved Story turns.
-
-    Order: system, opening user turn, then dialogue and artifact items in
-    world-time order grouped into one turn per uninterrupted run of the same
-    role, then the directive appended to the last user turn (or its own user
-    turn when the last block is assistant).
-
-    ``None`` leaves the final transcript block open for natural continuation.
-    An explicitly supplied empty directive is an internal contract error.
-    """
-    if directive_text is not None and not directive_text.strip():
-        raise ValueError("The directive text must not be empty.")
+    """Render the opening, time-ordered stream, and current private direction."""
+    if not directive_text.strip():
+        raise ValueError("The final Story direction must not be empty.")
 
     # Source identity anchors the main frame even when an imported record has
     # an old world timestamp. Time alone cannot decide which view saw a line.
@@ -135,7 +112,11 @@ def render_interleaved_story(
         section: Literal[0, 1, 2] = 0
         if guidance_frontier is not None and line.record_id > guidance_frontier:
             section = 2
-        items.append(StoryItem(line.role, line.timestamp, line.record_id, line.text, section))
+        # Undated speech from older captures precedes dated events. A current
+        # stimulus without a recorded clock follows the rest of that section.
+        stamp = line.timestamp if line.timestamp is not None or line.current else _UNDATED
+        spoken = f'{line.speaker} says: "{line.text}"'
+        items.append(StoryItem(Role.Assistant, stamp, line.record_id, spoken, section))
     for line in artifacts:
         section = 0
         if guidance_frontier is not None:
@@ -144,38 +125,32 @@ def render_interleaved_story(
             elif line.record_id > guidance_frontier:
                 section = 2
         items.append(StoryItem(Role.User, line.timestamp, line.record_id, line.text, section))
-    ordered = [StorySequencePosition(item.section, item.timestamp is None, item.timestamp or _EPOCH,
+    ordered = [StorySequencePosition(item.section, item.timestamp is None, utc_time(item.timestamp) if item.timestamp else _UNDATED,
                  item.record_id, index, item) for index, item in enumerate(items)]
     ordered.sort()
     items = [position.item for position in ordered]
 
     blocks: list[StoryBlock] = []
+    day: date | None = None
     for item in items:
+        if item.timestamp is not None and item.timestamp != _UNDATED and item.timestamp.date() != day:
+            day = item.timestamp.date()
+            marker = f"*({day.day} {day.strftime('%B %Y')})*"
+            if blocks and blocks[-1].role is Role.User:
+                blocks[-1].lines.append(marker)
+            else:
+                blocks.append(StoryBlock(Role.User, [marker]))
         if blocks and blocks[-1].role is item.role:
             blocks[-1].lines.append(item.text)
         else:
             blocks.append(StoryBlock(item.role, [item.text]))
-
-    turns: list[Turn] = [Turn(Role.System, system_text)]
-
-    # The first turn after system is always user: the opening plus any
-    # artifacts that sort before the first dialogue line.
-    if blocks and blocks[0].role is Role.User:
-        leading = "\n\n".join(blocks.pop(0).lines)
-        turns.append(Turn(Role.User, opening_text + "\n\n" + leading))
+    if blocks and blocks[-1].role is Role.User:
+        blocks[-1].lines.append(directive_text)
     else:
-        turns.append(Turn(Role.User, opening_text))
-
+        blocks.append(StoryBlock(Role.User, [directive_text]))
+    turns = [Turn(Role.System, system_text), Turn(Role.User, opening_text)]
     for block in blocks:
         turns.append(Turn(block.role, "\n".join(block.lines)))
-
-    # Append directive to the last user turn, or add its own user turn.
-    if directive_text is None:
-        return turns
-    if turns[-1].role is Role.User:
-        turns[-1] = Turn(Role.User, turns[-1].content.text + "\n\n" + directive_text)
-    else:
-        turns.append(Turn(Role.User, directive_text))
 
     return turns
 

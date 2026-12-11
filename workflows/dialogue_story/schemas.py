@@ -48,10 +48,11 @@ class StoryPrompts(TimeTemplates, DialogueTemplates):
     context_end: str
     continue_directive: str
     story_instruction: str
-    regeneration_title: str
+    # Archived recipes contain these fields. The host now appends only typed director notes.
+    regeneration_title: NotRequired[str]
     reply_prefix: str
-    empty_completion_recovery: str
-    rejected_reply_recovery: str
+    empty_completion_recovery: NotRequired[str]
+    rejected_reply_recovery: NotRequired[str]
     generation: NotRequired[GenerationSettings]
 
 
@@ -111,6 +112,9 @@ class StoryRequest(BaseModel):
     prior_dialogue: list[DialogueTurn] = Field(default_factory=list[DialogueTurn])
     current_user_message: str
     current_message_id: int | None = None
+    current_message_speaker: str | None = Field(default=None, min_length=1, description="Actual speaker of the newest accepted utterance.")
+    current_message_timestamp: str | None = Field(default=None, description="Original world time of the accepted input.")
+    opening_reference_ids: tuple[int, ...] = Field(default=(), description="Stable facts and self-narratives in the authorized evidence.")
     # Accepted feelings in words, for example "strong fear and mild guilt".
     feelings: str = ""
     regulation: str = ""

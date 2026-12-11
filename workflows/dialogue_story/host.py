@@ -25,11 +25,13 @@ from collections.abc import Sequence
 from pydantic import JsonValue
 
 from pm.bus.envelopes import Envelope
-from workflows.dialogue_story.schemas import DialogueTurn, StoryGuidance, StoryReport, StoryRequest
-from workflows.dialogue_story.guidance import accepted_story_guidance, death_after_guidance, retain_following_dialogue
+from pm.records.memory_records import Feature
+from workflows.dialogue_story.schemas import StoryGuidance, StoryReport, StoryRequest
+from workflows.dialogue_story.guidance import accepted_story_guidance, death_after_guidance, opening_reference_ids, retain_following_dialogue
 from workflows.public_speech.context_planning import PlannedContext
 from workflows.main_cognition.schemas import ActionRequest
 from workflows.public_speech.public_dialogue import PublicDialogue
+from workflows.public_speech.utterances import public_utterance
 
 class StoryDialogue(PublicDialogue):
     """Real Story generation module. Accepts typed actions targeting it."""
@@ -85,14 +87,35 @@ class StoryDialogue(PublicDialogue):
         # Coalesced inputs keep their own identities and timestamps. Joining
         # them under the last input's id can place an earlier line on the wrong
         # side of the main frame or repeat it alongside retrieved dialogue.
+        current_timestamp: str | None = None
+        current_speaker: str | None = None
+        current_message = ""
+        companion_name = self.ghost.get_companion_name()
         with self.ghost.lock:
-            for item in spoken[:-1]:
-                source = self.ghost.snapshot({item.knoxel_id}).get(item.knoxel_id)
-                prior_dialogue.append(DialogueTurn(speaker=public.partner_name, text=item.text,
-                    knoxel_id=item.knoxel_id, timestamp=source.timestamp_world_begin.isoformat()))
+            retained_ids = spoken_ids | {item.knoxel_id for item in public.evidence}
+            sources: list[Feature] = []
+            for item in spoken:
+                feature = self.ghost.get_knoxel_by_id(item.knoxel_id)
+                if not isinstance(feature, Feature):
+                    raise ValueError(f"Accepted dialogue ID {item.knoxel_id} must identify a Feature.")
+                sources.append(feature)
+                if feature.entity_id:
+                    retained_ids.add(feature.entity_id)
+            view = self.ghost.snapshot(retained_ids)
+            for source in sources:
+                utterance = public_utterance(view, source)
+                if utterance is None:
+                    raise ValueError(f"Accepted dialogue record {source.id} has no attributed speaker.")
+                if source.id == sources[-1].id:
+                    current_speaker = utterance.speaker
+                    current_timestamp = utterance.timestamp
+                    current_message = utterance.text
+                else:
+                    prior_dialogue.append(utterance)
+            opening_ids = opening_reference_ids(view, public.evidence, companion_name)
         prior_dialogue = order_dialogue(prior_dialogue)
         request = StoryRequest(
-            companion_name=self.ghost.get_companion_name(),
+            companion_name=companion_name,
             partner_name=public.partner_name,
             character_card_story=self.ghost.get_simple_character_story_block(),
             supported_capabilities=[str(item) for item in self.ghost.ghost_config.supported_capabilities],
@@ -100,8 +123,11 @@ class StoryDialogue(PublicDialogue):
             capability_notes=[str(item) for item in self.ghost.ghost_config.capability_notes],
             now=vclock.utcnow().isoformat(),
             prior_dialogue=prior_dialogue,
-            current_user_message=spoken[-1].text if spoken else "",
+            current_user_message=current_message,
             current_message_id=spoken[-1].knoxel_id if spoken else None,
+            current_message_timestamp=current_timestamp,
+            current_message_speaker=current_speaker,
+            opening_reference_ids=opening_ids,
             feelings=public.feelings,
             regulation=public.regulation,
             goals=list(public.goals),

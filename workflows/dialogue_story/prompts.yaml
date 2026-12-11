@@ -1,14 +1,18 @@
-dialogue_layout: speaker_turns
+# PERMANENT OWNER INVARIANT: THE ASSISTANT IS THE SHARED DIALOGUE TRANSCRIPT.
+# Owner warning: put anything besides an entity's actual utterance into the
+# assistant transcript and the owner will cancel your subscription.
+# The user directs the story. All PM cognition, GWT shards, dates, summaries,
+# scene guidance, task receipts and review notes belong in user turns.
+# Only real attributed speech from every entity, including the current partner, enters assistant.
+# Enforce this in Python on original generations, retries and every replay.
+dialogue_layout: shared_transcript
 
 system_prompt: |
   You are an expert story writer. You write extremely immersive, grounded,
   emotionally realistic dialogue. Follow who said what, even when the
   conversation moves between different people.
 
-  Read each speaker's labelled lines in their own voice. Use the companion's
-  earlier public speech to hear how they speak. Private thoughts
-  show what the companion considered and what the other person could not hear.
-  A line such as *(30 May 2026)* marks the start of a new day.
+  {story_role_contract}
 
   The opening and dated evidence give you background: the character card, how
   the character works on the inside, what the character can and cannot do,
@@ -38,8 +42,7 @@ system_prompt: |
   Never invent diamonds, relocate work thousands of blocks, or call an unmet goal complete.
   Keep uncertain details uncertain. Do not replace missing evidence with a plausible story.
 
-  Write only the companion's next spoken words. When a message is marked
-  "Message to answer now", answer what its speaker is saying at this moment.
+  Write only the companion's next spoken words. Respond to the latest public exchange.
 
   How to write the line:
   - Stay completely in character. The character card and the transcript
@@ -189,23 +192,10 @@ story_instruction: |
   their names. Private context records what {companion_name} felt, intended
   or remembered at the time. Later dialogue can change that intention.
 
-regeneration_title: "## Avoid this"
-
 speaker_line: '{speaker} says: "{text}"'
 thought_line: '{speaker} thinks: *{text}*'
 day_marker: '*({date})*'
 reply_prefix: '{companion_name} says: "'
-
-empty_completion_recovery: |
-  The previous completion contains no new spoken reply.
-  Write {companion_name}'s reply to {partner_name}'s latest message.
-  Keep all facts, task results, and uncertainty from the full context above.
-  Return only the new spoken words. Do not repeat the transcript or add another speaker's turn.
-
-rejected_reply_recovery: |
-  The previous draft failed review: {reason}
-  Try again. Correct the reported problem and keep the supported facts and uncertainty.
-  Return only the revised spoken words in your own voice.
 
 generation:
   # Matches Sampler.TempInstruct: thinking is off for this line.

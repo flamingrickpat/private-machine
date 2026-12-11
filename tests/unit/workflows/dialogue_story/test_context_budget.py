@@ -11,10 +11,10 @@ from pm.records.enums import EntityClass, FeatureType
 from pm.context_render.budget import RequiredContextTooLarge, TokenEstimator
 from pm.context_render.prompt import RenderSettings
 from pm.context_render.turns import Role, Turn
-from workflows.dialogue_story.context import StoryRenderInput, render_story, select_story_prompt
+from workflows.dialogue_story.context import StoryRenderInput, render_story, select_story_prompt, with_director_notes
 from workflows.dialogue_story.schemas import StoryGuidance, StoryRequest
 from workflows.minecraft_body.capabilities import ActiveMinecraftWork
-from workflows.dialogue_story.steps import build_story_messages, load_prompts
+from workflows.dialogue_story.steps import build_story_messages, load_prompts, review_conversation
 from workflows.public_speech.public_context import DialogueTurn, EvidenceItem, PublicContext, ToolEvidence
 from workflows.public_speech.situational_guidance import EntitySituationEvidence, SituationSource, SituationalGuidance
 from workflows.public_speech.speech_review import (
@@ -48,7 +48,7 @@ class StoryContextBudgetTests(unittest.TestCase):
         self.assertIn("Observed inventory: one sand.", turns[-1].content.text)
         self.assertIn("Player request (running): Build a hut.", turns[-1].content.text)
 
-    def test_speaker_turns_reserve_the_current_partner_input_after_private_guidance(self) -> None:
+    def test_every_recipe_keeps_all_speakers_and_only_real_words_in_assistant_turns(self) -> None:
         request = self.request([])
         request.prior_dialogue = [
             DialogueTurn(speaker="Spamuel", text="I only know what I saw.", knoxel_id=10),
@@ -64,20 +64,46 @@ class StoryContextBudgetTests(unittest.TestCase):
             request.guidance = guidance
             turns = build_story_messages(request, prompts)
             assistant = [turn.content.text for turn in turns if turn.role is Role.Assistant]
-            self.assertEqual(assistant, ['Spamuel says: "I only know what I saw."'])
+            self.assertEqual("\n".join(assistant).splitlines(), ['Spamuel says: "I only know what I saw."',
+                'Alex says: "I saw a sign."', 'Jesse says: "It was from a photo."', 'Jesse says: "Who actually took the photo?"'])
             self.assertEqual(turns[-1].role, Role.User)
-            self.assertTrue(turns[-1].content.text.endswith('Jesse says: "Who actually took the photo?"'))
+            self.assertNotIn(request.current_user_message, turns[-1].content.text)
             text = "\n".join(turn.content.text for turn in turns)
             self.assertEqual(text.count(request.current_user_message), 1)
             self.assertIn('Alex says: "I saw a sign."', text)
             self.assertIn('Jesse says: "It was from a photo."', text)
             self.assertIn('Spamuel thinks: *Maybe Alex took it.*', text)
 
-        # A saved recipe without the layout field replays the original shared transcript.
-        del prompts["dialogue_layout"]
+        # A saved speaker-turns recipe has no authority to override the writer protocol.
+        prompts["dialogue_layout"] = "speaker_turns"
         replay = build_story_messages(request, prompts)
         self.assertIn(request.current_user_message, "\n".join(
             turn.content.text for turn in replay if turn.role is Role.Assistant))
+
+    def test_system_always_identifies_writer_and_director_even_for_archived_recipes(self) -> None:
+        request = self.request([])
+        request.companion_name = "Rowan"
+        prompts = load_prompts()
+        for authored in (prompts["system_prompt"], "Write a scene."):
+            prompts["system_prompt"] = authored
+            system = build_story_messages(request, prompts)[0].content.text
+            self.assertIn('A: "..." and B: "..."', system)
+            self.assertIn('Only the user, acting as director, supplies contextual information, internal thoughts, and worldbuilding.', system)
+            self.assertIn("only Rowan's next spoken line", system)
+            self.assertNotIn("Spamuel", system)
+
+    def test_accepted_speaker_can_differ_from_addressed_partner(self) -> None:
+        request = self.request([])
+        request.current_message_speaker = "Morgan"
+        request.current_user_message = "Anyone home?"
+        request.current_message_timestamp = "2026-06-08T17:02:00Z"
+        request.prior_dialogue.append(DialogueTurn(speaker="Morgan", text="Anyone home?", knoxel_id=20))
+        messages = build_story_messages(request, load_prompts())
+        speech = "\n".join(turn.content.text for turn in messages if turn.role is Role.Assistant)
+        self.assertIn('Morgan says: "Anyone home?"', speech)
+        self.assertNotIn('Jesse says: "Anyone home?"', speech)
+        self.assertEqual(speech.count('Anyone home?'), 1)
+        self.assertEqual(review_conversation(request)[-1].speaker, "Morgan")
 
     def test_idle_body_reading_follows_old_survival_dialogue(self) -> None:
         story = self.request([])
@@ -106,16 +132,14 @@ class StoryContextBudgetTests(unittest.TestCase):
         story.minecraft_death_record_id = 25
         assert story.public_context is not None
         story.public_context.capabilities.minecraft.observation_summary = "Full health, empty inventory."
-        packet = StoryRenderInput(story, load_prompts(), "No cause was observed.", "The spider killed me.")
         settings = RenderSettings(context_window=32000, input_fraction=0.8, reserved_output_tokens=8192)
-        repaired = render_story(packet, settings)
-        self.assertEqual(repaired.required_source_ids, (20, 25))
-        self.assertIn(story.current_user_message, repaired.turns[1].content.text)
-        self.assertIn("Full health, empty inventory.", repaired.turns[1].content.text)
-        self.assertIn(packet.problem, repaired.turns[-1].content.text)
-        story.minecraft_death_record_id = None
-        ordinary = render_story(packet, settings)
-        self.assertNotIn("post-death reply correction", ordinary.selected_groups)
+        original = render_story(StoryRenderInput(story, load_prompts()), settings)
+        repaired = with_director_notes(original, ("Full health, empty inventory.",), settings)
+        self.assertEqual(repaired.turns[:-1], original.turns[:-1])
+        self.assertEqual(repaired.turns[-1].content.text,
+                         original.turns[-1].content.text + "\n\nDirector's notes\nFull health, empty inventory.")
+        self.assertIn(25, repaired.visible_source_ids)
+        self.assertIn(story.current_user_message, "\n".join(t.content.text for t in repaired.turns if t.role is Role.Assistant))
 
     def test_optional_memory_competes_after_required_story_context(self) -> None:
         required = EvidenceItem(knoxel_id=1, text="A required shard observation.", lane="shard:Jesse")
@@ -148,7 +172,7 @@ class StoryContextBudgetTests(unittest.TestCase):
         for window in (32000, 86000):
             with self.subTest(window=window):
                 settings = RenderSettings(context_window=window, input_fraction=0.8, reserved_output_tokens=8192)
-                packet = StoryRenderInput(story_request, prompts, problem="Return spoken words only.")
+                packet = StoryRenderInput(story_request, prompts)
                 prompt = render_story(packet, settings)
                 self.assertEqual(prompt.required_source_ids, (92,))
                 self.assertIn(20, prompt.visible_source_ids)
@@ -161,6 +185,13 @@ class StoryContextBudgetTests(unittest.TestCase):
         request = self.request([])
         request.input_budget_tokens = 10
         with self.assertRaises(RequiredContextTooLarge):
+            select_story_prompt(request, load_prompts())
+
+    def test_current_utterance_cannot_be_summarized_or_clipped_to_fit(self) -> None:
+        request = self.request([])
+        request.current_user_message = "An actual spoken sentence. " * 4000
+        request.input_budget_tokens = 2500
+        with self.assertRaisesRegex(RequiredContextTooLarge, "current input"):
             select_story_prompt(request, load_prompts())
 
     def test_oversized_pins_compete_with_other_evidence_without_losing_current_facts(self) -> None:
@@ -188,18 +219,19 @@ class StoryContextBudgetTests(unittest.TestCase):
         self.assertLessEqual(fitted.selection.estimated_tokens, request.input_budget_tokens)
         self.assertEqual(request.required_evidence_ids, (1, 3))
 
-    def test_repair_feedback_is_required_and_can_displace_optional_memory(self) -> None:
-        optional = EvidenceItem(knoxel_id=2, text="Optional memory. " * 30, lane="facts", score=0.9)
+    def test_director_notes_preserve_original_selected_evidence_and_respect_headroom(self) -> None:
+        optional = EvidenceItem(knoxel_id=2, text="A private recollection.", lane="facts", score=0.9)
         request = self.request([optional])
-        prompts = load_prompts()
-        request.input_budget_tokens = TokenEstimator().estimate(build_story_messages(request, prompts)) + 2000
-        initial = select_story_prompt(request, prompts)
-        self.assertIn("memory:2", initial.selection.included)
-        repair = Turn(Role.User, "Correct the unsupported claim. " * 230)
-        fitted = select_story_prompt(request, prompts, [repair])
-        self.assertIn("memory:2", fitted.selection.omitted)
-        self.assertEqual(fitted.selection.turns[-1], repair)
-        self.assertLessEqual(fitted.selection.estimated_tokens, request.input_budget_tokens)
+        settings = RenderSettings(context_window=32000, input_fraction=0.8, reserved_output_tokens=8192)
+        original = render_story(StoryRenderInput(request, load_prompts()), settings)
+        fitted = with_director_notes(original, ("The order remains pending.",), settings)
+        self.assertEqual(fitted.visible_source_ids, original.visible_source_ids)
+        self.assertEqual(fitted.evidence, original.evidence)
+        self.assertEqual(fitted.turns[:-1], original.turns[:-1])
+        self.assertIn("A private recollection.", fitted.raw_text)
+        self.assertLessEqual(fitted.estimated_tokens, settings.transport_input_ceiling)
+        with self.assertRaises(RequiredContextTooLarge):
+            with_director_notes(original, ("Oversized direction. " * 64000,), settings)
 
     def test_selected_record_keeps_its_supplied_source(self) -> None:
         source = EvidenceItem(knoxel_id=1, text="Original reported cat event.", lane="facts", score=0.0)

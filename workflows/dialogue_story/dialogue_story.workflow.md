@@ -22,7 +22,9 @@ phases:
 
 # Story dialogue
 
-The writer receives the character, dated evidence and attributed public
-dialogue. The source recipe assigns assistant turns to the companion and
-places the current partner message at the end. Each sampled draft and its
-context selection are recorded. The caller owns public delivery.
+The system names the story writer. The first user message carries the stable
+character background. Later assistant turns contain the attributed words
+actually spoken by all entities, including the partner. User turns direct
+the scene with chronologically placed cognition, observations and time. A
+retry appends concise private director's notes to the frozen scene. The
+attempt report retains the draft and review. The caller owns public delivery.

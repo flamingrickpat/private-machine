@@ -7,6 +7,13 @@ from pm.records.memory_records import Entity, Feature
 from workflows.public_speech.public_context import DialogueTurn
 
 
+def is_public_dialogue(record: Feature) -> bool:
+    """Check the event's type, occurrence and visibility before attributing speech."""
+    return (record.feature_type == FeatureType.Dialogue and record.causal and bool(record.content.strip())
+            and record.scope.frame == FrameEnum.InWorld
+            and record.interlocus in (InterlocusType.Public, InterlocusType.Undefined))
+
+
 def public_utterance(view: Snapshot, record: Feature) -> DialogueTurn | None:
     """Return original public words with the speaker established by this checkpoint.
 
@@ -14,9 +21,7 @@ def public_utterance(view: Snapshot, record: Feature) -> DialogueTurn | None:
     can have explicit speaker provenance before their entity ID is available.
     An utterance-shaped summary or a private dialogue feature is not speech.
     """
-    if (record.feature_type != FeatureType.Dialogue or not record.causal or not record.content.strip()
-            or record.scope.frame != FrameEnum.InWorld
-            or record.interlocus not in (InterlocusType.Public, InterlocusType.Undefined)):
+    if not is_public_dialogue(record):
         return None
     provenance = record.provenance
     if provenance is not None and provenance.source_kind in (SourceKind.Workflow, SourceKind.System):

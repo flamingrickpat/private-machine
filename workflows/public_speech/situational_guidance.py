@@ -276,7 +276,7 @@ def _render_source(source: SituationSource) -> str:
             f"{source.text}")
 
 
-def render_situational_guidance(guidance: SituationalGuidance) -> str:
+def render_situational_guidance(guidance: SituationalGuidance, *, include_utterances: bool = True) -> str:
     """Present evidence for generic situational reasoning without deciding an action."""
     lines = ["Current situational grounding", f"Runtime world time: {guidance.as_of_utc.isoformat()} UTC.",
         f"Configured character: {guidance.companion_name}. Actual available capabilities: "
@@ -298,16 +298,17 @@ def render_situational_guidance(guidance: SituationalGuidance) -> str:
         lines.extend(render_entity_context(context) for context in partner.entity_contexts)
         lines.append("Legacy interpretive priors (up to four; current attributed claims and corrections take precedence):")
         lines.extend(_render_source(source) for source in partner.context)
-        lines.append("Recent interaction (up to eight actual lines, oldest first; not a complete history):")
-        lines.extend(_render_source(source) for source in partner.recent_dialogue)
-        if not partner.recent_dialogue:
-            lines.append("No recent partner interaction is available; current receptivity remains unknown.")
+        if include_utterances:
+            lines.append("Recent interaction (up to eight actual lines, oldest first; not a complete history):")
+            lines.extend(_render_source(source) for source in partner.recent_dialogue)
+            if not partner.recent_dialogue:
+                lines.append("No recent partner interaction is available; current receptivity remains unknown.")
     lines.append("Accepted active intentions (up to eight, highest salience first):")
     lines.extend(_render_source(source) for source in guidance.intentions)
     lines.append("Recent selected purposes and observed delivery (up to four, oldest first):")
     for move in guidance.recent_moves:
         lines.append(f"{move.status}: {_render_source(move.action)}")
-        if move.utterance is not None:
+        if include_utterances and move.utterance is not None:
             lines.append("Actual utterance: " + _render_source(move.utterance))
     lines.append("A selected purpose is not an executed effect; delivered text does not establish that the partner read it or can respond.")
     return "\n".join(lines)

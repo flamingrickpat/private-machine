@@ -18,7 +18,6 @@ from workflows.public_speech.public_context import order_dialogue, rank_public_e
 
 from pm import vclock
 
-from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from threading import Event
 from typing import TYPE_CHECKING
@@ -28,7 +27,6 @@ from pm.memory.retrieval import distinctive_terms
 from workflows.dialogue_story.history_rendering import select_story_history, history_turns, history_request, visible_history_ids
 from pm.memory.temporal_context import TemporalCoverageSelection
 
-from pm.context_render.correction import render_regeneration_feedback
 from pm.context_render.turns import Role
 from pm.context_render.budget import evidence_excerpt, PromptSelection, StoryTokenEstimator, RequiredContextTooLarge
 from pm.context_render.turns import Turn
@@ -55,36 +53,27 @@ class StoryPrompt:
 class StoryRenderInput:
     request: StoryRequest
     prompts: StoryPrompts
-    problem: str = ""
-    rejected_answer: str = ""
+
+
+def with_director_notes(original: RenderedPrompt, notes: tuple[str, ...], settings: RenderSettings) -> RenderedPrompt:
+    """Append private direction to the frozen scene, consuming only correction headroom."""
+    if not notes:
+        return original
+    final = original.turns[-1]
+    if final.role is not Role.User:
+        raise ValueError("Story regeneration requires a final private user turn.")
+    direction = "\n\nDirector's notes\n" + "\n".join(notes)
+    turns = (*original.turns[:-1], Turn(Role.User, final.content + direction))
+    checked = require_rendered_prompt(original.operation, turns, settings.without_correction_reserve(),
+                                      original.evidence, selected_groups=original.selected_groups)
+    return replace(original, turns=turns, raw_text=checked.raw_text, estimated_tokens=checked.estimated_tokens,
+                   input_ceiling=checked.input_ceiling)
 
 
 def render_story(input: StoryRenderInput, settings: RenderSettings) -> RenderedPrompt:
-    feedback_turns: tuple[Turn, ...] = ()
-    if input.problem:
-        feedback = render_regeneration_feedback("story generation", input.problem, settings)
-        feedback_turns = (Turn(Role.User, feedback.text),)
-        settings = settings.without_correction_reserve()
-        story = input.request
-        public = story.public_context
-        if (story.minecraft_death_record_id is not None and input.rejected_answer and story.current_message_id is not None
-                and public is not None and public.task_receipt is None and public.minecraft_history is None
-                and not public.capabilities.minecraft.active_work
-                and not story.images and not story.required_evidence_ids):
-            system = Turn(Role.System, f"Revise {story.companion_name}'s reply to {story.partner_name} after a Minecraft death. "
-                "Keep the character's voice and answer the player's actual question in one or two spoken sentences. "
-                "The draft and the player's question may assume an old scene. Only the observed game facts support "
-                "claims about the world. Say when the cause of death, cursor target or fate of the old site is unknown.")
-            message = Turn(Role.User, f"Character\n{story.character_card_story}\n\nPlayer's message\n{story.current_user_message}\n\n"
-                f"Draft to correct\n{input.rejected_answer}\n\nLatest observation\n{public.capabilities.minecraft.observation_summary}\n"
-                "A death was recorded. No Minecraft job is active.")
-            corrected = require_rendered_prompt("Story reply after a Minecraft death", (system, message, *feedback_turns),
-                                                settings, selected_groups=("post-death reply correction",))
-            sources = (story.current_message_id, story.minecraft_death_record_id)
-            return replace(corrected, visible_source_ids=sources, required_source_ids=sources)
     request = input.request.model_copy()
     request.input_budget_tokens = settings.input_ceiling
-    planned = select_story_prompt(request, input.prompts, feedback_turns, settings=settings)
+    planned = select_story_prompt(request, input.prompts, settings=settings)
     selected_ids = set(planned.selection.source_ids)
     evidence = input.request.public_context.evidence if input.request.public_context is not None else []
     decisions = tuple(EvidenceDecision(item.knoxel_id, item.score, item.knoxel_id in selected_ids,
@@ -113,7 +102,6 @@ def render_story(input: StoryRenderInput, settings: RenderSettings) -> RenderedP
 def select_story_prompt(
     request: StoryRequest,
     prompts: StoryPrompts,
-    repair_turns: Sequence[Turn] = (),
     settings: RenderSettings | None = None,
 ) -> StoryPrompt:
     if request.input_budget_tokens is None:
@@ -169,14 +157,14 @@ def select_story_prompt(
     missing = required_ids - available_ids
     if missing:
         raise ValueError(f"Story prompt is missing required record IDs {sorted(missing)}.")
-    turns = history_turns(selected, prompts, repair_turns)
+    turns = history_turns(selected, prompts)
     mandatory_tokens = estimator.estimate(turns)
     included: list[str] = []
     omitted: list[str] = []
     compact_background = mandatory_tokens > request.input_budget_tokens
     if compact_background:
         selected = without_story_background(selected)
-        turns = history_turns(selected, prompts, repair_turns)
+        turns = history_turns(selected, prompts)
         mandatory_tokens = estimator.estimate(turns)
     relax_pins = mandatory_tokens > request.input_budget_tokens
     if relax_pins:
@@ -196,12 +184,11 @@ def select_story_prompt(
             selected.public_context.memories = []
         included.append("story evidence pins relaxed")
         selected = without_story_background(selected)
-        turns = history_turns(selected, prompts, repair_turns)
+        turns = history_turns(selected, prompts)
         mandatory_tokens = estimator.estimate(turns)
         retained_characters = request.input_budget_tokens
         while mandatory_tokens > request.input_budget_tokens and retained_characters:
             retained_characters //= 2
-            selected.current_user_message = evidence_excerpt(request.current_user_message, retained_characters)
             selected.selected_action = evidence_excerpt(request.selected_action, retained_characters)
             selected.supported_capabilities = []
             selected.unsupported_capabilities = []
@@ -225,10 +212,8 @@ def select_story_prompt(
                 selected.public_context.presentation = presentation
                 if context.task_receipt is not None:
                     selected.public_context.task_receipt = context.task_receipt.prompt_excerpt(retained_characters)
-            turns = history_turns(selected, prompts, repair_turns)
+            turns = history_turns(selected, prompts)
             mandatory_tokens = estimator.estimate(turns)
-        if selected.current_user_message != request.current_user_message:
-            omitted.append("current message detail (excerpt)")
         if mandatory_tokens > request.input_budget_tokens:
             raise RequiredContextTooLarge(
                 f"Story current input and instructions use {mandatory_tokens} estimated tokens; "
@@ -255,7 +240,7 @@ def select_story_prompt(
         trial_dialogue = order_dialogue([*selected_dialogue, turn])
         trial = selected.model_copy()
         trial.prior_dialogue = trial_dialogue
-        trial_turns = history_turns(trial, prompts, repair_turns)
+        trial_turns = history_turns(trial, prompts)
         trial_tokens = estimator.estimate(trial_turns)
         cost = trial_tokens - accepted_tokens
         if (dialogue_cost + cost > dialogue_budget and not pinned_turn) or trial_tokens > request.input_budget_tokens:
@@ -297,7 +282,7 @@ def select_story_prompt(
         trial_context.evidence = trial_evidence
         trial = selected.model_copy()
         trial.public_context = trial_context
-        trial_turns = history_turns(trial, prompts, repair_turns)
+        trial_turns = history_turns(trial, prompts)
         trial_tokens = estimator.estimate(trial_turns)
         cost = trial_tokens - accepted_tokens
         lane_full = lane_used[lane] + cost > int(remaining * shares[lane])
@@ -313,20 +298,13 @@ def select_story_prompt(
         for memory in rank_memory_texts(request.memories, request.current_user_message):
             trial = selected.model_copy()
             trial.memories = [*selected.memories, memory.text]
-            trial_turns = history_turns(trial, prompts, repair_turns)
+            trial_turns = history_turns(trial, prompts)
             if estimator.estimate(trial_turns) <= request.input_budget_tokens:
                 selected, turns = trial, trial_turns
                 included.append(f"plain-memory:{memory.position}")
             else:
                 omitted.append(f"plain-memory:{memory.position}")
     if compact_background:
-        trial = selected.model_copy()
-        trial.character_card_story = request.character_card_story
-        trial_turns = history_turns(trial, prompts, repair_turns)
-        if estimator.estimate(trial_turns) <= request.input_budget_tokens:
-            selected, turns = trial, trial_turns
-        else:
-            omitted.append("Story character card")
         trial = selected.model_copy()
         trial.guidance = request.guidance
         trial.workspace = request.workspace
@@ -337,13 +315,13 @@ def select_story_prompt(
             trial.public_context.shard_story = context.shard_story
             trial.public_context.situational_guidance = context.situational_guidance
             trial.public_context.ontology = context.ontology
-        trial_turns = history_turns(trial, prompts, repair_turns)
+        trial_turns = history_turns(trial, prompts)
         if estimator.estimate(trial_turns) <= request.input_budget_tokens:
             selected, turns = trial, trial_turns
         else:
             omitted.append("expanded Story guidance")
     if selected.public_context is not None and selected.public_context.temporal_history is not None:
-        lifetime = select_story_history(selected, prompts, repair_turns, estimator)
+        lifetime = select_story_history(selected, prompts, estimator)
         history = lifetime.coverage
         history_measurement = TemporalHistoryMeasurement(mandatory_tokens, lifetime.minimum_rendered_tokens,
             lifetime.rendered_tokens, request.input_budget_tokens - lifetime.baseline_tokens, lifetime.refinement_attempts)
@@ -352,12 +330,15 @@ def select_story_prompt(
         selected_dialogue = list(selected.prior_dialogue)
     artifact_ids = {line.record_id for line in story_artifact_lines(selected, prompts)}
     source_ids = {turn.knoxel_id for turn in selected_dialogue if turn.knoxel_id is not None}
-    source_ids.update(artifact_ids)
+    opening_ids = set(selected.opening_reference_ids).intersection(item.knoxel_id for item in selected_evidence)
+    source_ids.update(artifact_ids, opening_ids)
     if selected.current_user_message and selected.current_message_id is not None:
         source_ids.add(selected.current_message_id)
+    if selected.minecraft_death_record_id is not None:
+        source_ids.add(selected.minecraft_death_record_id)
     selected.required_evidence_ids = tuple(sorted(requested_pins.intersection(source_ids)))
     omitted.extend(f"required:{key}" for key in sorted(requested_pins - source_ids))
-    included.extend(f"memory:{item.knoxel_id}" for item in selected_evidence if item.knoxel_id in artifact_ids)
+    included.extend(f"memory:{item.knoxel_id}" for item in selected_evidence if item.knoxel_id in artifact_ids or item.knoxel_id in opening_ids)
     included.extend(f"dialogue:{turn.knoxel_id}" for turn in selected_dialogue if turn.knoxel_id is not None)
     included_names = set(included)
     omitted = [name for name in omitted if name not in included_names]
@@ -369,7 +350,6 @@ def select_story_prompt(
 def without_story_background(request: StoryRequest) -> StoryRequest:
     """Remove expanded background while keeping the current move and task facts."""
     selected = request.model_copy()
-    selected.character_card_story = ""
     selected.workspace = ""
     selected.feelings = ""
     selected.goals = []
@@ -425,7 +405,9 @@ async def plan_story_request(
     ghost.commit(changes)
     from workflows.public_speech.context_planning import FocusInput, plan_reply_context
     workspace = situation.workspace
-    planned = await plan_reply_context(ghost.snapshot(), "story", FocusInput(
+    from workflows.dialogue_story.guidance import opening_reference_ids
+    view = ghost.snapshot()
+    planned = await plan_reply_context(view, "story", FocusInput(
         workspace=workspace, current_message=current, exclude_ids=[int(source.id)], current_ids=(int(source.id),)), embedding, cancel=cancel,
         total_tokens=settings.input_ceiling)
     capabilities = await asyncio.to_thread(capability_snapshot, ghost, [])
@@ -459,6 +441,9 @@ async def plan_story_request(
         prior_dialogue=prior,
         current_user_message=current,
         current_message_id=int(source.id),
+        current_message_speaker=user,
+        current_message_timestamp=source.timestamp_world_begin.isoformat(),
+        opening_reference_ids=opening_reference_ids(view, public.evidence, companion),
         input_budget_tokens=settings.input_ceiling,
         feelings=public.feelings,
         regulation=public.regulation,

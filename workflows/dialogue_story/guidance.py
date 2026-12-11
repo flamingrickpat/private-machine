@@ -4,12 +4,16 @@ See :mod:`workflows.dialogue_story.host` for speech ownership. This projection
 reads the exact accepted main state and original action records. It does not
 consume intentions or invent a new decision for a conversational continuation.
 The main snapshot frontier, rather than its later completion time, determines
-where its private context belongs. Capabilities remain current in the system
-prompt. The host retains ordinary action and delivery provenance separately.
+where its private context belongs. The opening character frame draws on the
+stable records already selected for the writer. Current observations belong
+to the director at their recorded time.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from pm.constants import CSM_RECENT_DIALOGUE_TURNS
+from pm.memory.snapshot import Snapshot
 from pm.memory.store import MemoryStore
 from pm.memory.dependencies import capture_source
 from pm.memory.retrieval import candidate
@@ -17,7 +21,8 @@ from pm.records.base import RecordBase
 from pydantic import AliasPath, BaseModel, Field
 from pm.records.cognitive_records import Intention
 from pm.records.enums import FeatureType, InterlocusType, SourceKind
-from pm.records.memory_records import ActionSchemaRecord, Feature
+from pm.records.memory_records import ActionSchemaRecord, DeclarativeFactRecord, Feature, Narrative, SemanticRecord
+from pm.records.taxonomy import MemoryVolatility, RecordStatus, TruthStatus
 from pm.records.workspace import SELF_SHARD, ShardKey
 from workflows.dialogue_story.schemas import StoryGuidance
 from workflows.main_cognition.affect import regulation_mode
@@ -26,6 +31,24 @@ from workflows.main_cognition.schemas import ActionRequest, PendingDispatch
 from workflows.public_speech.context_planning import PlannedContext
 from workflows.public_speech.public_context import DialogueTurn, EvidenceItem, feelings_in_words, order_dialogue
 from workflows.public_speech.shard_context import shard_context
+
+
+def opening_reference_ids(view: Snapshot, evidence: Sequence[EvidenceItem], companion_name: str) -> tuple[int, ...]:
+    """Identify the selected self-narratives and stable facts appropriate to the character frame."""
+    selected: list[int] = []
+    for item in evidence:
+        if item.historical:
+            continue
+        record = view.get(item.knoxel_id)
+        if isinstance(record, Narrative):
+            if record.target_name == companion_name:
+                selected.append(record.id)
+        elif isinstance(record, DeclarativeFactRecord) and record.time_dependent == 0:
+            selected.append(record.id)
+        elif isinstance(record, SemanticRecord) and record.volatility == MemoryVolatility.Stable:
+            if record.status == RecordStatus.Active and record.truth_status == TruthStatus.Truth:
+                selected.append(record.id)
+    return tuple(selected)
 
 
 class MinecraftLifeTransition(BaseModel):

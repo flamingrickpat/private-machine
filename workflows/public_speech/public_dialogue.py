@@ -82,14 +82,16 @@ class PublicDialogue(CognitiveWorkflow):
         events never become speech, even when their text resembles dialogue.
         A stimulus that does not exist raises KeyError.
         """
-        from pm.records.enums import FeatureType, SourceKind
+        from pm.records.enums import SourceKind
+        from pm.records.memory_records import Feature
+        from workflows.public_speech.utterances import is_public_dialogue
         result = []
         with self.ghost.lock:
             for item in request.stimuli:
                 record = self.ghost.get_knoxel_by_id(item.knoxel_id)
                 if record is None:
                     raise KeyError(f"Public stimulus does not exist: {item.knoxel_id}")
-                if (record.feature_type == FeatureType.Dialogue
+                if (isinstance(record, Feature) and is_public_dialogue(record)
                         and record.provenance is not None
                         and record.provenance.source_kind in {SourceKind.User, SourceKind.Agent}):
                     result.append(item.model_copy(update={"text": str(record.content)}))
@@ -206,7 +208,7 @@ class PublicDialogue(CognitiveWorkflow):
                 if record is None:
                     raise KeyError(f"Late partner line does not exist: {record_id}")
                 result.append(Stimulus(knoxel_id=record.id, source=str(record.source or ""),
-                                       text=" ".join(str(record.content).split()),
+                                       text=record.content,
                                        entity_id=request.partner_entity_id))
         return result
 
@@ -233,12 +235,13 @@ class PublicDialogue(CognitiveWorkflow):
             return []
         frontier = self.cycle_frontier(request)
         partner = request.partner_name or self.ghost.get_user_name()
-        from pm.records.enums import FeatureType, SourceKind
+        from pm.records.enums import SourceKind
+        from workflows.public_speech.utterances import is_public_dialogue
         with self.ghost.lock:
             return sorted(record.id for record in self.ghost.all_features
-                          if record.id > frontier and record.feature_type == FeatureType.Dialogue
+                          if record.id > frontier and is_public_dialogue(record)
                           and (record.entity_id == request.partner_entity_id if request.partner_entity_id is not None
-                               else record.override_source == partner) and record.content.strip()
+                               else record.override_source == partner)
                           and record.provenance is not None
                           and record.provenance.source_kind in {SourceKind.User, SourceKind.Agent})
 
