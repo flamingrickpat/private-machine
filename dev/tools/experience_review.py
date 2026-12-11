@@ -17,8 +17,10 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 from pm.context_render.compiler_history import StudyEvent, StudyHistory
+from pm.context_render.compiler_trace import TraceStore
+from pm.context_render.turns import Role
 from pm.host.durable_files import atomic_json
-from simulation.experience_scoring import Judgment
+from simulation.experience_scoring import Judgment, OutcomeCase, OUTCOME_TASK
 from simulation.experience_study import ExperienceResult, StudyIdentity, rank_outcomes
 
 
@@ -47,6 +49,55 @@ class RatedCase(BaseModel):
     replies: list[RatedReply]
 
 
+class BlindPacket(BaseModel):
+    rubric: str
+    context: str
+    outcome: str
+
+
+def compiled_packet(database: Path, build_id: str) -> BlindPacket:
+    """Recover the public text actually displayed; keep all build, rubric weight and candidate IDs private."""
+    store = TraceStore(database, read_only=True)
+    capture = store.load(build_id)
+    if capture.plan.contract.prompt_id != OUTCOME_TASK.prompt_id:
+        raise ValueError(f"{build_id} is not a public-outcome review.")
+    case = OutcomeCase.model_validate_json(store.read_input(build_id))
+    rendered = capture.built.rendered
+    scene: list[str] = []
+    outcome: list[str] = []
+    for span in capture.built.spans:
+        if span.source not in ("scene", "outcome") or span.source not in span.keys:
+            continue
+        text = rendered.turns[span.message].content.text[span.start:span.end]
+        if span.source == "scene":
+            scene.append(text)
+        else:
+            outcome.append(text.removeprefix("Public outcome\n"))
+    if not scene or not outcome:
+        raise ValueError(f"{build_id} has no displayed scene or outcome.")
+    instructions = [turn.content.text for turn in rendered.turns if turn.role is Role.System]
+    instructions.extend(f"{aspect.id}: {aspect.rubric}" for aspect in case.aspects)
+    instructions.append("Give a final rating from 0 to 4 and its reason for each aspect.")
+    return BlindPacket(rubric="\n\n".join(instructions), context="\n".join(scene), outcome="\n".join(outcome))
+
+
+def archived_packet(db: sqlite3.Connection, invocation: str) -> BlindPacket:
+    """Read the two-turn wire retained by studies predating compiled outcome judgments."""
+    row = db.execute("""SELECT p.request FROM model_call_instances c JOIN prompts p ON p.hash=c.request_hash
+        WHERE c.agent='input_triage.optimizer.experience_review' AND c.invocation=?
+        AND c.status='completed' ORDER BY c.rowid LIMIT 1""", (invocation,)).fetchone()
+    if row is None:
+        raise ValueError(f"No recorded reviewer request for {invocation}.")
+    request = ReviewRequest.model_validate_json(row[0])
+    system, evidence = request.messages[:2]
+    if system.role != "system" or evidence.role != "user":
+        raise ValueError(f"Unexpected reviewer message order in {invocation}.")
+    context, boundary, outcome = evidence.content.rpartition("\n\nPublic outcome\n")
+    if not boundary:
+        raise ValueError(f"Missing public outcome in {invocation}.")
+    return BlindPacket(rubric=system.content, context=context, outcome=outcome)
+
+
 def export_packets(study: Path, packets: Path) -> None:
     raw = (study / "result.json").read_text(encoding="utf-8").encode("utf-8")
     result = ExperienceResult.model_validate_json(raw)
@@ -65,32 +116,26 @@ def export_packets(study: Path, packets: Path) -> None:
         key = AnswerKey(result_sha256=digest, recipes_by_case=cases)  # pm-lint: allow PM005 -- case-indexed domain map
         atomic_json(key_path, key.model_dump(mode="json"))  # pm-lint: allow PM007 -- persisted private answer key
     packets.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect((study / "reviewer.db").resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    outcomes = {(item.case, item.recipe): item for item in result.outcomes}
+    database = (study / "reviewer.db").resolve()
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
         for case, versions in key.recipes_by_case.items():
             lines = [f"# Case {case}"]
             common_context: str | None = None
             rubric: str | None = None
             for index, recipe in enumerate(versions):
-                invocation = f"{recipe}-{case:02}"
-                row = db.execute("""SELECT p.request FROM model_call_instances c JOIN prompts p ON p.hash=c.request_hash
-                    WHERE c.agent='input_triage.optimizer.experience_review' AND c.invocation=?
-                    AND c.status='completed' ORDER BY c.rowid LIMIT 1""", (invocation,)).fetchone()
-                if row is None:
-                    raise ValueError(f"No recorded reviewer request for {invocation}.")
-                request = ReviewRequest.model_validate_json(row[0])
-                system, evidence = request.messages[:2]
-                if system.role != "system" or evidence.role != "user":
-                    raise ValueError(f"Unexpected reviewer message order in {invocation}.")
-                context, boundary, outcome = evidence.content.rpartition("\n\nPublic outcome\n")
-                if not boundary:
-                    raise ValueError(f"Missing public outcome in {invocation}.")
+                build_id = outcomes[case, recipe].review.build_id
+                if build_id is None:
+                    packet = archived_packet(db, f"{recipe}-{case:02}")
+                else:
+                    packet = compiled_packet(database, build_id)
                 if index == 0:
-                    rubric = system.content
-                    common_context = context
+                    rubric = packet.rubric
+                    common_context = packet.context
                     lines.extend(["## Rubric", rubric, "## Shared context", common_context])
-                elif context != common_context or system.content != rubric:
+                elif packet.context != common_context or packet.rubric != rubric:
                     raise ValueError(f"Compared replies received different review contexts in case {case}.")
-                lines.extend([f"## Reply {chr(65 + index)}", outcome])
+                lines.extend([f"## Reply {chr(65 + index)}", packet.outcome])
             (packets / f"case-{case:02}.md").write_text("\n\n".join(lines) + "\n", encoding="utf-8")
 
 
