@@ -12,8 +12,8 @@ from pm.memory.store import MemoryStore
 from pm.context_render.turns import Role
 from pm.records.base import RecordBase
 from pm.records.cycle_state import PersonaConfig
-from pm.records.enums import FeatureType
-from pm.records.memory_records import new_feature
+from pm.records.enums import EntityClass, FeatureType, InterlocusType, SourceKind
+from pm.records.memory_records import Entity, new_feature
 from workflows.dialogue_story.context import select_story_prompt
 from workflows.dialogue_story.schemas import StoryRequest
 from workflows.dialogue_story.steps import load_prompts
@@ -65,6 +65,36 @@ class ContextPlanningTests(unittest.TestCase):
         self.assertIn(self.current.id, lanes)
         assert context.plan is not None
         self.assertEqual(context.plan.plan, "story")
+
+    def test_only_public_entity_words_enter_recent_and_temporal_transcripts(self) -> None:
+        jesse = self.ghost.store_knoxel(Entity(content="Jesse", entity_class=EntityClass.Human, aliases=[]))
+        migrated = new_feature(self.ghost, "first line\n  second line", FeatureType.Dialogue, source="Jesse",
+            entity_id=jesse.id, source_kind=SourceKind.Migration, interlocus=InterlocusType.Public)
+        private = new_feature(self.ghost, "secret draft", FeatureType.Dialogue, source="Jesse",
+                              interlocus=InterlocusType.PrivateInternal)
+        reviewer = new_feature(self.ghost, "review finding", FeatureType.Dialogue, source="Jesse",
+                               source_kind=SourceKind.Workflow, interlocus=InterlocusType.Public)
+        mislabeled = new_feature(self.ghost, "generated paraphrase", FeatureType.WorldEvent, source="Jesse",
+                                 metadata={"memory_kind": "utterance"})
+        planned = self.plan(required_ids=(private.id, reviewer.id, mislabeled.id, migrated.id))
+        selected = {row.knoxel_id: row.text for row in planned.dialogue}
+        self.assertEqual(selected[migrated.id], migrated.content)
+        for record in (private, reviewer, mislabeled):
+            self.assertNotIn(record.id, selected)
+        assert planned.temporal_history is not None
+        temporal = {row.record_id: row for row in planned.temporal_history.items}
+        self.assertTrue(temporal[migrated.id].public_utterance)
+        self.assertFalse(temporal[private.id].public_utterance)
+        self.assertFalse(temporal[reviewer.id].public_utterance)
+        story = StoryRequest(companion_name="Spamuel", partner_name="Jesse", character_card_story="Dry.",
+            current_user_message=self.current.content, current_message_id=self.current.id, input_budget_tokens=12000,
+            public_context=PublicContext(companion_name="Spamuel", user_name="Jesse", temporal_history=planned.temporal_history))
+        rendered = select_story_prompt(story, load_prompts())
+        speech = "\n".join(turn.content.text for turn in rendered.selection.turns if turn.role is Role.Assistant)
+        self.assertIn(migrated.content, speech)
+        self.assertNotIn(private.content, speech)
+        self.assertNotIn(reviewer.content, speech)
+        self.assertNotIn(mislabeled.content, speech)
 
     def test_empty_history_does_not_enter_the_standalone_transcript(self) -> None:
         blanks = [self.say(text, source="Spamuel", kind=kind).id

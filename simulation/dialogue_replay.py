@@ -39,12 +39,14 @@ from pm.llm.session import ModelSession
 from pm.llm.stage_model import LazyStageModel
 from pm.memory.checkpoint import copy_database
 from pm.memory.store import MemoryStore
-from pm.records.enums import FeatureType
+from pm.records.memory_records import Feature
 from simulation.experience_scoring import ExperienceProfile, Judgment, ScoredCase, StudyRanking, rank_outcomes, rate_outcome
+from workflows.dialogue_story.history_rendering import historical_speakers, historical_utterance
 from workflows.dialogue_story.schemas import StoryReplayRequest, StoryReport, StoryRequest
 from workflows.dialogue_story.standalone import WORKFLOW_DIR, generate_story, make_environment
 from workflows.dialogue_story.steps import load_prompts, render_prior_dialogue, review_context
 from workflows.public_speech.public_context import DialogueTurn, ability_lines, order_dialogue, task_lines
+from workflows.public_speech.utterances import public_utterance
 
 
 class Generation(BaseModel):
@@ -139,8 +141,9 @@ def reviewer_history(request: StoryRequest) -> str:
     represented = {turn.knoxel_id for turn in turns}
     context = request.public_context
     if context is not None and context.temporal_history is not None:
+        speakers = historical_speakers(request)
         for item in context.temporal_history.items:
-            if (item.kind == "feature" and item.feature_type == FeatureType.Dialogue
+            if (historical_utterance(item, speakers)
                     and item.record_id != request.current_message_id and item.record_id not in represented):
                 turns.append(DialogueTurn(speaker=item.source, text=item.content, knoxel_id=item.record_id,
                                           timestamp=item.started_at.isoformat()))
@@ -152,9 +155,10 @@ def check_captured_input(ghost: MemoryStore, request: StoryRequest) -> None:
     """Match the incoming utterance against the checkpoint, including late speech whitespace folding."""
     if request.current_message_id is None:
         return
-    record = ghost.get_knoxel_by_id(request.current_message_id)
-    if (record is None or record.feature_type != FeatureType.Dialogue
-            or str(record.content).split() != request.current_user_message.split()):
+    view = ghost.snapshot()
+    record = view.get_knoxel_by_id(request.current_message_id)
+    incoming = public_utterance(view, record) if isinstance(record, Feature) else None
+    if incoming is None or incoming.text.split() != request.current_user_message.split():
         raise ValueError(f"Ghost and Story request disagree on incoming dialogue record {request.current_message_id}.")
 
 

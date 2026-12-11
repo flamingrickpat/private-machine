@@ -10,7 +10,7 @@ import unittest
 
 from pm.memory.store import MemoryStore
 from pm.records.cycle_state import PersonaConfig
-from pm.records.enums import EntityClass, FeatureType
+from pm.records.enums import EntityClass, FeatureType, InterlocusType, SourceKind
 from pm.constants import DIALOGUE_THOUGHT_LIMIT
 from pm.records.memory_records import Entity, Feature, new_feature
 from pm.records.workspace import SELF_SHARD, ShardKey, WorkspaceItem, WorkspaceShard
@@ -54,6 +54,17 @@ class ShardContextTests(unittest.TestCase):
         self.assertNotIn("[id", planned.story)
         self.assertIn("third ending", shard_story(self.ghost.snapshot(), self.request, "Kit"))
 
+    def test_shard_speech_keeps_verbatim_words_and_excludes_a_workflow_voice(self) -> None:
+        spoken = new_feature(self.ghost, "Stanza one.\n\n  Stanza two.", FeatureType.Dialogue, source="Ollie",
+                             source_kind=SourceKind.Agent, interlocus=InterlocusType.Public)
+        reviewer = new_feature(self.ghost, "This draft is inaccurate.", FeatureType.Dialogue, source="Ollie",
+                               source_kind=SourceKind.Workflow, interlocus=InterlocusType.Public)
+        self.request.shards[1].shard.tail_ids.extend((spoken.id, reviewer.id))
+        planned = shard_context(self.ghost.snapshot(), self.request, "Kit")
+        selected = {turn.knoxel_id: turn.text for turn in planned.dialogue}
+        self.assertEqual(selected[spoken.id], spoken.content)
+        self.assertNotIn(reviewer.id, selected)
+
     def test_the_public_context_names_the_partner_and_keeps_the_shard_evidence(self):
         planned = shard_context(self.ghost.snapshot(), self.request, "Kit")
         context = build_public_context(self.ghost, self.request, planned=planned)
@@ -76,10 +87,10 @@ class ShardContextTests(unittest.TestCase):
         planned = shard_context(self.ghost.snapshot(), self.request, "Kit")
         self.assertEqual([turn.knoxel_id for turn in planned.dialogue],
                          [self.line.id, self.reply.id, self.thought.id])
-        omitted = set(planned.trace["empty_transcript_ids"])
+        omitted = set(planned.trace.empty_transcript_ids)
         self.assertEqual(len(omitted), 9)
         self.assertTrue(omitted <= {item.knoxel_id for item in planned.evidence})
-        self.assertEqual(planned.trace["transcript"], 3)
+        self.assertEqual(planned.trace.transcript, 3)
         self.assertEqual(self.ghost.snapshot().serialize_knoxels(), before)
         context = build_public_context(self.ghost, self.request, planned=planned)
         self.assertTrue(omitted <= set(context.revisions))
@@ -118,8 +129,8 @@ class ShardContextTests(unittest.TestCase):
             shard.shard.tail_ids = [blank.id]
         planned = shard_context(self.ghost.snapshot(), self.request, "Kit")
         self.assertEqual(planned.dialogue, [])
-        self.assertEqual(planned.trace["transcript"], 0)
-        self.assertEqual(len(planned.trace["empty_transcript_ids"]), 2)
+        self.assertEqual(planned.trace.transcript, 0)
+        self.assertEqual(len(planned.trace.empty_transcript_ids), 2)
 
 
 class ExchangeThoughtTests(unittest.TestCase):

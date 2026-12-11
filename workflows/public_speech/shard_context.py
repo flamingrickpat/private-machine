@@ -25,6 +25,8 @@ The functions read a frozen memory store view and make no model call.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from workflows.public_speech.context_trace import ContextPlanningTrace, ContextShardTrace
 
 from pm.constants import DIALOGUE_THOUGHT_LIMIT
@@ -39,18 +41,13 @@ from workflows.main_cognition.schemas import ActionRequest, RecordView
 from workflows.main_cognition.story_prefix import shard_block
 from workflows.public_speech.context_planning import PlannedContext
 from workflows.public_speech.public_context import DialogueTurn, EvidenceItem
+from workflows.public_speech.utterances import public_utterance
 from workflows.entity_context.projection import render_entity_context
 
 #: Feature types of the self tail that the Story transcript shows as thoughts.
 THOUGHT_TYPES = frozenset({FeatureType.Thought, FeatureType.InnerMonologue})
 #: The text between two rendered shard blocks.
 BLOCK_SEPARATOR = chr(10) * 2
-
-
-def _turn(record: Feature) -> DialogueTurn:
-    kind = "thought" if record.feature_type in THOUGHT_TYPES else "speech"
-    return DialogueTurn(speaker=record.source or "unknown", text=" ".join(record.content.split()),
-                        knoxel_id=record.id, timestamp=record.timestamp_world_begin.isoformat(), kind=kind)
 
 
 def exchange_thoughts(dialogue: list[Feature], thoughts: list[Feature]) -> list[Feature]:
@@ -67,7 +64,7 @@ def exchange_thoughts(dialogue: list[Feature], thoughts: list[Feature]) -> list[
     return ordered[-DIALOGUE_THOUGHT_LIMIT:]
 
 
-def _views(view: Snapshot, request: ActionRequest, late_ids: list[int] = ()) -> dict[int, RecordView]:
+def _views(view: Snapshot, request: ActionRequest, late_ids: Sequence[int] = ()) -> dict[int, RecordView]:
     """Return a record view of every item and tail record of the request shards.
 
     ``late_ids`` are partner records that arrived after the cycle committed.
@@ -96,7 +93,7 @@ def shard_story(view: Snapshot, request: ActionRequest, companion_name: str) -> 
 
 
 def shard_context(view: Snapshot, request: ActionRequest, companion_name: str,
-                  late_ids: list[int] = ()) -> PlannedContext:
+                  late_ids: Sequence[int] = ()) -> PlannedContext:
     """Return the reply context of ``request`` from its shards.
 
     ``view`` is a frozen memory store view that holds every shard record.
@@ -118,6 +115,8 @@ def shard_context(view: Snapshot, request: ActionRequest, companion_name: str,
     for item in request.shards:
         for record_id in item.shard.tail_ids:
             record = view.get(record_id)
+            if not isinstance(record, Feature):
+                continue
             if item.shard.key.kind == "entity" and record.feature_type == FeatureType.Dialogue:
                 dialogue.append(record)
             elif item.shard.key.kind == "self" and record.feature_type in THOUGHT_TYPES:
@@ -126,18 +125,29 @@ def shard_context(view: Snapshot, request: ActionRequest, companion_name: str,
     partner_shard = next((item for item in request.shards if item.shard.key.kind == "entity"), None)
     late: list[Feature] = []
     if partner_shard is not None:
-        late = [view.get(record_id) for record_id in late_ids
-                if view.get(record_id).feature_type == FeatureType.Dialogue]
+        for record_id in late_ids:
+            record = view.get(record_id)
+            if isinstance(record, Feature) and record.feature_type == FeatureType.Dialogue:
+                late.append(record)
         dialogue += late
     # Empty records can exist in imported or previously accepted history.
     # Filter before exchange selection so they cannot displace useful thoughts.
     empty = {record.id for record in [*dialogue, *all_thoughts] if not record.content.strip()}
-    spoken = [record for record in dialogue if record.id not in empty]
+    transcript_by_id: dict[int, DialogueTurn] = {}
+    spoken: list[Feature] = []
+    for record in dialogue:
+        utterance = public_utterance(view, record)
+        if utterance is not None:
+            spoken.append(record)
+            transcript_by_id[record.id] = utterance
     thoughts = exchange_thoughts(spoken, [record for record in all_thoughts if record.id not in empty])
+    for record in thoughts:
+        transcript_by_id[record.id] = DialogueTurn(speaker=record.source or companion_name, text=record.content,
+            knoxel_id=record.id, timestamp=record.timestamp_world_begin.isoformat(), kind="thought")
     transcript = [*spoken, *thoughts]
     # The story text leaves out every verbatim line. It also leaves out the
     # thoughts that the transcript drops, so they do not come back there.
-    verbatim = {record.id for record in [*dialogue, *all_thoughts]}
+    verbatim = {record.id for record in [*spoken, *all_thoughts]} | empty
     dropped = {record.id for record in all_thoughts} - {record.id for record in thoughts} - empty
     shown_tail = {index: [record_id for record_id in item.shard.tail_ids if record_id not in verbatim]
                   for index, item in enumerate(request.shards)}
@@ -147,7 +157,7 @@ def shard_context(view: Snapshot, request: ActionRequest, companion_name: str,
                           item.shard.item_ids(), shown_tail[index], verbatim_tail=moved[index])
               for index, item in enumerate(request.shards)]
     transcript.sort(key=lambda record: (record.timestamp_world_begin, record.id))
-    evidence = []
+    evidence: list[EvidenceItem] = []
     for item in request.shards:
         ids = [*item.shard.item_ids(), *item.shard.tail_ids]
         if item is partner_shard:
@@ -167,7 +177,7 @@ def shard_context(view: Snapshot, request: ActionRequest, companion_name: str,
             items=len(item.shard.items), tail=len(item.shard.tail_ids)) for item in request.shards),
         transcript=len(transcript), empty_transcript_ids=tuple(sorted(empty)),
         late_ids=tuple(sorted(record.id for record in late)))
-    return PlannedContext(dialogue=[_turn(record) for record in transcript],
+    return PlannedContext(dialogue=[transcript_by_id[record.id] for record in transcript],
                           evidence=evidence, story=BLOCK_SEPARATOR.join(blocks), trace=trace)
 
 

@@ -117,6 +117,8 @@ class TemporalHistoryItem(BaseModel):
     content: str
     source: str
     feature_type: FeatureType | None
+    public_utterance: bool | None = Field(default=None,
+        description="Whether the checkpoint established a public utterance from an entity. Unknown in older captures.")
     evidence_role: str = ""
     source_ids: tuple[int, ...] = ()
     covered_feature_ids: tuple[int, ...] = Field(default=(),
@@ -130,6 +132,7 @@ class TemporalHistoryItem(BaseModel):
     ) -> None:
         """Accept Pydantic's pickle wire format from captures predating explicit coverage."""
         state["__dict__"].setdefault("covered_feature_ids", ())
+        state["__dict__"].setdefault("public_utterance", None)
         super().__setstate__(state)
 
 

@@ -52,13 +52,13 @@ from pm.context_render.tokens import text_tokens
 from pm.memory.retrieval import candidate, memory_kind, record_text, scoped_records, utc_time
 from pm.memory.evidence import evidence_role
 from workflows.public_speech.public_context import DialogueTurn, EvidenceItem
+from workflows.public_speech.utterances import public_utterance
 
 if TYPE_CHECKING:
     from pm.memory.embeddings import EmbeddingService
     from pm.memory.snapshot import Snapshot
 
 PLANS_FILE = Path(__file__).resolve().parent / "context_plans.yaml"
-THOUGHT_TYPES = {"Thought", "InnerMonologue"}
 _ENCODING = tiktoken.get_encoding("o200k_base")
 
 
@@ -118,14 +118,6 @@ def _scopes(view: Snapshot, ids: Sequence[int]) -> set[tuple[int, str]]:
     return scopes or {(-1, "in_world")}
 
 
-def _turn(view: Snapshot, key: int, record: RecordBase) -> DialogueTurn:
-    """Render one record as a transcript line, marked as speech or thought."""
-    kind = "thought" if isinstance(record, Feature) and record.feature_type.value in THOUGHT_TYPES else "speech"
-    speaker = record.source if isinstance(record, Feature) else "unknown"
-    return DialogueTurn(speaker=speaker, text=" ".join(record.content.split()), knoxel_id=key,
-                        timestamp=record.timestamp_world_begin.isoformat(), kind=kind)
-
-
 class EmbeddedFocus(NamedTuple):
     """The existing weighted vector contract and its named trace boundary."""
 
@@ -176,6 +168,7 @@ def freeze_temporal_history(view: Snapshot, records: dict[int, RecordBase], focu
         if record_id in focus.current_ids:
             continue
         covered_feature_ids: tuple[int, ...] = ()
+        public_dialogue = False
         if isinstance(record, Feature):
             if not record.causal:
                 continue
@@ -185,6 +178,11 @@ def freeze_temporal_history(view: Snapshot, records: dict[int, RecordBase], focu
             source = record.override_source or ""
             if not source and record.entity_id in view.revisions:
                 source = view.get(record.entity_id).content
+            if record.feature_type == FeatureType.Dialogue:
+                utterance = public_utterance(view, record)
+                if utterance is not None:
+                    public_dialogue = True
+                    source = utterance.speaker
             content = record.content if record.feature_type == FeatureType.Dialogue else render_memory_record(
                 record, MemoryRecordRenderSettings(include_identity=False))
             if memory_kind(record) == "internal_state":
@@ -221,7 +219,7 @@ def freeze_temporal_history(view: Snapshot, records: dict[int, RecordBase], focu
         items.append(TemporalHistoryItem(record_id=record_id, started_at=utc_time(record.timestamp_world_begin),
             ended_at=utc_time(record.timestamp_world_end), kind=kind, level=level, content=content, source=source,
             feature_type=feature_type, evidence_role=evidence_role(view, record),
-            source_ids=tuple(sorted(evidence_ids)), covered_feature_ids=covered_feature_ids, relevance=relevance,
+            public_utterance=public_dialogue, source_ids=tuple(sorted(evidence_ids)), covered_feature_ids=covered_feature_ids, relevance=relevance,
             token_cost=max(1, text_tokens(content))))
     return TemporalHistoryInput(items=tuple(items))
 
@@ -266,23 +264,16 @@ async def plan_reply_context(view: Snapshot, plan_name: str, focus: FocusInput,
     plan = plan_context(records, spec, focus_model, vectors=vectors, token_costs=token_costs, now=now,
                         total_tokens=total_tokens)
     embedded = 0
-    dialogue_lanes = [lane for lane in spec.lanes if lane.select == "recent"]
-    dialogue_names = {lane.name for lane in dialogue_lanes}
-    dialogue = [_turn(view, key, records[key]) for lane in plan.lanes if lane.name in dialogue_names for key in lane.ids]
+    dialogue: list[DialogueTurn] = []
     evidence: list[EvidenceItem] = []
     for lane in plan.lanes:
-        if lane.name in dialogue_names:
-            continue
         for key in lane.ids:
             rec = records[key]
-            # A real spoken utterance belongs in the assistant dialogue, not as
-            # a memory artifact. Thoughts, summaries, facts, and narratives stay
-            # in evidence (the user turns). memory_kind separates them cleanly:
-            # only Dialogue features are "utterance"; Thought/InnerMonologue are
-            # "speculation" and never join the spoken transcript.
-            if memory_kind(rec) == "utterance":
-                dialogue.append(_turn(view, key, rec))
-                continue
+            if isinstance(rec, Feature):
+                utterance = public_utterance(view, rec)
+                if utterance is not None:
+                    dialogue.append(utterance)
+                    continue
             item = candidate(view, key, rec, score=lane.scores.get(key, 0.0))
             item.lane = lane.name
             evidence.append(item)
