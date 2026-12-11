@@ -157,13 +157,9 @@ Cancellation propagates to the worker, and unexpected logic errors keep their tr
 
 ## Cognitive protocol recovery
 
-Context selection can only use IDs from the current memory candidate list.
-The retrieve phase passes that list to the answer schema as `RecallValidationContext`, so a copied ID becomes a schema violation inside `pm.llm.structured.complete_json`.
-The repair loop sends the model the broken ID and the marker to copy, then asks again.
-The repair loop logs each rejection with its attempt number. The character database keeps the latest completion for each distinct request.
-Because the rule is part of the schema, no later check can end the cycle over one ID.
-The prompt itself keeps the selectable ID distinct, in the `candidate_id=` marker of a memory, so the repair loop stays rare rather than permanent. See [`memory_candidate_text`][workflows.main_cognition.rendering.memory_candidate_text].
-This procedure does not rewrite public prose or optimize a quality score.
+Main-cycle event triage classifies each new event under a short local label. Recall then chooses among the memories actually displayed after fitting. A reference inside a remembered conversation cannot grant access to another record. The host resolves each selected label to its durable identity before activating that memory in the cognitive state. [Event classification][workflows.main_cognition.phases.event_selection.classify_events] and [memory selection][workflows.main_cognition.phases.memory_selection.select_memories].
+
+The recall receipt distinguishes an empty pool from a model choosing none. Invalid answers retain their original samples and diagnostics. If attempts run out, the host can recover individually valid displayed choices. Exhaustion without any recoverable choice remains visible as a failure. [Recall grant][workflows.main_cognition.phases.memory_selection.RecallGrant] and [answer contract][workflows.main_cognition.phases.memory_selection.RecallAnswer].
 
 [`workflows.main_cognition.host.MainCogLoop`][] propagates model, stage protocol, and Python failures to application shutdown.
 The original request remains pending. No failure message becomes companion dialogue.

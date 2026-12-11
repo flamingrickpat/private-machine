@@ -171,4 +171,3 @@ class CycleDecisionInput(BaseModel):
                 event_time=event.timestamp, turn=turn))
         return BuildSnapshot(invocation_id=self.invocation, phase=contract.prompt_id, state_revision=self.tick,
             scope=f"ghost:{self.ghost}", query="\n".join(event.displayed for event in self.events), candidates=tuple(rows))
-

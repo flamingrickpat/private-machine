@@ -16,9 +16,13 @@ Related: [public dialogue](public-dialogue.md), [blinded review](cognitive-revie
 | Path | Passing judgments | Other judgments |
 | --- | --- | --- |
 | Public speech | `info`, `warning`, or no findings pass the original words | `error` and `critical` supply private direction for regeneration |
+| Main cognition and interaction | A proposed social move stays eligible after an advisory or unusable review | An evidenced repeat, a superseded task or an explicit request for quiet can change whether the move proceeds |
+| Simulation actor | A joke, a nearby place name and ordinary brevity leave the original draft eligible | A material contradiction, leaked instructions or an unsolicited verbatim repeat can request a fresh draft |
+| Scenario plan and stage | Incidental wording differences pass | Material scenario conflicts can require a new plan. Stage completion also requires the eligible deliveries for its pending facts |
 | Flexible Minecraft review | `accepted`, `good_enough`, `equivalent_or_better` | Existing revision, waiting, and blocked states |
 | Strict Minecraft review | `accepted` | Other labels do not release review |
 | A18B criterion review | `pass`, `good_enough` | `fail`, `uncertain` |
+| Offline prose and outcome evaluation | Positive quality is scored against the declared criterion. A low-severity discrepancy earns no deduction | A material failure can reduce the affected grade. The record stays in the evaluation |
 
 `good_enough` describes an evidenced result with an incidental discrepancy.
 Its reason explains the discrepancy and its practical consequence.
@@ -28,6 +32,22 @@ The original judgment remains visible beside the result.
 The [public speech checker](story-speech.md#agentic-review) tests the specific clause and source labels before
 accepting a blocking verdict. It records `accept` or `block` and the underlying claim verdict in
 [`SpeechReview`][workflows.public_speech.speech_review.SpeechReview].
+
+The assistant side of Story contains only attributed entity speech. The writer receives its original scene again on repair. A short scene fact or private direction goes at the end of the last director turn. Rejected speech, severity labels and the reviewer's explanation stay in the review artifacts. The simulation actor also receives host-selected private direction on a fresh draft. [Story writer contract](story-speech.md) and [controller review][simulation.director_review.SimulationReviewers].
+
+## What each reviewer can change
+
+| Reviewer | Consumer and evidence boundary |
+| --- | --- |
+| Companion claim checker | Story and Assistant share a publication decision. The speaker and the checker see dated task evidence. An unusable judgment releases the original draft. |
+| Social move review | Main cognition and ordinary interaction review a proposed move against delivered moves and the current partner or world evidence before routing. This check can run before a speech draft exists. |
+| Simulation controller | The actor checker can request a fresh draft. The plan checker assesses the scenario. The stage checker associates a fact with its eligible delivery. An actor judgment cannot establish that an event was delivered. |
+| Minecraft plan reviewer and verifier | The first determines plan feasibility. The second interprets observed completion. Independent criteria, the actor journal and provenance govern acceptance. |
+| Run observer | A goal-evidence question concerns the final evidence row. A runtime observation interprets cited log evidence and records a diagnostic for the operator. |
+| Offline grades | Standalone Story grades a saved line. W7 grades a reply or a trajectory. The public-outcome judge compares a turn with its declared criteria. Section analysis grades dated deliveries. The A18B editorial and evidence panels receive separate packets. The pairwise judge compares two outputs in both orders. These judgments are written to the study. |
+| Debugger | Reality check answers an operator's question about selected evidence. The blinded triage reference assigns an event-importance label for optimization comparisons. Neither can publish companion words. |
+
+Inspect the build and its frozen request to distinguish findings the model returned from a host decision to pass, regenerate, wait or retain a score. A positive or uncertain grade can require additional evidence even when the passage contains no material error. [Workflow review modes](workflow-reviews.md) and [blinded cognitive review](cognitive-review-boundaries.md).
 
 ## Practical examples
 

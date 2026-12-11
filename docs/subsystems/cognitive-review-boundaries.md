@@ -62,6 +62,7 @@ Human review and future held-out cases remain necessary.
 ## Review protocol
 
 [`dev.work_items.a18b.review.evaluate`][] requests structured JSON and saves the raw completion before validation.
+Each audience has an editable recipe and receives its own frozen packet. The model cites its evidence, explains the consequence, and classifies its finding. Python maps supported observations and `info` to `pass`, `warning` to `good_enough`, and `error` or `critical` to `fail`. Insufficient evidence stays uncertain. [Criterion assessment][dev.work_items.a18b.review_assessment.CriterionObservation].
 [`dev.work_items.a18b.policy.validate_review`][] requires each criterion exactly once.
 A decided criterion needs a quotation from an allowed source.
 Source IDs must exist; quotation text must match exactly.

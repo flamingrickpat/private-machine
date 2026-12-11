@@ -60,10 +60,7 @@ Leaves also require their original actor report, paired journal calls, correct t
 A model judgment cannot make missing construction pass those checks.
 Permitted alternatives can revise an unaccepted specification before fresh verification establishes their actual result.
 
-The backend now records complete criterion coverage from its checks.
-The model can omit `criterion_ids` or cite only relevant IDs.
-Its original list stays in `reported_criterion_ids` for diagnosis.
-This avoids rejecting a valid result because the model failed to copy a bookkeeping list.
+The backend records coverage from its checks. The model identifies the displayed line supporting a material finding. Python copies that line into the routed result. Historical receipts may also contain criterion IDs supplied by an earlier model.
 
 The original model decision remains in the decision artifact.
 Verified receipts retain `review_judgment` and `review_mode`.
@@ -73,8 +70,7 @@ Cancellation and stale instructions still prevent the acceptance commit.
 
 ## Inspect and repeat
 
-Read the project decision's `input.json` and `output.json` together.
-The input records `review_policy` and `project_intent`; the output records the actual judgment and reason.
+Read the project decision's `input.json`, `assessment.json` and `output.json` together. They show the current intent and policy, the raw graded findings, and the result passed to the planner or verifier. The decision index links the actual model call by build ID. To compare recipes, pass the saved `request.json` and an expected route to `python -m simulation.project_review_replay`. [Project review and evidence fitting][workflows.minecraft_project.planning.graded_review.ProjectReviewer].
 Then inspect the retained tree, verification reads, checks, actor journal, and acceptance certificate.
 Keep plan approval separate from completed execution.
 
