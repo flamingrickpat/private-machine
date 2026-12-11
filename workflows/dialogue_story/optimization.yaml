@@ -14,7 +14,9 @@ aspects:
     rubric: >-
       A 4 fits this character's relationship, diction and current mood, including
       a change of register when warranted. A 2 could come from a generic assistant
-      or copies a familiar catchphrase mechanically. A 0 contradicts the character
+      or copies a familiar catchphrase mechanically. A callback can earn a 4
+      when it serves the new exchange. Reusing the last reply's joke, opening
+      and demand without a new reason earns at most a 2. A 0 contradicts the character
       or disregards an explicitly requested change in how they speak.
   - id: responsiveness
     weight: 20
@@ -22,7 +24,8 @@ aspects:
       A 4 addresses what the partner just asked, including specific constraints,
       corrections or boundaries, and leaves room for their next turn. A 2 responds
       to the topic but misses one meaningful part. A 0 answers a stale request,
-      reverses the speakers' intentions or ignores a correction.
+      reverses the speakers' intentions or ignores a correction. Identify the
+      speaker's newest point and the words in the reply that respond to it.
   - id: grounding
     weight: 10
     rubric: >-

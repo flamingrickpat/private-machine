@@ -48,6 +48,37 @@ class StoryContextBudgetTests(unittest.TestCase):
         self.assertIn("Observed inventory: one sand.", turns[-1].content.text)
         self.assertIn("Player request (running): Build a hut.", turns[-1].content.text)
 
+    def test_speaker_turns_reserve_the_current_partner_input_after_private_guidance(self) -> None:
+        request = self.request([])
+        request.prior_dialogue = [
+            DialogueTurn(speaker="Spamuel", text="I only know what I saw.", knoxel_id=10),
+            DialogueTurn(speaker="Alex", text="I saw a sign.", knoxel_id=11),
+            DialogueTurn(speaker="Jesse", text="It was from a photo.", knoxel_id=12),
+            DialogueTurn(speaker="Spamuel", text="Maybe Alex took it.", kind="thought", knoxel_id=13),
+        ]
+        request.current_user_message = "Who actually took the photo?"
+        prompts = load_prompts()
+        for guidance in (None, StoryGuidance(tick_id=1, through_record_id=11,
+            observed_at_utc=datetime(2026, 6, 8, tzinfo=UTC), shard_story="", workspace="",
+            feelings="", regulation="reflective", goals=(), selected_action="Ask about the sign.", sources=())):
+            request.guidance = guidance
+            turns = build_story_messages(request, prompts)
+            assistant = [turn.content.text for turn in turns if turn.role is Role.Assistant]
+            self.assertEqual(assistant, ['Spamuel says: "I only know what I saw."'])
+            self.assertEqual(turns[-1].role, Role.User)
+            self.assertTrue(turns[-1].content.text.endswith('Jesse says: "Who actually took the photo?"'))
+            text = "\n".join(turn.content.text for turn in turns)
+            self.assertEqual(text.count(request.current_user_message), 1)
+            self.assertIn('Alex says: "I saw a sign."', text)
+            self.assertIn('Jesse says: "It was from a photo."', text)
+            self.assertIn('Spamuel thinks: *Maybe Alex took it.*', text)
+
+        # A saved recipe without the layout field replays the original shared transcript.
+        del prompts["dialogue_layout"]
+        replay = build_story_messages(request, prompts)
+        self.assertIn(request.current_user_message, "\n".join(
+            turn.content.text for turn in replay if turn.role is Role.Assistant))
+
     def test_idle_body_reading_follows_old_survival_dialogue(self) -> None:
         story = self.request([])
         story.current_user_message = "Is the spider still attacking you?"

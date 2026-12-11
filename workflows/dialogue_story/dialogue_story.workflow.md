@@ -22,12 +22,7 @@ phases:
 
 # Story dialogue
 
-The role builds three messages: the writer instruction, derived context, and
-the verbatim transcript with an open companion prefill. Empty output permits
-one recovery instruction after the full context. Each valid draft receives one
-review. A false task result receives correction feedback until a draft passes.
-After ten follow-ups, generation starts again from the original context.
-Retries and resets print to stdout. The review returns a judgment, a reason,
-and advisory findings. Only a false task result blocks the draft. The model
-receives no tools. The workflow writes no memory. The caller handles the
-accepted draft or the declared model-output error.
+The writer receives the character, dated evidence and attributed public
+dialogue. The source recipe assigns assistant turns to the companion and
+places the current partner message at the end. Each sampled draft and its
+context selection are recorded. The caller owns public delivery.

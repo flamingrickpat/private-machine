@@ -125,8 +125,8 @@ def select_story_history(request: StoryRequest, prompts: StoryPrompts, repairs: 
             cost = 0
         elif item.kind == "feature" and item.feature_type == FeatureType.Dialogue:
             line = dialogue_lines([DialogueTurn(speaker=item.source, text=item.content,
-                knoxel_id=item.record_id, timestamp=item.started_at.isoformat())], prompts)[0]
-            cost = estimator.estimate(resolve_media((Turn(Role.Assistant, line.text),), images)) - estimator.estimate(())
+                knoxel_id=item.record_id, timestamp=item.started_at.isoformat())], prompts, companion_name=request.companion_name)[0]
+            cost = estimator.estimate(resolve_media((Turn(line.role, line.text),), images)) - estimator.estimate(())
         else:
             cost = estimator.estimate(resolve_media((Turn(Role.User, "- " + plain_memory_text(history_evidence(item).text)),), images)) - estimator.estimate(())
         priced.append(TemporalHistoryItem(record_id=item.record_id, started_at=item.started_at,

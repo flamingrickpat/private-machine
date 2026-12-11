@@ -5,23 +5,11 @@ generates and reviews companion lines until one passes the agentic review.
 It writes a full report to ``outbox/report.yaml``.
 Runtime ownership is described in [the Story host overview][workflows.dialogue_story.host].
 
-The message layout is a contract:
-
-  1. system    - the story-writer instruction + architecture description
-  2. user      - opening directive + character card + time
-  3. assistant - dialogue block (both speakers, verbatim)
-  4. user      - artifact block (memories, facts, narratives)
-  ...          - alternating dialogue and artifact blocks in world-time order
-  last user    - GWT state + feelings + action + continue directive
-
-Runtime GWT guidance instead enters as a dated artifact at its original
-snapshot frontier. Subsequent speech stays after it, including on fast-path
-rebuilds. No renewed action instruction follows the latest partner line.
-
-Dialogue lines (both speakers) always land in assistant turns. Derived
-artifacts (memories, summaries, feelings) always land in user turns. The
-voice is anchored only by real dialogue in assistant turns; summary wording
-in user turns cannot leak into it. There is no assistant prefill.
+The source recipe puts the companion's public speech into assistant turns.
+Other speakers and private evidence enter labelled user turns in event order.
+The accepted GWT guidance stays at its snapshot frontier. The partner's
+current message closes the prompt after the evidence and disclosure rules.
+Archived shared-transcript recipes can still render the original layout.
 
 The review (``speech_review.yaml``):
 
@@ -219,12 +207,16 @@ def build_story_messages(request: StoryRequest, prompts: StoryPrompts, *, avoid:
     artifacts = story_artifact_lines(request, prompts) + _thought_lines(dialogue.private_thoughts, prompts)
     if request.guidance is not None:
         artifacts.append(_guidance_line(request, prompts))
+    directive = build_directive_text(request, prompts, avoid=avoid)
+    if dialogue.current_input is not None:
+        incoming = "Message to answer now\n" + dialogue.current_input.text
+        directive = "\n\n".join(part for part in (directive, incoming) if part)
     return render_interleaved_story(
         system_text=build_system_text(request, prompts),
         opening_text=build_opening_text(request, prompts),
         dialogue=dialogue.speech,
         artifacts=artifacts,
-        directive_text=build_directive_text(request, prompts, avoid=avoid) or None,
+        directive_text=directive or None,
         guidance_frontier=request.guidance.through_record_id if request.guidance is not None else None,
     )
 
@@ -343,14 +335,15 @@ class StoryDialogueParts:
 
     speech: list[DialogueLine]
     private_thoughts: list[DialogueTurn]
+    current_input: DialogueLine | None
 
 
 def _split_dialogue(request: StoryRequest, prompts: StoryPrompts) -> StoryDialogueParts:
     """Separate spoken lines and thoughts from prior dialogue and current speech.
 
-    Only real spoken utterances become assistant dialogue lines. The companion's
-    own earlier thoughts stay out of the spoken transcript; the caller renders
-    them as user artifacts. The current user message is always speech.
+    Private thoughts are rendered as artifacts. The speaker-turn recipe holds
+    the current partner utterance apart so its place is independent of sorting
+    and the dates available for older records.
     """
     turns = list(request.prior_dialogue)
     if request.current_user_message:
@@ -364,7 +357,11 @@ def _split_dialogue(request: StoryRequest, prompts: StoryPrompts) -> StoryDialog
                                   knoxel_id=request.current_message_id, timestamp=timestamp))
     speech_turns = [t for t in turns if t.kind != "thought"]
     thought_turns = [t for t in turns if t.kind == "thought"]
-    return StoryDialogueParts(dialogue_lines(speech_turns, prompts), thought_turns)
+    speech = dialogue_lines(speech_turns, prompts, companion_name=request.companion_name)
+    current_input = None
+    if request.current_user_message and prompts.get("dialogue_layout") == "speaker_turns":
+        current_input = speech.pop()
+    return StoryDialogueParts(speech, thought_turns, current_input)
 
 
 def _thought_lines(thought_turns: list[DialogueTurn], prompts: StoryPrompts) -> list[ArtifactLine]:
@@ -551,9 +548,9 @@ class StoryAttemptRecorder:
     attempt_number: int
 
     def record(self, number: int, attempt: StoryAttempt) -> None:
-        self.environment.write_text(f"scratch/story-attempt-{number:02}.json", attempt.model_dump_json(indent=2))
+        self.environment.write_text(f"scratch/story-attempt-{number:02}.json", attempt.model_dump_json(indent=2))  # pm-lint: allow PM007 -- per-attempt workspace receipt
         path = self.kernel_data / "story-attempts" / f"{self.phase}-{self.attempt_number}-{number:02}.json"
-        atomic_json(path, attempt.model_dump(mode="json"))
+        atomic_json(path, attempt.model_dump(mode="json"))  # pm-lint: allow PM007 -- durable kernel attempt receipt
 
 
 @dataclass(frozen=True, slots=True)
@@ -585,7 +582,7 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
     conversation: list[DialogueTurn] = []
     if DO_REVIEW_REPAIR:
         review_prompts = review_deps.review_prompts or load_review_prompts()
-        conversation = review_deps.conversation or review_conversation(request)
+        conversation = list(review_deps.conversation) if review_deps.conversation else review_conversation(request)
     problem = ""
     rejected_answer = ""
     prefill = ""  # The interleaved layout has no assistant prefill.
@@ -687,7 +684,8 @@ def run(context: RoleContext) -> StoryRoleResult:
     runtime = context.runtime
     assert runtime is not None, "The Story role requires its workflow runtime."
     environment = runtime.environment
-    payload = TypeAdapter(StoryRequest | StoryReplayRequest).validate_python(
+    request_decoder: TypeAdapter[StoryRequest | StoryReplayRequest] = TypeAdapter(StoryRequest | StoryReplayRequest)
+    payload = request_decoder.validate_python(
         yaml_util.safe_load(environment.read_text("inbox/request.yaml"))
     )
     if isinstance(payload, StoryReplayRequest):
@@ -697,7 +695,7 @@ def run(context: RoleContext) -> StoryRoleResult:
     else:
         request = payload
         prompts = load_prompts()
-    atomic_json(context.kernel_data / "story-request.json", request.model_dump(mode="json"))
+    atomic_json(context.kernel_data / "story-request.json", request.model_dump(mode="json"))  # pm-lint: allow PM007 -- frozen input for dialogue replay
     session = role_model(runtime)
     settings = session.render_settings()
     request = request.model_copy(deep=True)
@@ -727,14 +725,11 @@ def run(context: RoleContext) -> StoryRoleResult:
     )
     environment.write_text(
         "scratch/report.yaml",
-        yaml_util.safe_dump(report.model_dump(mode="json"), sort_keys=False, allow_unicode=True),
+        yaml_util.safe_dump(report.model_dump(mode="json"), sort_keys=False, allow_unicode=True),  # pm-lint: allow PM007 -- kernel outbox protocol
     )
     environment.move("scratch/report.yaml", "outbox/report.yaml")
-    return {
-        "status": "done",
-        "summary": f"story candidate {'accepted' if accepted else 'blocked'} "
-                   f"after {len(attempts)} attempts, review {review.judgment if review else 'none'}",
-    }
+    return StoryRoleResult(status="done", summary=f"story candidate {'accepted' if accepted else 'blocked'} "
+                           f"after {len(attempts)} attempts, review {review.judgment if review else 'none'}")
 
 
 __all__ = [

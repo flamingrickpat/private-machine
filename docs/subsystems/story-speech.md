@@ -3,7 +3,7 @@
 ## Summary
 
 Story generation writes the companion's next spoken line as a story writer.
-The prompt keeps verbatim speech and derived context in separate messages.
+The prompt identifies each speaker and keeps private evidence labelled alongside the conversation.
 The agentic review reports a judgment, a reason, and advisory findings.
 Story retries false task results indefinitely, with a context reset after ten follow-ups.
 
@@ -30,10 +30,10 @@ The voice therefore read like a careful witness instead of the character.
 | --- | --- | --- |
 | system | Story-writer instruction, architecture, abilities, and ontology | [`build_system_text`][workflows.dialogue_story.steps.build_system_text] |
 | opening user | Character card, story instruction, and time | [`build_opening_text`][workflows.dialogue_story.steps.build_opening_text] |
-| alternating assistant and user | Verbatim dialogue in assistant turns. Dated memories and private thoughts in user turns. | [`render_interleaved_story`][workflows.public_speech.story_rendering.render_interleaved_story] |
-| final user | Shards, goals, task results, feelings, intent, presentation, and the continuation instruction | [`build_directive_text`][workflows.dialogue_story.steps.build_directive_text] |
+| alternating assistant and user | The companion's public speech appears in assistant turns. Other speakers' labelled speech, dated memories and private thoughts appear in user turns. | [`render_interleaved_story`][workflows.public_speech.story_rendering.render_interleaved_story] |
+| final user | The partner's current message follows the evidence and any instructions for this reply. A proactive reply can have no incoming message. | [`build_story_messages`][workflows.dialogue_story.steps.build_story_messages] |
 
-Real speech anchors the voice through assistant turns. Derived context and private thoughts stay in user turns.
+An accepted GWT snapshot appears before the subsequent conversation. This lets the writer see when later speech already fulfilled a planned move.
 A memory that repeats a transcript line or the current message stays outside the artifact blocks.
 The prompt has no assistant prefill.
 [`clean_reply`][workflows.dialogue_story.steps.clean_reply] cuts the completion at an invented next user turn.
@@ -71,7 +71,7 @@ The reply addresses the partner of the action request. All `{partner_name}` text
 A reply to a second companion therefore reads "<that companion> says: …" lines and is cut at that companion's next line.
 The [shard context](context-planning.md#shard-context) supplies the partner's dialogue and the companion's private thoughts from that exchange.
 It retains at most `DIALOGUE_THOUGHT_LIMIT` thoughts, in recorded time order.
-Spoken lines enter assistant turns. Private thoughts enter user artifact blocks.
+Consecutive lines from other speakers retain their names within a user turn. Private thoughts enter user artifact blocks.
 A thought renders as `<companion> thinks: *...*`. A day marker such as `*(30 May 2026)*` starts each new day in the window.
 A standalone situation has no shards. Its context plan fills the transcript and the memory sections.
 
@@ -192,6 +192,9 @@ The Story kernel saves the character, conversation, current message and availabl
 captured request, its matching ghost database, and both prompt YAML files. It generates a fresh
 reply for each candidate through the same kernel that produces Story speech in a live conversation.
 The [kernel entry point][workflows.dialogue_story.steps.run] uses the supplied trial prompt for that invocation.
+The `dialogue_layout` recipe field selects `speaker_turns` for the current layout.
+Use `shared_transcript` to compare the same input with all public speech grouped into assistant turns.
+Historical recipes without this field use the shared transcript.
 
 ```powershell
 .venv/Scripts/python -m simulation.dialogue_replay --ghost ./ghost.db --request ./story-request.json --prompts workflows/dialogue_story/prompts.yaml ./trial.yaml --output .runtime/story-comparison

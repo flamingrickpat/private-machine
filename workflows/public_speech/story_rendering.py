@@ -1,22 +1,8 @@
-"""Interleave dialogue and artifact blocks into alternating prompt turns.
+"""Render dated public speech and private artifacts into the Story chat protocol.
 
-The Story prompt uses a time-ordered layout:
-
-  system     story-writer instruction + architecture description
-  user       opening directive + character card + time
-  assistant  dialogue block (both speakers)
-  user       artifact block (memories, facts, narratives)
-  assistant  dialogue block
-  user       artifact block
-  ...
-  user       GWT state + feelings + action + continue directive
-
-Spoken lines from both speakers enter assistant turns. Story supplies
-earlier thoughts, summaries, facts, narratives and private state as artifacts
-in user turns. Adjacent lines with the same role share one turn.
-
-This module is pure. It reads no store, calls no model, and embeds no text.
-The caller supplies rendered text lines with timestamps and lane names.
+The recipe selects either a shared transcript or speaker-attributed chat turns.
+An accepted main snapshot separates the dialogue it saw from subsequent speech.
+Adjacent lines with the same protocol role share one message.
 """
 from __future__ import annotations
 
@@ -38,6 +24,7 @@ class DialogueLine:
     timestamp: datetime | None
     record_id: int
     text: str
+    role: Role = Role.Assistant
 
 
 @dataclass(frozen=True)
@@ -85,9 +72,10 @@ class DialogueTemplates(TypedDict, total=False):
     speaker_line: str
     thought_line: str
     day_marker: str
+    dialogue_layout: Literal["shared_transcript", "speaker_turns"]
 
 
-def dialogue_lines(turns: Sequence[DialogueTurn], prompts: DialogueTemplates) -> list[DialogueLine]:
+def dialogue_lines(turns: Sequence[DialogueTurn], prompts: DialogueTemplates, *, companion_name: str) -> list[DialogueLine]:
     """Return one renderable line per dialogue turn, with day markers attached.
 
     A day marker belongs to the first turn of that day, so a block boundary
@@ -106,10 +94,14 @@ def dialogue_lines(turns: Sequence[DialogueTurn], prompts: DialogueTemplates) ->
             prefix = marker.format(date=f"{ts.day} {ts.strftime('%B %Y')}") + "\n"
         template = thought if turn.kind == "thought" else speech
         text = prefix + template.format(speaker=turn.speaker, text=turn.text)
+        role = Role.Assistant
+        if prompts.get("dialogue_layout") == "speaker_turns" and turn.speaker != companion_name:
+            role = Role.User
         lines.append(DialogueLine(
             timestamp=ts,
             record_id=turn.knoxel_id or 0,
             text=text,
+            role=role,
         ))
     return lines
 
@@ -143,7 +135,7 @@ def render_interleaved_story(
         section: Literal[0, 1, 2] = 0
         if guidance_frontier is not None and line.record_id > guidance_frontier:
             section = 2
-        items.append(StoryItem(Role.Assistant, line.timestamp, line.record_id, line.text, section))
+        items.append(StoryItem(line.role, line.timestamp, line.record_id, line.text, section))
     for line in artifacts:
         section = 0
         if guidance_frontier is not None:

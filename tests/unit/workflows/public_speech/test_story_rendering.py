@@ -1,9 +1,7 @@
 """Interleaved Story rendering with synthetic data.
 
-The test fixes the message-role contract: dialogue lines (both speakers)
-land in assistant turns, artifact lines land in user turns, blocks alternate
-strictly, and the directive closes the last user turn. The literal expected
-output is pinned so a layout regression fails immediately.
+These cases preserve the shared-transcript recipe for historical replay.
+The source recipe's speaker-attributed messages are checked with a Story request.
 """
 from __future__ import annotations
 
@@ -14,12 +12,13 @@ from workflows.public_speech.public_context import DialogueTurn
 from workflows.public_speech.story_rendering import (
     ArtifactLine,
     DialogueLine,
+    DialogueTemplates,
     dialogue_lines,
     render_interleaved_story,
 )
 
 
-PROMPTS = {
+PROMPTS: DialogueTemplates = {
     "speaker_line": '{speaker} says: "{text}"',
     "thought_line": "{speaker} thinks: *{text}*",
     "day_marker": "*({date})*",
@@ -27,22 +26,22 @@ PROMPTS = {
 
 
 class DialogueLinesTests(unittest.TestCase):
-    def test_day_marker_attaches_to_first_line_of_day(self):
+    def test_day_marker_attaches_to_first_line_of_day(self) -> None:
         turns = [
             DialogueTurn(speaker="Jesse", text="hello", knoxel_id=1, timestamp="2026-05-21T20:00:00"),
             DialogueTurn(speaker="Spamuel", text="hi", knoxel_id=2, timestamp="2026-05-21T20:01:00"),
             DialogueTurn(speaker="Jesse", text="next day", knoxel_id=3, timestamp="2026-05-22T09:00:00"),
         ]
-        lines = dialogue_lines(turns, PROMPTS)
+        lines = dialogue_lines(turns, PROMPTS, companion_name="Spamuel")
         self.assertEqual(len(lines), 3)
         self.assertEqual(lines[0].text, "*(21 May 2026)*\nJesse says: \"hello\"")
         self.assertEqual(lines[1].text, 'Spamuel says: "hi"')
         self.assertEqual(lines[2].text, "*(22 May 2026)*\nJesse says: \"next day\"")
 
-    def test_thought_uses_thought_template(self):
+    def test_thought_uses_thought_template(self) -> None:
         turns = [DialogueTurn(speaker="Spamuel", text="I like cats", knoxel_id=5,
                               timestamp="2026-05-21T20:00:00", kind="thought")]
-        lines = dialogue_lines(turns, PROMPTS)
+        lines = dialogue_lines(turns, PROMPTS, companion_name="Spamuel")
         self.assertEqual(lines[0].text, "*(21 May 2026)*\nSpamuel thinks: *I like cats*")
 
 
