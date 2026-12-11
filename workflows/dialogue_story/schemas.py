@@ -65,13 +65,6 @@ class StorySituation(BaseModel):
     prior_dialogue: list[DialogueTurn] = Field(default_factory=list[DialogueTurn])
 
 
-class EvaluationPrompts(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    version: str
-    system_prompt: str
-    user_template: str
-
-
 class StoryGuidance(BaseModel):
     """Accepted main guidance anchored to the evidence it actually observed.
 
