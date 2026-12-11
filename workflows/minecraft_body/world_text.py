@@ -123,6 +123,44 @@ class InventoryDelta(BaseModel):
     changes: tuple[InventoryChange, ...] = ()
 
 
+class BodyAttemptDelta(BaseModel):
+    """Compare two measured body states within the same instruction and game session."""
+
+    inventory: InventoryDelta | None
+    deaths: int | None
+
+    @classmethod
+    def between(cls, initial: WorldObservation | None, final: WorldObservation) -> BodyAttemptDelta:
+        if initial is None or not initial.body_session or initial.body_session != final.body_session:
+            return cls(inventory=None, deaths=None)
+        inventory: InventoryDelta | None = None
+        if "inventory" in initial.model_fields_set and "inventory" in final.model_fields_set:
+            before: dict[str, int] = {}
+            after: dict[str, int] = {}
+            for item in initial.inventory:
+                before[item.name] = before.get(item.name, 0) + item.count
+            for item in final.inventory:
+                after[item.name] = after.get(item.name, 0) + item.count
+            changes = tuple(InventoryChange(item=name, before=before.get(name, 0), after=after.get(name, 0))
+                            for name in sorted(before.keys() | after.keys()) if before.get(name, 0) != after.get(name, 0))
+            inventory = InventoryDelta(changes=changes)
+        deaths: int | None = None
+        if "death_count" in initial.model_fields_set and "death_count" in final.model_fields_set:
+            if final.death_count >= initial.death_count:
+                deaths = final.death_count - initial.death_count
+        return cls(inventory=inventory, deaths=deaths)
+
+    def description(self) -> str:
+        if self.inventory is None:
+            inventory = "inventory comparison unavailable"
+        elif self.inventory.changes:
+            inventory = ", ".join(f"{change.item} {change.before} to {change.after}" for change in self.inventory.changes)
+        else:
+            inventory = "inventory counts unchanged"
+        deaths = "death count unavailable" if self.deaths is None else f"death counter increased by {self.deaths}"
+        return f"Body observations for this attempt: {inventory}; {deaths}."
+
+
 class MinedBlock(BaseModel):
     position: Point
     block_name: str
@@ -175,12 +213,16 @@ def observation_text(value: JsonValue) -> str:
 
 def render_world_observation(observation: WorldObservation) -> str:
     camera, player = observation.camera, observation.player
-    lines = [f"Body {observation.body_session}; deaths {observation.death_count}",
+    death_count = str(observation.death_count) if "death_count" in observation.model_fields_set else "unavailable"
+    inventory = "; ".join(item_text(item) for item in observation.inventory) or "empty"
+    if "inventory" not in observation.model_fields_set:
+        inventory = "unavailable"
+    lines = [f"Body {observation.body_session or 'unavailable'}; deaths {death_count}",
         f"Feet {coordinates(camera.feet_position)}; body cell {coordinates(camera.block_position)}; facing {camera.cardinal}; yaw {camera.yaw}; pitch {camera.pitch}",
         f"Health {player.health_reading()}; food {player.food}/20; oxygen {player.oxygen}/20; grounded={player.on_ground}; in water={player.in_water}",
         f"Dimension {player.dimension}; biome {player.biome}; world time {player.time_of_day}; day={player.is_day}; raining={player.is_raining}",
         "Held: " + (item_text(observation.held_item) if observation.held_item is not None else "empty"),
-        "Owned inventory: " + ("; ".join(item_text(item) for item in observation.inventory) or "empty")]
+        "Owned inventory: " + inventory]
     if player.in_lava is not None or player.alive is not None:
         lines.append(f"Alive={player.alive}; in lava={player.in_lava}; life ID={player.life_id}")
     if player.nutrition is not None:
@@ -240,6 +282,8 @@ class BodyReading(BaseModel):
         if player.alive is False or player.health <= 0:
             return f"Body observed dead at {self.observed_at.isoformat()}."
         inventory = ", ".join(f"{item.count} {item.name}" for item in world.inventory) or "empty"
+        if "inventory" not in world.model_fields_set:
+            inventory = "unavailable"
         lines = [f"At {self.observed_at.isoformat()} the body was alive at {coordinates(world.camera.feet_position)}, "
                  f"health {player.health_reading()}, hunger {player.food}/20, inventory {inventory}."]
         if player.biome:

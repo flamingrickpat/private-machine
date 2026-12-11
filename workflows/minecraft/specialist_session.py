@@ -158,7 +158,7 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
             skill = "\n\n".join(path.read_text(encoding="utf-8") for path in dict.fromkeys(resources))
             skill += ("\n\nYou are a private specialist of the same companion. Do not address the user. "
                       "Read inbox/persona.yaml and inbox/request.yaml. Tools use the live MCP schemas. "
-                      "Read inbox/server-rules.json before choosing recovery. It contains current server rules, not assumed vanilla mechanics. "
+                      "Read inbox/server-rules.md before choosing recovery. It contains the current server rules. "
                       "If natural regeneration is off, full food and waiting cannot heal damage. Check enabled nutrition effects. "
                       "Ordinary food and saturation do not heal with natural regeneration off. Nutrition penalties are not healing effects. "
                       "Golden apples supply a regeneration effect. Check their actual recipe and safely gather and craft its prerequisites. "

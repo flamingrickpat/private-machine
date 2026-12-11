@@ -33,6 +33,8 @@ The player can redirect or stop the active job. An instruction change applies be
 
 At completion the worker describes observable conditions for the goal. The host obtains fresh world reads and evaluates those conditions. Public speech can recheck the saved evidence. The choice of conditions comes from the worker, so coverage of a broad request such as a usable shelter still depends on the checks it selects.
 
+The worker saves its terminal reply and same-session, same-revision body receipts in `scratch/goal-handoff-N.json`. A malformed reply for the current instruction goes to a model call with no tools. The model can describe a blocker or propose world checks. A valid reply proceeds directly to the host checks. Public speech receives the inventory and death-counter changes measured from the first observation of this revision to the final read when both belong to the same body session. The archived request can be scored against expected status and world conditions using `python -m simulation.minecraft_handoff_replay` and the editable `workflows/minecraft/goal_handoff.yaml` recipe.
+
 ### Audited project specialists
 
 [`workflows.minecraft.schemas.MinecraftRequest`][] uses `mode: actor` for an explicitly selected project leaf. The default specialist is `gatherer`.

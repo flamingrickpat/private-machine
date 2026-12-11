@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 from pm.context_render.budget import evidence_excerpt
 from pydantic import BaseModel, ConfigDict, Field, field_validator, JsonValue, ValidationError
-from workflows.minecraft_body.world_text import MinecraftToolResult, WorldItem
+from workflows.minecraft_body.world_text import BodyAttemptDelta, MinecraftToolResult, WorldItem
 from workflows.minecraft.execution_contracts import ActorAcceptance
 from workflows.tool_call.schemas import ToolCallReport
 from workflows.tool_call.report import FileCheck
@@ -57,6 +57,7 @@ class TaskReportEvidence(TaskReportHeader):
     accepted: bool = False
     initial_observation: JsonValue = None
     final_observation: JsonValue = None
+    body_attempt: BodyAttemptDelta | None = None
 
 
 class AdmissionObservation(BaseModel):
@@ -261,6 +262,8 @@ def render_task_receipt(receipt: TaskReceipt, *, include_admission_observation: 
             lines.append("Goal: " + report.goal)
         if report.schema_name == "pm.minecraft-goal-report.v1":
             lines.append("The worker interprets the job below. The independent checks establish only their listed world conditions.")
+            if report.body_attempt is not None:
+                lines.append(report.body_attempt.description())
         else:
             lines.append(f"Worker report verified={report.verified}; plan only={report.plan_only}.")
         if report.summary:

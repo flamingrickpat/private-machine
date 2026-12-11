@@ -26,20 +26,25 @@ class WorldCondition(Condition):
     node_id: Literal[""] = ""
 
 
-class GoalOutcome(BaseModel):
+class GoalDecision(BaseModel):
+    """The worker's assessment and proposed independent checks."""
+
     status: Literal["complete", "blocked"]
     summary: str = Field(min_length=1)
     blocker: str = Field(default="", description="When blocked, name the exact obstacle in one sentence.")
-    revision: int
     conditions: list[WorldCondition] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def validate_checks(self) -> GoalOutcome:
+    def validate_checks(self) -> GoalDecision:
         if self.status == "complete" and not self.conditions:
             raise ValueError("Completion requires observable conditions for the player's goal.")
         if len({item.id for item in self.conditions}) != len(self.conditions):
             raise ValueError("Each condition needs its own id.")
         return self
+
+
+class GoalOutcome(GoalDecision):
+    revision: int
 
 
 class GoalEvidence(BaseModel):

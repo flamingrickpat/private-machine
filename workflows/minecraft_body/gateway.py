@@ -212,7 +212,8 @@ class BodyGateway:
             # Reject known contract errors before recording a dispatch. The
             # upstream service cannot have changed the world through this call.
             self._append({"event": "arguments_rejected", "tool": name, "arguments": arguments,
-                          "errors": errors, "time": time.time()})
+                          "errors": errors, "time": time.time(), "revision": self.revision,
+                          "session": self.token.session if self.token else None})
             return {"ok": False, "reason": "invalid_arguments", "errors": errors,
                     "message": "No action was sent. Correct the operands using the live tool schema."}
         if name not in READ_TOOLS:
@@ -231,7 +232,8 @@ class BodyGateway:
         rejected = self.gameplay.guard(name, arguments)
         if rejected:
             self._append({"event": "gameplay_rejected", "tool": name, "arguments": arguments,
-                          "reason": rejected["reason"], "time": time.time()})
+                          "reason": rejected["reason"], "time": time.time(), "revision": self.revision,
+                          "session": self.token.session if self.token else None})
             return rejected
         self.runtime.check_cancelled()
         self.sequence += 1
