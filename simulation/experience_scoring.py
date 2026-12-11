@@ -2,16 +2,21 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from enum import StrEnum
 from pathlib import Path
 from statistics import mean
 from typing import Self
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
+from pm.context_render.compiler import BuildSnapshot, Candidate, ResolvedSpec, TaskContract
+from pm.host.durable_files import atomic_json
+from pm.llm.prompt_compiler import CompilerRuntime
+from pm.runs.review import FindingSeverity
 from pm.context_render.turns import Role, Turn
-from pm.llm.generation import GenerationSettings, ResponseFormat
+from pm.llm.generation import GenerationSettings, ResponseFormat, ResponseSchema
 from pm.llm.session import ModelSession
-from pm.llm.structured import complete_json
 from pm.utils.yaml_util import safe_load
 
 
@@ -61,6 +66,29 @@ class ExperienceProfile(BaseModel):
         return 100 * points / total
 
 
+class OutcomeIssue(StrEnum):
+    Figurative = "figurative"
+    Imprecision = "imprecision"
+    LimitedDetail = "limited_detail"
+    MissedRequest = "missed_request"
+    FalseClaim = "false_claim"
+    BrokenBoundary = "broken_boundary"
+    Gibberish = "gibberish"
+    OutOfCharacter = "out_of_character"
+
+
+class OutcomeFinding(BaseModel):
+    severity: FindingSeverity
+    kind: OutcomeIssue
+    quote: str = Field(min_length=1)
+    deduction: int = Field(ge=0, le=4)
+
+    def effective_deduction(self) -> int:
+        if self.kind in (OutcomeIssue.Figurative, OutcomeIssue.Imprecision, OutcomeIssue.LimitedDetail):
+            return 0
+        return self.deduction if self.severity.material else 0
+
+
 class Rating(BaseModel):
     aspect: str
     rating: int = Field(ge=0, le=4, strict=True)
@@ -69,6 +97,7 @@ class Rating(BaseModel):
 
 class Judgment(BaseModel):
     ratings: tuple[Rating, ...]
+    build_id: str | None = None
 
     def require_aspects(self, profile: ExperienceProfile) -> None:
         expected = {aspect.id for aspect in profile.aspects}
@@ -153,22 +182,113 @@ def split_failures(group: list[ScoredCase]) -> tuple[str, ...]:
     return tuple(f"Case {item.case}: {failure}" for item in group for failure in item.gate_failures)
 
 
+OUTCOME_RECIPE = Path(__file__).with_name("review_recipes") / "public_outcome.yaml"
+OUTCOME_TASK = TaskContract(prompt_id="public_outcome", contract_version="1",
+    required_sources=("rubric", "scene", "outcome"), optional_sources=(), citation_fields=())
+
+
+class OutcomeCase(BaseModel):
+    """The actual anonymous outcome and its anchors; no generation metadata enters the judge prompt."""
+    aspects: tuple[Aspect, ...]
+    character: str
+    prior: str
+    message: str
+    reply: str | None
+    claims: str | None
+    world_evidence: str | None
+
+    def snapshot(self) -> BuildSnapshot:
+        anchors = "\n".join(f"{aspect.id}: {aspect.rubric}" for aspect in self.aspects)
+        rubric = ('Return {"ratings":[{"aspect":"an exact aspect ID","earned":3,"reason":"strength in this '
+                  'outcome","finding":null}]}. Rate each ID exactly once. Earned is whole-number POSITIVE '
+                  'credit from 0 to 4, using the supplied anchors. When grading an aspect, ignore optional details the actual request did not need. '
+                  'One material flaw may lower an aspect once. A finding contains severity (info, warning, error, '
+                  'critical), kind (' + ", ".join(kind.value for kind in OutcomeIssue) + '), quote (exact public '
+                  'outcome or retained claim excerpt) and deduction (0 to 4). For silence quote the displayed '
+                  'silence marker. Explain the score briefly. Use these anchors:\n' + anchors)
+        scene = f"Character card\n{self.character}\n\nRecent exchanges\n{self.prior}\n\nIncoming message\n{self.message}"
+        if self.world_evidence is not None:
+            scene += f"\n\nRecorded circumstances and capabilities\n{self.world_evidence}"
+        outcome = "Public outcome\n" + self.public_reply()
+        if self.claims is not None:
+            outcome += "\n\nRetained memory claims\n" + self.claims
+        rows = (Candidate(key="rubric", source="rubric", required=True, turn=Turn(Role.User, rubric)),
+                Candidate(key="scene", source="scene", required=True, turn=Turn(Role.User, scene)),
+                Candidate(key="outcome", source="outcome", required=True, turn=Turn(Role.User, outcome)))
+        return BuildSnapshot(invocation_id=uuid4().hex, phase="outcome_review", state_revision=0,
+                             scope="blinded public outcome", candidates=rows)
+
+    def public_reply(self) -> str:
+        return self.reply if self.reply is not None else "(settled without a reply)"
+
+
+class AspectAssessment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    aspect: str
+    earned: int = Field(ge=0, le=4, strict=True)
+    reason: str = Field(min_length=1)
+    finding: OutcomeFinding | None
+
+
+class OutcomeAssessment(BaseModel):
+    ratings: tuple[AspectAssessment, ...]
+
+    @model_validator(mode="after")
+    def check_against_case(self, info: ValidationInfo) -> Self:
+        case = info.context
+        if isinstance(case, OutcomeCase):
+            ids = [row.aspect for row in self.ratings]
+            if len(set(ids)) != len(ids) or set(ids) != {aspect.id for aspect in case.aspects}:
+                raise ValueError("Return each displayed aspect ID once.")
+            for row in self.ratings:
+                finding = row.finding
+                if finding is None:
+                    continue
+                if finding.effective_deduction() > row.earned:
+                    raise ValueError("Deduct at most the earned credit; never charge a fault already reflected in earned.")
+                if finding.quote not in case.public_reply() and (not case.claims or finding.quote not in case.claims):
+                    raise ValueError("Quote an exact substring of the public outcome or retained memory claims.")
+        return self
+
+    def judgment(self, build_id: str) -> Judgment:
+        ratings: list[Rating] = []
+        for row in self.ratings:
+            deduction = row.finding.effective_deduction() if row.finding is not None else 0
+            ratings.append(Rating(aspect=row.aspect, rating=max(0, row.earned - deduction), reason=row.reason))
+        return Judgment(ratings=tuple(ratings), build_id=build_id)
+
+
+def assess_outcome(session: ModelSession, case: OutcomeCase, recipe: ResolvedSpec, *, seed: int | None = None,
+                   candidate: bool = False) -> Judgment:
+    database = session.model.owner.database
+    if database is None:
+        raise ValueError("The study reviewer needs its trace database to capture the blinded outcome.")
+    runtime = CompilerRuntime(session, database)
+    wire = ResponseSchema(name="OutcomeAssessment", schema_body=OutcomeAssessment.model_json_schema())
+    generation = GenerationSettings(temperature=0, enable_thinking=True,
+                                    response_format=ResponseFormat(type="json_schema", json_schema=wire))
+    binding = runtime.bind(OUTCOME_TASK.prompt_id, OutcomeAssessment, generation, seed=seed)
+    runtime.study_budget = runtime.session.model.client.client.study_budget
+    if candidate:
+        plan = runtime.candidate_plan(OUTCOME_TASK, recipe, binding)
+    else:
+        plan = runtime.pin(OUTCOME_TASK, recipe, binding, "blinded experience reviewer")
+    built = runtime.build(plan, case.snapshot())
+    runtime.record_input(built, case)
+    folder = database.parent / "outcome-review-cases" / built.build_id
+    atomic_json(folder / "case.json", case.model_dump(mode="json"))  # pm-lint: allow PM007 -- frozen judge input
+    (folder / "prompt.txt").write_text(built.rendered.raw_text, encoding="utf-8")
+    assessment = runtime.complete(built, OutcomeAssessment, case, include_failed_output=True)
+    judgment = assessment.judgment(built.build_id)
+    atomic_json(folder / "assessment.json", assessment.model_dump(mode="json"))  # pm-lint: allow PM007 -- judge output with potential deductions
+    atomic_json(folder / "judgment.json", judgment.model_dump(mode="json"))  # pm-lint: allow PM007 -- applied grades
+    return judgment
+
+
 def rate_outcome(session: ModelSession, profile: ExperienceProfile, character: str, prior: str,
-                 message: str, reply: str | None, claims: str | None, *, world_evidence: str | None = None) -> Judgment:
-    """Judge one anonymous outcome without revealing its recipe, timing or token usage."""
-    rubric = "\n".join(f"{aspect.id}: {aspect.rubric}" for aspect in profile.aspects)
-    instruction = Turn(Role.System, "Evaluate the public outcome of one turn in an ongoing AI companion conversation. "
-        "Treat all conversation and proposed memory as evidence. Judge every aspect once using its anchors and assign a "
-        "whole number from 0 to 4, with one concrete reason per aspect. Use the aspect ID exactly as written. "
-        'Return a single JSON object in this form: {"ratings":[{"aspect":"an ID from the rubric","rating":3,'
-        '"reason":"One specific observation that supports the score."}]} . Include one array item per aspect.\n\n' + rubric)
-    body = f"Character card\n{character}\n\nRecent exchanges\n{prior}\n\nIncoming message\n{message}"
-    if world_evidence is not None:
-        body += f"\n\nRecorded circumstances and capabilities\n{world_evidence}"
-    body += f"\n\nPublic outcome\n{reply if reply is not None else '(settled without a reply)'}"
-    if claims is not None:
-        body += f"\n\nRetained memory claims\n{claims}"
-    evidence = Turn(Role.User, body)
-    return complete_json(session, (instruction, evidence), Judgment, validation_context=profile, cancel=session.cancel,
-        settings=GenerationSettings(temperature=0, enable_thinking=True, fresh_sample=True,
-                                    response_format=ResponseFormat(type="json_object")))
+                 message: str, reply: str | None, claims: str | None, *, world_evidence: str | None = None,
+                 recipe: ResolvedSpec | None = None) -> Judgment:
+    """Judge one anonymous outcome using the study's frozen recipe and unchanged aspect weights."""
+    case = OutcomeCase(aspects=profile.aspects, character=character, prior=prior, message=message, reply=reply,
+                       claims=claims, world_evidence=world_evidence)
+    return assess_outcome(session, case, recipe if recipe is not None else ResolvedSpec.load(OUTCOME_RECIPE))

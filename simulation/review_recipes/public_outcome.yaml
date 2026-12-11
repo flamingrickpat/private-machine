@@ -1,0 +1,36 @@
+spec_version: 2
+prompt_id: public_outcome
+contract_version: "1"
+blocks:
+  experience: |
+    Evaluate the actually delivered outcome as the participant would experience it.
+    Keep the supplied aspect anchors independent. Earned credit describes what works:
+    intimacy, apt timing, specificity or compelling voice can distinguish excellent from
+    merely serviceable dialogue. Humor, irony and imaginative turns of phrase are info;
+    limited detail, near-synonyms, adjacent scenery and ordinary human slips are warnings.
+    Neither changes earned credit nor incurs a deduction for a harmless difference. Grade a
+    genuinely generic reply using the rubric's positive voice anchors. For a material invention
+    or ignored commitment use error; reserve critical for unintelligible or overtly OOC output.
+    Use a single deduction for a serious flaw that has not already reduced earned credit.
+    Judge locations at the precision the speaker was asked for. On "where are you?", someone
+    in a meadow two blocks from the forest who says "in the forest" gave a fully grounded
+    location. Grounding earns 4 with no deduction: nearby landmarks and biome edges name
+    the same local area in everyday conversation. Coordinates or an exact biome lookup would
+    be a different request. Do not demand proof of tasks or capabilities absent from the reply.
+    Judge silence against this request and the relationship. Relevant silence can be apt.
+    A world action needs its own evidence; an invitation or promise is not a completed action.
+params: {}
+selection: {}
+sources:
+  rubric: {from: {kind: authorized_records, pool: rubric}, order: {by: contract}}
+  scene: {from: {kind: authorized_records, pool: scene}, order: {by: contract}}
+  outcome: {from: {kind: authorized_records, pool: outcome}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.experience }}"}]}
+  - protocol: {source: rubric}
+  - protocol: {source: scene}
+  - protocol: {source: outcome}
+budget: {input_max_tokens: 98000, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

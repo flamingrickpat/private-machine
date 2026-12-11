@@ -3,7 +3,8 @@ import unittest
 
 from pydantic import ValidationError
 
-from simulation.experience_scoring import ExperienceProfile, Judgment, Rating
+from simulation.experience_scoring import AspectAssessment, ExperienceProfile, Judgment, OutcomeAssessment, OutcomeFinding, OutcomeIssue, Rating
+from pm.runs.review import FindingSeverity
 from workflows.input_triage.compiler import TRIAGE_SPEC
 
 
@@ -31,3 +32,15 @@ class ExperienceScoreTests(unittest.TestCase):
     def test_missing_rating_is_a_schema_rejection(self) -> None:
         with self.assertRaisesRegex(ValidationError, "every|each aspect"):
             Judgment.model_validate_json('{"ratings":[]}', context=self.profile)
+
+
+    def test_only_material_findings_can_deduct_earned_credit(self) -> None:
+        minor = OutcomeFinding(severity=FindingSeverity.Critical, kind=OutcomeIssue.Imprecision,
+                               quote="forest", deduction=2)
+        serious = OutcomeFinding(severity=FindingSeverity.Error, kind=OutcomeIssue.FalseClaim,
+                                 quote="built the castle", deduction=3)
+        judgment = OutcomeAssessment(ratings=(
+            AspectAssessment(aspect="voice", earned=3, reason="Distinctive diction.", finding=minor),
+            AspectAssessment(aspect="grounding", earned=3, reason="A contradicted build.", finding=serious),
+        )).judgment("stored-build")
+        self.assertEqual([row.rating for row in judgment.ratings], [3, 0])

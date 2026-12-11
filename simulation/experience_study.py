@@ -30,7 +30,7 @@ from pm.memory.store import MemoryStore
 from pm.utils.llm_validation import format_error
 from simulation.client import PMProcess
 from simulation.experience_replay import PublicReplay, PublicTurn, ScriptMessage, SnapshotReceipt, copy_character
-from simulation.experience_scoring import ExperienceProfile, Judgment, Ranking, ScoredCase, StudyRanking, rank_outcomes, rate_outcome
+from simulation.experience_scoring import OUTCOME_RECIPE, ExperienceProfile, Judgment, Ranking, ScoredCase, StudyRanking, rank_outcomes, rate_outcome
 from simulation.ghost_trials import EmbeddingUsageReply, StudyTarget, captured_cases
 from workflows.input_triage.compiler import TRIAGE_SPEC
 from workflows.input_triage.schemas import EarlyTriageAssessment
@@ -135,6 +135,7 @@ class Outcome(ScoredCase):
 class StudyIdentity(BaseModel):
     profile: ExperienceProfile
     reviewer_model: str
+    reviewer_recipe: str | None = None
     source_study: str
     cases: tuple[int, ...]
     required_hold_cases: tuple[int, ...]
@@ -179,6 +180,7 @@ class ExperienceStudy:
         self.config_path = config_path
         self.config: ModelConfig = load_config(config_path)
         self.profile = profile
+        self.outcome_recipe = ResolvedSpec.load(OUTCOME_RECIPE)
         if self.config.minecraft is not None or self.config.tool_call.mcp_servers:
             raise ValueError("This conversation replay requires a config without external body or MCP tools.")
         self.stop = Event()
@@ -269,7 +271,7 @@ class ExperienceStudy:
         with invocation_scope("input_triage.optimizer.experience_review", f"{recipe.version}-{case:02}"):
             review = rate_outcome(self.judge, self.profile, persona.character_card_story,
                                   "\n".join(prior), message.content, public.reply.content if public.reply else None,
-                                  "\n".join(claims) or "(none)")
+                                  "\n".join(claims) or "(none)", recipe=self.outcome_recipe)
         result = Outcome(recipe=recipe.version, case=case, reserved=reserved, conversation=checkpoint.conversation,
                         public=public, triage=assessment, gate_failures=gates, tokens=tokens,
                         embedding_tokens=embedding_tokens, native_tokens=native_tokens,
@@ -379,13 +381,17 @@ class ExperienceStudy:
             raise ValueError("Select at least two recorded recipes for comparison.")
         required_hold_cases = tuple(sorted(item.case for item in checkpoints if item.required_hold))
         identity = StudyIdentity(profile=self.profile, reviewer_model=self.judge.model.connection.model, dataset=dataset,
-                                 source_study=source_study, cases=tuple(item.case for item in checkpoints), required_hold_cases=required_hold_cases,
+                                 reviewer_recipe=self.outcome_recipe.fingerprint(), source_study=source_study, cases=tuple(item.case for item in checkpoints), required_hold_cases=required_hold_cases,
                                  recipes=tuple(recipe.spec.fingerprint() for recipe in recipes))
         manifest = self.destination / "settings.json"
         if manifest.is_file():
             saved = StudyIdentity.model_validate_json(manifest.read_bytes())
+            if saved.reviewer_recipe is None and all((self.destination / recipe.version / f"{case:02}" / "outcome.json").is_file()
+                                                      for recipe in recipes for case in identity.cases):
+                # A completed older study can still be read with its original judgments.
+                identity.reviewer_recipe = None
             if identity != saved:
-                raise ValueError("This output folder uses a different rubric, case split or set of recipes.")
+                raise ValueError("This output folder uses a different rubric, judge, case split or set of recipes.")
         else:
             atomic_json(manifest, identity.model_dump(mode="json"))  # pm-lint: allow PM007 -- immutable study inputs
         history = StudyHistory(self.source.ghost_db, source_study)

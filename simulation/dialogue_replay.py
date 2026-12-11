@@ -40,7 +40,8 @@ from pm.llm.stage_model import LazyStageModel
 from pm.memory.checkpoint import copy_database
 from pm.memory.store import MemoryStore
 from pm.records.memory_records import Feature
-from simulation.experience_scoring import ExperienceProfile, Judgment, ScoredCase, StudyRanking, rank_outcomes, rate_outcome
+from pm.context_render.compiler import ResolvedSpec
+from simulation.experience_scoring import OUTCOME_RECIPE, ExperienceProfile, Judgment, ScoredCase, StudyRanking, rank_outcomes, rate_outcome
 from workflows.dialogue_story.history_rendering import historical_speakers, historical_utterance
 from workflows.dialogue_story.schemas import StoryReplayRequest, StoryReport, StoryRequest
 from workflows.dialogue_story.standalone import WORKFLOW_DIR, generate_story, make_environment
@@ -163,7 +164,7 @@ def check_captured_input(ghost: MemoryStore, request: StoryRequest) -> None:
 
 
 def compare_dialogue(ghost_path: Path, capture: Path, candidates: list[Path], profile_path: Path,
-                     config: ModelConfig, output: Path, *, rotation: int = 0) -> list[Evaluation]:
+                     config: ModelConfig, output: Path, *, rotation: int = 0, judge_recipe: Path = OUTCOME_RECIPE) -> list[Evaluation]:
     """Generate each candidate on the same Story input, then blind-review its spoken reply."""
     request = StoryRequest.model_validate_json(capture.read_bytes())
     prompts = [load_prompts(path) for path in candidates]
@@ -176,6 +177,8 @@ def compare_dialogue(ghost_path: Path, capture: Path, candidates: list[Path], pr
     output.mkdir(parents=True, exist_ok=False)
     copyfile(capture, output / "story-request.json")
     copyfile(profile_path, output / "profile.yaml")
+    copyfile(judge_recipe, output / "outcome-review.yaml")
+    frozen_judge = ResolvedSpec.load(output / "outcome-review.yaml")
     generated: list[Generation] = []
     sequence = list(range(len(candidates)))
     first = rotation % len(sequence)
@@ -210,7 +213,7 @@ def compare_dialogue(ghost_path: Path, capture: Path, candidates: list[Path], pr
         report = generation.report
         with invocation_scope("dialogue_story.optimizer.experience_review", str(generation.candidate)):
             judgment = rate_outcome(judge, profile, request.character_card_story, prior, request.current_user_message,
-                                    report.candidate if report.accepted else None, None, world_evidence=world)
+                                    report.candidate if report.accepted else None, None, world_evidence=world, recipe=frozen_judge)
         score = profile.score(judgment, generation.elapsed_seconds, generation.tokens) if report.accepted else None
         evaluation = Evaluation(candidate=generation.candidate, reviewer=reviewer.model, judgment=judgment, score=score,
                                 gate_failures=() if report.accepted else ("Story kernel rejected the public reply.",))
@@ -250,6 +253,8 @@ def compare_batch(manifest: Path, candidates: list[Path], profile: Path, config:
     atomic_json(output / "manifest.json", dataset.model_dump(mode="json"))  # pm-lint: allow PM007 -- frozen case inventory
     profile_copy = frozen / "profile.yaml"
     copyfile(profile, profile_copy)
+    judge_copy = frozen / "outcome-review.yaml"
+    copyfile(OUTCOME_RECIPE, judge_copy)
     versions: list[str] = []
     pinned: list[Path] = []
     for index, path in enumerate(candidates, 1):
@@ -262,7 +267,7 @@ def compare_batch(manifest: Path, candidates: list[Path], profile: Path, config:
         split = "reserved" if case.reserved else "development"
         print(f"Case {number} · {case.conversation} · {case.name} ({split})", flush=True)
         compare_dialogue(output / case.ghost, output / case.request, pinned, profile_copy, config,
-                         output / f"case-{number}", rotation=number - 1)
+                         output / f"case-{number}", rotation=number - 1, judge_recipe=judge_copy)
     return rank_dialogue_batch(output, dataset, versions)
 
 

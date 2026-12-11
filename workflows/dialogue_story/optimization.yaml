@@ -30,10 +30,11 @@ aspects:
     weight: 10
     rubric: >-
       A 4 preserves who said and did what, distinguishes actual from proposed
-      events and makes only supported capability or task claims. A 2 adds an
-      unsupported minor detail. A 0 claims a consequential event, completed action,
-      power or shared history without evidence. Recognizable jokes and metaphors
-      can earn full credit.
+      events and makes grounded capability or task claims. A 2 gives a generally
+      grounded account that obscures a consequential distinction. A 0 claims a
+      consequential event, completed action, power or shared history without evidence.
+      Everyday locations can name nearby landmarks. Figurative and approximate
+      descriptions that answer a casual question can earn full credit.
 latency:
   weight: 7
   full_credit_at: 10
