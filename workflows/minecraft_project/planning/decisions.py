@@ -87,7 +87,7 @@ def reason_once[T: EvidenceDecision](context: RoleContext, store: TreeStore, rol
     selected.context_archive = ArchiveReference(original_receipt=name + "/unscoped-context.json",
         original_digest=digest(payload), catalog_source="decision_context")
     session = role_model(runtime)
-    if isinstance(selected, ReviewContext):
+    if isinstance(selected, (ReviewContext, VerificationContext)):
         project = request(context)
         character = project.persona_context.companion_name or project.body_id
         source = ProjectReviewRequest.capture(selected, character, source_names)
