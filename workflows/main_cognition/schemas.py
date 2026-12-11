@@ -896,17 +896,15 @@ class InhibitionVerdict(StrEnum):
 class DecisionInhibition(BaseModel):
     """A retained judgment on whether a proposed move is justified now.
 
-    ``revise`` is the model's "she should speak, but differently". It behaves as
-    ``allow`` until a rewrite step exists, so the gate no longer has to choose
-    between an unsuitable move and silence.
+    A revision regenerates the proposed move from its original evidence and a short private note.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     verdict: InhibitionVerdict = Field(
-        description="allow the move as proposed, revise for a smaller or gentler move that is treated as allow "
-        "for now, or silence to withhold the move.")
+        description="Allow the move, revise it with private direction, or withhold it for this cycle.")
     reason: str = Field(min_length=1, description="Reason grounded in actual events and delivery history.")
+    director_note: str = ""
 
 
 class ReminderEvidence(BaseModel):

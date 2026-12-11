@@ -176,33 +176,6 @@ class DecisionTemplateValues:
 
 
 @dataclass(frozen=True, slots=True)
-class InhibitionTemplateValues:
-    companion_name: Content | str
-    character: Content | str
-    situation: Content | str
-    stimuli: Content | str
-    proposals: Content | str
-    managed_runs: Content | str
-
-    def field_value(self, name: str) -> Content | str | int | float:
-        match name:
-            case "companion_name":
-                return self.companion_name
-            case "character":
-                return self.character
-            case "situation":
-                return self.situation
-            case "stimuli":
-                return self.stimuli
-            case "proposals":
-                return self.proposals
-            case "managed_runs":
-                return self.managed_runs
-            case _:
-                raise KeyError(f"Unknown InhibitionTemplateValues field: {name}")
-
-
-@dataclass(frozen=True, slots=True)
 class ExperienceTemplateValues:
     entered: Content | str
 

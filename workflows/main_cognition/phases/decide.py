@@ -19,8 +19,9 @@ action.
 
 A nonempty proposal passes one focused inhibition judgment over the current
 events and recorded situation. This compares purposes and interaction pressure,
-not wording. A blocked proposal becomes quiet for this cycle; it is never
-resampled into another version of the same move. The judgment and its reason
+not wording. Material repetition or a changed task permits one fresh proposal
+from the original evidence with private direction. An explicit quiet boundary
+or a second grounded material objection withholds the move. Both judgments
 are retained with the phase receipt and in kernel scratch.
 
 An insignificant group gets no call and no decision. A group whose call
@@ -29,7 +30,7 @@ returns an empty list gets no decision: the character does nothing about it.
 from __future__ import annotations
 
 from pm.utils.llm_validation import format_error
-from workflows.main_cognition.prompt_values import DecisionTemplateValues, InhibitionTemplateValues
+from workflows.main_cognition.prompt_values import DecisionTemplateValues
 
 from pm.llm.role_model import role_model
 from pydantic import ValidationError
@@ -46,7 +47,7 @@ from pm_workflows.python_role import RoleContext
 
 from pm.constants import DECISION_VARIANTS
 from pm.context_render.shards import fit_shard_instruction
-from pm.context_render.turns import Turn
+from pm.context_render.turns import Role, Turn
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from pm.llm.concurrency import wait_model_futures
@@ -55,12 +56,14 @@ from pm.records.workspace import SELF_SHARD, ShardKey
 
 from workflows.inference_settings import DECISION_WORKERS
 from workflows.main_cognition.csm_view import render_story
-from workflows.main_cognition.rendering import render_managed_runs, render_cognition_guidance
+from workflows.main_cognition.rendering import render_managed_runs
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.model import complete, phase_prompts
+from workflows.main_cognition.phases.move_review import MOVE_TASK, MoveCase, ReviewedMove, assess_move
+from workflows.main_cognition.phases.selection_input import cycle_compiler
 from workflows.main_cognition.schemas import (
-    DecisionAnswer, DecisionCheck, DecisionInhibition, InhibitionAssessment, InhibitionVerdict, WorkflowOption,
+    DecisionAnswer, DecisionCheck, DecisionInhibition, InhibitionVerdict, WorkflowOption,
 )
 from workflows.main_cognition.story_prefix import StoryPrefix, shard_label
 
@@ -84,15 +87,17 @@ class DecisionInhibitionReceipt(BaseModel):
     group: ShardKey
     stimulus_ids: list[int]
     proposal: DecisionAnswer
+    replacement: DecisionAnswer | None = None
     judgment: DecisionInhibition
-    assessment: InhibitionAssessment | None = None
+    reviews: tuple[ReviewedMove, ...]
+    rewrite_diagnostic: str = ""
 
 
 @dataclass(frozen=True, slots=True)
-class DecisionSelection:
+class DecisionSelection[D: DecisionAnswer]:
     """A proposed character move and its inhibition judgment, absent for an empty proposal."""
 
-    proposal: DecisionAnswer
+    proposal: D
     inhibition: DecisionInhibition | None
 
     @property
@@ -178,80 +183,49 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
     return prefix.ask(instruction)
 
 
-def inhibit_decision(context: RoleContext, work: CycleWork, proposal: DecisionAnswer,
-                     group: StimulusGroup, prompts: PhasePrompts | None = None) -> DecisionInhibition:
-    """Judge one proposal against delivered moves, without a replacement or retry on inhibition.
-
-    The compact prompt keeps the group's attributed situation and new events,
-    rather than recopying its whole workspace. Failed inference or malformed
-    JSON follows the existing model boundary's repair/cancellation policy. A
-    valid ``silence`` verdict is an accepted outcome, never a model-output failure. A ``revise`` verdict is
-    accepted and carried as ``allow`` until a rewrite step exists.
-    """
+def review_selection[D: DecisionAnswer](context: RoleContext, work: CycleWork, group: StimulusGroup,
+        proposal: D, messages: list[Turn], schema: type[D], check: DecisionCheck) -> DecisionSelection[D]:
+    """Review both ordinary and main-cycle proposals without replaying any action or composing speech."""
     if not proposal.variants:
-        raise ValueError("Action inhibition requires a nonempty proposal.")
-    selected_prompts = prompts or phase_prompts("decide")
-    target_id = int(group.key.ref) if group.key.kind == "entity" else work.request.user_entity_id
-    situations = [situation for situation in work.request.situational_guidance
-                  if situation.partner is not None and situation.partner.entity_id == target_id]
-    situation_text = render_cognition_guidance(situations, role_model(context.runtime).render_settings())
-    values = InhibitionTemplateValues(
-        companion_name=work.request.companion_name,
-        character=work.request.character_card or "(character not supplied)",
-        situation="\n".join((work.request.runtime_orientation, situation_text or "Partner availability and earlier delivery are unknown.")),
-        stimuli=render_story(work.records, group.stimulus_ids, with_id=True) or "(nothing new)",
-        proposals="\n".join(proposal.variants),
-        managed_runs=render_managed_runs(work.request.managed_runs) if work.request.managed_runs else "(none)")
-    prefix = StoryPrefix(work, group=group.key, settings=role_model(context.runtime).render_settings(),
-                         capture_settings=role_model(context.runtime).capture_settings("inhibition"))
-    instruction = fit_shard_instruction(selected_prompts.check_template, values,
-        frozenset({"character", "situation", "stimuli", "proposals", "managed_runs"}),
-        work.request.images, prefix.settings)
-    messages = prefix.ask(instruction)
-    try:
-        assessment = complete(context, messages, InhibitionAssessment)
-    except AnswerAttemptsExhausted as error:
-        logging.getLogger(__name__).warning("Retaining proposal after inhibition validation exhausted: %s", format_error(error))
-        return DecisionInhibition(verdict=InhibitionVerdict.ALLOW, reason="Inhibition exhausted its validation budget; using the original proposal.")
-    result = DecisionInhibition(verdict=assessment.verdict, reason=assessment.reason)
-    if assessment.verdict is not InhibitionVerdict.SILENCE and assessment.reminds_partner_about_unanswered_question:
-        evidence = assessment.reminder_evidence
-        questions: dict[int, str] = {}
-        grounds: dict[int, str] = {}
-        for situation in situations:
-            for move in situation.recent_moves:
-                if move.status == "delivered" and move.utterance is not None:
-                    questions[move.utterance.record_id] = move.utterance.text
-            if situation.partner is not None:
-                for source in situation.partner.recent_dialogue:
-                    if source.source == situation.companion_name:
-                        questions[source.record_id] = source.text
-                    elif source.source == situation.partner.name:
-                        grounds[source.record_id] = source.text
-        for record_id in group.stimulus_ids:
-            record = work.records[record_id]
-            if record.feature_type == "WorldEvent":
-                grounds[record_id] = record.content
-        if (evidence is None or evidence.question_record_id not in questions
-                or not evidence.question_quote.strip()
-                or evidence.question_quote not in questions[evidence.question_record_id]
-                or evidence.partner_or_event_record_id not in grounds
-                or not evidence.reason_to_interrupt_quote.strip()
-                or evidence.reason_to_interrupt_quote not in grounds[evidence.partner_or_event_record_id]):
-            result = DecisionInhibition(verdict=InhibitionVerdict.SILENCE,
-                                        reason="Reminder lacks a verifiable delivered question "
-                                               "or partner/external grounds for interrupting now.")
+        return DecisionSelection(proposal, None)
+    runtime = cycle_compiler(context, MOVE_TASK.prompt_id)
+    case = MoveCase.from_group(work, group, proposal)
+    first = assess_move(runtime, case)
+    reviews = [first]
+    decision = first.judgment
+    selected = proposal
+    rewrite_diagnostic = ""
+    if decision.verdict is InhibitionVerdict.REVISE:
+        retry = [*messages, Turn(Role.User, "Director's note: " + decision.director_note)]
+        try:
+            revised = complete(context, retry, schema, validation_context=check)
+        except AnswerAttemptsExhausted as error:
+            rewrite_diagnostic = format_error(error)
+            decision = DecisionInhibition(verdict=InhibitionVerdict.SILENCE,
+                reason="No usable replacement for the materially blocked proposal.")
+        else:
+            selected = revised
+            if revised.variants:
+                second = assess_move(runtime, MoveCase.from_group(work, group, revised))
+                reviews.append(second)
+                decision = second.judgment
+                if decision.verdict is InhibitionVerdict.REVISE:
+                    decision = DecisionInhibition(verdict=InhibitionVerdict.SILENCE, reason=decision.reason)
+            else:
+                decision = DecisionInhibition(verdict=InhibitionVerdict.SILENCE,
+                    reason="The character chose quiet after reconsidering the current scene.")
     assert context.runtime is not None
     group_identity = sha256(group.key.model_dump_json().encode("utf-8")).hexdigest()[:16]
     receipt_name = f"action-inhibition-{group_identity}.json"
-    receipt = DecisionInhibitionReceipt(group=group.key, stimulus_ids=list(group.stimulus_ids),
-                                        proposal=proposal, judgment=result, assessment=assessment)
+    receipt = DecisionInhibitionReceipt(group=group.key, stimulus_ids=list(group.stimulus_ids), proposal=proposal,
+                                       replacement=selected if selected is not proposal else None,
+                                       judgment=decision, reviews=tuple(reviews), rewrite_diagnostic=rewrite_diagnostic)
     receipt_text = receipt.model_dump_json(indent=2)
     context.runtime.environment.write_text(f"scratch/{receipt_name}", receipt_text)
     receipt_path = context.kernel_data / receipt_name
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     receipt_path.write_text(receipt_text, encoding="utf-8")
-    return result
+    return DecisionSelection(selected, decision)
 
 
 def retained_decision[D: DecisionAnswer](schema: type[D], error: AnswerAttemptsExhausted, check: DecisionCheck) -> D:
@@ -271,17 +245,17 @@ def retained_decision[D: DecisionAnswer](schema: type[D], error: AnswerAttemptsE
 
 
 def decide(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix,
-           group: StimulusGroup) -> DecisionSelection:
+           group: StimulusGroup) -> DecisionSelection[DecisionAnswer]:
     """Propose and inhibit one group's move in a worker, without changing ``work``."""
     check = DecisionCheck(workflow_names=[item.name for item in available_workflows(work)])
+    messages = build_messages(work, prompts, prefix, group)
     try:
-        proposal = complete(context, build_messages(work, prompts, prefix, group), DecisionAnswer,
+        proposal = complete(context, messages, DecisionAnswer,
                             validation_context=check)
     except AnswerAttemptsExhausted as error:
         logging.getLogger(__name__).warning("No valid decision for group %s: %s", group.key, format_error(error))
         proposal = retained_decision(DecisionAnswer, error, check)
-    inhibition = inhibit_decision(context, work, proposal, group, prompts) if proposal.variants else None
-    return DecisionSelection(proposal=proposal, inhibition=inhibition)
+    return review_selection(context, work, group, proposal, messages, DecisionAnswer, check)
 
 
 def run(context: RoleContext, work: CycleWork) -> CycleWork:
@@ -332,7 +306,7 @@ __all__ = [
     "group_part",
     "group_percepts",
     "group_stimuli",
-    "inhibit_decision",
+    "review_selection",
     "render_goals",
     "run",
 ]

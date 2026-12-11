@@ -23,7 +23,7 @@ from workflows.main_cognition.schemas import ActionArguments, InhibitionVerdict,
 from pm.runs.role_io import write_report
 from workflows.main_cognition.phases import decide, intake, route, triage
 from workflows.main_cognition.phases.model import complete, phase_prompts
-from workflows.main_cognition.schemas import AppraisalAffect, DecisionCheck, DecisionInhibition
+from workflows.main_cognition.schemas import AppraisalAffect, DecisionCheck
 from workflows.main_cognition.story_prefix import StoryPrefix
 
 
@@ -105,9 +105,10 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
         if not answer.variants:
             answer = InteractionDecision(variants=["Answer the partner's latest message from the available evidence."])
     source_ids = [item.knoxel_id for item in request.cycle.stimuli]
-    inhibition: DecisionInhibition | None = None
-    if answer.variants:
-        inhibition = decide.inhibit_decision(context, work, answer, group)
+    originally_requested = answer.explicit_workflow_request
+    selection = decide.review_selection(context, work, group, answer, messages, InteractionDecision, check)
+    answer = selection.proposal
+    inhibition = selection.inhibition
     if not answer.variants or (inhibition is not None and inhibition.verdict is InhibitionVerdict.SILENCE):
         outcome = InteractionOutcome.Quiet
         if answer.guidance_disposition != GuidanceDisposition.Follow:
@@ -119,7 +120,7 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
     work = route.select_routes(context, work)
     choice = work.routes[0].route
     classified_start = classified_minecraft_start(request.cycle, choice)
-    explicit_request = answer.explicit_workflow_request or classified_start is not None
+    explicit_request = (originally_requested and answer.explicit_workflow_request) or classified_start is not None
     classified_source_id: int | None = None
     # One ordinary decision has one primary route. An optional parallel assistant inquiry
     # cannot delay a partner's admissible request to start or update a worker.
