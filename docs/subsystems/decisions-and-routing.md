@@ -81,6 +81,8 @@ The phase writes each decision as an [`ActionDecision`][pm.records.cycle_records
 
 ## Route
 
+When a proposed move is reconsidered and the companion chooses quiet, the interaction retains the original proposal for the inhibition record. It dispatches nothing. A reply can target a dialogue workflow. Tool actions must target a worker, including when a management action starts that worker. Waiting for the partner can remain private without starting a speech job.
+
 [`workflows.main_cognition.phases.route.run`][] makes one story-framed call for each decision. The calls run in parallel.
 
 Each call reads the story prefix of the decision's group and then the instruction of `phases/prompts/route.yaml`:

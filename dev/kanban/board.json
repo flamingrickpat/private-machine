@@ -1,6 +1,12 @@
 {
-  "next_id": 19,
+  "next_id": 20,
   "cards": [
+    {
+      "id": 19,
+      "title": "Repair appraisal, private progress, routing and separation cues before simulation",
+      "description": "Check the four focused runtime fixes on synthetic Friday evidence. Keep optimization and the simulation schedule unchanged. See dev/work_items/cognition-preflight.md.",
+      "status": "done"
+    },
     {
       "id": 18,
       "title": "Harden personal selection and reserve complete research scenes",

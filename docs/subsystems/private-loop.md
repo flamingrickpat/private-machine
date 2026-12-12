@@ -313,6 +313,8 @@ No attention decision grants public contact or external action authority.
 
 ## Noticing its own thinking
 
+The [activity summary][workflows.inner_thought.metacognition.thought_activity] uses the progress accepted by the inquiry host. Reading a source already supplied to the episode can help the character think, but it does not add new evidence. The original model claim remains available in the step for inspection.
+
 The companion can notice that its thinking is dwelling, without that noticing becoming the very dwelling it notices.
 The trigger policy reports a **repeated concern** when several recent steps return to one source without progress (`repeated_concern`, [`_repeated_source`][workflows.inner_thought.triggers._repeated_source]).
 Nomination and shared attention can then admit a noticing step: `rumination_notice` or `attention_drift_notice`.

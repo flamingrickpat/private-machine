@@ -36,6 +36,10 @@ The module applies those proposals inside one Ghost write batch.
 
 ## Appraisal to affect
 
+The [appraisal call][workflows.main_cognition.phases.appraisal_repair.appraise] rates current levels on a scale from zero to one. Goal congruence can also be negative when an event obstructs a goal. Direct changes to emotions and needs can have either sign.
+
+If a measurement falls outside its scale, the host keeps the original feeling, evidence, reasons and valid scores. It asks for corrections to rejected measurements within the original attempt budget. If that budget runs out, only the rejected measurements are omitted. The host then applies the measured expectation outcomes.
+
 The appraise phase computes the affect of the cycle (D27).
 [`workflows.main_cognition.phases.appraise.update_affect`][] reads the causal feature history of the request.
 It derives the appraisal state and its delta with [`workflows.main_cognition.affect.appraise_state`][].

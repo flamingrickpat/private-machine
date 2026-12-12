@@ -189,6 +189,8 @@ A `chain` codelet makes two calls, as the old `AgentSimpleCodelet` did:
 
 ### Agent
 
+A memory search can return no matching record even when the event occurred. A private interpretation can explain the character's fear, yet adds no independent support for the event it describes. For example, a delay can bring back a fear of abandonment. Inferring withdrawal by the partner requires a fresh observation that distinguishes withdrawal from an ordinary pause.
+
 An `agent` codelet opens a pm-coder session through [`CodeletAgent.execute`][workflows.main_cognition.codelet_agent.CodeletAgent.execute].
 The session works as follows:
 
