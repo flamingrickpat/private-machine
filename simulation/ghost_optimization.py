@@ -3,12 +3,12 @@
 The ghost database owns progress, replay receipts, candidate recipes and selection.
 A native file lock prevents two processes from studying the same home at once.
 The YAML in the home is an inspectable export. Explicit local adoption updates
-the same scoped bundle pointer that InputTriageCompiler pins at the next call.
+the same scoped bundle pointer that the workflow pins at its next call.
 """
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -20,44 +20,32 @@ import sys
 from typing import BinaryIO, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
 from pm.utils.llm_validation import format_error
 from pm.app.character_home import CharacterHome
-from pm.context_render.compiler import ResolvedSpec
-from pm.context_render.compiler.overlay import PackingEdits, SparseOverlay
-from pm.context_render.compiler_deployment import BundleService, ReviewedLayout
+from pm.context_render.compiler_deployment import ReviewedLayout
 from pm.context_render.compiler_history import StudyEvent, StudyHistory
 from pm.context_render.compiler_trace import TraceStore
 from pm.llm.compiler_exchange import StudyPostBudget
 from pm.context_render.compiler.retrieval import ReviewedRetrieval
 from pm.llm.config import ModelConfig, load_config, resolve_connection
 from pm.utils.operating_system import OperatingSystem
-from simulation.studies.contracts import StudyCase, StudySource, build_scenes
+from simulation.studies.contracts import StudySource
 from simulation.studies.search import Search
 from simulation.studies.targets import StudyAgent, Target
 from simulation.ghost_trials import (
-    CandidateRating, CaptureCounts, CapturedTriage, CaseReview, GhostTrials, ReplayMetrics, ReplaySample, ReviewPrompt,
+    CandidateRating, CaptureCounts, CapturedTriage,
     StudyRoute, StudyTarget,
-    captured_cases, count_captures, has_capture_tables,
+    count_captures, has_capture_tables,
 )
 
+from simulation.studies.settings import Estimate, OptimizationSettings
+from simulation.studies.sampling import Split, sample
+from simulation.studies.deployment import DeploymentSelection, optimizer_config
+
+
 type RunState = Literal["idle", "running", "completed", "failed", "cancelled", "interrupted", "budget_exhausted", "insufficient_evidence"]
-
-
-class OptimizationSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    max_concurrent_agent_optimizers: int = Field(default=8, ge=1, description="Concurrent studies on this home.")
-    max_concurrent_cases: int = Field(default=16, ge=1, description="Shared workers for independent case evaluations.")
-    min_replay_cases_for_optimization: int = Field(default=12, ge=1, description="Minimum eligible cases after sampling.")
-    gepa: bool = Field(default=True, description="Propose edits to compiled instructions before the matched comparison.")
-    max_cases: int = Field(default=24, ge=1, le=100)
-    max_minutes: float = Field(default=30, gt=0, le=1440)
-    rounds: int = Field(default=1, ge=1, le=20, description="Compare authored layouts and hybrid retrieval, then vary packing, ranking and instructions.")
-
-    @property
-    def candidate_limit(self) -> int:
-        return 3 + 4 * self.rounds  # baseline, layout, hybrid, then cap, two retrieval mixes and instruction
 
 
 class OptimizationStatus(BaseModel):
@@ -77,6 +65,7 @@ class OptimizationStatus(BaseModel):
     ranking_path: str = ""
     adopted: bool = False
     can_adopt: bool = False
+    can_rollback: bool = False
     route_warning: str = ""
     start_blocked_reason: str = ""
     capture_scope: str = ("Cases require a workflow input, a model attempt and the triage owner's commit. Stored branches "
@@ -130,20 +119,6 @@ class Selection(BaseModel):
     reviewer_cost: ReviewCost | None = None
     criterion: str = ("Prefer valid outputs across all cases, then agreement with validated captured classifications "
                       "and controls, then fewer measured input tokens.")
-
-
-@dataclass(frozen=True, slots=True)
-class Evaluation:
-    spec: ResolvedSpec
-    rating: CandidateRating
-    samples: list[ReplaySample]
-    development: ReplayMetrics
-
-
-@dataclass(frozen=True, slots=True)
-class ContextProposal:
-    title: str
-    spec: ResolvedSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,6 +240,22 @@ class GhostOptimization:
                 run_status.capture_scope = "Frozen inputs for this decision. See the run folder for split and matched results."
                 if run_status.state == "completed":
                     run_status.ranking_path = str(self.home.root / "optimizations" / run_status.run_id / "ranking.json")
+            folder = self.home.root / "optimizations" / run_status.run_id
+            if (folder / "ranking.json").is_file():
+                run_status.ranking_path = str(folder / "ranking.json")
+            if (folder / "selected.yaml").is_file():
+                run_status.yaml_path = str(folder / "selected.yaml")
+            if row["selection"] and db.execute("SELECT json_type(?, '$.agent')", (row["selection"],)).fetchone()[0] == "text":
+                current = DeploymentSelection.model_validate_json(row["selection"])
+                state = current.status(self.database, self.config, run_status.run_id)
+                run_status.adopted = state.adopted
+                run_status.can_adopt = state.can_adopt
+                run_status.can_rollback = state.can_rollback
+                run_status.candidate_bundle = current.candidate_bundle
+                run_status.route_warning = state.route_warning
+                if state.route_warning:
+                    run_status.message += " " + state.route_warning
+                return run_status
             if row["selection"]:
                 selected = Selection.model_validate_json(row["selection"])
                 run_status.candidate_bundle = selected.candidate_bundle
@@ -306,21 +297,15 @@ class GhostOptimization:
         jobs: list[StudyJob] = []
         for agent in agents:
             run_id = agent.value + "-" + uuid4().hex
-            if agent == StudyAgent.Triage:
-                with closing(sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
-                    cases = captured_cases(db, settings.max_cases)
-                jobs.append(StudyJob(agent, run_id, cases, None))
-            else:
-                target = agent.target()
-                source = StudySource(self.database, self.home.root / "optimization-inputs" / agent.value)
-                inputs = target.cases(source)[:settings.max_cases]
-                if agent in (StudyAgent.Binder, StudyAgent.Percept, StudyAgent.Claim,
-                             StudyAgent.Event, StudyAgent.Memory, StudyAgent.Move, StudyAgent.Vignette):
-                    scenes = build_scenes(self.database, [case.key for case in inputs])
-                    for index, case in enumerate(inputs):
-                        if case.key in scenes:
-                            inputs[index] = StudyCase(key=case.key, group=case.group, packet=case.packet, scene=scenes[case.key])
-                jobs.append(StudyJob(agent, run_id, [], AgentInputs(target, source, inputs, config_path)))
+            target = agent.target()
+            source = StudySource(self.database, self.home.root / "optimization-inputs" / agent.value)
+            split = sample(source, agent, target.cases(source), settings)
+            recipes = target.recipes()
+            estimate = settings.estimate(len(split.development), len(split.confirmation),
+                editable=bool(recipes[0].editable), contextual=bool(recipes[0].resolved and recipes[0].spec().tunables),
+                deterministic=agent is StudyAgent.History,
+                authored=len(recipes) + (2 if agent is StudyAgent.Triage else 0))
+            jobs.append(StudyJob(agent, run_id, AgentInputs(target, source, split, config_path), estimate))
         return jobs
 
     def start_many(self, agents: list[StudyAgent], settings: OptimizationSettings) -> list[OptimizationStatus]:
@@ -329,7 +314,7 @@ class GhostOptimization:
             raise ValueError("READ ONLY - NO MODEL CONFIGURED")
         if not agents or len(set(agents)) != len(agents):
             raise ValueError("Select each agent once and at least one agent.")
-        config = load_config(self.config, for_optimizer=True)
+        config = optimizer_config(self.config)
         directory = self.home.root / "optimizations"
         directory.mkdir(exist_ok=True)
         lock = (directory / "worker.lock").open("a+b")
@@ -357,8 +342,8 @@ class GhostOptimization:
                     if job.count < settings.min_replay_cases_for_optimization:
                         state = "insufficient_evidence"
                         message = f"Insufficient evidence. Eligible cases {job.count}, minimum {settings.min_replay_cases_for_optimization}."
-                    elif job.inputs is None:
-                        total = settings.candidate_limit * job.count
+                    else:
+                        total = job.estimate.generations
                     db.execute("""INSERT INTO ghost_optimizations
                         (run_id,created_utc,state,message,completed,total,captures,settings,heartbeat,agent)
                         VALUES(?,?,?,?,0,?,?,?,?,?)""",
@@ -395,6 +380,11 @@ class GhostOptimization:
             raise ValueError("This run has no selected change against the active bundle generation.")
         with closing(sqlite3.connect(self.database, timeout=30)) as db:
             row = db.execute("SELECT selection FROM ghost_optimizations WHERE run_id=?", (run_id,)).fetchone()
+            if db.execute("SELECT json_type(?, '$.agent')", (row[0],)).fetchone()[0] == "text":
+                deployment = DeploymentSelection.model_validate_json(row[0])
+                if not previous.adopted:
+                    deployment.adopt(self.database, self.config, run_id)
+                return self.status(run_id)
             source_build, = db.execute("""SELECT json_extract(b.body,'$.cases[0].source_build') FROM compiler_study_events e
                 JOIN compiler_blobs b ON b.digest=e.detail WHERE e.run_id=? AND json_extract(e.event,'$.kind')='study'
                 ORDER BY e.id LIMIT 1""", (run_id,)).fetchone()
@@ -408,6 +398,17 @@ class GhostOptimization:
         if previous.adopted and target.deployment.bundle_id == selected.candidate_bundle:
             return self.status(run_id)
         service.adopt_on_ghost(selected.baseline_bundle, selected.baseline_generation, selected.candidate_bundle, run_id)
+        return self.status(run_id)
+
+
+    def rollback(self, run_id: str) -> OptimizationStatus:
+        """Only return to the exact previous recipe if this run is still current."""
+        previous = self.status(run_id)
+        if not self.config or not previous.can_rollback:
+            raise ValueError("This optimization does not own the active deployment generation.")
+        with closing(sqlite3.connect(self.database, timeout=30)) as db:
+            row = db.execute("SELECT selection FROM ghost_optimizations WHERE run_id=?", (run_id,)).fetchone()
+        DeploymentSelection.model_validate_json(row[0]).rollback(self.database, self.config, run_id)
         return self.status(run_id)
 
 
@@ -446,7 +447,7 @@ class RunMonitor(Thread):
 class AgentInputs:
     target: Target
     source: StudySource
-    cases: list[StudyCase]
+    split: Split
     config_path: Path
 
 
@@ -454,12 +455,12 @@ class AgentInputs:
 class StudyJob:
     agent: StudyAgent
     run_id: str
-    cases: list[CapturedTriage]
-    inputs: AgentInputs | None
+    inputs: AgentInputs
+    estimate: Estimate
 
     @property
     def count(self) -> int:
-        return len(self.cases) if self.inputs is None else len(self.inputs.cases)
+        return len(self.inputs.split.cases)
 
 
 class StudyBatch(Thread):
@@ -484,6 +485,8 @@ class StudyBatch(Thread):
         connection = resolve_connection(self.config)
         agent_limit = self.settings.max_concurrent_agent_optimizers
         case_limit = self.settings.max_concurrent_cases
+        if self.config.optimizer and self.config.optimizer.max_concurrent_requests:
+            case_limit = min(case_limit, self.config.optimizer.max_concurrent_requests)
         if 0 < connection.max_concurrent_requests < 9999:
             case_limit = min(case_limit, connection.max_concurrent_requests)
         if connection.disable_threading:
@@ -514,12 +517,10 @@ class OptimizationWorker:
         self.config = config
         self.settings = settings
         self.inputs = job.inputs
-        self.cases = job.cases
+        self.agent = job.agent
         self.run_id = job.run_id
         self.pool = pool
         self.stop = Event()
-        self.evaluations: dict[str, Evaluation] = {}  # pm-lint: allow PM004 -- fully evaluated recipes keyed by fingerprint
-        self.reviews: dict[int, CaseReview] = {}  # pm-lint: allow PM004 -- reviewer judgments keyed by captured assessment ID
         self.deadline = time() + settings.max_minutes * 60
 
     def run(self) -> None:
@@ -529,25 +530,19 @@ class OptimizationWorker:
             # Ensure blob and journal tables exist before any durable start/failure event.
             TraceStore(self.database)
             history = StudyHistory(self.database, self.run_id)
-            if self.inputs is None:
-                self.optimize(history, monitor)
-            else:
-                rounds = self.settings.rounds if self.settings.gepa else 0
-                maximum = (len(self.inputs.cases) * (8 + 4 * rounds) + 6 * rounds)
-                budget = StudyPostBudget(self.database, self.run_id,
-                                         maximum * self.config.inference_io.validation_attempts, self.deadline)
-                search = Search(self.inputs.target, self.inputs.source, self.inputs.cases,
-                                self.home.root / "optimizations" / self.run_id, self.config,
-                                self.inputs.config_path, budget, history, self.stop, self.pool)
-                search.compare(rounds)
+            budget = StudyPostBudget(self.database, self.run_id, self.settings.max_posts or (2**63 - 1), self.deadline)
+            search = Search(self.agent, self.inputs.target, self.inputs.source, self.inputs.split,
+                            self.home.root / "optimizations" / self.run_id, self.config,
+                            self.inputs.config_path, budget, history, self.stop, self.pool, self.settings)
+            search.compare()
         except (Exception, asyncio.CancelledError) as error:
             self.stop.set()
-            if isinstance(error, TimeoutError) and not monitor.reason and time() >= self.deadline:
-                monitor.reason = "Elapsed-time budget reached."
+            if isinstance(error, TimeoutError) and not monitor.reason and (time() >= self.deadline or "HTTP request limit" in str(error)):
+                monitor.reason = "Elapsed-time budget reached." if time() >= self.deadline else "POST budget reached."
             stopped = isinstance(error, (asyncio.CancelledError, TimeoutError)) and bool(monitor.reason)
             state = "cancelled" if stopped else "failed"
             message = monitor.reason if stopped else format_error(error)
-            if stopped and monitor.reason == "Elapsed-time budget reached.":
+            if monitor.reason.endswith("budget reached."):
                 state = "budget_exhausted"
                 message += " Incomplete comparisons remain in the journal. No recipe selected."
             if monitor.failure is not None:
@@ -563,275 +558,3 @@ class OptimizationWorker:
         finally:
             monitor.finished.set()
             monitor.join()
-
-    def optimize(self, history: StudyHistory, monitor: RunMonitor) -> None:
-        total_samples = self.settings.candidate_limit * len(self.cases)
-        reviewed_inputs = sum(len(case.observed.items) for case in self.cases)
-        post_limit = (total_samples * 2 + reviewed_inputs + self.settings.rounds) * self.config.inference_io.validation_attempts
-        budget = StudyPostBudget(self.database, self.run_id, post_limit, self.deadline)
-        # Captures arrive newest first. The reserve is fixed before reference labels or replays exist.
-        holdout_count = max(1, len(self.cases)//5) if len(self.cases) > 1 else 0
-        scenes = build_scenes(self.database, [case.source_build for case in self.cases])
-        if scenes:
-            groups = list(dict.fromkeys(scenes.values()))
-            reserved = groups[:max(1, len(groups)//5)] if len(groups) > 1 else []
-            confirmation = tuple(case.source_record for case in self.cases if scenes.get(case.source_build) in reserved)
-        else:
-            confirmation = tuple(case.source_record for case in self.cases[:holdout_count])
-        inputs = StudyInputs(settings=self.settings, cases=self.cases, confirmation_records=confirmation)
-        manifest = inputs.model_dump_json()  # pm-lint: allow PM007 -- immutable control commits, observations and study settings
-        history.append(StudyEvent(run_id=self.run_id, kind="study", title="Input triage · blinded decision review and replay cost"), manifest)
-        trials = GhostTrials.prepare(self.database, self.config, history, self.stop, budget, self.cases)
-        stopped_at_budget = False
-        try:
-            review_prompts: list[ReviewPrompt] = []
-            for position, case in enumerate(self.cases, 1):
-                self.progress(f"Checking full reviewer input {position}/{len(self.cases)} against the serving window.")
-                split = "confirmation" if case.source_record in confirmation else "development"
-                review_prompts.append(trials.prepare_review(case, split))
-            self.progress(f"Reviewing {len(review_prompts)} frozen inputs before candidate replay.")
-            transport = trials.model.ensure_client(cancel=self.stop).client
-            transport.study_budget = budget
-            futures = [self.pool.submit(trials.review_case, prompt) for prompt in review_prompts]  # pm-lint: allow PM003 -- executor worker
-            try:
-                for future in as_completed(futures):
-                    review = future.result()
-                    self.reviews[review.source_record] = review
-                    self.progress(f"Reviewed {len(self.reviews)}/{len(review_prompts)} frozen inputs before candidate replay.")
-            except BaseException:
-                self.stop.set()
-                for future in futures:
-                    future.cancel()
-                wait(futures)
-                raise
-            finally:
-                transport.study_budget = None
-            self.measure_candidates(trials)
-        except (asyncio.CancelledError, TimeoutError):
-            with closing(sqlite3.connect(self.database, timeout=30)) as db:
-                cancelled, = db.execute("SELECT cancel_requested FROM ghost_optimizations WHERE run_id=?", (self.run_id,)).fetchone()
-            if cancelled:
-                monitor.reason = "Cancelled by operator."
-                raise
-            if monitor.failure is not None or time() < self.deadline:
-                raise
-            monitor.reason = "Elapsed-time budget reached."
-            if len(self.evaluations) < 2:
-                raise
-            stopped_at_budget = True
-        self.select_result(trials, stopped_at_budget)
-
-    @staticmethod
-    def allowed_setting(spec: ResolvedSpec, name: str, target: float) -> float:
-        """Snap a proposed coordinate to the source YAML's authored interval and step."""
-        if name not in spec.tunables:
-            raise ValueError(f"{name} is fixed by the active recipe.")
-        for declaration in spec.declarations:
-            if declaration.name != name:
-                continue
-            low, high = declaration.domain_min, declaration.domain_max
-            if low is None or high is None or not declaration.tune:
-                raise ValueError(f"{name} needs a tunable numeric interval.")
-            proposed = min(high, max(low, target))
-            if declaration.domain_step is not None:
-                proposed = low + round((proposed - low)/declaration.domain_step)*declaration.domain_step
-            return round(proposed, 12)
-        return target  # Older resolved recipes declare their permitted fields without numeric domains.
-
-    def context_proposals(self, parent: ResolvedSpec) -> list[ContextProposal]:
-        proposals: list[ContextProposal] = []
-        if "candidate_cap" in parent.tunables:
-            cap = int(self.allowed_setting(parent, "candidate_cap", round(parent.params.candidate_cap * 0.7)))
-            proposal = SparseOverlay(params=PackingEdits(candidate_cap=cap)).apply(parent)
-            proposals.append(ContextProposal(f"Up to {cap} optional candidates", proposal))
-        if "lexical_weight" in parent.tunables and "salience_weight" in parent.tunables:
-            for lexical_target in (0.75, 0.25):
-                lexical = self.allowed_setting(parent, "lexical_weight", lexical_target)
-                salience = self.allowed_setting(parent, "salience_weight", 1-lexical_target)
-                proposal = SparseOverlay(params=PackingEdits(lexical_weight=lexical, salience_weight=salience)).apply(parent)
-                scope = " for pools without a rank override" if any(policy.ranking for policy in parent.sources) else ""
-                proposals.append(ContextProposal(f"BM25 {lexical:g} / salience {salience:g}{scope}", proposal))
-        return proposals
-
-    def measure_candidates(self, trials: GhostTrials) -> None:
-        history = trials.history
-        base = trials.binding.spec
-        compare_layout = not bool(base.oracles)
-        per_round = len(self.context_proposals(base)) + 1
-        limit = 1 + int(compare_layout) + int(trials.hybrid is not None) + per_round * self.settings.rounds
-        with closing(sqlite3.connect(self.database, timeout=30)) as db, db:
-            db.execute("UPDATE ghost_optimizations SET total=? WHERE run_id=?", (limit*len(self.cases), self.run_id))
-        best = self.evaluate(trials, base, "baseline", "Active recipe", "")
-        for round_number in range(1, self.settings.rounds+1):
-            parent = best.spec
-            proposals = self.context_proposals(parent)
-            if round_number == 1 and compare_layout:
-                layout = trials.chronological
-                chronological = layout.apply(parent)
-                history.append(StudyEvent(run_id=self.run_id, kind="layout source", title=layout.source_file,
-                    candidate=chronological.fingerprint()), layout.model_dump_json())  # pm-lint: allow PM007 -- reviewed layout source and revision
-                layout_title = ("Attributed world history" if chronological.projection == "world-history-v3" else
-                                "Chronological layout")
-                if chronological == parent:
-                    self.record_duplicate(history, parent, chronological, layout_title)
-                else:
-                    measured = self.evaluate(trials, chronological, "layout proposal", layout_title, parent.fingerprint())
-                    if measured.development.improves(best.development):
-                        best = measured
-            if round_number == 1 and trials.hybrid is not None:
-                hybrid = trials.hybrid.apply(parent)
-                proposals.append(ContextProposal("Hybrid BM25 and embedding retrieval", hybrid))
-            for context in proposals:
-                proposal = context.spec
-                if proposal.fingerprint() in self.evaluations:
-                    self.record_duplicate(history, parent, proposal, context.title)
-                    continue
-                if proposal.oracles != parent.oracles and trials.hybrid is not None:
-                    history.append(StudyEvent(run_id=self.run_id, kind="retrieval source", title=trials.hybrid.source_file,
-                        candidate=proposal.fingerprint()), trials.hybrid.model_dump_json())  # pm-lint: allow PM007 -- authored recipe and service binding
-                measured = self.evaluate(trials, proposal, "context proposal", context.title, parent.fingerprint())
-                if measured.development.improves(best.development):
-                    best = measured
-            self.progress("Reflecting on development replays and their blinded references.")
-            development_samples = [sample for sample in best.samples if sample.split == "development"]
-            revised = trials.reflect(best.spec, development_samples)
-            if revised.fingerprint() in self.evaluations:
-                self.record_duplicate(history, best.spec, revised, f"Round {round_number} · classification instruction")
-            else:
-                measured = self.evaluate(trials, revised, "instruction proposal",
-                    f"Round {round_number} · revised classification instruction", best.rating.candidate)
-                if measured.development.improves(best.development):
-                    best = measured
-        if self.stop.is_set():
-            raise asyncio.CancelledError
-
-    def select_result(self, trials: GhostTrials, stopped_at_budget: bool) -> None:
-        """Only fully evaluated recipes compete. Partial replays stay available in the event log."""
-        base = trials.binding.spec
-        baseline = self.evaluations[base.fingerprint()]
-        best = baseline
-        for measured in self.evaluations.values():
-            if measured.development.improves(best.development):
-                best = measured
-        development_winner = best.rating.candidate
-        confirmation = best.rating.confirmation
-        original_confirmation = baseline.rating.confirmation
-        if confirmation is None:
-            confirmation_result = "No separate confirmation group was available. All scores are development evidence."
-        elif best is baseline:
-            confirmation_result = "No development candidate displaced the baseline. Confirmation captures stayed outside selection."
-        elif original_confirmation is not None and confirmation.preserves_decisions(original_confirmation):
-            confirmation_result = (f"The development winner preserved validation, complete claim handling and reviewer scores "
-                                   f"on {confirmation.samples} reserved captures from this trace.")
-        else:
-            confirmation_result = (f"The development winner regressed on validation, claim handling or reviewer scores "
-                                   f"on {confirmation.samples} reserved captures. Baseline retained.")
-            best = baseline
-        incumbent = best.spec
-        history = trials.history
-        bundles = BundleService(self.database)
-        changed_layout = incumbent.projection != base.projection or incumbent.layout != base.layout
-        changed_retrieval = incumbent.oracles != base.oracles
-        if changed_retrieval:
-            if trials.hybrid is None or changed_layout:
-                raise ValueError("This selection has no matching approved retrieval recipe.")
-            selected_id = bundles.propose_reviewed_retrieval(trials.binding.bundle_id, incumbent, self.run_id, trials.hybrid)
-        elif changed_layout:
-            selected_id = bundles.propose_reviewed_layout(trials.binding.bundle_id, incumbent, self.run_id, trials.chronological)
-        else:
-            selected_id = bundles.propose(trials.binding.bundle_id, incumbent, self.run_id)
-        relative = Path("optimizations") / self.run_id / "input_triage.yaml"
-        competing = tuple(entry.rating.candidate for entry in self.evaluations.values()
-                          if not entry.development.preserves_decisions(best.development)
-                          and not best.development.preserves_decisions(entry.development))
-        criterion = ("Each replay is compared with a separate, blinded decision from the same model on the full frozen evidence. "
-                     "Development candidates must preserve or improve validity, valid replies with no discarded claims, "
-                     "category, publication hold and dispatch agreement. Ties prefer fewer discarded claims, more first-pass "
-                     "successes, fewer calls, then lower measured token cost. Historical agreement is descriptive. "
-                     + confirmation_result)
-        if best.rating.review_positive_dispatches == 0:
-            criterion += " The reviewer found no positive dispatch cases in this sample."
-        if best.rating.review_positive_holds == 0:
-            criterion += " The reviewer found no cases requiring publication to be held."
-        selected = Selection(baseline_bundle=trials.binding.bundle_id, baseline_generation=trials.binding.generation,
-            candidate_bundle=selected_id, selected=best.rating.candidate, yaml_path=relative.as_posix(),
-            ranking=[entry.rating for entry in self.evaluations.values()], stopped_at_time_budget=stopped_at_budget,
-            reviewed_layout=trials.chronological if changed_layout else None,
-            reviewed_retrieval=trials.hybrid if changed_retrieval else None, route=trials.route,
-            development_winner=development_winner, confirmation_result=confirmation_result, criterion=criterion,
-            tradeoff_candidates=competing, reviewer_cost=ReviewCost.read(self.database, self.run_id))
-        encoded = selected.model_dump_json()  # pm-lint: allow PM007 -- durable selection receipt
-        body = incumbent.export_yaml()
-        path = self.home.root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        pending = path.with_suffix(".pending.yaml")
-        pending.write_text(body, encoding="utf-8")
-        if ResolvedSpec.load(pending) != incumbent:
-            raise ValueError(f"Exported recipe differs from the selected specification: {pending}")
-        pending.replace(path)
-        same = selected_id == trials.binding.bundle_id
-        message = "Baseline retained." if same else "Candidate saved for review."
-        message += " " + confirmation_result
-        if stopped_at_budget:
-            with closing(sqlite3.connect(self.database, timeout=30)) as db:
-                completed, total = db.execute("SELECT completed,total FROM ghost_optimizations WHERE run_id=?", (self.run_id,)).fetchone()
-            message = (f"Time budget reached at {completed}/{total} samples. Compared {len(self.evaluations)} complete recipes. "
-                       + message)
-            history.append(StudyEvent(run_id=self.run_id, kind="time budget", title=message), encoded)
-        history.append(StudyEvent(run_id=self.run_id, kind="selection", title=message, candidate=best.rating.candidate,
-                                  quality=best.rating.agreement), encoded)
-        history.append(StudyEvent(run_id=self.run_id, kind="result", title=message), encoded)
-        with closing(sqlite3.connect(self.database, timeout=30)) as db, db:
-            db.execute("UPDATE ghost_optimizations SET state='completed',message=?,selection=?,yaml=? WHERE run_id=?",
-                       (message, encoded, body, self.run_id))
-
-    def progress(self, message: str) -> None:
-        if self.stop.is_set():
-            raise asyncio.CancelledError
-        with closing(sqlite3.connect(self.database, timeout=30)) as db, db:
-            db.execute("UPDATE ghost_optimizations SET message=? WHERE run_id=?", (message, self.run_id))
-
-    def record_duplicate(self, history: StudyHistory, parent: ResolvedSpec, proposal: ResolvedSpec, title: str) -> None:
-        """Retain a repeated proposal in the log while charging zero extra samples."""
-        event = StudyEvent(run_id=self.run_id, kind="duplicate proposal", title=title, parent=parent.fingerprint(),
-                           candidate=proposal.fingerprint())
-        history.append(event, "The same recipe was already measured on these cases during this run.")
-        with closing(sqlite3.connect(self.database, timeout=30)) as db, db:
-            db.execute("UPDATE ghost_optimizations SET total=total-? WHERE run_id=?", (len(self.cases), self.run_id))
-
-    def evaluate(self, trials: GhostTrials, spec: ResolvedSpec, kind: str, title: str,
-                 parent: str) -> Evaluation:
-        self.progress(f"Replaying {title.lower()} on {len(self.cases)} captures.")
-        validation_base = trials.binding.spec
-        if spec.oracles != validation_base.oracles:
-            if trials.hybrid is None:
-                raise ValueError("This comparison requires a reviewed retrieval binding.")
-            validation_base = trials.hybrid.apply(validation_base)
-        elif spec.projection != validation_base.projection or spec.layout != validation_base.layout:
-            validation_base = trials.chronological.apply(validation_base)
-        BundleService.validate_overlay(validation_base, spec)
-        digest = spec.fingerprint()
-        event = StudyEvent(run_id=self.run_id, kind=kind, title=title, parent=parent, candidate=digest)
-        trials.history.append(event, spec.model_dump_json())  # pm-lint: allow PM007 -- retain the exact recipe for arbitrary diffs
-        samples_by_record: dict[int, ReplaySample] = {}  # pm-lint: allow PM004 -- samples indexed by the originating assessment record
-        futures = [self.pool.submit(trials.sample, case, spec, case.source_record % 2**31, self.reviews[case.source_record])
-                   for case in self.cases]  # pm-lint: allow PM003 -- standard executor worker method
-        try:
-            for future in as_completed(futures):
-                replay = future.result()
-                samples_by_record[replay.source_record] = replay
-        except BaseException:
-            self.stop.set()
-            for future in futures:
-                future.cancel()
-            wait(futures)
-            raise
-        record_ids = sorted(samples_by_record.keys())
-        samples = [samples_by_record[number] for number in record_ids]
-        development = ReplayMetrics.measure([sample for sample in samples if sample.split == "development"])
-        held_out = [sample for sample in samples if sample.split == "confirmation"]
-        confirmation = ReplayMetrics.measure(held_out) if held_out else None
-        rating = CandidateRating.for_candidate(digest, samples, development, confirmation)
-        measured = Evaluation(spec, rating, samples, development)
-        self.evaluations[digest] = measured
-        return measured

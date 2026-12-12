@@ -1,4 +1,4 @@
-﻿"""Durable per-POST evidence for an explicitly compiled inference.
+"""Durable per-POST evidence for an explicitly compiled inference.
 
 Each retry gets its own row. An interrupted writer leaves an unfinished POST
 visible so inspection can distinguish an uncertain delivery from a rejection.
@@ -124,6 +124,16 @@ class StudyPostBudget:
 
     def settle(self, reservation: str, response: bytes) -> None:
         if self.money is None:
+            # Cost reporting needs no spending cap. Some local or streaming providers omit usage.
+            try:
+                reply = BilledResponse.model_validate_json(response)
+            except ValueError:
+                return
+            price = reply.usage.cost if reply.usage is not None else None
+            if price is not None:
+                with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+                    db.execute("INSERT INTO compiler_study_charges VALUES(?,?,0,?,'settled')",
+                               (reservation, self.run_key, price))
             return
         reply = BilledResponse.model_validate_json(response)
         reported = reply.usage.cost if reply.usage is not None else None
