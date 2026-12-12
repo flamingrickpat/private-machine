@@ -71,7 +71,7 @@ from workflows.cognitive_control.schemas import WaitRequest
 from contextlib import AbstractContextManager, nullcontext
 from pm.host.cognition_profiler import ProfileEvent, SpanEvidence, SpanKind
 
-from pm.memory.retrieval import RetrievalTrace
+from pm.memory.retrieval import MEMORY_TYPES, RecallPolicy, RecallSources, RetrievalTrace, candidate, scoped_records
 from pm.memory.reconsolidation.assessment import MemoryWorkReader
 
 from workflows.minecraft_body.capabilities import CapabilitySnapshotOwner
@@ -143,7 +143,7 @@ from workflows.main_cognition.entity_updates import (
 )
 from workflows.entity_context.owner import EntityContextOwner, active_claims
 from workflows.entity_context.projection import EntityContextChanged, project_entity_context, validate_entity_context
-from workflows.entity_context.schemas import EntityProjectionQuery, EntityUpdateResult
+from workflows.entity_context.schemas import EntityContextProposal, EntityProjectionQuery, EntityUpdateResult
 from workflows.main_cognition.expectations import SOURCE_REF as EXPECTATION_SOURCE
 from workflows.main_cognition.expectations import is_observed, offered_expectations
 from workflows.main_cognition.interval_review import build_interval_review
@@ -604,26 +604,16 @@ class MainCogLoop(CognitiveWorkflow):
         retrieval = asyncio.run(self.ghost.retrieve_experiences(
             rewrite.query, self._embeddings, view=memory_view,
             frontier=frontier, scopes=scopes, cancel=self.run_stop,
+            recall=RecallPolicy(current_event_ids=frozenset(item.knoxel_id for item in stimuli),
+                observer_entity_id=self.ghost.get_entity_id(self.ghost.get_companion_name()),
+                event_evidence=rewrite.evidence_use == "event"),
         ))
         trace = retrieval.trace
         trace.original_query = original_query
         trace.query_rewrite = rewrite
-        matches = list(retrieval.matches)
-        if rewrite.evidence_use == "event":
-            from pm.memory.retrieval import evidence_role
-            selected_sources = {key for item in matches for key in item.source_ids if key in memory_view.revisions}
-            original_sources = {key for key in selected_sources
-                                if evidence_role(memory_view, memory_view.get(key)) in {"user_report", "runtime_event", "world_observation"}}
-            # An answer to a recall question cannot become event evidence for
-            # its repetition. Keep speech available for explicit speech recall.
-            rejected_ids = {item.knoxel_id for item in matches
-                            if item.evidence_role in {"companion_utterance", "intent", "imagined", "interpretation"}
-                            or item.evidence_role == "derived" and not original_sources.intersection(item.source_ids)}
-            matches = [item for item in matches if item.knoxel_id not in rejected_ids]
-            trace.speech_only_excluded_ids = tuple(sorted(rejected_ids))
-        return MainRetrieval(tuple(matches), trace)
+        return MainRetrieval(retrieval.matches, trace)
 
-    def prepare_input(self, batch: list[Envelope]) -> dict:
+    def prepare_input(self, batch: list[Envelope]) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- workflow envelope serialized from CycleRequest
         """Build the typed cycle request from the batch and committed state.
 
         Side effects: event stimuli become new store records (see
@@ -670,11 +660,16 @@ class MainCogLoop(CognitiveWorkflow):
         if user_correlations:
             correlation = user_correlations[-1]
         self._batch_correlation = correlation
-        sources = [memory_view.get_knoxel_by_id(item.knoxel_id) or self.ghost.get_knoxel_by_id(item.knoxel_id)
-                   for item in stimuli]
+        sources: list[RecordBase] = []
+        for item in stimuli:
+            record = memory_view.get_knoxel_by_id(item.knoxel_id) or self.ghost.get_knoxel_by_id(item.knoxel_id)
+            if record is None:
+                raise KeyError(f"Missing stimulus source {item.knoxel_id}.")
+            sources.append(record)
         self_entity_id = self.ghost.get_entity_id(self.ghost.get_companion_name())
         for stimulus, source in zip(stimuli, sources, strict=True):
             stimulus.entity_id = self._speaker_entity(stimulus, source, self_entity_id)
+            stimulus.scope = source.scope
         retrieved = self._retrieve(stimuli, memory_view, sources)
         matches = list(retrieved.matches)
         trace = retrieved.trace
@@ -715,7 +710,7 @@ class MainCogLoop(CognitiveWorkflow):
                 focus_proposals.append(FocusProposalRef(record_id=source.id, focus=advice))
         # Deliberate recall can introduce sources that a literal stimulus
         # query missed. They remain original, revisioned memory candidates.
-        focus_ids = set(focus.promote_ids + focus.reduce_ids) if focus is not None else set()
+        focus_ids: set[int] = set(focus.promote_ids + focus.reduce_ids) if focus is not None else set()
         focus_ids.update(reflection.source_ids)
         for item in mental_proposals:
             focus_ids.update(item.evidence_ids)
@@ -723,17 +718,21 @@ class MainCogLoop(CognitiveWorkflow):
             focus_ids.update(item.focus.promote_ids + item.focus.reduce_ids)
         self._focus_source_revisions = {}
         present = {item.knoxel_id for item in matches}
-        from pm.memory.retrieval import evidence_role, memory_kind
-        for key in sorted(focus_ids):
-            if key not in memory_view.revisions:
-                continue
-            record = memory_view.get(key)
+        for key in focus_ids.intersection(present):
             self._focus_source_revisions[key] = memory_view.revisions[key]
-            if key not in present:
-                matches.append(MemoryCandidate(knoxel_id=key, text=record.content,
-                    revision=memory_view.revisions[key], source_ids=[key],
-                    memory_kind=memory_kind(record), evidence_role=evidence_role(memory_view, record),
-                    reasons=["deliberate mental recall"]))
+        extra_focus = focus_ids.intersection(memory_view.all_knoxels).difference(present, self._stimulus_ids)
+        if extra_focus:
+            # Deliberate recall can add a missed record, but cannot undo the
+            # observer, scope, current-event or attribution restrictions.
+            scoped = scoped_records(memory_view, frontier=trace.frontier,
+                scopes=set(trace.scopes) if trace.scopes is not None else None,
+                record_types=MEMORY_TYPES.union(memory_view.get(key).type.value for key in extra_focus))
+            RecallSources().filter(memory_view, scoped, RecallPolicy(current_event_ids=frozenset(self._stimulus_ids),
+                observer_entity_id=self_entity_id, event_evidence=trace.query_rewrite is not None
+                and trace.query_rewrite.evidence_use == "event"))
+            for key in sorted(extra_focus.intersection(scoped.records)):
+                self._focus_source_revisions[key] = memory_view.revisions[key]
+                matches.append(candidate(memory_view, key, scoped.records[key], reasons=["deliberate mental recall"]))
         previous = next((state for state in reversed(self.ghost.read_cycles())
                          if state.tick_id in memory_view.gwt_turns
                          and memory_view.gwt_turns[state.tick_id].slot_id == "main"), None)
@@ -1164,7 +1163,13 @@ class MainCogLoop(CognitiveWorkflow):
         # appraisal affect and the EMA mental state; the commit stores them.
         assert request.memory_trace is not None
         memory_trace = request.memory_trace.model_copy(deep=True)
+        memory_trace.fitted_ids = work.context.fitted_ids
         memory_trace.context_selected_ids = tuple(item.knoxel_id for item in work.selected_memories)
+        memory_trace.retained_ids = work.context.retained_ids
+        memory_trace.pruned_ids = work.context.pruned_ids
+        memory_trace.activated_goals = tuple(work.context.active_goals)
+        if any(phase.name == "goals" for phase in work.phases):
+            memory_trace.goal_context_ids = tuple(work.context.candidate_ids)
         appraisal_feature = apply_appraisal(
             changes, work.appraisal, work.affect,
             evidence_ids=list(self._stimulus_ids),
@@ -1189,7 +1194,7 @@ class MainCogLoop(CognitiveWorkflow):
                 raise ValueError("Main entity maintenance requires the configured companion identity.")
             entity_updates = prepare_entity_beliefs(self.entity_context_owner, self._memory_view,
                 work.context.belief_updates, observer_entity_id=request.self_entity_id,
-                permitted_source_ids=set(self._stimulus_ids))
+                permitted_source_ids=set(self._stimulus_ids), checks=work.context.correction_checks)
             generic_beliefs = entity_updates.generic_updates
             perspective_updates = prepare_perspective_revisions(self.entity_context_owner, self._memory_view,
                 self._stimulus_ids, observer_entity_id=request.self_entity_id)
@@ -1396,10 +1401,26 @@ class MainCogLoop(CognitiveWorkflow):
         # Serialize acceptance and outbox enqueue with Critical assessment.
         with self.ghost.lock:
             entity_outcomes: list[EntityUpdateResult] = []
+            staged_proposals: list[EntityContextProposal] = []
+            reissued: dict[str, str] = {}  # pm-lint: allow PM004 -- fresh child proposal ID to original deferred ID
             if self.entity_context_owner is not None:
                 for proposal in entity_updates.proposals:
-                    entity_outcomes.append(self.entity_context_owner.stage_update(changes, proposal))
-            selection.metadata["entity_update_proposals"] = [proposal.model_dump(mode="json") for proposal in entity_updates.proposals]
+                    staged_proposals.append(proposal)
+                    outcome = self.entity_context_owner.stage_update(changes, proposal)
+                    entity_outcomes.append(outcome)
+                    if outcome.reason == "stale_parent":
+                        child = self.entity_context_owner.fresh_correction(changes, proposal, outcome)
+                        if child is not None:
+                            reissued[child.proposal_id] = proposal.proposal_id
+                            staged_proposals.append(child)
+                            entity_outcomes.append(self.entity_context_owner.stage_update(changes, child))
+            selection.metadata["correction_checks"] = [
+                check.model_dump(mode="json") for check in work.context.correction_checks  # pm-lint: allow PM007 -- persist individual target reviews
+            ]
+            selection.metadata["entity_correction_origins"] = reissued
+            selection.metadata["entity_update_proposals"] = [
+                proposal.model_dump(mode="json") for proposal in staged_proposals  # pm-lint: allow PM007 -- durable proposals aligned with outcomes
+            ]
             selection.metadata["entity_update_outcomes"] = [outcome.model_dump(mode="json") for outcome in entity_outcomes]
             allowed: list[tuple[ActionDispatch, int, ActionRequest]] = []
             entity_deferred: list[ActionDispatch] = []
@@ -1420,7 +1441,7 @@ class MainCogLoop(CognitiveWorkflow):
             selection.metadata["entity_deferred_actions"] = [dispatch.model_dump(mode="json") for dispatch in entity_deferred]
             allowed_ids = {action_id for _, action_id, _ in published}
             state.dispatches = [reference for reference in state.dispatches if reference.action_id in allowed_ids]
-            for proposal, outcome in zip(entity_updates.proposals, entity_outcomes, strict=True):
+            for proposal, outcome in zip(staged_proposals, entity_outcomes, strict=True):
                 if outcome.disposition != "staged":
                     continue
                 staged_view = changes.view()

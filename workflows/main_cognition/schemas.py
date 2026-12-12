@@ -26,6 +26,7 @@ from pm.records.codelet_records import StructureRelation
 from pm.records.global_workspace import ShardChange
 from pm.context_render.story import RecordView
 from pm.records.workspace import ShardKey, WorkspaceShard
+from pm.records.base import RecordScope
 from workflows.cognitive_control.schemas import FocusProposal, FocusState, WaitRequest
 from workflows.public_speech.public_context import ActionOrigin, Presentation
 from workflows.public_speech.dependencies import WorkDependencies
@@ -47,6 +48,7 @@ class Stimulus(BaseModel):
     correlation_id: str = ""
     kind: str = "user.input"
     entity_id: int | None = None
+    scope: RecordScope | None = None
 
 
 class PhaseReceipt(BaseModel):
@@ -314,6 +316,12 @@ class TriageCheck(BaseModel):
     original_inputs: dict[int, str] = Field(default_factory=dict[int, str])  # pm-lint: allow PM004 -- original utterances indexed by source knoxel ID
 
 
+def check_new_workflow(category: str, workflow_name: str | None) -> None:
+    """A critical input interrupts existing work before any new workflow can start."""
+    if category == "Critical" and workflow_name is not None:
+        raise ValueError("Critical inputs cannot start a new workflow. Choose null.")
+
+
 class TriageResult(BaseModel):
     """The triage answer. ``codelet_budget`` is the number of codelet runs of this cycle.
 
@@ -349,7 +357,8 @@ class TriageResult(BaseModel):
                 task = item.workflow_task
                 if task is None:
                     continue
-                if item.category == "Critical" or task.workflow_name not in info.context.workflow_task_names:
+                check_new_workflow(item.category, task.workflow_name)
+                if task.workflow_name not in info.context.workflow_task_names:
                     raise ValueError("Set workflow_task to null for Critical inputs or unavailable workflows.")
                 original = info.context.original_inputs[item.knoxel_id]
                 shown = info.context.shown_inputs.get(item.knoxel_id, original)
@@ -453,6 +462,19 @@ class BeliefUpdate(BaseModel):
     correction_target_ids: list[str] = Field(default_factory=list[str])
 
 
+class CorrectionCheck(BaseModel):
+    """A verdict binds one displayed target to one exact, attributed report."""
+
+    source_id: int
+    speaker_entity_id: int | None
+    subject_entity_id: int
+    target_id: str
+    quote: str
+    belief_key: str
+    verdict: Literal["replace", "unrelated", "uncertain"]
+    review_build_id: str | None = None
+
+
 class ContextResult(BaseModel):
     """Resolved recall result preserved in a checkpoint and read by the CSM and host."""
 
@@ -461,6 +483,10 @@ class ContextResult(BaseModel):
     capabilities: list[str] = Field(default_factory=list[str])
     candidate_ids: list[int] = Field(default_factory=list[int])
     belief_updates: list[BeliefUpdate] = Field(default_factory=list[BeliefUpdate], max_length=4)
+    correction_checks: list[CorrectionCheck] = Field(default_factory=list[CorrectionCheck])
+    fitted_ids: tuple[int, ...] = ()
+    retained_ids: tuple[int, ...] = ()
+    pruned_ids: tuple[int, ...] = ()
 
 
 class VariantPercept(BaseModel):

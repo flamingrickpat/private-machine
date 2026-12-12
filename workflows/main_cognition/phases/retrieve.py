@@ -22,6 +22,10 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
     work.context = result
     work.selected_memories = selected
     removed = enter_retrieval(work, Embedder(context, work.records), csm_expectation_ids(work))
+    result.fitted_ids = selection.displayed_ids
+    result.retained_ids = tuple(key for key in by_id if any(
+        item.represents({key}) for item in work.state.csm.items.values()))
+    result.pruned_ids = tuple(key for key in removed if key in by_id)
     work.receipt("retrieve", f"selected {len(result.candidate_ids)} memories and "
                              f"{len(result.active_goals)} goals; CSM holds {len(work.state.csm.items)} items, "
                              f"pruned {len(removed)}")

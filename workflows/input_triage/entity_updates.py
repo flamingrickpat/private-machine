@@ -54,7 +54,8 @@ def render_extraction_context(extraction: EntityExtractionInput, claim_limit: in
 
 
 def hydrate_entity_extraction(extraction: EntityExtractionInput, draft: EntityExtractionDraft, *,
-                              producer: EntityProducer) -> list[EntityContextProposal]:
+                              producer: EntityProducer, reviewed_target_ids: frozenset[str] = frozenset()
+                              ) -> list[EntityContextProposal]:
     """Validate model references, then derive immutable proposals from frozen evidence."""
     sources = {source.dependency.record_id: source for source in extraction.sources}
     grouped: dict[EntityContextKey, list[EntityClaimDraft]] = {}  # pm-lint: allow PM004 -- claim drafts grouped by subject, observer and scope
@@ -71,10 +72,22 @@ def hydrate_entity_extraction(extraction: EntityExtractionInput, draft: EntityEx
                        if item.key.subject_entity_id == claim.subject_entity_id and item.key.scope == scope), None)
         if family is None:
             raise ModelFormatError("An entity draft names a subject outside the supplied observer families.")
-        targets = set(claim.correction_target_ids + claim.challenge_target_ids)
-        supplied_claims = {item.claim.claim_id for item in family.context.claims}
+        references = claim.correction_target_ids + claim.challenge_target_ids
+        targets = set(references)
+        if len(targets) != len(references):
+            raise ModelFormatError("An existing entity claim can only be cited once per change.")
+        supplied_claims = {item.claim.claim_id: item.claim for item in family.context.claims}
         if not targets.issubset(supplied_claims):
             raise ModelFormatError("A correction must cite an exact existing claim ID supplied in this family.")
+        if claim.correction_target_ids and producer in {"immediate", "main"}:
+            if claim.epistemic_kind == "report" and not any(
+                    key in extraction.source_ids and claim.exact_quote and claim.exact_quote in sources[key].content
+                    for key in claim.source_ids):
+                raise ModelFormatError("A replacement report must quote a new attributed source.")
+            if any(supplied_claims[target].claim_key != claim.claim_key
+                   and not (producer == "main" and target in reviewed_target_ids)
+                   for target in claim.correction_target_ids):
+                raise ModelFormatError("Retraction of a different proposition requires independent correction review.")
         if claim.exact_quote is not None and not any(claim.exact_quote in sources[key].content for key in claim.source_ids):
             raise ModelFormatError("An entity report quote must occur verbatim in its supplied source.")
         grouped.setdefault(family.key, []).append(claim)

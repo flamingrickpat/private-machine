@@ -55,7 +55,7 @@ from pm.memory.checkpoint import CommitReceipt, Checkpoint, append_commit, copy_
 from pm.records.media import MEDIA_KEY, RecordImage, merge_alt_text, metadata_media
 
 if TYPE_CHECKING:
-    from pm.memory.retrieval import RetrievalResult
+    from pm.memory.retrieval import RecallPolicy, RetrievalResult
     from pm.memory.bash_view import MemoryBashTarget
     from pm.memory.retrieval import ActivitySummary
 
@@ -872,7 +872,8 @@ class MemoryStore(RecordIndex):
                                    view: Snapshot | None = None, visible_ids: Iterable[int] | None = None,
                                    frontier: tuple[int, int] | None = None,
                                    scopes: set[tuple[int, str]] | None = None,
-                                   limit: int = 24, cancel: Event | None = None) -> RetrievalResult:
+                                   limit: int = 24, cancel: Event | None = None,
+                                   recall: RecallPolicy | None = None) -> RetrievalResult:
         """Retrieve from the supplied stable view or a fresh permitted snapshot.
 
         Scope and frontier filters run before embedding calls. The returned
@@ -880,7 +881,7 @@ class MemoryStore(RecordIndex):
         """
         from pm.memory.retrieval import retrieve
         return await retrieve(view if view is not None else self.snapshot(visible_ids), query,
-                              embeddings, frontier=frontier, scopes=scopes, limit=limit, cancel=cancel)
+                              embeddings, frontier=frontier, scopes=scopes, limit=limit, cancel=cancel, recall=recall)
 
     def activity_summary(self, start: str | datetime, end: str | datetime, *,
                          visible_ids: Iterable[int] | None = None) -> ActivitySummary:

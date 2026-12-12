@@ -17,8 +17,9 @@ from pm.llm.structured import JsonOutputError, extract_json
 from pm.llm.generation import GenerationSettings, ResponseFormat
 from pm.llm.prompt_compiler import CompilerRuntime
 from workflows.entity_context.schemas import EntityClaimLayer
+from workflows.main_cognition.phases.correction_review import review_corrections
 from workflows.main_cognition.phases.selection_input import CycleDecisionInput, CycleEvent, MEMORY_SELECTION, RECIPES, RecallClaim
-from workflows.main_cognition.schemas import BeliefUpdate, ContextResult, MemoryCandidate
+from workflows.main_cognition.schemas import BeliefUpdate, ContextResult, CorrectionCheck, MemoryCandidate
 
 SPEC = RECIPES / "memory_selection.yaml"
 RULES = (
@@ -73,6 +74,7 @@ class RecallAnswer(BaseModel):
         for labels, options in ((self.memory_labels, grant.memories.keys()), (self.goal_labels, grant.goals.keys())):
             if len(set(labels)) != len(labels) or not set(labels) <= options:
                 raise ValueError(f"Choose each displayed label at most once from {list(options)}, or choose [].")
+        used_targets: set[str] = set()
         for index, update in enumerate(self.belief_updates):
             if update.event not in grant.reports:
                 raise ValueError(f"Take reports only from partner events {list(grant.reports)}.")
@@ -84,11 +86,23 @@ class RecallAnswer(BaseModel):
             if not update.correction and update.correction_targets:
                 raise ValueError(f"belief_updates[{index}] has correction=false. Set correction_targets to [] "
                                  "for this and every other non-correction. Related claims are not targets.")
+            if not update.belief_key.strip():
+                raise ValueError("Choose a nonempty proposition key.")
+            if (len(set(update.correction_targets)) != len(update.correction_targets)
+                    or used_targets.intersection(update.correction_targets)):
+                raise ValueError(f"belief_updates[{index}] repeats a correction target. Cite each claim once.")
+            used_targets.update(update.correction_targets)
+            if update.correction and not update.correction_targets:
+                raise ValueError(f"belief_updates[{index}] needs the displayed same-subject claim explicitly replaced. "
+                                 "If no such claim is displayed, omit the correction. A new report may stand alone.")
+            subject = update.subject_entity_id if update.subject_entity_id is not None else event.speaker_entity_id
             for label in update.correction_targets:
-                if label not in grant.claims or grant.claims[label].subject_id != update.subject_entity_id:
+                target = grant.claims.get(label)
+                if (target is None or target.subject_id != subject or subject not in grant.subjects
+                        or target.scope != event.scope):
                     raise ValueError(f"belief_updates[{index}].correction_targets contains {label!r}. "
-                                     f"Use only displayed C labels for subject {update.subject_entity_id} "
-                                     "that this report explicitly replaces, or use [].")
+                                     f"Use displayed C labels for subject {subject} in the same scope "
+                                     "that this report explicitly replaces.")
         return self
 
     def resolve(self, grant: RecallGrant) -> ContextResult:
@@ -97,8 +111,16 @@ class RecallAnswer(BaseModel):
             belief_key=update.belief_key, correction=update.correction, subject_entity_id=update.subject_entity_id,
             entity_layer=update.entity_layer, correction_target_ids=[grant.claims[key].claim_id for key in update.correction_targets])
             for update in self.belief_updates]
+        checks: list[CorrectionCheck] = []
+        for update in self.belief_updates:
+            report = grant.reports[update.event]
+            for label in update.correction_targets:
+                claim = grant.claims[label]
+                checks.append(CorrectionCheck(source_id=report.record_id, speaker_entity_id=report.speaker_entity_id,
+                    subject_entity_id=claim.subject_id, target_id=claim.claim_id, quote=update.quote,
+                    belief_key=update.belief_key, verdict="uncertain"))
         return ContextResult(memories=[row.text for row in memories], candidate_ids=[row.knoxel_id for row in memories],
-            active_goals=[grant.goals[key] for key in self.goal_labels], belief_updates=updates)
+            active_goals=[grant.goals[key] for key in self.goal_labels], belief_updates=updates, correction_checks=checks)
 
 
 class RecallDisposition(StrEnum):
@@ -114,6 +136,52 @@ class RecallSelection(BaseModel):
     displayed_ids: tuple[int, ...]
     rejection: str | None = None
     result: ContextResult
+
+
+def recover_selection(sample: str, grant: RecallGrant) -> RecallAnswer | None:
+    """Keep only independently valid choices from a rejected response."""
+    try:
+        fields = extract_json(sample)
+    except JsonOutputError:
+        return None
+    labels = fields.get("memory_labels")
+    if not isinstance(labels, list):
+        return None
+    memories = list(dict.fromkeys(label for label in labels if isinstance(label, str) and label in grant.memories))
+    if labels and not memories:
+        return None
+    raw_goals = fields.get("goal_labels")
+    goals = list(dict.fromkeys(label for label in raw_goals if isinstance(label, str) and label in grant.goals
+                               )) if isinstance(raw_goals, list) else []
+    updates: list[ReportedBelief] = []
+    raw_updates = fields.get("belief_updates")
+    if isinstance(raw_updates, list):
+        for raw in raw_updates[:4]:
+            try:
+                report = ReportedBelief.model_validate(raw)
+            except ValidationError:
+                continue
+            if report.correction:
+                supported: list[str] = []
+                for target in dict.fromkeys(report.correction_targets):
+                    single = report.model_copy(update={"correction_targets": [target]})  # pm-lint: allow PM005 -- validate this target alone
+                    trial = {"memory_labels": memories, "goal_labels": goals, "belief_updates": [*updates, single]}
+                    try:
+                        RecallAnswer.model_validate(trial, context=grant)  # pm-lint: allow PM005 -- reapply the fitted label contract
+                    except ValidationError:
+                        continue
+                    supported.append(target)
+                report.correction_targets = supported
+            trial = {"memory_labels": memories, "goal_labels": goals, "belief_updates": [*updates, report]}
+            try:
+                RecallAnswer.model_validate(trial, context=grant)  # pm-lint: allow PM005 -- reject a malformed report in isolation
+            except ValidationError:
+                continue
+            updates.append(report)
+    if not memories and not updates:
+        return None
+    accepted = {"memory_labels": memories, "goal_labels": goals, "belief_updates": updates}
+    return RecallAnswer.model_validate(accepted, context=grant)  # pm-lint: allow PM005 -- retained response fields
 
 
 def select_memories(runtime: CompilerRuntime, request: CycleDecisionInput,
@@ -136,32 +204,15 @@ def select_memories(runtime: CompilerRuntime, request: CycleDecisionInput,
             # One malformed belief or nested ID must not erase the valid memory choices in that sample.
             # With no usable selection, preserve the original exception, failed samples and traceback.
             for sample in reversed(error.samples):
-                try:
-                    fields = extract_json(sample)
-                except JsonOutputError:
+                partial = recover_selection(sample, grant)
+                if partial is None:
                     continue
-                labels = fields.get("memory_labels")
-                if not isinstance(labels, list):
-                    continue
-                retained = list(dict.fromkeys(label for label in labels if isinstance(label, str) and label in grant.memories))
-                if not retained:
-                    continue
-                clean = {"memory_labels": retained, "goal_labels": [], "belief_updates": []}
-                # Revalidate ancillary fields independently. Host quote and subject rules still apply.
-                for field in ("goal_labels", "belief_updates"):
-                    if field in fields:
-                        trial = {**clean, field: fields[field]}
-                        try:
-                            RecallAnswer.model_validate(trial, context=grant)  # pm-lint: allow PM005 -- validate untrusted model fields
-                        except ValidationError:
-                            continue
-                        clean = trial
-                partial = RecallAnswer.model_validate(clean, context=grant)  # pm-lint: allow PM005 -- deserialize the retained model fields
                 return RecallSelection(build_id=built.build_id, disposition=RecallDisposition.Retained,
                     rejection=str(error), displayed_ids=tuple(row.knoxel_id for row in grant.memories.values()),
-                    result=partial.resolve(grant))
+                    result=review_corrections(runtime, request, partial.resolve(grant),
+                                              isolated=recipe is not None, seed=seed))
             raise
-        result = answer.resolve(grant)
+        result = review_corrections(runtime, request, answer.resolve(grant), isolated=recipe is not None, seed=seed)
     disposition = RecallDisposition.NoOptions
     if grant.memories:
         disposition = RecallDisposition.Selected if result.candidate_ids else RecallDisposition.ChoseNone
