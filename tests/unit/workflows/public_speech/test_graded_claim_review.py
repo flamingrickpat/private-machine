@@ -73,6 +73,8 @@ class GradedClaimReviewTests(unittest.TestCase):
                                                  samples=1, reviewed_evidence_ids=()))
         self.assertEqual("block", review.judgment)
         self.assertTrue(review.false_task_result)
+        self.assertIn("unverified", review.director_notes[-1])
+        self.assertNotIn("tower", review.director_notes[-1])
 
     def test_inconsistent_speaker_has_a_private_note_without_a_world_veto(self) -> None:
         request = ClaimRequest(invocation_id="choice", character="Spamuel", question="Choose one.",

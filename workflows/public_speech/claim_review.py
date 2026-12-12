@@ -203,6 +203,10 @@ class ClaimFinding(BaseModel):
             return f"{character} keeps each choice and statement with its original speaker."
         if self.kind in (FindingKind.Gibberish, FindingKind.OutOfCharacter):
             return f"{character} answers the latest exchange in character, in their own spoken words."
+        if self.kind == FindingKind.InventedEvent and not self.observation:
+            return (f"{character} says what remains unverified in their own voice. Leave out unsupported "
+                    "inspections, counts and results, even as remembered dialogue. A plan or a position "
+                    "alone cannot establish what an inspection would find.")
         if self.observation:
             return self.observation
         return "The outcome of this action is unconfirmed."
