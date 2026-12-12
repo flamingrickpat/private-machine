@@ -82,6 +82,21 @@ the agent's supporting quote against the candidate evidence. PM's own receipts
 establish the process exit, checkpoint integrity, and memory retention.
 [Run observer][simulation.observer.RunObserver]
 
+## Participant archives
+
+To replay a decision, the optimizer needs the participant's evidence, the controller's clock and the exact request seen by the model. The [run engine][simulation.engine.RunEngine] opens a scene interval before generation, so even a rejected draft can belong to a scene. A checkpoint closes the interval. Scene completion is recorded separately so that an interrupted stage cannot become fresh confirmation by accident.
+
+At attempt capture, the [study archive][simulation.study_archive.StudyArchive] groups the evidence under `RUN/attempts/N/evidence/PARTICIPANT/`. Keep the whole directory together.
+
+| Evidence | Purpose |
+| --- | --- |
+| `ghost.db`, character files | Participant memory, original calls and compiled recipes |
+| `simulation.db`, `state.json`, `plan.json` | Controller decisions, branch history and scene boundaries |
+| `runtime/kernel/`, `optimization-inputs/` | Captured Story, terminal report and participant requests when those roles ran |
+| `study-profiles/`, `study-archive.json` | Serving settings, writer choices, model and recipe identities, packet counts |
+
+Pass this directory to [research mode](timeline.md#comparing-source-recipes) with `--home`. Supply a separate private configuration for live calls. The archived model profile omits credentials. The archive still contains private conversation, memory and trace data. Keep it local and protect it like the original participant home.
+
 ## Inspect results
 
 - [Overnight baseline](../workflows/spamuel-baseline.md)

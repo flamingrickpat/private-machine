@@ -67,7 +67,14 @@ On **Overview**, expand **Replay settings** to choose the recent captures, round
 
 ### Personal optimization
 
-A companion can accumulate thousands of decisions in one relationship. Replaying a few difficult moments alongside ordinary successful ones lets the user ask whether a different instruction would help *this* companion on *this* model. This evidence says little about another relationship. Broad research comparisons can additionally reserve entire independent histories.
+A companion can accumulate thousands of decisions in one relationship. Personal tuning asks whether this companion on this model would handle later decisions better. Research asks whether a repository recipe helps on unfamiliar scenes. Both modes use the same generator, evaluator, calibration and immediate consumers.
+
+| Option | Personal tuning (default) | Research |
+| --- | --- | --- |
+| Command | `--mode personal` | `--mode research` |
+| Reference | Active recipe, including a compatible personal overlay | Repository source |
+| Unit of evidence | A short time window with related calls kept together | A complete simulation scene including all resumed attempts |
+| Use of a qualified result | Manual adoption on the same home and profile where supported | Export and independent source review |
 
 Run the following commands from the repository root. Replace `HOME` with the directory containing the companion's `ghost.db`. Add `--config PATH` for a different serving profile.
 
@@ -89,6 +96,25 @@ Use `--agents` with a space-separated list for selected roles. Omitting it studi
 
 Use `--evaluation deep --help` to see the individual controls and defaults. Explicit options override the preset. The model under study keeps its normal serving limits. The [optimizer limits](../models.md#optimizer-limits) govern proposal and review work. OpenRouter defaults to economical Qwen for those two jobs. Use `--reviewer-model` and `--proposer-model` to select other models on the configured endpoint. Remember that hosted reviews can transmit personal case evidence to that provider. Historical investigations also expose the authorized earlier memory to the configured reviewer.
 
+### Comparing source recipes
+
+Use a [participant archive](simulation.md#participant-archives) as `HOME`. Run the roles of interest in the same batch so they share a reservation. The [research split][simulation.studies.sampling.research_split] takes the latest complete scenes before looking at individual roles. A scene opened for one role can no longer be fresh in a later batch on that home. Repeats, adjacent time windows and resumed attempts in one scene cannot inflate the count. Older archives without verified scene intervals support development only. Check both group counts and warnings in the inventory.
+
+```powershell
+uv run --locked --group compiler-study python optimize.py --home HOME --mode research --agents all --inventory
+uv run --locked --group compiler-study python optimize.py --home HOME --mode research --agents structure_binder --research-variant 2 --dry-run
+```
+
+The second command fixes the comparison to the second authored alternative listed for the binder. Remove `--dry-run` to execute. The optimizer skips proposal rounds and compares that alternative with the repository recipe, including on fresh scenes if it loses during development. This prevents a cross-character report from silently losing the cases where the challenger did poorly. Without a fixed variant, development selects one challenger for confirmation.
+
+For a study across companions, run the same comparison on each independently collected archive. Supply the resulting ranking files to the [offline research report][simulation.studies.research_report.summarize].
+
+```powershell
+uv run --locked --group compiler-study python -m simulation.studies.research_report A/ranking.json B/ranking.json C/ranking.json
+```
+
+The report separates incompatible recipe pairs, model profiles and settings. It averages comparable runs within each companion name before giving each character equal weight. Check exclusions, regressions and vetoes individually. Changing only the companion still leaves the same user viewpoint in the data. A result from one relationship supports a claim about that relationship.
+
 ### How a decision becomes a comparison
 
 [Sampling][simulation.studies.sampling.sample] indexes the selected history before applying the case limit. The default horizon is 28 days. Use `--history-days 0` for all available history. Sibling calls share a group. Short time windows let a long conversation contribute multiple separate decisions. The default reservation is the newest fifth of the groups. Reused evidence, undated packets and previous development exposure cannot constitute fresh confirmation. The optimizer keeps a local exposure ledger and honors existing compiler release reservations.
@@ -106,10 +132,11 @@ flowchart LR
     Choice --> Verify[Compare on fresh draws]
     Recent --> Verify
     Verify --> Report[Selection and evidence]
-    Report --> Operator[Manual adoption]
+    Report --> Operator[Personal adoption review]
+    Report --> Source[Research export]
 ```
 
-[Search][simulation.studies.search.Search] seeds each role with its deployed recipe and includes the source default when distinct. The swarm gives three independent writers different priorities and asks a fourth to synthesize one edit. GEPA revises one declared instruction using development feedback. A proposal can receive a separate matched comparison even when GEPA skipped it internally. Context edits must fit the owning recipe's declared bounds. Additional rounds can combine the strongest prior instruction and settings. The optimizer preserves every measured recipe.
+[Search][simulation.studies.search.Search] includes the source default alongside a distinct active recipe in personal mode. The swarm gives three independent writers different priorities and asks a fourth to synthesize one edit. GEPA revises one declared instruction using development feedback. A proposal can receive a separate matched comparison even when GEPA skipped it internally. Context edits must fit the owning recipe's declared bounds. Additional rounds can combine the strongest prior instruction and settings. The optimizer preserves every measured recipe.
 
 | Decision | Immediate endpoint |
 | --- | --- |
@@ -129,9 +156,13 @@ flowchart LR
 
 Open `optimizations/RUN_ID/ranking.json` in the home. The run has a frozen `split.json`, resolved settings, candidate YAML files, a locked challenger and `selected.yaml`. The ghost database records progress and selection. Local case directories hold model attempts and repair chains, separate legacy scores, matched votes and any consumer observations. The `blind` directory omits candidate identity for independent auditing. Treat all these files as private.
 
-A reviewer compares anonymous decisions with their displayed grants. Exact equivalent products tie. The [read-only historical view][simulation.studies.evaluation.guest_view.HistoricalView] can investigate evidence strictly before the original output or build. Evidence that never reached the candidate is an upstream omission. Control pairs deliberately introduce defects or equivalent copies to help detect a reviewer that rewards bad edits. They do not contribute to candidate quality.
+A reviewer compares anonymous decisions against the available evidence. The [historical view][simulation.studies.evaluation.guest_view.HistoricalView] restricts a compiled request to evidence created strictly before its original build. When a read grant exists, records must also match its source fingerprints. The original answer and sibling writes cannot authorize evidence. Standalone packets without a verified memory boundary use packet evidence only. A missing input can explain an upstream failure.
 
-Read wins, ties, losses and unresolved cases together. [Selection][simulation.studies.evaluation.selection.Score] averages repeated draws per decision and then weights groups equally. Critical regressions and insufficient coverage block adoption. Immediate effects have priority over decision votes. Close results favor fewer repairs. A positive margin indicates a relative preference on this history. It cannot establish a percentage change in the companion's overall behavior.
+A pair of usable equivalent answers ties. A failed generation counts against its own recipe and leaves the pair unresolved. It cannot provide quality credit, downstream evidence or a retry saving. The [selection rule][simulation.studies.evaluation.selection.Score] averages measured repetitions per decision and then weights groups equally. A draw counts only when every enabled endpoint resolves on that same draw. The default requires three resolved groups and 75% coverage. In a reversed comparison the two orders must agree. Disputed evidence can trigger a fresh pair with verified findings. Critical regressions and newly invalid decisions block adoption. Equivalent quality favors reliability, then fewer measured retries on usable pairs. Inspect the time and cost per usable output and total completion tokens. A longer answer can avoid a retry and still cost more.
+
+[Calibration][simulation.studies.evaluation.controls.calibrate] tests harmless changes, verified defects and repairs separately on decisions and observed outcomes. Only an observed result can seed a consequence control. The original endpoint and scope stay fixed. A change that fails verification is listed as skipped. With controls enabled, each scored boundary must catch at least one verified defect and meet the minimum coverage fraction on verified defects. Repeated misses or false alarms prevent selection. Setting `--controls-percent 0` explicitly disables this check.
+
+Independent review is required when the margins point in opposite directions beyond the tie band, when two or more groups contain opposed votes, or when even one such disagreement is critical. The incumbent stays active. Give a human or independent Sol only the `independent-review` folder. Each file keeps the same anonymized sides for the decision and immediate outcome. Keep the orientation key private until the review finishes. An inconclusive run grants no adoption rights. Use fresh evidence after changing a recipe or a reviewer.
 
 ### Apply or restore a recipe
 

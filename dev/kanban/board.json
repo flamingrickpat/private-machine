@@ -1,6 +1,12 @@
 {
-  "next_id": 18,
+  "next_id": 19,
   "cards": [
+    {
+      "id": 18,
+      "title": "Harden personal selection and reserve complete research scenes",
+      "description": "Check decision-time evidence, calibration of immediate outcomes, usable draws, conflicting votes and replayable simulation archives. Keep personal and research modes on a shared evaluator. See dev/work_items/personal-optimization.md (K018) for the blind review, checks and simulation protocol.",
+      "status": "done"
+    },
     {
       "id": 17,
       "title": "Run concurrent per-agent studies on working ghosts",
