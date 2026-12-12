@@ -101,7 +101,9 @@ from workflows.inner_thought.graph_execution import PrivateGraphResult, PrivateR
 from workflows.inner_thought.graph_host import (
     MENTAL_ACTION_KEY, PrivateInquiryOwner, PrivateCommitOwner, accepted_source_ids, pending_findings, private_observer,
 )
-from workflows.inner_thought.inquiry import INQUIRY_EPISODE_KEY, InquiryNodeMetadata, inquiry_history
+from workflows.inner_thought.inquiry import (
+    INQUIRY_EPISODE_KEY, CommittedInquiryNodeMetadata, InquiryMetadata, inquiry_history,
+)
 from workflows.inner_thought.nominations import capture_inquiry_grant
 from workflows.inner_thought.pipeline import citable_ids
 from pm.memory.write_batch import WriteBatch
@@ -1000,18 +1002,17 @@ class PrivateThoughtLoop(CognitiveWorkflow):
     def _recent_private_thoughts(self) -> list[RecentThoughtView]:
         """Return named retained thought views with their actual evidence IDs.
 
-        A linear thought keeps its legacy metadata read. A graph operation is
-        read from its own inquiry step, so its operation, sources, outcome, and
-        progress reach the trigger policy and the prompt without a legacy
-        default hiding the difference. An unrecognized loop is a broken
-        internal contract, not an empty thought.
+        A linear thought keeps its legacy metadata read. Each graph step retains
+        its proposed progress. Its own receipt resets stalled_steps to zero only
+        when the host accepted progress. Later steps and resumes can change the
+        episode counter, so read the receipt linked to this operation.
         """
+        recent = [item for item in self.ghost.all_features
+                  if item.feature_type == FeatureType.InnerMonologue
+                  and item.provenance is not None and item.provenance.source_kind == SourceKind.Self]
+        recent.sort(key=lambda item: item.tick_id, reverse=True)
         thoughts: list[RecentThoughtView] = []
-        for knoxel in self.ghost.all_features:
-            if knoxel.feature_type != FeatureType.InnerMonologue:
-                continue
-            if knoxel.provenance is None or knoxel.provenance.source_kind != SourceKind.Self:
-                continue
+        for knoxel in recent[:RECENT_THOUGHT_LIMIT]:
             loop = (knoxel.metadata or {}).get("loop")
             if loop == "inner":
                 metadata = LegacyThoughtMetadata.model_validate(knoxel.metadata)
@@ -1021,21 +1022,29 @@ class PrivateThoughtLoop(CognitiveWorkflow):
                     source_ids=list(metadata.evidence_ids),
                     revision=self.ghost.revisions[knoxel.id]))
             elif loop == "inquiry":
-                step = InquiryNodeMetadata.model_validate(knoxel.metadata).inquiry_step
+                node = CommittedInquiryNodeMetadata.model_validate(knoxel.metadata)
+                step = node.inquiry_step
                 if knoxel.lineage is None:
                     raise ValueError(f"An inquiry thought {knoxel.id} requires its recorded lineage.")
+                record = self.ghost.get_knoxel_by_id(node.inquiry_receipt_id)
+                if not isinstance(record, Feature) or record.feature_type != FeatureType.StateUpdate:
+                    raise ValueError(f"Inquiry thought {knoxel.id} requires receipt {node.inquiry_receipt_id}.")
+                receipt = InquiryMetadata.model_validate(record.metadata).inquiry_receipt
+                if (receipt.operation_record_id != knoxel.id or receipt.step != step
+                        or receipt.state.episode_id != knoxel.lineage.episode_id):
+                    raise ValueError(f"Inquiry thought {knoxel.id} contradicts its receipt {record.id}.")
+                accepted_progress = step.progress.kind if receipt.state.stalled_steps == 0 else "none"
                 thoughts.append(RecentThoughtView(knoxel_id=knoxel.id, text=knoxel.content,
                     loop="inquiry", tick_id=knoxel.tick_id, operation=knoxel.lineage.operation,
                     source_ids=list(step.evidence_ids),
                     inquiry=InquiryThoughtView(episode_id=knoxel.lineage.episode_id,
                         outcome=step.outcome, reason=step.reason,
                         information_gap=step.information_gap,
-                        progress_kind=step.progress.kind),
+                        progress_kind=accepted_progress),
                     revision=self.ghost.revisions[knoxel.id]))
             else:
                 raise ValueError(f"A private thought {knoxel.id} has no recognized loop: {loop!r}.")
-        thoughts.sort(key=lambda item: item.tick_id, reverse=True)
-        return thoughts[:RECENT_THOUGHT_LIMIT]
+        return thoughts
 
     def _latest_appraisal(self) -> Feature | None:
         """Return the newest committed appraisal record, or None before one exists."""

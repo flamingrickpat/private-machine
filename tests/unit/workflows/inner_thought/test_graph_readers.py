@@ -8,8 +8,6 @@ did. A linear thought keeps its legacy read.
 """
 from __future__ import annotations
 
-from pm.host.application import Application
-
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +15,10 @@ from tempfile import TemporaryDirectory
 from threading import Event
 
 from pm.bus.bus import BusSystem
+from pm.host.application import Application
+from pm.llm.activation import ModelActivation
+from pm.llm.config import load_config, resolve_connection
+from pm.llm.stage_model import LazyStageModel
 from pm.memory.bash_view import MemoryBashTarget
 from pm.memory.store import MemoryStore
 from pm.records.base import Provenance, RecordScope
@@ -27,16 +29,22 @@ from pm.records.global_workspace import GwtTurnRecord
 from pm.records.memory_records import Entity, Feature
 from pm.records.mental_state import FullMentalState
 from pm.runs.workflow_module import PROJECT_ROOT
-
-from tests.support import ManualClock, refuse_private_inquiry
+from workflows.cognitive_control.attention import captured_private_focus
 from workflows.cognitive_control.schemas import ControlConfig
-from workflows.inner_thought.graph_host import PrivateInquiryOwner
-from workflows.inner_thought.host import PrivateThoughtLoop, build_inner_thought_tools
+from workflows.inner_thought.graph_host import PrivateCommitOwner, PrivateInquiryOwner
+from workflows.inner_thought.host import PrivateThoughtLoop
 from workflows.inner_thought.inquiry import InquiryRecord
+from workflows.inner_thought.metacognition import thought_activity
 from workflows.inner_thought.nominations import capture_inquiry_grant, stage_nominations
 from workflows.inner_thought.schemas import (
-    InnerRequest, InquiryAlternative, InquiryProgress, InquiryStep, ThoughtAttentionDecision,
-    ThoughtJudgments, ThoughtNomination, ThoughtRelation,
+    InnerRequest,
+    InquiryAlternative,
+    InquiryProgress,
+    InquiryStep,
+    ThoughtAttentionDecision,
+    ThoughtJudgments,
+    ThoughtNomination,
+    ThoughtRelation,
 )
 from workflows.inner_thought.triggers import evaluate_triggers
 
@@ -65,7 +73,7 @@ class GraphReaderTests(unittest.TestCase):
         self.store.commit(batch)
         # The stall bound is raised so three stalled steps can be recorded as
         # accepted history; the shipped bound would pause the inquiry at two.
-        self.owner = PrivateInquiryOwner(self.store, commit=self._commit, cancel=Event(),
+        self.owner = PrivateInquiryOwner(self.store, commit_owner=PrivateCommitOwner(self.store, None, 0), cancel=Event(),
             limits=ControlConfig(stalled_steps=8, episode_steps=8))
         self.now: datetime = datetime(2026, 11, 12, 17, 0)
         self.judgments = ThoughtJudgments(interestingness=0.8, character_relevance=0.7,
@@ -74,9 +82,6 @@ class GraphReaderTests(unittest.TestCase):
         self.grant = capture_inquiry_grant(self.store.snapshot(capture=False),
             observer_entity_id=self.observer.id, scope=RecordScope(),
             source_ids=[self.source.id], governing_ids=[self.source.id], critical_epoch=0)
-
-    def _commit(self, batch) -> None:
-        self.store.commit(batch)
 
     def _branches(self) -> tuple[InquiryAlternative, ...]:
         return tuple(InquiryAlternative(text=text, evidence_ids=(self.source.id,),
@@ -120,7 +125,8 @@ class GraphReaderTests(unittest.TestCase):
         selected = self.owner.accept_attention([records[0].record.id],
             ThoughtAttentionDecision(nomination_id=records[0].record.id, disposition="select",
                 reason="This unresolved question holds private attention."),
-            commit_id="attention", episode_id="private-sketch", now_utc=self.now)
+            commit_id="attention", episode_id="private-sketch", now_utc=self.now,
+            focus=captured_private_focus(self.store.snapshot(capture=False), self.now))
         assert selected.inquiry is not None
         return selected.inquiry
 
@@ -129,17 +135,12 @@ class GraphReaderTests(unittest.TestCase):
             commit_id=commit_id, active_seconds=1.5, now_utc=self.now,
             mental_state=FullMentalState(), control_generation=0)
 
-    def _module(self) -> PrivateThoughtLoop:
-        bus = BusSystem()
-        errors: list[BaseException] = []
-
-        def tools_factory(environment, batch):
-            return build_inner_thought_tools(self.store, self.runtime_root, None,
-                inquiry_provider=refuse_private_inquiry)(environment, batch)
-
-        return PrivateThoughtLoop("inner_thought", Application(bus, [], clock=ManualClock()), None,
+    def _request(self) -> InnerRequest:
+        model = LazyStageModel(resolve_connection(load_config(PROJECT_ROOT / "config.example.yaml")), ModelActivation())
+        module = PrivateThoughtLoop("inner_thought", Application(BusSystem(), []), None,
             working_target=MemoryBashTarget(self.store, "read"), workflow=MANIFEST,
-            tools_factory=tools_factory, runtime_root=self.runtime_root, ghost=self.store)
+            stage_model=model, runtime_root=self.runtime_root, ghost=self.store)
+        return InnerRequest.model_validate(module.prepare_input([]))
 
     def _commit_main_turn(self, stimulus_ids: list[int]) -> None:
         batch = self.store.begin_batch("main-1", new_tick=True)
@@ -156,7 +157,7 @@ class GraphReaderTests(unittest.TestCase):
         executed = self._accept(selected, self._step("Both explanations remain possible."), "generation")
         operation_id = executed.receipt.operation_record_id
         assert operation_id is not None
-        thoughts = self._module()._recent_private_thoughts()
+        thoughts = self._request().recent_thoughts
         found = next((item for item in thoughts if item.knoxel_id == operation_id), None)
         self.assertIsNotNone(found)
         assert found is not None
@@ -170,6 +171,54 @@ class GraphReaderTests(unittest.TestCase):
         self.assertEqual(found.inquiry.reason, "Compare the assumptions before concluding.")
         self.assertEqual(found.inquiry.information_gap, "Unknown motive.")
         self.assertEqual(found.inquiry.progress_kind, "none")
+
+    def test_reinspecting_the_granted_source_preserves_the_claim_but_counts_a_stall(self) -> None:
+        progress = InquiryProgress(kind="new_evidence", inspected_source_ids=(self.source.id,),
+            compared_node_ids=(), meaningful_difference=False, reason="I read Jesse's original remark.")
+        accepted = self._accept(self._select(), self._step("I reread the same remark.", progress=progress), "reread")
+        self.assertEqual(accepted.receipt.state.stalled_steps, 1)
+        assert accepted.receipt.step is not None
+        self.assertEqual(accepted.receipt.step.progress.kind, "new_evidence")
+        activity = thought_activity(self._request().recent_thoughts)
+        self.assertEqual(activity.new_evidence_step_count, 0)
+        self.assertEqual(activity.stalled_step_count, 1)
+
+    def test_newly_granted_original_evidence_counts_as_progress(self) -> None:
+        selected = self._select()
+        batch = self.store.begin_batch("new-source", embed=False)
+        update = batch.create(Feature(content="I finished the sketch.", feature_type=FeatureType.Dialogue,
+            entity_id=self.partner.id, provenance=Provenance(source_kind=SourceKind.User)))
+        batch.preserve_on_recovery()
+        self.store.commit(batch)
+        progress = InquiryProgress(kind="new_evidence", inspected_source_ids=(update.id,),
+            compared_node_ids=(), meaningful_difference=False, reason="Jesse reported finishing the sketch.")
+        step = self._step("Jesse returned to it.", progress=progress, alternatives=()).model_copy(
+            update={"evidence_ids": (update.id,)})
+        accepted = self.owner.accept_step(selected, step,
+            grant=self.owner.execution_grant(selected, source_ids=(update.id,)), commit_id="fresh",
+            active_seconds=1.5, now_utc=self.now, mental_state=FullMentalState(), control_generation=0)
+        self.assertEqual(accepted.receipt.state.stalled_steps, 0)
+        activity = thought_activity(self._request().recent_thoughts)
+        self.assertEqual(activity.new_evidence_step_count, 1)
+        self.assertEqual(activity.stalled_step_count, 0)
+
+    def test_later_progress_does_not_change_the_earlier_comparison_receipt(self) -> None:
+        first = self._accept(self._select(), self._step("Either motive fits."), "generation")
+        branches = first.receipt.alternative_record_ids
+        relations = tuple(ThoughtRelation(target_record_id=node_id, kind="merges",
+            reason="Check how each motive affects the next move.") for node_id in branches)
+        inconclusive = InquiryProgress(kind="discrimination", inspected_source_ids=(),
+            compared_node_ids=branches, meaningful_difference=False, reason="Both still fit.")
+        second = self._accept(first, self._step("No difference yet.", operation="feasibility_check",
+            progress=inconclusive, relations=relations, alternatives=()), "comparison-1")
+        third = self._accept(second, self._step("Only one predicts another sketch.", operation="feasibility_check",
+            progress=self._accepted_progress(branches), relations=relations, alternatives=()), "comparison-2")
+        self.assertEqual(second.receipt.state.stalled_steps, 2)
+        self.assertEqual(third.receipt.state.stalled_steps, 0)
+        thoughts = self._request().recent_thoughts
+        self.assertEqual([item.inquiry.progress_kind for item in thoughts if item.inquiry is not None],
+                         ["discrimination", "none", "none"])
+        self.assertEqual(thought_activity(thoughts).stalled_step_count, 2)
 
     def test_three_stalled_graph_steps_raise_the_repeated_concern_trigger(self) -> None:
         first = self._accept(self._select(), self._step("Both explanations remain possible."), "generation-1")
@@ -188,7 +237,7 @@ class GraphReaderTests(unittest.TestCase):
                 reason="Carry the unresolved graph forward.") for node_id in (operation_one, operation_two))),
             "generation-2")
         self.assertEqual(third.receipt.state.stalled_steps, 3)
-        request = InnerRequest(recent_thoughts=self._module()._recent_private_thoughts())
+        request = self._request()
         names = [candidate.name for candidate in evaluate_triggers(request)]
         self.assertIn("repeated_concern", names)
 
@@ -216,7 +265,7 @@ class GraphReaderTests(unittest.TestCase):
             relations=tuple(ThoughtRelation(target_record_id=node_id, kind="merges",
                 reason="Compare the accepted operations.") for node_id in (operation_one, operation_three)),
             alternatives=()), "comparison-3")
-        request = InnerRequest(recent_thoughts=self._module()._recent_private_thoughts())
+        request = self._request()
         names = [candidate.name for candidate in evaluate_triggers(request)]
         self.assertNotIn("repeated_concern", names)
 
@@ -226,8 +275,7 @@ class GraphReaderTests(unittest.TestCase):
         operation_id = executed.receipt.operation_record_id
         assert operation_id is not None
         self._commit_main_turn([operation_id])
-        payload = self._module().prepare_input([])
-        self.assertTrue(payload["main_frame"]["self_feedback"])
+        self.assertTrue(self._request().main_frame.self_feedback)
 
 
 if __name__ == "__main__":
