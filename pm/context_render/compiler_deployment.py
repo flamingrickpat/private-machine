@@ -180,14 +180,20 @@ CREATE TABLE IF NOT EXISTS operator_feedback (
 
 
 class BundleService:
-    def __init__(self, database: Path) -> None:
+    def __init__(self, database: Path, *, read_only: bool = False) -> None:
         self.database: Path = database
+        self.read_only = read_only
+        if read_only:
+            return
         database.parent.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as connection:
             connection.executescript(SCHEMA)
 
     def connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.database, timeout=30)
+        if self.read_only:
+            connection = sqlite3.connect(self.database.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+        else:
+            connection = sqlite3.connect(self.database, timeout=30)
         connection.execute("PRAGMA foreign_keys=ON")
         connection.row_factory = sqlite3.Row
         return connection
@@ -211,6 +217,7 @@ class BundleService:
 
     def pin(self, prompt_id: str, profile_id: str, ghost_id: str, base: ResolvedSpec, *,
             contract_hash: str = "", response_schema_hash: str = "") -> DeploymentBinding:
+        """Resolve the live pointer. A read-only study sees a prospective source without installing it."""
         if prompt_id != base.prompt_id or not profile_id or not ghost_id:
             raise ValueError("Bundle scope requires the base prompt ID, deployment profile and character.")
         # A newly supported optional field with its historical default has no effect on a deployed plan.
@@ -222,12 +229,16 @@ class BundleService:
                                 contract_hash=contract_hash, response_schema_hash=response_schema_hash)
         key = fingerprint(scope)
         with closing(self.connect()) as connection, connection:
-            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("BEGIN" if self.read_only else "BEGIN IMMEDIATE")
+            if self.read_only and not connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='active_bundles'").fetchone():
+                bundle = Bundle(scope=scope, spec=base, parent_bundle=None, provenance="repository")
+                return DeploymentBinding(scope=scope, bundle_id=fingerprint(bundle), generation=0, spec=base)
             row = connection.execute("SELECT bundle_id,generation FROM active_bundles WHERE scope_id=?", (key,)).fetchone()
             if row is None:
                 # First prototype databases used a full serialization for the base hash. Reuse an equal
                 # validated base so a new optional field does not silently reset that character's active overlay.
-                archives = connection.execute("SELECT manifest FROM deployment_bundles WHERE "
+                archives = connection.execute("SELECT manifest FROM deployment_bundles JOIN active_bundles USING(scope_id) WHERE "
                     "json_extract(manifest,'$.parent_bundle') IS NULL AND json_extract(manifest,'$.scope.prompt_id')=? "
                     "AND json_extract(manifest,'$.scope.profile_id')=? AND json_extract(manifest,'$.scope.ghost_id')=?",
                     (prompt_id, profile_id, ghost_id)).fetchall()
@@ -243,13 +254,42 @@ class BundleService:
                         break
             if row is None:
                 bundle = Bundle(scope=scope, spec=base, parent_bundle=None, provenance="repository")
+                if self.read_only:
+                    return DeploymentBinding(scope=scope, bundle_id=fingerprint(bundle), generation=0, spec=base)
                 identifier = self.save_bundle(connection, bundle)
                 connection.execute("INSERT INTO active_bundles VALUES (?,?,0)", (key, identifier))
                 return DeploymentBinding(scope=scope, bundle_id=identifier, generation=0, spec=base)
             identifier = row["bundle_id"]
             generation = row["generation"]
         pinned = self.load_bundle(identifier)
+        if pinned.scope != scope:
+            raise ValueError(f"Active bundle {identifier} belongs to a different deployment scope.")
         return DeploymentBinding(scope=scope, bundle_id=identifier, generation=generation, spec=pinned.spec)
+
+    def other_overlays(self, scope: DeploymentScope) -> tuple[str, ...]:
+        """Find personal changes still active under another source, contract or model."""
+        with closing(self.connect()) as connection:
+            if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='active_bundles'").fetchone():
+                return ()
+            rows = connection.execute("""
+                SELECT a.bundle_id FROM active_bundles a JOIN deployment_bundles b USING(bundle_id)
+                WHERE a.scope_id<>? AND json_extract(b.manifest,'$.scope.prompt_id')=?
+                  AND json_extract(b.manifest,'$.scope.ghost_id')=?
+                  AND json_extract(b.manifest,'$.parent_bundle') IS NOT NULL
+                ORDER BY a.bundle_id""", (fingerprint(scope), scope.prompt_id, scope.ghost_id))
+            return tuple(row["bundle_id"] for row in rows)
+
+    def retain_baseline(self, baseline: DeploymentBinding) -> None:
+        """A study may stage the first repository bundle for a new scope without activating it."""
+        if baseline.generation == 0:
+            source = Bundle(scope=baseline.scope, spec=baseline.spec, parent_bundle=None, provenance="repository")
+            if fingerprint(source) == baseline.bundle_id:
+                with closing(self.connect()) as connection, connection:
+                    self.save_bundle(connection, source)
+                return
+        existing = self.load_bundle(baseline.bundle_id)
+        if existing.scope != baseline.scope or existing.spec != baseline.spec:
+            raise ValueError("The study baseline does not match the retained bundle.")
 
     @staticmethod
     def validate_overlay(base: ResolvedSpec, candidate: ResolvedSpec) -> None:
@@ -285,6 +325,20 @@ class BundleService:
         """Retain the exact source patch and resolved result as one immutable bundle."""
         base = self.load_bundle(parent_id)
         return self.propose(parent_id, patch.apply(base.spec), provenance, patch=patch)
+
+    def propose_repository(self, parent_id: str, source: ResolvedSpec, provenance: str) -> str:
+        """A remeasured source can win against a personal layout or retrieval overlay."""
+        parent = self.load_bundle(parent_id)
+        with closing(self.connect()) as connection:
+            row = connection.execute("""SELECT bundle_id FROM deployment_bundles
+                WHERE scope_id=? AND json_extract(manifest,'$.parent_bundle') IS NULL""",
+                (fingerprint(parent.scope),)).fetchone()
+        if row is None or self.load_bundle(row["bundle_id"]).spec != source:
+            raise ValueError("The proposed source is not the repository baseline of this deployment.")
+        if source == parent.spec:
+            return parent_id
+        retained = Bundle(scope=parent.scope, parent_bundle=parent_id, spec=source, provenance=provenance)
+        return self._record_proposal(parent, parent_id, retained)
 
     def propose(self, parent_id: str, candidate: ResolvedSpec, provenance: str, *, patch: SparseOverlay | None = None) -> str:
         parent = self.load_bundle(parent_id)
@@ -392,19 +446,28 @@ class BundleService:
         return self._activate(expected, generation, target, "operator rollback", rollback=True)
 
     def adopt_on_ghost(self, expected: str, generation: int, target: str, run_id: str) -> DeploymentBinding:
-        """Record the owner's explicit local experiment separately from held-out release approval."""
+        """Record the owner's explicit local adoption separately from held-out release approval."""
         selected = self.load_bundle(target)
-        if selected.parent_bundle != expected or selected.provenance != run_id:
+        if (selected.parent_bundle != expected or selected.provenance != run_id
+                or self.load_bundle(expected).scope != selected.scope):
             raise ValueError(f"Bundle {target} is not a selection of optimization {run_id} against {expected}.")
-        return self._activate(expected, generation, target, f"ghost experiment {run_id}", rollback=False)
+        return self._activate(expected, generation, target, f"ghost optimization {run_id}", rollback=False,
+                              initialize=generation == 0)
 
-    def _activate(self, expected: str, generation: int, target: str, reason: str, *, rollback: bool) -> DeploymentBinding:
+    def _activate(self, expected: str, generation: int, target: str, reason: str, *, rollback: bool,
+                  initialize: bool = False) -> DeploymentBinding:
         target_bundle = self.load_bundle(target)
         scope_key = fingerprint(target_bundle.scope)
         if expected == target:
             raise ValueError("The target is already the expected active bundle.")
         with closing(self.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
+            if initialize:
+                # The proposed scope may never have served a request. Initialize only a repository
+                # parent here and advance it in this same transaction. An intervening pin wins.
+                connection.execute("""INSERT OR IGNORE INTO active_bundles
+                    SELECT scope_id,bundle_id,0 FROM deployment_bundles WHERE bundle_id=? AND scope_id=?
+                    AND json_extract(manifest,'$.parent_bundle') IS NULL""", (expected, scope_key))
             if rollback:
                 historic = connection.execute(
                     "SELECT 1 FROM activation_events WHERE scope_id=? AND from_bundle=?",

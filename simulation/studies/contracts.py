@@ -12,11 +12,12 @@ from typing import Self
 
 from pydantic import BaseModel
 
-from pm.context_render.compiler import ResolvedSpec
+from pm.context_render.compiler import ExecutionBinding, Plan, ResolvedSpec, TaskContract
+from pm.context_render.compiler_trace import TraceStore
 from pm.context_render.turns import Content
 from pm.llm.activation import ModelActivation
 from pm.llm.compiler_exchange import StudyPostBudget
-from pm.llm.config import ModelConfig, resolve_connection
+from pm.llm.config import Connection, ModelConfig, resolve_connection
 from pm.llm.prompt_compiler import CompilerRuntime
 from pm.llm.session import ModelSession
 from pm.llm.stage_model import LazyStageModel
@@ -128,6 +129,28 @@ class Recipe:
 
 
 @dataclass(frozen=True, slots=True)
+class StudyServing:
+    """Keep replay on the selected PM endpoint and its ordinary serving limits."""
+
+    config: ModelConfig
+    connection: Connection
+    binding: ExecutionBinding
+    contract: TaskContract
+
+    def verify(self, recipe: Recipe, observed: Plan) -> None:
+        # Compiling can bind @required, order pools and negotiate output reservations.
+        expected = CompilerRuntime.candidate_plan(self.contract, recipe.spec(), self.binding)
+        if (not observed.binding.offline_experiment or observed.contract != self.contract or observed.spec != expected.spec
+                or observed.binding.bundle_id != expected.binding.bundle_id):
+            raise ValueError(f"{self.contract.prompt_id} did not measure the selected recipe in an isolated replay.")
+        if (observed.binding.model_profile != expected.binding.model_profile
+                or observed.binding.response_schema_hash != expected.binding.response_schema_hash
+                or observed.binding.render_settings != expected.binding.render_settings
+                or observed.binding.generation != expected.binding.generation):
+            raise ValueError(f"{self.contract.prompt_id} changed model, serving limits, sampler or response schema during replay.")
+
+
+@dataclass(frozen=True, slots=True)
 class Trial:
     """A fresh replay directory keeps study attempts separate from causal workflow captures."""
 
@@ -140,13 +163,26 @@ class Trial:
     stop: Event
     budget: StudyPostBudget
     config_path: Path
+    embedding_cache: Path | None = None
+    serving: StudyServing | None = None
 
     def runtime(self) -> CompilerRuntime:
         database = self.output / "replay.db"
-        stage = LazyStageModel(resolve_connection(self.config), ModelActivation(database))
+        connection = self.serving.connection if self.serving is not None else resolve_connection(self.config)
+        stage = LazyStageModel(connection, ModelActivation(database))
         runtime = CompilerRuntime(ModelSession(stage, self.stop), database, embedding=self.config.embedding)
         runtime.study_budget = self.budget
         return runtime  # pm-lint: allow PM003 -- concrete CompilerRuntime instance
+
+    def verify_serving(self, product: Product) -> None:
+        """A deployment result must match the measured endpoint even after fallback or reload."""
+        if self.serving is None or not product.build_id:
+            return
+        store = TraceStore(self.output / "replay.db", read_only=True)
+        observed = store.load(product.build_id)
+        if observed.continuation is not None:
+            observed = store.load(observed.continuation.parent_build_id)
+        self.serving.verify(self.recipe, observed.plan)
 
 
 class Product(BaseModel, frozen=True, ser_json_bytes="base64", val_json_bytes="base64"):
