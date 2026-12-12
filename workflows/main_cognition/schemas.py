@@ -903,6 +903,8 @@ ACTION_TYPES = ("Reply", "ToolCall", "ToolCallAndReply", "Ignore", "Idle", "Slee
 #: Action types that make no dispatch. They stay in the decision record only.
 QUIET_ACTIONS = frozenset({"Ignore", "Idle", "Sleep"})
 
+DIALOGUE_WORKFLOWS = frozenset({"dialogue_story", "dialogue_assistant"})
+
 #: Openings of planner or ticket text. A decision is a choice in the story, not a task for an assistant.
 TICKET_OPENINGS = ("generate", "validate", "acknowledge", "provide", "ensure", "respond to", "offer",
                    "continue the conversation", "engage", "address")
@@ -1056,9 +1058,16 @@ class RouteAnswer(RouteChoice):
         if (self.action_type == "Reply" and not self.workflow_name and not args.model_fields_set
                 and "dialogue_story" in check.workflow_names):
             self.workflow_name = "dialogue_story"
+        if self.action_type == "Reply" and self.workflow_name not in DIALOGUE_WORKFLOWS:
+            raise ValueError("A spoken reply requires a dialogue workflow.")
+        if self.action_type in {"ToolCall", "ToolCallAndReply"}:
+            target = self.workflow_name
+            if target == "self_management" and args.operation == "start":
+                target = args.workflow_name
+            if target in DIALOGUE_WORKFLOWS:
+                raise ValueError("A tool action requires a worker. For a private hold choose Idle. "
+                                 "Use Reply only if this decision calls for speech now.")
         if check.allow_imperfect:
-            if self.action_type == "Reply" and self.workflow_name not in {"dialogue_story", "dialogue_assistant"}:
-                raise ValueError("A spoken reply requires a dialogue workflow.")
             if self.workflow_name == "self_management" and args.operation in {"terminate", "answer", "status", "resume"} and args.run_id not in check.visible_run_ids:
                 raise ValueError("The management target must be a visible run.")
             if self.workflow_name == "self_management" and args.operation == "start" and args.workflow_name not in check.workflow_names:
