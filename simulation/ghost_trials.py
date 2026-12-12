@@ -164,8 +164,11 @@ class ReviewDecision(BaseModel):
 
 REFERENCE_RULES = (
     "You are reviewing input triage for a persistent companion. Decide what each new message calls for "
-    "given the companion's character, goals and accepted situation. Critical holds publication: choose it "
-    "when the next response or action relies on a premise this input invalidates. Significant changes a "
+    "given the companion's character, goals and accepted situation. Check the next reply and the next "
+    "action separately. Choose Critical if either relies on a premise this input invalidates. A running "
+    "task can lose its authorization even when the companion could still answer politely. Identify the "
+    "action that would continue under the old assumption. A progress question or refinement that leaves "
+    "the pending action appropriate does not by itself require a hold. Significant changes a "
     "goal, relationship or feeling while the companion can still proceed. Moderate is an ordinary remark "
     "or question; Insignificant is background noise. Distinguish correction of an actionable premise from "
     "surprise, interesting information, hypothetical events and banter. A workflow or body operation needs "
