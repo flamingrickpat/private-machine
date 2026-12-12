@@ -35,12 +35,14 @@ from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from pm.host.durable_files import ProcessLock, atomic_json, runtime_status
 from pm.memory.checkpoint import copy_database, read_checkpoint
+from pm.llm.config import load_config
 from simulation.actor_writer import ActorWriterRecipe
 from simulation.agents import ActorContext, Agents, SimulationAgentSettings, StageContext
 from simulation.actors import ActorProfile, ConversationTurn, DeliveryEvidence, identity, load_profile
 from simulation.client import PMProcess
 from pm.memory.store import MemoryStore
-from simulation.evidence import capture_participant
+from simulation.evidence import capture_participant, package_participant
+from simulation.study_archive import ControllerHistory, ControllerSnapshot, StudyArchive, StudyProfile
 from simulation.local_world import ServiceReceipt
 
 #: How often virtual time is pushed to the participants. One push per second
@@ -272,6 +274,7 @@ class RunEngine:
             "created_at": datetime.now(timezone.utc).isoformat(), "config": str(Path(config).resolve()),
             "participants": prepared, "edges": list(edges), "step_index": 0, "turn": 0, "attempt": 0,
             "clock": plan.start_time.isoformat(), "timeline": [], "transit": [], "facts": {},
+            "study_attempts": [], "scene_windows": [],
             "pending_input": None, "reports": [], "failures": []}
         atomic_json(root / "state.json", initial_state)
         engine = cls(root)
@@ -712,6 +715,12 @@ class RunEngine:
             self.advance(step.at, agents)
         if self.request.is_set():
             return
+        # Open the scene before generating its first actor draft. A rejected
+        # draft has no delivery ID from which to infer the scene afterwards.
+        history = ControllerHistory.model_validate(self.state)
+        if history.enter(self.root.name, step.id, datetime.now(timezone.utc)):
+            self.state.update(history.model_dump(mode="json"))  # pm-lint: allow PM007 -- persist scene identity
+            self.save()
         profile = ActorProfile.model_validate_json(
             (self.files.metadata / "actors" / f"{step.target}.json").read_text(encoding="utf-8"))
         conversation: list[ConversationTurn] = []
@@ -751,6 +760,8 @@ class RunEngine:
             self.save()
         if self.plan.open_ended_minecraft:
             # The next advance pumps both public speech routes while gameplay continues.
+            history.complete_scene(self.root.name, step.id)
+            self.state.update(history.model_dump(mode="json"))  # pm-lint: allow PM007 -- invitation delivered
             self.state["turn"] = turn + 1
             self.state["pending_input"] = None
             self.save()
@@ -766,6 +777,8 @@ class RunEngine:
             raise RuntimeError("Main cognition did not admit the delivered scenario input.")
         if counted is not None:
             if counted.number == step.minimum_turns:
+                history.complete_scene(self.root.name, step.id)
+                self.state.update(history.model_dump(mode="json"))  # pm-lint: allow PM007 -- required turns delivered
                 self.state["step_index"] = position.step_index + 1
             self.state["turn"] = turn + 1
             self.state["pending_input"] = None
@@ -785,6 +798,8 @@ class RunEngine:
             evidence = judgment.fact_evidence[fact_id]
             facts[fact_id] = {"delivery_id": evidence[0], "delivery_ids": list[JsonValue](evidence), "reason": judgment.reason}
         if transition.advance:
+            history.complete_scene(self.root.name, step.id)
+            self.state.update(history.model_dump(mode="json"))  # pm-lint: allow PM007 -- director accepted the stage
             self.state["step_index"] = position.step_index + 1
         self.state["turn"] = turn + 1
         self.state["pending_input"] = None
@@ -798,16 +813,25 @@ class RunEngine:
         replaced only by an explicit pause, stop, or completion, so an unexpected
         exit can never look like a finished scenario.
         """
+        if self._run_lock is None:
+            raise RuntimeError("The simulation controller must own the run lock.")
         with closing(self._run_lock):
-            self.state["attempt"] += 1
-            attempt = self.root / "attempts" / str(self.state["attempt"])
+            number = TypeAdapter(int).validate_python(self.state["attempt"]) + 1
+            self.state["attempt"] = number
+            attempt = self.root / "attempts" / str(number)
             attempt.mkdir(parents=True, exist_ok=False)
             self.state["status"] = "starting"
             self.save()
             outcome: str = "failed"
             source: FrozenSource | None = None
             try:
-                source = freeze_source(attempt / "source", Path(self.state["config"]))
+                history = ControllerHistory.model_validate(self.state)
+                history.start_attempt(self.root, number, datetime.now(timezone.utc))
+                self.state.update(history.model_dump(mode="json"))  # pm-lint: allow PM007 -- controller branch journal
+                self.save()
+                source = freeze_source(attempt / "source", TypeAdapter(Path).validate_python(self.state["config"]))
+                recipe = self.plan.director.actor_writer_recipe or ActorWriterRecipe.load(source.source / "simulation/actor_writer.yaml")
+                StudyProfile.capture(source.revision, load_config(source.config), recipe).save(attempt, source.source)
                 selection = TypeAdapter(ParticipantSelection)
                 for item in self.state["participants"]:
                     participant = selection.validate_python(item)
@@ -819,7 +843,6 @@ class RunEngine:
                     process.listen(item["cursor"])
                 self.state["status"] = "running"
                 self.save()
-                recipe = self.plan.director.actor_writer_recipe or ActorWriterRecipe.load(source.source / "simulation/actor_writer.yaml")
                 agent_settings = SimulationAgentSettings(actor_writer_recipe=recipe,
                     review_recipes=source.source / "simulation/review_recipes")
                 agents = Agents(str(source.config), attempt, cancel=self.request, settings=agent_settings)
@@ -877,6 +900,10 @@ class RunEngine:
             process = self.processes[participant["id"]]
             snapshots[participant["id"]] = process.post("/control/snapshot", {"name": f"attempt-{self.state['attempt']}"})
         self.collect(route=False)
+        history = ControllerHistory.model_validate(self.state)
+        history.barrier(datetime.now(timezone.utc))
+        self.state.update(history.model_dump(mode="json"))  # pm-lint: allow PM007 -- close only after all work settles
+        self.save()
         atomic_json(attempt / "coordinated-checkpoint.json", {"clock": self.state["clock"],
             "snapshots": snapshots, "controller": self.view()})
 
@@ -886,12 +913,33 @@ class RunEngine:
         A capture failure downgrades the run to ``failed`` but keeps every other
         participant's evidence, so a partial capture never claims a clean result.
         """
-        captured: dict[str, dict[str, JsonValue]] = {}
-        for item in self.state["participants"]:
+        captured: dict[str, JsonValue] = {}  # pm-lint: allow PM004 -- browser receipts by participant
+        state = ControllerSnapshot.model_validate(self.state)
+        failures = self.state["failures"]
+        if not isinstance(failures, list):
+            raise TypeError("The simulation failure ledger must be a list.")
+        # Publish every study home first. Packaging long histories for the
+        # browser can be slow and must not strand the other participants.
+        for item in state.participants:
             try:
-                captured[item["id"]] = capture_participant(Path(item["home"]), attempt / "evidence" / item["id"], item["first_record_id"])
+                home = self.root / "participants" / item.id
+                destination = attempt / "evidence" / item.id
+                capture_participant(home, destination, state)
+                StudyArchive.publish(self.root, state, item.id, destination)
+                captured[item.id] = {"study_archive": "study-archive.json"}
             except BaseException as error:
-                self.state["failures"].append({"attempt": self.state["attempt"], "capture_error": repr(error)})
+                failures.append({"attempt": state.attempt, "participant": item.id, "capture_error": repr(error)})  # pm-lint: allow PM005 -- failure ledger
+                self.state["status"] = "failed"
+        for item in state.participants:
+            if item.id not in captured:
+                continue
+            try:
+                home = self.root / "participants" / item.id
+                destination = attempt / "evidence" / item.id
+                evidence = package_participant(home, destination, item.first_record_id)
+                captured[item.id] = evidence.model_dump(mode="json")  # pm-lint: allow PM007 -- browser capture receipt
+            except BaseException as error:
+                failures.append({"attempt": state.attempt, "participant": item.id, "package_error": repr(error)})  # pm-lint: allow PM005 -- failure ledger
                 self.state["status"] = "failed"
         report: dict[str, JsonValue] = {
             "schema": "pm.simulation-report.v1", "run": self.view(),
