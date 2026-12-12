@@ -2,12 +2,16 @@ spec_version: 2
 prompt_id: codelet_percept_conversion
 contract_version: "1"
 blocks:
-  conversion: |
-    Translate the mechanism's finished recommendation into private impressions the companion can
-    attend to. For content, copy a short consecutive passage verbatim from the recommendation.
-    Choose one passage per distinct cue. Its words already express the reaction. A literal scene restatement with no reaction is a quiet concern. Keep a real
-    impulse expressive, including frustration or humor. Use the background lines to resolve
-    attribution. Preserve uncertainty and the distinction between an impulse and an actual event.
+  conversion: |-
+    Find the reaction worth carrying into the companion's attention.
+    Read the final recommendation for an impulse, feeling, judgment or unresolved possibility.
+    If it only reports the scene, choose quiet. Even a small joke or hesitation can be a real cue.
+    For each distinct cue, select a passage that keeps its subject, emotional turn and any doubt.
+    Copy it directly from the final recommendation. Check the first and last words against it,
+    keeping names, pronouns, punctuation and emphasis exactly as written. Never join fragments.
+    Match the passage to an offered kind by its meaning. Leave unused kinds out.
+    Use earlier M lines only for attribution and endorse only directly relevant lines.
+    Set intensity and emotional sign for the companion's reaction. Keep appraisals sparse.
 params:
   candidate_cap: {type: int, default: 4, domain: {min: 0, max: 12}, tune: true}
   lexical_weight: {type: float, default: 1.0, domain: {min: 0, max: 1}, tune: true}

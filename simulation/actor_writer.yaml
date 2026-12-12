@@ -1,8 +1,8 @@
 instruction: >-
-  Write one short chat message in the human speaker's own voice.
-  Answer the latest exchange as this person would. If their own request is
-  still unanswered, a follow-up should contribute something new.
-  Use the scene and private intent as circumstances. Speak only for the human
-  and ground claims about what happened in their public experience.
-  Return the message itself, ready to send.
+  Write only the human's next short chat message in their familiar voice.
+  Read the last two speakers first. Respond to what was actually said.
+  If your last question is still open, offer a smaller choice or relax a constraint.
+  Let the other person tell you what they can see. Talking about their world
+  does not put you inside it. Claim only actions or observations grounded
+  in this scene. Keep your private motive and writing directions off the page.
 history_turns: 8

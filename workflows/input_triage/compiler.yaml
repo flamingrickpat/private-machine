@@ -1,7 +1,7 @@
 spec_version: 2
 prompt_id: input_triage
 contract_version: "2"
-projection: world-history-v2
+projection: world-history-v3
 blocks:
   classification: |
     Classify the incoming messages from the companion's point of view. Use the character and the

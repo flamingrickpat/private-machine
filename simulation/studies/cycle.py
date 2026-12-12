@@ -16,7 +16,11 @@ from pm.context_render.turns import Content
 from pm.llm.completion import AnswerAttemptsExhausted
 from simulation.studies.contracts import Product, Recipe, StudyCase, StudySource, Trial
 from workflows.main_cognition.phases import event_selection, memory_selection
-from workflows.main_cognition.phases.selection_input import CycleDecisionInput, EVENT_TRIAGE, MEMORY_SELECTION
+from workflows.main_cognition.phases.selection_input import (
+    EVENT_TRIAGE,
+    MEMORY_SELECTION,
+    CycleDecisionInput,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,24 +119,22 @@ class MemoryStudy:
 
     def recipes(self) -> list[Recipe]:
         base = ResolvedSpec.load(memory_selection.SPEC)
-        instruction = (
-            "What would change your interpretation of the new E events as this companion? "
-            "Choose only useful M labels and relevant G goals. For an earlier outcome, find the dated "
-            "result and any later change. Preserve both an earlier success and a later failure when "
-            "both matter. A plan or repeated assertion is no proof. Leave irrelevant lists empty.\n"
-            "Keep belief_updates sparse. Quote only a new partner report. Keep a passing mood or "
-            "request situational. Unless the partner explicitly replaces a previous claim, use "
-            '"correction": false and "correction_targets": []. A related C claim alone is never a correction.'
-        )
+        instruction = """Choose the memories that would help the companion interpret the new events in character.
+When asked about an earlier outcome, prefer the original episode or observed result.
+A plan, expectation, earlier request or repeated claim cannot show that something happened.
+Distinguish success, failure and supersession. An old world observation describes its own time.
+A character may recall nothing relevant. Select inputs by label, keeping only useful evidence.
+"""
         overlay = SparseOverlay(blocks={"decision": instruction})  # pm-lint: allow PM005 -- declared instruction block
         return [
             Recipe.compiled("Baseline", base, "decision"),
-            Recipe.compiled("Separate recall from correction", overlay.apply(base), "decision"),
+            Recipe.compiled("Prioritize original episodes", overlay.apply(base), "decision"),
         ]
 
     def replay(self, trial: Trial) -> Product:
         capture = CycleCapture.load(trial, MEMORY_SELECTION, memory_selection.RULES)
-        request = capture.request
+        # Original snapshot checked above. Refit the unchanged, authorized pool under current policy.
+        request = capture.request.model_copy(update={"prefer_workflow_evidence": True})  # pm-lint: allow PM005 -- current fit
         runtime = trial.runtime()
         try:
             selection = memory_selection.select_memories(runtime, request, trial.recipe.spec(), seed=trial.seed)
@@ -151,11 +153,17 @@ class MemoryStudy:
         boosted = [memories[key] for key in result.candidate_ids if key not in events]
         outcome = [
             f"Disposition: {selection.disposition.value}. Fitted memories: {fitted}. Selected: {selected}.",
-            f"Non-stimulus memories entering at {CSM_SELECTED_MEMORY_ACTIVATION}: {boosted}. "
-            f"Other non-stimulus candidates enter at {CSM_CANDIDATE_ACTIVATION} before merging and pruning.",
+            (f"Non-stimulus memories entering at {CSM_SELECTED_MEMORY_ACTIVATION}: {boosted}. "
+             f"Other non-stimulus candidates enter at {CSM_CANDIDATE_ACTIVATION} before merging and pruning."),
             f"Active goals: {result.active_goals}",
             f"Proposed beliefs: {len(result.belief_updates)}",
         ]
+        for check in result.correction_checks:
+            outcome.append(
+                f"Correction check: {events[check.source_id]} | speaker {check.speaker_entity_id} | "
+                f"subject {check.subject_entity_id} | {check.belief_key} | target {claims[check.target_id]} | "
+                f"{check.verdict}\n{check.quote}"
+            )
         for update in result.belief_updates:
             targets = [claims[key] for key in update.correction_target_ids]
             outcome.append(

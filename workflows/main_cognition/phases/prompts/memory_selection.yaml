@@ -2,12 +2,9 @@ spec_version: 2
 prompt_id: cycle_memory_selection
 contract_version: "1"
 blocks:
-  decision: |
-    Choose the memories that would help the companion interpret the new events in character.
-    When asked about an earlier outcome, prefer the original episode or observed result.
-    A plan, expectation, earlier request or repeated claim cannot show that something happened.
-    Distinguish success, failure and supersession. An old world observation describes its own time.
-    A character may recall nothing relevant. Select inputs by label, keeping only useful evidence.
+  decision: |-
+    What would change your interpretation of the new E events as this companion? Choose only useful M labels and relevant G goals. For an earlier outcome, find the dated result and any later change. Preserve both an earlier success and a later failure when both matter. A plan or repeated assertion is no proof. Leave irrelevant lists empty.
+    Keep belief_updates sparse. Quote only a new partner report. Keep a passing mood or request situational. Unless the partner explicitly replaces a previous claim, use "correction": false and "correction_targets": []. A related C claim alone is never a correction.
 params:
   candidate_cap: {type: int, default: 24, domain: {min: 1, max: 64}, tune: true}
   lexical_weight: {type: float, default: 0.2, domain: {min: 0, max: 1}, tune: true}

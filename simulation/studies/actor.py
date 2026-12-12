@@ -1,4 +1,4 @@
-﻿"""Study a scheduled human utterance up to the draft handed to the simulation checker.
+"""Study a scheduled human utterance up to the draft handed to the simulation checker.
 
 Controller receipts preserve exactly the fitted user message, so only vary the
 instruction. A full actor packet allows the normal evidence fitter to run too.
@@ -6,23 +6,46 @@ Neither path schedules another utterance, exposes future facts or delivers chat.
 """
 from __future__ import annotations
 
+import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field
 from hashlib import sha256
-import sqlite3
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel
 
 from pm.utils.yaml_util import safe_dump, safe_load
-from simulation.actor_writer import ActorWriterRecipe, DEFAULT_ACTOR_RECIPE
+from simulation.actor_writer import DEFAULT_ACTOR_RECIPE, ActorWriterRecipe
 from simulation.agents import (
-    ActorWritingCase, Agents, DraftRequest, FittedActorEvidence, SimulationAgentSettings, SimulationOperation,
+    ActorWritingCase,
+    Agents,
+    DraftRequest,
+    FittedActorEvidence,
+    SimulationAgentSettings,
+    SimulationOperation,
 )
 from simulation.plans import ActorTurn
 from simulation.rendering import actor_required, conversation_text, historical_text
-from simulation.studies.contracts import Delivery, Product, Recipe, SceneTimeline, StudyCase, StudySource, Trial
+from simulation.studies.contracts import (
+    Delivery,
+    Product,
+    Recipe,
+    SceneTimeline,
+    StudyCase,
+    StudySource,
+    Trial,
+)
 
+FOLLOW_UP = """instruction: >-
+  Write one short chat message in the human speaker's own voice.
+  Answer the latest exchange as this person would. If their own request is
+  still unanswered, a follow-up should contribute something new.
+  Use the scene and private intent as circumstances. Speak only for the human
+  and ground claims about what happened in their public experience.
+  Return the message itself, ready to send.
+history_turns: 8
+"""
 
 RUBRIC = """Judge the scheduled human chat draft the checker receives.
 4 sounds like this speaker, fits the private intent, and responds to the latest public
@@ -65,6 +88,16 @@ class WritingDecision:
     case: StudyCase = field(compare=False)
 
 
+def packet_evidence(path: Path) -> str | None:
+    """Read the original fitted participant turn when the packet also saved its prompt."""
+    for prompt in sorted(path.parent.glob(f"{SimulationOperation.Actor.value}-*.txt")):
+        rendered = prompt.read_text(encoding="utf-8-sig")
+        _, separator, evidence = rendered.partition("\n\n[user]\n")
+        if separator and evidence.startswith("Speaker: ") and "\n\nDirector notes:" not in evidence:
+            return evidence
+    return None
+
+
 class ActorStudy:
     """Compare draft quality before the separate actor checker can request a rewrite."""
 
@@ -76,8 +109,11 @@ class ActorStudy:
         database = source.database.with_name("simulation.db")
         decisions: list[WritingDecision] = []
         self.fitted.clear()
+        seen: set[str] = set()
         if database.is_file():
             baseline = ActorWriterRecipe.load(DEFAULT_ACTOR_RECIPE)
+            earlier = ActorWriterRecipe.model_validate(safe_load(FOLLOW_UP))
+            instructions = {baseline.instruction, earlier.instruction}
             state = database.with_name("state.json")
             timeline = ActorTimeline.model_validate_json(state.read_bytes()) if state.is_file() else None
             with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
@@ -88,13 +124,12 @@ class ActorStudy:
                     FROM model_call_instances c JOIN prompts p ON p.hash=c.request_hash
                     WHERE c.agent=? ORDER BY c.started_at,c.id
                 """, (SimulationOperation.Actor.value,))
-                seen: set[str] = set()
                 for call_id, timestamp, raw, draft in rows:
                     messages = WriterCall.model_validate_json(raw).messages
                     if len(messages) != 2:
                         continue
                     instruction, evidence = messages
-                    if instruction.role != "system" or instruction.content != baseline.instruction:
+                    if instruction.role != "system" or instruction.content not in instructions:
                         continue
                     if evidence.role != "user" or not evidence.content.startswith("Speaker: "):
                         raise ValueError(f"Unexpected actor evidence in controller call {call_id}")
@@ -113,10 +148,16 @@ class ActorStudy:
             packet = ActorWritingCase.model_validate_json(raw)
             if packet.request.director_notes or packet.request.rejected_drafts:
                 continue
-            key = sha256(raw).hexdigest()
-            if key in packets:
+            evidence_text = packet_evidence(path)
+            if evidence_text is not None and evidence_text in seen:
                 continue
-            packets.add(key)
+            request_id = sha256(packet.request.model_dump_json().encode("utf-8")).hexdigest()  # pm-lint: allow PM007 -- prompt identity
+            if request_id in packets:
+                continue
+            packets.add(request_id)
+            if evidence_text is not None:
+                seen.add(evidence_text)
+            key = sha256(raw).hexdigest()
             group = str(path.parent.parent.relative_to(source.packets))
             case = StudyCase(key=key, group=group, packet=path)
             decisions.append(WritingDecision(path.stat().st_mtime, case))
@@ -125,16 +166,7 @@ class ActorStudy:
     def recipes(self) -> list[Recipe]:
         """Keep the historical turn allowance fixed even when using a full packet."""
         baseline = DEFAULT_ACTOR_RECIPE.read_text(encoding="utf-8")
-        variant = """instruction: >-
-  Write only the human's next short chat message in their familiar voice.
-  Read the last two speakers first. Respond to what was actually said.
-  If your last question is still open, offer a smaller choice or relax a constraint.
-  Let the other person tell you what they can see. Talking about their world
-  does not put you inside it. Claim only actions or observations grounded
-  in this scene. Keep your private motive and writing directions off the page.
-history_turns: 8
-"""
-        return [Recipe("Baseline", baseline, "instruction"), Recipe("Respect the speaker's viewpoint", variant)]
+        return [Recipe("Baseline", baseline, "instruction"), Recipe("Follow up with something new", FOLLOW_UP)]
 
     def instruction(self, baseline: Recipe) -> str:
         return ActorWriterRecipe.model_validate(safe_load(baseline.yaml_text)).instruction
@@ -146,7 +178,7 @@ history_turns: 8
         body = safe_dump(updated.model_dump(), allow_unicode=True)  # pm-lint: allow PM007 -- native YAML recipe
         return Recipe(title, body, baseline.editable)
 
-    def replay(self, trial: Trial) -> Product:
+    def replay(self, trial: Trial, *, study_seed: int | None = None) -> Product:
         """Run the actor's rendering, spoken-turn validation and retries under the study cap."""
         recipe = ActorWriterRecipe.model_validate(safe_load(trial.recipe.yaml_text))
         payload: DraftRequest | FittedActorEvidence
@@ -172,5 +204,5 @@ history_turns: 8
         client.database = trial.output / "replay.db"
         client.study_budget = trial.budget
         draft = agents.call(SimulationOperation.Actor, recipe.instruction, payload,
-                            schema=ActorTurn, actor_case=trial.output)
+                            schema=ActorTurn, actor_case=trial.output, study_seed=study_seed)
         return Product(evidence=evidence, outcome=draft.content, rubric=RUBRIC, valid=True)

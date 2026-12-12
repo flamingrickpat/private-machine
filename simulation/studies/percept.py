@@ -12,19 +12,18 @@ from pm.llm.completion import AnswerAttemptsExhausted
 from simulation.studies.contracts import Product, Recipe, StudyCase, StudySource, Trial
 from workflows.main_cognition.codelet_percepts import MODEL_BY_TYPE
 from workflows.main_cognition.percept_conversion import (
-    PERCEPT_SPEC, PERCEPT_TASK, PerceptRequest, convert_recommendation,
+    PERCEPT_SPEC,
+    PERCEPT_TASK,
+    PerceptRequest,
+    convert_recommendation,
 )
 
-
-EXCERPT_INSTRUCTION = """Find the reaction worth carrying into the companion's attention.
-Read the final recommendation for an impulse, feeling, judgment or unresolved possibility.
-If it only reports the scene, choose quiet. Even a small joke or hesitation can be a real cue.
-For each distinct cue, select a passage that keeps its subject, emotional turn and any doubt.
-Copy it directly from the final recommendation. Check the first and last words against it,
-keeping names, pronouns, punctuation and emphasis exactly as written. Never join fragments.
-Match the passage to an offered kind by its meaning. Leave unused kinds out.
-Use earlier M lines only for attribution and endorse only directly relevant lines.
-Set intensity and emotional sign for the companion's reaction. Keep appraisals sparse."""
+CONCISE_CONVERSION = """Translate the mechanism's finished recommendation into private impressions the companion can
+attend to. For content, copy a short consecutive passage verbatim from the recommendation.
+Choose one passage per distinct cue. Its words already express the reaction. A literal scene restatement with no reaction is a quiet concern. Keep a real
+impulse expressive, including frustration or humor. Use the background lines to resolve
+attribution. Preserve uncertainty and the distinction between an impulse and an actual event.
+"""
 
 RUBRIC = """Judge what the codelets phase would receive for possible attention.
 Cue selection (0/2/4) — 0 suppresses a clear impulse or invents one, 2 captures only
@@ -64,10 +63,10 @@ class PerceptStudy:
     def recipes(self) -> list[Recipe]:
         """Hold fitting and offered choices fixed for the initial instruction comparison."""
         baseline = ResolvedSpec.load(PERCEPT_SPEC)
-        overlay = SparseOverlay(blocks={"conversion": EXCERPT_INSTRUCTION})  # pm-lint: allow PM005 -- declared block name
+        overlay = SparseOverlay(blocks={"conversion": CONCISE_CONVERSION})  # pm-lint: allow PM005 -- declared block name
         return [
             Recipe.compiled("Baseline", baseline, "conversion"),
-            Recipe.compiled("Check exact excerpts", overlay.apply(baseline), "conversion"),
+            Recipe.compiled("Concise cue selection", overlay.apply(baseline), "conversion"),
         ]
 
     def replay(self, trial: Trial) -> Product:

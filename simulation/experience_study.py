@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from hashlib import file_digest
 from pathlib import Path
-import sqlite3
 from threading import Event
 from time import monotonic
 from typing import Literal, Self
@@ -16,10 +16,14 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pm.app.character_home import CharacterHome
 from pm.context_render.compiler import ResolvedSpec
 from pm.context_render.compiler.contracts import OracleKind
-from pm.context_render.compiler_deployment import BundleService, DeploymentBinding, ReviewedLayout
+from pm.context_render.compiler.retrieval import ReviewedRetrieval
+from pm.context_render.compiler_deployment import (
+    BundleService,
+    DeploymentBinding,
+    ReviewedLayout,
+)
 from pm.context_render.compiler_history import StudyEvent, StudyHistory
 from pm.context_render.compiler_trace import TraceStore
-from pm.context_render.compiler.retrieval import ReviewedRetrieval
 from pm.host.durable_files import ProcessLock, atomic_json
 from pm.llm.activation import ModelActivation
 from pm.llm.config import ModelConfig, load_config, resolve_connection
@@ -29,10 +33,25 @@ from pm.llm.stage_model import LazyStageModel
 from pm.memory.store import MemoryStore
 from pm.utils.llm_validation import format_error
 from simulation.client import PMProcess
-from simulation.experience_replay import PublicReplay, PublicTurn, ScriptMessage, SnapshotReceipt, copy_character
-from simulation.experience_scoring import OUTCOME_RECIPE, ExperienceProfile, Judgment, Ranking, ScoredCase, StudyRanking, rank_outcomes, rate_outcome
+from simulation.experience_replay import (
+    PublicReplay,
+    PublicTurn,
+    ScriptMessage,
+    SnapshotReceipt,
+    copy_character,
+)
+from simulation.experience_scoring import (
+    OUTCOME_RECIPE,
+    ExperienceProfile,
+    Judgment,
+    Ranking,
+    ScoredCase,
+    rank_outcomes,
+    rate_outcome,
+)
 from simulation.ghost_trials import EmbeddingUsageReply, StudyTarget, captured_cases
 from workflows.input_triage.compiler import TRIAGE_SPEC
+from workflows.input_triage.inspection import hybrid_recipe, layout_recipe
 from workflows.input_triage.schemas import EarlyTriageAssessment
 
 
@@ -201,16 +220,19 @@ class ExperienceStudy:
     def pin_recipe(self, ghost: CharacterHome, baseline: DeploymentBinding, recipe: CandidateRecipe) -> None:
         service = BundleService(ghost.ghost_db)
         scope = baseline.scope
-        pinned = service.pin(scope.prompt_id, scope.profile_id, scope.ghost_id, ResolvedSpec.load(TRIAGE_SPEC),
+        source = ResolvedSpec.load(TRIAGE_SPEC)
+        pinned = service.pin(scope.prompt_id, scope.profile_id, scope.ghost_id, source,
                              contract_hash=scope.contract_hash, response_schema_hash=scope.response_schema_hash)
         if pinned.spec == recipe.spec:
             return
         study_id = self.destination.name
-        if pinned.spec.projection != recipe.spec.projection:
-            layout = ReviewedLayout.from_repository(TRIAGE_SPEC.with_name("chronological-refined.yaml"), TRIAGE_SPEC.parents[2])
+        if recipe.spec == source:
+            bundle = service.propose_repository(pinned.bundle_id, source, study_id)
+        elif pinned.spec.projection != recipe.spec.projection:
+            layout = ReviewedLayout.from_repository(layout_recipe(recipe.spec.projection), TRIAGE_SPEC.parents[2])
             bundle = service.propose_reviewed_layout(pinned.bundle_id, recipe.spec, study_id, layout)
         elif pinned.spec.oracles != recipe.spec.oracles:
-            retrieval = ReviewedRetrieval.from_repository(TRIAGE_SPEC.with_name("hybrid.yaml"), TRIAGE_SPEC.parents[2],
+            retrieval = ReviewedRetrieval.from_repository(hybrid_recipe(pinned.spec.projection), TRIAGE_SPEC.parents[2],
                                                           self.config.embedding.compiler_profile(), pinned.spec)
             bundle = service.propose_reviewed_retrieval(pinned.bundle_id, recipe.spec, study_id, retrieval)
         else:
@@ -325,12 +347,12 @@ class ExperienceStudy:
         with closing(sqlite3.connect(ghost.ghost_db.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
             row = db.execute("""SELECT json_extract(payload,'$.data.timestamp_creation') FROM knoxels
                 WHERE json_extract(payload,'$.data.metadata.delivery_id')=?""", (public.message.delivery_id,)).fetchone()
-            started = datetime.fromisoformat(row[0]).replace(tzinfo=timezone.utc)
+            started = datetime.fromisoformat(row[0]).replace(tzinfo=UTC)
             ended = started + timedelta(seconds=public.elapsed_seconds)
             if public.reply is not None:
                 row = db.execute("""SELECT json_extract(payload,'$.data.timestamp_creation') FROM knoxels WHERE id=?""",
                                  (public.reply.output_id,)).fetchone()
-                ended = datetime.fromisoformat(row[0]).replace(tzinfo=timezone.utc)
+                ended = datetime.fromisoformat(row[0]).replace(tzinfo=UTC)
         total = 0
         for log in (ghost.root / "logs" / "prompts" / "agents").glob("*/runs.jsonl"):
             for line in log.read_text(encoding="utf-8").splitlines():
