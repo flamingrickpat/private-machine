@@ -1,16 +1,18 @@
 """Frozen inputs and isolated model sessions for the studies coordinated by ghost_optimization."""
 from __future__ import annotations
 
+from bisect import bisect_right
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+from functools import cached_property
 from hashlib import sha256
 from pathlib import Path
 import sqlite3
 from threading import Event
 from typing import Self
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from pm.context_render.compiler import ExecutionBinding, Plan, ResolvedSpec, TaskContract
 from pm.context_render.compiler_trace import TraceStore
@@ -21,6 +23,8 @@ from pm.llm.config import Connection, ModelConfig, resolve_connection
 from pm.llm.prompt_compiler import CompilerRuntime
 from pm.llm.session import ModelSession
 from pm.llm.stage_model import LazyStageModel
+from pm.memory.retrieval import utc_time
+from simulation.study_archive import SceneWindow
 
 
 class Delivery(BaseModel):
@@ -28,15 +32,60 @@ class Delivery(BaseModel):
     wall_at: datetime | None = None
 
 
-class SceneTimeline(BaseModel):
-    """Use actual stage deliveries in a matching simulation state beside the working ghost."""
+class SceneTimeline(BaseModel, frozen=True):
+    """The simulation clock is shared by all roles, including drafts that were never delivered."""
 
-    timeline: list[Delivery]
+    id: str = ""
+    timeline: list[Delivery] = Field(default_factory=list[Delivery])
+    scene_windows: tuple[SceneWindow, ...] = ()
+
+    @classmethod
+    def read(cls, database: Path) -> Self:
+        state = database.with_name("state.json")
+        return cls.model_validate_json(state.read_bytes()) if state.is_file() else cls(timeline=[])
+
+    @cached_property
+    def sampled_at(self) -> float:
+        """All roles in the batch share the same history horizon."""
+        return datetime.now(timezone.utc).timestamp()
+
+    @cached_property
+    def starts(self) -> tuple[float, ...]:
+        """Reject contradictory provenance instead of assigning the same instant to two stages."""
+        boundaries: list[float] = []
+        previous_end: float | None = None
+        for scene in self.scene_windows:
+            if not self.id or scene.run_id != self.id or not scene.scene_id:
+                raise ValueError(f"Scene {scene.scene_id} has no matching controller run {self.id}.")
+            start = utc_time(scene.start_utc).timestamp()
+            if boundaries and (previous_end is None or start < previous_end):
+                raise ValueError(f"Scene {scene.scene_id} overlaps an earlier stage of {self.id}.")
+            boundaries.append(start)
+            previous_end = utc_time(scene.end_utc).timestamp() if scene.end_utc is not None else None
+            if previous_end is not None and previous_end < start:
+                raise ValueError(f"Scene {scene.scene_id} ended before its own start.")
+        return tuple(boundaries)
+
+    def recorded_scene(self, at: float | None) -> str:
+        """Only explicit generation intervals can establish research membership."""
+        if at is None:
+            return ""
+        index = bisect_right(self.starts, at) - 1  # pm-lint: allow PM003 -- cached tuple of epoch times
+        if index < 0:
+            return ""
+        scene = self.scene_windows[index]
+        if scene.end_utc is not None and at >= utc_time(scene.end_utc).timestamp():
+            return ""
+        return scene.scene_id
 
     def scene(self, instant: datetime) -> str:
+        """A last-delivery hint is sufficient for legacy replay with independent packet checks."""
+        instant = utc_time(instant)
+        if self.scene_windows:
+            return self.recorded_scene(instant.timestamp())
         current = ""
         for delivery in self.timeline:
-            if not delivery.delivery_id or not delivery.wall_at or delivery.wall_at > instant:
+            if not delivery.delivery_id or not delivery.wall_at or utc_time(delivery.wall_at) > instant:
                 continue
             _, separator, stage = delivery.delivery_id.partition(":stage:")
             if separator:
@@ -44,13 +93,11 @@ class SceneTimeline(BaseModel):
         return current
 
 
-def build_scenes(database: Path, keys: list[str]) -> dict[str, str]:  # pm-lint: allow PM004 -- build ID to simulation stage
-    """A phase belongs to the most recently delivered scene when its original prompt was built."""
-    state = database.with_name("state.json")
+def build_scenes(database: Path, keys: list[str], timeline: SceneTimeline | None = None) -> dict[str, str]:  # pm-lint: allow PM004 -- build ID to simulation stage
+    """Map original compiler builds onto their controller's clock for stage reconstruction."""
     scenes: dict[str, str] = {}  # pm-lint: allow PM004 -- scene for each captured build
-    if not state.is_file():
-        return scenes  # pm-lint: allow PM005 -- actual build ID to scene ID map
-    timeline = SceneTimeline.model_validate_json(state.read_bytes())
+    if timeline is None:
+        timeline = SceneTimeline.read(database)
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
         for key in keys:
             row = db.execute("SELECT created_utc FROM compiler_builds WHERE build_id=?", (key,)).fetchone()

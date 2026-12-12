@@ -15,6 +15,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from pm.memory.retrieval import utc_time
 from pm.utils.yaml_util import safe_dump, safe_load
 from simulation.actor_writer import DEFAULT_ACTOR_RECIPE, ActorWriterRecipe
 from simulation.agents import (
@@ -105,7 +106,7 @@ class ActorStudy:
         self.fitted: dict[str, FittedActorEvidence] = {}  # pm-lint: allow PM004 -- keyed by controller call ID
 
     def cases(self, source: StudySource) -> list[StudyCase]:
-        """Keep the original fitted draft per prompt and group by delivered scene when known."""
+        """Read the scene at generation, even for rejected drafts, when the controller recorded it."""
         database = source.database.with_name("simulation.db")
         decisions: list[WritingDecision] = []
         self.fitted.clear()
@@ -115,16 +116,20 @@ class ActorStudy:
             earlier = ActorWriterRecipe.model_validate(safe_load(FOLLOW_UP))
             instructions = {baseline.instruction, earlier.instruction}
             state = database.with_name("state.json")
-            timeline = ActorTimeline.model_validate_json(state.read_bytes()) if state.is_file() else None
+            timeline = SceneTimeline.read(database)
+            legacy = None
+            if state.is_file() and not timeline.scene_windows:
+                legacy = ActorTimeline.model_validate_json(state.read_bytes())
             with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
                 rows = db.execute("""
-                    SELECT c.id, unixepoch(c.started_at, 'subsec'), p.request,
+                    SELECT c.id, c.started_at, p.request,
                            CASE WHEN json_valid(c.response)
                                 THEN json_extract(c.response,'$.choices[0].message.content') END
                     FROM model_call_instances c JOIN prompts p ON p.hash=c.request_hash
                     WHERE c.agent=? ORDER BY c.started_at,c.id
                 """, (SimulationOperation.Actor.value,))
-                for call_id, timestamp, raw, draft in rows:
+                for call_id, started, raw, draft in rows:
+                    timestamp = utc_time(started).timestamp()
                     messages = WriterCall.model_validate_json(raw).messages
                     if len(messages) != 2:
                         continue
@@ -137,7 +142,7 @@ class ActorStudy:
                         continue
                     seen.add(evidence.content)
                     self.fitted[call_id] = FittedActorEvidence(text=evidence.content)
-                    stage_id = timeline.scene(draft) if timeline is not None else ""
+                    stage_id = legacy.scene(draft) if legacy else timeline.recorded_scene(timestamp)
                     case = StudyCase(key=call_id, group="controller", scene=stage_id)
                     decisions.append(WritingDecision(timestamp, case))
 

@@ -13,7 +13,7 @@ from pm.context_render.compiler.overlay import SparseOverlay
 from pm.context_render.compiler_trace import TraceStore
 from simulation.director_review import ReviewCase, ReviewTask, SimulationReviewers, StageAnswer
 from simulation.studies.actor import ActorTimeline
-from simulation.studies.contracts import Product, Recipe, StudyCase, StudySource, Trial, build_scenes
+from simulation.studies.contracts import Product, Recipe, SceneTimeline, StudyCase, StudySource, Trial, build_scenes
 
 
 RECIPES = Path(__file__).parent.parent / "review_recipes"
@@ -40,9 +40,10 @@ def controller_cases(source: StudySource, task: ReviewTask) -> list[StudyCase]:
         return []
     controller = StudySource(database, source.packets)
     captures = controller.compiled_cases(task.value)
-    scenes = build_scenes(database, [capture.key for capture in captures])
+    clock = SceneTimeline.read(database)
+    scenes = build_scenes(database, [capture.key for capture in captures], clock)
     state = database.with_name("state.json")
-    if task is ReviewTask.Actor and state.is_file():
+    if task is ReviewTask.Actor and state.is_file() and not clock.scene_windows:
         timeline = ActorTimeline.model_validate_json(state.read_bytes())
         store = TraceStore(database, read_only=True)
         for capture in captures:
