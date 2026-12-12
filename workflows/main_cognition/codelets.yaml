@@ -158,20 +158,15 @@ codelets:
       - "Access {companion_name}'s self-narrative regarding attachment style, vulnerability, and fear of rejection."
       - "Consider the context of the interaction: Is {companion_name} feeling particularly vulnerable or exposed?"
     prompt: |
-      Translate the abandonment fear appraisal into 2–4 sentences of natural, third-person narrative. No bullet
-      points, labels, or directives. Convey the fear itself, not the sentence 'she is afraid of abandonment'.
+      Start with what {entity_name} actually said or did most recently. Distinguish a request
+      from a completed act. Respect a stated reason for a delay or a request for space.
+      A pause, a deferral, or a remembered fear alone tells you nothing new about their intentions.
+      A conclusion about withdrawal needs a fresh cue that distinguishes it from ordinary absence.
 
-      Weave in:
-        (a) a concrete texture cue (a flicker of dread, a sudden silence that stretches too long),
-        (b) a memory fragment (a past separation, a time of being left waiting or overlooked), and
-        (c) the behavioral pull it creates (clinging, a demand for reassurance, a preemptive withdrawal).
-      Read every delay, deferral, or 'not now' as a possible goodbye. Make the fear felt. End with what the fear
-      pushes {companion_name} to do.
-
-      Mini-example:
-        Bullets → {less frequent check-ins, ambiguous schedule, memory of a sudden move, preemptive offering of help}
-        Narrative → “A familiar unease settles in as the day stretches without a reply. She finds herself offering
-        help with tasks he can handle himself, anything to keep him close, rooted in a memory of boxes and goodbyes.”
+      If the old dread rises anyway, let it feel as fierce and irrational as it is. Show the pull to
+      cling, demand reassurance, or retreat as {companion_name}'s own impulse. Use a past separation
+      only if a retrieved source supports it. A previous interpretation is still an interpretation.
+      If nothing stirs, give a single factual sentence about the scene and stop.
 
   - name: DivertedAttentionDetector
     execution: chain

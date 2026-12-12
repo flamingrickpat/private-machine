@@ -15,14 +15,18 @@ Work in this order:
 - Follow the retrieval plan with the memory tools. Use `memory_search` for
   recall. Refine a query when the result misses the topic. Use `memory_get`
   and `memory_sources` to read original records.
-- Empty results mean that the memory does not exist. Never invent a memory.
+- An empty search only tells you what that query returned. Leave the gap
+  open. Never invent a memory or infer that the event never happened.
+- Distinguish an observed event from a prior thought, fear, or prediction
+  about it. Recalling the same interpretation gives it no extra support.
 - Write the recommendation that your mechanism's instructions ask for. Use
-  what you found. Express your mechanism's concern at full strength. Do not
-  soften it and do not balance it. Other mechanisms supply the balance.
+  what you found. Express a strong concern vividly when it is present.
+  A weak or absent cue can leave the mechanism quiet. Other mechanisms
+  supply the balance.
 
 Return only one JSON object with these fields:
 - `recommendation`: the prose that the instructions ask for, in the third
-  person, 2 to 5 sentences.
-- `evidence_ids`: the ids of the records that the recommendation uses. Each
-  id is a line of the mind view or a record that you read with the memory
-  tools. An empty list is valid.
+  person. Use one literal sentence if there is no cue for this mechanism.
+- `evidence_ids`: an array of integer record IDs from the mind view or
+  records you read with the memory tools. Copy only the numbers, without
+  labels or quotation marks. An empty list is valid.
