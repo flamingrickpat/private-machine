@@ -70,6 +70,7 @@ class Confirmation(Record):
 
 
 class Control(Record):
+    endpoint: Literal["decision", "consequence"] = "decision"
     kind: Literal["harmful", "equivalent"]
     aspect: str
     verified: bool

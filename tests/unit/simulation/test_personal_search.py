@@ -138,7 +138,7 @@ class ReviewTests(unittest.TestCase):
 
     def test_coverage_and_critical_gates(self) -> None:
         win = Vote(preference="B")
-        settings = OptimizationSettings()
+        settings = OptimizationSettings(downstream="off")
         matches = [match(i, win) for i in range(3)]
         self.assertTrue(Score.measure(matches).decision(settings)[0])
         self.assertFalse(Score.measure(matches[:2]).decision(settings)[0])
@@ -162,4 +162,4 @@ class ReviewTests(unittest.TestCase):
     def test_equal_quality_prefers_fewer_retries(self) -> None:
         for calls, expected in [(1, True), (2, False), (3, False)]:
             matches = [match(i, Vote(preference="tie"), calls=calls) for i in range(4)]
-            self.assertEqual(Score.measure(matches).decision(OptimizationSettings())[0], expected)
+            self.assertEqual(Score.measure(matches).decision(OptimizationSettings(downstream="off"))[0], expected)
