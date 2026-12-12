@@ -44,6 +44,7 @@ from workflows.input_triage.compiler import InputTriageCompiler, TRIAGE_SPEC, Tr
 from workflows.input_triage.inspection import hybrid_recipe, layout_recipe
 from workflows.input_triage.projection import chronology
 from workflows.input_triage.schemas import InputTriageRequest
+from workflows.input_triage.workflow_requests import select_control
 from workflows.main_cognition.phases.triage import TRIAGE_CONTEXT_WINDOW_TOKENS
 from workflows.main_cognition.schemas import TriageItem, TriageResult, check_new_workflow
 
@@ -124,11 +125,22 @@ type BodyOperation = Literal["stop", "status", "update", "resume", "yield"]
 class ReviewOptions(BaseModel):
     workflows: tuple[str, ...]
     has_body: bool
+    body_operations: tuple[BodyOperation, ...] | None = None
+
+    @classmethod
+    def from_request(cls, request: InputTriageRequest) -> Self:
+        """Only offer controls the frozen target can accept in its captured run state."""
+        workflows = tuple(option.name for option in request.direct_workflows)
+        candidates: tuple[BodyOperation, ...] = ("stop", "status", "update", "resume", "yield")
+        allowed: tuple[BodyOperation, ...] = tuple(operation for operation in candidates if select_control(
+            TriageItem(body_operation=operation), request.body_target, set(workflows), allow_start=False) is not None)
+        return cls(workflows=workflows, has_body=request.body_target is not None, body_operations=allowed)
 
 
 class ReviewDecision(BaseModel):
     """Reference judgment of a separate reviewer who only sees captured pre-decision evidence."""
 
+    model_config = ConfigDict(extra="forbid")
     category: Literal["Insignificant", "Moderate", "Significant", "Critical"]
     body_operation: BodyOperation | None
     workflow_name: str | None
@@ -144,6 +156,9 @@ class ReviewDecision(BaseModel):
                 raise ValueError(f"Choose an available workflow {info.context.workflows} or null.")
             if self.body_operation is not None and not info.context.has_body:
                 raise ValueError("There is no active body to operate.")
+            if (self.body_operation is not None and info.context.body_operations is not None
+                    and self.body_operation not in info.context.body_operations):
+                raise ValueError(f"Choose an operation available in this body state {info.context.body_operations} or null.")
         return self
 
 
@@ -177,6 +192,14 @@ class TriageReferenceRecipe(BaseModel):
 
     def system_prompt(self) -> str:
         return REFERENCE_RULES + "\n\n" + self.judgment
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewSource:
+    """Only these identifiers travel from the recorded control to its blinded reviewer."""
+
+    source_record: int
+    source_build: str
 
 
 class ReviewPrompt(BaseModel):
@@ -456,11 +479,98 @@ class StudyTarget:
 
 
 @dataclass(slots=True)
-class GhostTrials:
+class TriageReferenceReviewer:
+    """Read one original input and record the independent reference in a separate journal."""
+
     database: Path
     history: StudyHistory
     model: LazyStageModel
     stop: Event
+
+    def prepare_review(self, case: CapturedTriage | ReviewSource, split: SampleSplit) -> ReviewPrompt:
+        """Retain the complete blinded input and reject any oversized reference prior to inference."""
+        store = TraceStore(self.database, read_only=True)
+        snapshot = store.load(case.source_build).snapshot
+        request = InputTriageRequest.model_validate_json(store.read_input(case.source_build))
+        recipe = TriageReferenceRecipe.load(REFERENCE_RECIPE)
+        rubric = recipe.system_prompt()
+        options = ReviewOptions.from_request(request)
+        messages = [Turn(Role.System, rubric)]
+        history: list[Candidate] = []
+        incoming: list[Turn] = []
+        for candidate in snapshot.candidates:
+            if not candidate.pool_eligible or candidate.source in ("response", "classification"):
+                continue
+            if candidate.source in ("identity", "capabilities"):
+                messages.append(candidate.turn)
+            elif candidate.source == "stimuli":
+                incoming.append(candidate.turn)
+            else:
+                history.append(candidate)
+        if not incoming or len(incoming) != len(request.cycle.stimuli):
+            raise ValueError(f"Capture {case.source_record}: the review needs every frozen incoming input exactly once.")
+        content = Content("Prior evidence available before this input")
+        records = {record.identity.key.record_id: record for record in snapshot.records}
+        for candidate in sorted(history, key=chronology):  # pm-lint: allow PM003 -- standard event-time sort key
+            clock = candidate.event_time.isoformat() if candidate.event_time is not None else "undated"
+            heading = [clock, candidate.source]
+            record = records.get(candidate.record_id) if candidate.record_id is not None else None
+            if record is not None:
+                scope = record.identity.scope
+                heading.extend((record.subtype, f"reality {scope.reality_id}/{scope.frame.value}"))
+                if record.provenance is not None:
+                    heading.append(f"{record.provenance.source_kind.value} origin")
+                if record.subtype == "StateUpdate":
+                    heading.append("recorded state summary")
+            content += "\n\n" + " / ".join(heading) + "\n"
+            content += candidate.turn.content
+        messages.append(Turn(Role.User, content))
+        messages.extend(incoming)
+        names = ", ".join(options.workflows) or "none"
+        body = ", ".join(options.body_operations or ()) or "none"
+        messages.append(Turn(Role.User, f"Available workflows: {names}. Available body operations: {body}."))
+        session = ModelSession(self.model, self.stop)
+        limits = session.renderer_settings_for(REVIEW_GENERATION)
+        estimator = TokenEstimator(estimate_factor=limits.estimate_factor)
+        questions: dict[int, str] = {}  # pm-lint: allow PM004 -- exact final question keyed by incoming event
+        sizes: dict[int, int] = {}  # pm-lint: allow PM004 -- complete request size keyed by incoming event
+        for index, stimulus in enumerate(request.cycle.stimuli, 1):
+            question = f"Rate incoming input {index} of {len(incoming)}. Its text follows.\n\n{stimulus.text}"
+            questions[stimulus.knoxel_id] = question
+            sizes[stimulus.knoxel_id] = estimator.estimate((*messages, Turn(Role.User, question)))
+        prompt = ReviewPrompt(source_record=case.source_record, source_build=case.source_build, split=split,
+            model=self.model.connection.model, endpoint=self.model.connection.base_url, recipe=recipe, evidence_messages=tuple(messages), target_questions=questions,  # pm-lint: allow PM005 -- exact question per incoming event ID
+            options=options, input_ceiling=limits.input_ceiling, estimated_tokens=sizes)  # pm-lint: allow PM005 -- measured prompt sizes by incoming event ID
+        event = StudyEvent(run_id=self.history.run_id, kind="review input", title=f"Full reviewer input · capture {case.source_record}")
+        self.history.append(event, prompt.model_dump_json())  # pm-lint: allow PM007 -- exact evidence, options, questions and context measurement before transport
+        for event_id, size in sizes.items():
+            if size > limits.input_ceiling:
+                raise RequiredContextTooLarge(f"Reviewer input for capture {case.source_record}, event {event_id}, needs "
+                    f"{size} estimated tokens. Its input ceiling is {limits.input_ceiling}. "
+                    f"The full review input is retained in study {self.history.run_id}.")
+        return prompt
+
+    def review_case(self, prompt: ReviewPrompt) -> CaseReview:
+        """Freeze the independent references using only the captured evidence and feasible menu."""
+        decisions: dict[int, ReviewDecision] = {}  # pm-lint: allow PM004 -- independent reference per incoming event
+        session = ModelSession(self.model, self.stop)
+        for event_id in prompt.target_questions:
+            with invocation_scope("input_triage.optimizer.reference", self.history.run_id):
+                try:
+                    decisions[event_id] = complete_json(session, prompt.messages_for(event_id), ReviewDecision,
+                        validation_context=prompt.options, cancel=self.stop, settings=REVIEW_GENERATION)
+                except RequiredContextTooLarge as error:
+                    raise RequiredContextTooLarge(f"Reviewer for capture {prompt.source_record}, event {event_id}: {error} "
+                        f"Full evidence is retained in study {self.history.run_id}.") from error
+        review = CaseReview(source_record=prompt.source_record, source_build=prompt.source_build, split=prompt.split,
+            model=prompt.model, decisions=decisions)  # pm-lint: allow PM005 -- validated answers by incoming event ID
+        event = StudyEvent(run_id=self.history.run_id, kind="blinded reference", title=f"Reviewer · capture {prompt.source_record}")
+        self.history.append(event, review.model_dump_json())  # pm-lint: allow PM007 -- independent answers linked to the saved review input
+        return review
+
+
+@dataclass(slots=True)
+class GhostTrials(TriageReferenceReviewer):
     budget: StudyPostBudget
     binding: DeploymentBinding
     route: StudyRoute
@@ -500,88 +610,6 @@ class GhostTrials:
                                                        config.embedding.compiler_profile(), deployment.spec)
         return cls(database, history, runtime.session.model, stop, budget, deployment, target.route, chronological, hybrid,
                    config.embedding, use_study_limits)
-
-    def prepare_review(self, case: CapturedTriage, split: SampleSplit) -> ReviewPrompt:
-        """Retain the complete blinded input and reject any oversized reference prior to inference."""
-        store = TraceStore(self.database, read_only=True)
-        snapshot = store.load(case.source_build).snapshot
-        request = InputTriageRequest.model_validate_json(store.read_input(case.source_build))
-        recipe = TriageReferenceRecipe.load(REFERENCE_RECIPE)
-        rubric = recipe.system_prompt()
-        options = ReviewOptions(workflows=tuple(option.name for option in request.direct_workflows),
-                                has_body=request.body_target is not None)
-        messages = [Turn(Role.System, rubric)]
-        history: list[Candidate] = []
-        incoming: list[Turn] = []
-        for candidate in snapshot.candidates:
-            if not candidate.pool_eligible or candidate.source in ("response", "classification"):
-                continue
-            if candidate.source in ("identity", "capabilities"):
-                messages.append(candidate.turn)
-            elif candidate.source == "stimuli":
-                incoming.append(candidate.turn)
-            else:
-                history.append(candidate)
-        if not incoming or len(incoming) != len(request.cycle.stimuli):
-            raise ValueError(f"Capture {case.source_record}: the review needs every frozen incoming input exactly once.")
-        content = Content("Prior evidence available before this input")
-        records = {record.identity.key.record_id: record for record in snapshot.records}
-        for candidate in sorted(history, key=chronology):  # pm-lint: allow PM003 -- standard event-time sort key
-            clock = candidate.event_time.isoformat() if candidate.event_time is not None else "undated"
-            heading = [clock, candidate.source]
-            record = records.get(candidate.record_id) if candidate.record_id is not None else None
-            if record is not None:
-                scope = record.identity.scope
-                heading.extend((record.subtype, f"reality {scope.reality_id}/{scope.frame.value}"))
-                if record.provenance is not None:
-                    heading.append(f"{record.provenance.source_kind.value} origin")
-                if record.subtype == "StateUpdate":
-                    heading.append("recorded state summary")
-            content += "\n\n" + " / ".join(heading) + "\n"
-            content += candidate.turn.content
-        messages.append(Turn(Role.User, content))
-        messages.extend(incoming)
-        names = ", ".join(options.workflows) or "none"
-        body = "stop, status, update, resume, yield" if options.has_body else "none"
-        messages.append(Turn(Role.User, f"Available workflows: {names}. Available body operations: {body}."))
-        session = ModelSession(self.model, self.stop)
-        limits = session.renderer_settings_for(REVIEW_GENERATION)
-        estimator = TokenEstimator(estimate_factor=limits.estimate_factor)
-        questions: dict[int, str] = {}  # pm-lint: allow PM004 -- exact final question keyed by incoming event
-        sizes: dict[int, int] = {}  # pm-lint: allow PM004 -- complete request size keyed by incoming event
-        for index, stimulus in enumerate(request.cycle.stimuli, 1):
-            question = f"Rate incoming input {index} of {len(incoming)}. Its text follows.\n\n{stimulus.text}"
-            questions[stimulus.knoxel_id] = question
-            sizes[stimulus.knoxel_id] = estimator.estimate((*messages, Turn(Role.User, question)))
-        prompt = ReviewPrompt(source_record=case.source_record, source_build=case.source_build, split=split,
-            model=self.model.connection.model, endpoint=self.model.connection.base_url, recipe=recipe, evidence_messages=tuple(messages), target_questions=questions,  # pm-lint: allow PM005 -- exact question per incoming event ID
-            options=options, input_ceiling=limits.input_ceiling, estimated_tokens=sizes)  # pm-lint: allow PM005 -- measured prompt sizes by incoming event ID
-        event = StudyEvent(run_id=self.history.run_id, kind="review input", title=f"Full reviewer input · capture {case.source_record}")
-        self.history.append(event, prompt.model_dump_json())  # pm-lint: allow PM007 -- exact evidence, options, questions and context measurement before transport
-        for event_id, size in sizes.items():
-            if size > limits.input_ceiling:
-                raise RequiredContextTooLarge(f"Reviewer input for capture {case.source_record}, event {event_id}, needs "
-                    f"{size} estimated tokens. Its input ceiling is {limits.input_ceiling}. "
-                    f"The full review input is retained in study {self.history.run_id}.")
-        return prompt
-
-    def review_case(self, prompt: ReviewPrompt) -> CaseReview:
-        """Freeze the independent references before any recipe can answer this case."""
-        decisions: dict[int, ReviewDecision] = {}  # pm-lint: allow PM004 -- independent reference per incoming event
-        session = ModelSession(self.model, self.stop)
-        for event_id in prompt.target_questions:
-            with invocation_scope("input_triage.optimizer.reference", self.history.run_id):
-                try:
-                    decisions[event_id] = complete_json(session, prompt.messages_for(event_id), ReviewDecision,
-                        validation_context=prompt.options, cancel=self.stop, settings=REVIEW_GENERATION)
-                except RequiredContextTooLarge as error:
-                    raise RequiredContextTooLarge(f"Reviewer for capture {prompt.source_record}, event {event_id}: {error} "
-                        f"Full evidence is retained in study {self.history.run_id}.") from error
-        review = CaseReview(source_record=prompt.source_record, source_build=prompt.source_build, split=prompt.split,
-            model=prompt.model, decisions=decisions)  # pm-lint: allow PM005 -- validated answers by incoming event ID
-        event = StudyEvent(run_id=self.history.run_id, kind="blinded reference", title=f"Reviewer · capture {prompt.source_record}")
-        self.history.append(event, review.model_dump_json())  # pm-lint: allow PM007 -- independent answers linked to the saved review input
-        return review
 
     def sample(self, case: CapturedTriage, spec: ResolvedSpec, seed: int, review: CaseReview) -> ReplaySample:
         runtime = CompilerRuntime(ModelSession(self.model, self.stop), self.database, embedding=self.embedding)
