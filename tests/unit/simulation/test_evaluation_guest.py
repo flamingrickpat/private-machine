@@ -12,12 +12,21 @@ import unittest
 from fastmcp import Client
 import httpx
 
+from pm.context_render.compiler import (
+    BuildSnapshot, Candidate, ExecutionBinding, PromptCompiler, PromptInputs, ResolvedSpec, TaskContract,
+)
+from pm.context_render.compiler.records import CommittedRecordKey, GrantedRecord, ReadGrant, RecordEnvelope
+from pm.context_render.compiler_trace import SavedBuild, TraceStore, encode_built, request_identity
+from pm.context_render.prompt import RenderSettings
+from pm.context_render.turns import Role, Turn
 from pm.llm.compiler_exchange import StudyMoneyLimit, StudyPostBudget
+from pm.llm.generation import GenerationSettings
 from pm.memory.bash_view import MemoryBashEnvironment
+from pm.memory.dependencies import source_fingerprint
 from pm.memory.store import MemoryStore
-from pm.records.base import RecordScope
+from pm.records.base import Provenance, RecordScope
 from pm.records.cycle_state import PersonaConfig
-from pm.records.enums import FeatureType
+from pm.records.enums import FeatureType, InterlocusType, SourceKind
 from pm.records.global_workspace import GwtTurnRecord
 from pm.records.graph_records import GraphEdge, GraphNode
 from pm.records.memory_records import Feature
@@ -26,9 +35,107 @@ from simulation.studies.evaluation.guest import HistoricalView, Meter
 from simulation.studies.evaluation.guest_tools import GuestReads, build_guest_mcp
 from simulation.studies.evaluation.guest_view import visible_turn
 from simulation.studies.targets import StudyAgent
+from workflows.input_triage.compiler import TRIAGE_SPEC
+from workflows.input_triage.projection import TRIAGE_CONTRACT
+from workflows.public_speech.claim_review import CLAIM_SPEC, CLAIM_TASK, ClaimRequest
+
+
+def save_build(archive: TraceStore, contract: TaskContract, recipe: Path, snapshot: BuildSnapshot) -> StudyCase:
+    """Compile and persist a request without requesting model output."""
+    binding = ExecutionBinding(endpoint_id="local", model_profile="unit", bundle_id="unit", model_id="offline",
+        render_settings=RenderSettings(context_window=32000, reserved_output_tokens=4096, input_fraction=.8),
+        generation=GenerationSettings())
+    plan = PromptCompiler().compile(contract, ResolvedSpec.load(recipe), binding)
+    prepared = PromptInputs().capture(plan, snapshot)
+    built = plan.build(snapshot, prepared)
+    wire = encode_built(built)
+    archive.save(SavedBuild(plan=plan, snapshot=snapshot, prepared=prepared, built=built, wire=wire,
+                            request_hash=request_identity(binding.model_profile, wire)))
+    return StudyCase(key=built.build_id)
 
 
 class EvaluationGuestTests(unittest.TestCase):
+    def test_triage_respects_the_original_grant_and_excludes_sibling_outputs(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "ghost.db"
+            store = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"), checkpoint=path)
+            batch = store.begin_batch("sources", embed=False)
+            source = batch.create(Feature(feature_type=FeatureType.Dialogue, content="What happened?"))
+            private = batch.create(Feature(feature_type=FeatureType.Dialogue, content="Outside this grant"))
+            store.commit(batch)
+            archive = TraceStore(path)
+            identity = GrantedRecord(key=CommittedRecordKey(ghost_id="Spamuel", record_id=source.id),
+                revision=1, fingerprint=source_fingerprint(source), scope=source.scope)
+            grant = ReadGrant(ghost_id="Spamuel", invocation_id="triage", records=(identity,))
+            envelope = RecordEnvelope.capture(source, identity, event_time_known=True)
+            snapshot = BuildSnapshot(invocation_id="triage", phase="classify", scope="Spamuel", state_revision=1,
+                records=(envelope,), grant=grant, candidates=(
+                    Candidate(key="identity", source="identity", turn=Turn(Role.User, "Spamuel"), required=True),
+                    Candidate(key="input", source="stimuli", turn=Turn(Role.User, source.content), required=True,
+                              record_id=source.id, revision=identity.fingerprint),
+                    Candidate(key="response", source="response", turn=Turn(Role.User, "Classify."), required=True)))
+            case = save_build(archive, TRIAGE_CONTRACT, TRIAGE_SPEC, snapshot)
+            before = datetime.fromisoformat(archive.builds()[0].created_utc)
+            batch = store.begin_batch("triage", embed=False)
+            sibling = batch.create(Feature(feature_type=FeatureType.StateUpdate, content="Entity update",
+                                           timestamp_creation=before + timedelta(seconds=90)))
+            output = Feature(feature_type=FeatureType.StateUpdate, content="Significant",
+                             timestamp_creation=before + timedelta(seconds=90, microseconds=508))
+            output.metadata["control_kind"] = "input_triage"
+            output.metadata["assessment"] = {"compilation": {"build_id": case.key}}
+            batch.create(output)
+            store.commit(batch)
+            store.accept_import()
+            view = HistoricalView.open(path, case, StudyAgent.Triage)
+            self.assertEqual(view.cutoff.before, before)
+            self.assertEqual(set(view.snapshot.all_knoxels), {source.id})
+            self.assertFalse(view.visible(private.id))
+            self.assertFalse(HistoricalView.open(path, case, StudyAgent.Claim).snapshot.all_knoxels)
+            empty = ReadGrant(ghost_id="Spamuel", invocation_id="empty", records=())
+            empty_snapshot = BuildSnapshot(invocation_id="empty", phase="classify", scope="Spamuel", state_revision=1,
+                records=(), grant=empty, candidates=(
+                    Candidate(key="identity", source="identity", turn=Turn(Role.User, "Spamuel"), required=True),
+                    Candidate(key="input", source="stimuli", turn=Turn(Role.User, "No partner input"), required=True),
+                    Candidate(key="response", source="response", turn=Turn(Role.User, "Classify."), required=True)))
+            no_sources = save_build(archive, TRIAGE_CONTRACT, TRIAGE_SPEC, empty_snapshot)
+            self.assertFalse(HistoricalView.open(path, no_sources, StudyAgent.Triage).snapshot.all_knoxels)
+            self.assertIn("unavailable", GuestReads(view.environment()).ghost_get(sibling.id))
+            with self.assertRaises(FileNotFoundError):
+                view.environment().read_text(f"ghost/knoxels/{sibling.id}.yaml")
+            # A matching record ID with altered source text is insufficient.
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE knoxels SET payload=json_set(payload,'$.data.content','changed') WHERE id=?", (source.id,))
+            self.assertFalse(HistoricalView.open(path, case, StudyAgent.Triage).visible(source.id))
+
+    def test_claim_without_grant_stops_at_build_even_when_its_reply_is_identifiable(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "ghost.db"
+            store = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"), checkpoint=path)
+            batch = store.begin_batch("question", embed=False)
+            source = batch.create(Feature(feature_type=FeatureType.Dialogue, content="Did you see it?"))
+            store.commit(batch)
+            request = ClaimRequest(invocation_id="review", character="Spamuel", question=source.content,
+                                   draft="I did.", facts=())
+            archive = TraceStore(path)
+            case = save_build(archive, CLAIM_TASK, CLAIM_SPEC, request.snapshot())
+            archive.record_input(case.key, request)
+            before = datetime.fromisoformat(archive.builds()[0].created_utc)
+            batch = store.begin_batch("response", embed=False)
+            batch.create(Feature(feature_type=FeatureType.StateUpdate, content="Tied", timestamp_creation=before))
+            batch.create(Feature(feature_type=FeatureType.StateUpdate, content="Late evidence",
+                                 timestamp_creation=before + timedelta(seconds=2)))
+            reply = Feature(feature_type=FeatureType.Dialogue, content=request.draft, override_source=request.character,
+                            interlocus=InterlocusType.Public, causal=True, provenance=Provenance(source_kind=SourceKind.Self),
+                            timestamp_creation=before + timedelta(seconds=3))
+            reply.metadata["responding_to_ids"] = [source.id]
+            batch.create(reply)
+            store.commit(batch)
+            store.accept_import()
+            view = HistoricalView.open(path, case, StudyAgent.Claim)
+            self.assertIsNone(view.cutoff.grant)
+            self.assertEqual(view.cutoff.before, before)
+            self.assertEqual(set(view.snapshot.all_knoxels), {source.id})
+
     def test_strict_cutoff_on_the_same_mcp_and_virtual_file_projection(self) -> None:
         before = datetime(2026, 6, 1)
         earlier = before - timedelta(seconds=1)

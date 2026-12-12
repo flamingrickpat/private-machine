@@ -1,6 +1,9 @@
 """Reconstruct the read grant for one evaluation from a read-only checkpoint.
 
-The study owns the cutoff. The accepted ledger supplies immutable record bodies,
+A compiler build limits memory to records created before that build. If the
+compiler persisted a read grant, only its verified sources are eligible. An
+output cannot authorize evidence for its own review. The accepted ledger
+supplies immutable record bodies,
 including predecessors later superseded. No live lifecycle overlay, vector index
 or handle back to the full character store crosses into the guest.
 """
@@ -20,8 +23,11 @@ from typing import Self
 
 from pydantic import BaseModel
 
+from pm.context_render.compiler.records import CommittedRecordKey, GrantedRecord, ReadGrant
+from pm.context_render.compiler_trace import TraceStore
 from pm.memory.bash_view import MemoryBashEnvironment
 from pm.memory.causal import CausalHistory, Transaction
+from pm.memory.dependencies import source_fingerprint
 from pm.memory.references import referenced_ids
 from pm.memory.retrieval import utc_time
 from pm.memory.snapshot import Snapshot
@@ -37,10 +43,15 @@ class Cutoff(BaseModel, frozen=True):
     source: str
     before: datetime | None = None
     feature_id: int | None = None
+    grant: ReadGrant | None = None
 
 
-def original_cutoff(db: sqlite3.Connection, case: StudyCase, agent: StudyAgent, accepted: set[int]) -> Cutoff:
-    """Prefer a linked output feature. Fall back only to the same decision's original build."""
+def original_cutoff(
+    db: sqlite3.Connection, archive: TraceStore, case: StudyCase, agent: StudyAgent, accepted: set[int]
+) -> Cutoff:
+    """Verify the original request. A simulated world clock cannot date a wall-clock memory write."""
+    if case.packet is not None:
+        return Cutoff(source="standalone packet without a verified memory boundary")
     if agent == StudyAgent.History:
         question = int(case.key)
         if question in accepted:
@@ -53,45 +64,25 @@ def original_cutoff(db: sqlite3.Connection, case: StudyCase, agent: StudyAgent, 
                 return Cutoff(source="history question", before=utc_time(row[0]), feature_id=question)
         return Cutoff(source="no dated history question")
     build = db.execute(
-        """SELECT created_utc FROM compiler_builds
+        """SELECT created_utc,digest FROM compiler_builds
         WHERE build_id=? AND prompt_id=?""",
         (case.key, agent.value),
     ).fetchone()
     if not build or not build[0]:
         return Cutoff(source="no matching dated build")
-    built = utc_time(build[0])
-    matches: list[tuple[int, str]] = []
-    if agent == StudyAgent.Triage:
-        matches = db.execute(
-            """SELECT id,payload ->> '$.data.timestamp_creation' FROM knoxels
-            WHERE payload ->> '$.__type__'='Feature' AND subtype='StateUpdate'
-            AND payload ->> '$.data.metadata.control_kind'='input_triage'
-            AND payload ->> '$.data.metadata.assessment.compilation.build_id'=?""",
-            (case.key,),
-        ).fetchall()
-    elif agent == StudyAgent.Claim:
-        # A reviewed draft can be blocked or regenerated. Only a unique verbatim
-        # public self utterance answering the recorded question is an anchor.
-        matches = db.execute(
-            """WITH original AS (
-            SELECT b.body ->> '$.character' AS speaker,b.body ->> '$.question' AS question,
-                   b.body ->> '$.draft' AS draft FROM compiler_inputs i
-            JOIN compiler_blobs b ON i.digest=b.digest WHERE i.build_id=?)
-            SELECT k.id,k.payload ->> '$.data.timestamp_creation' FROM knoxels k, original o
-            WHERE k.subtype='Dialogue' AND k.payload ->> '$.__type__'='Feature'
-            AND k.payload ->> '$.data.provenance.source_kind'='Self'
-            AND k.payload ->> '$.data.interlocus'=1 AND k.payload ->> '$.data.causal'=1
-            AND k.payload ->> '$.data.override_source'=o.speaker AND k.payload ->> '$.data.content'=o.draft
-            AND EXISTS (SELECT 1 FROM json_each(k.payload,'$.data.metadata.responding_to_ids') r
-              JOIN knoxels q ON q.id=r.value WHERE q.subtype='Dialogue' AND q.payload ->> '$.data.content'=o.question)
-            """,
-            (case.key,),
-        ).fetchall()
-    if len(matches) == 1:
-        key, stamp = matches[0]
-        if key in accepted and stamp and utc_time(stamp) >= built:
-            return Cutoff(source="original output feature", before=utc_time(stamp), feature_id=key)
-    return Cutoff(source="original compiler build", before=built)
+    # Load through the same read transaction as the memory ledger. Never use
+    # a repair, offline replay or output receipt to extend the original window.
+    saved = archive.restore_build(db, build[1])
+    if saved.built.build_id != case.key or saved.plan.contract.prompt_id != agent.value:
+        raise ValueError(f"Original compiler receipt does not match {agent.value} case {case.key}.")
+    if saved.built.parent_build_id is not None or saved.plan.binding.offline_experiment:
+        return Cutoff(source="no original input build")
+    if saved.snapshot.snapshot_id != saved.built.snapshot_id:
+        raise ValueError(f"Original snapshot changed for build {case.key}.")
+    saved.snapshot.validate_read_grant(saved.plan.contract)
+    grant = saved.snapshot.grant
+    source = "original compiler build and read grant" if grant is not None else "original compiler build"
+    return Cutoff(source=source, before=utc_time(build[0]), grant=grant)
 
 
 def visible_turn(turn: GwtTurnRecord, before: datetime, records: Set[int]) -> bool:
@@ -155,7 +146,7 @@ class HistoricalView:
 
     @classmethod
     def open(cls, database: Path, case: StudyCase, agent: StudyAgent) -> Self:
-        digest = sha256(f"guest-v2/{agent.value}/{case.key}".encode())
+        digest = sha256(f"guest-v3/{agent.value}/{case.key}".encode())
         projection = Projection()
         if agent in (StudyAgent.Actor, StudyAgent.Draft, StudyAgent.Stage):
             return cls(projection.as_snapshot(), Cutoff(source="participant or controller packet"), digest.hexdigest())
@@ -173,7 +164,8 @@ class HistoricalView:
             )
             membership = history.record_membership(history.accepted())
             accepted = set(membership.record_ids)
-            cutoff = original_cutoff(db, case, agent, accepted)
+            archive = TraceStore(database, read_only=True)
+            cutoff = original_cutoff(db, archive, case, agent, accepted)
             if cutoff.feature_id is not None:
                 anchor = db.execute("SELECT revision FROM knoxels WHERE id=?", (cutoff.feature_id,)).fetchone()
                 if not anchor or anchor[0] != 1 + overlays.get(cutoff.feature_id, 0):
@@ -181,6 +173,13 @@ class HistoricalView:
             digest.update(cutoff.model_dump_json().encode())  # pm-lint: allow PM007 -- exact historical boundary digest
             if cutoff.before is None:
                 return cls(projection.as_snapshot(), cutoff, digest.hexdigest())
+            granted: dict[int, GrantedRecord] = {}  # pm-lint: allow PM004 -- authorized source revision by knoxel ID
+            if cutoff.grant is not None:
+                for source in cutoff.grant.records:
+                    if isinstance(source.key, CommittedRecordKey) and source.key.ghost_id == cutoff.grant.ghost_id:
+                        granted[source.key.record_id] = source
+                # An explicit empty grant is different from an older capture with no grant.
+                accepted.intersection_update(granted.keys())
             fingerprints: dict[int, bytes] = {}  # pm-lint: allow PM004 -- immutable record fingerprints by ID
             removed: set[int] = set()
             for key, body, revision in db.execute("SELECT id,payload,revision FROM knoxels ORDER BY id"):
@@ -200,6 +199,11 @@ class HistoricalView:
                     or utc_time(record.timestamp_creation) >= cutoff.before
                 ):
                     continue
+                if cutoff.grant is not None:
+                    source = granted[key]
+                    if (source.revision > revision or source.scope != record.scope
+                            or source.fingerprint != source_fingerprint(record)):
+                        continue
                 if record.supersedes_id is not None:
                     removed.add(record.supersedes_id)
                 if record.tombstone:
