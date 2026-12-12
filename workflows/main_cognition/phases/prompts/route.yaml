@@ -35,9 +35,9 @@ user_template: |
   decision text goes to the chosen workflow word for word; you choose only how it is carried out.
 
   Action types (use exactly one of these strings):
-  - "Reply": {companion_name} speaks.
+  - "Reply": {companion_name} speaks now through a dialogue workflow. Only Reply uses a dialogue workflow.
   - "ToolCall": run a workflow and use its result privately.
-  - "ToolCallAndReply": run a workflow and then speak about its result.
+  - "ToolCallAndReply": run a worker and then speak about its result. Name the worker as the workflow.
   - "Ignore": no action on these events.
   - "Idle": stay quiet and wait.
   - "Sleep": wait for a new event and suspend routine private thought. Put a duration in
@@ -59,6 +59,7 @@ user_template: |
     Sleep suspends routine private thought. Choose Sleep when the decision is to stop active thought until new
     evidence arrives.
   - Preserve conditions in the decision. "Hold this until she returns" means wait now, not speak now.
+    A decision just to hold position and stay quiet is Idle, even if a separate decision answers a question.
     A wish to prepare words privately is not a Reply. Check the actual delivered moves before treating
     "say it once" as an unfulfilled act. Do not turn private reflection into an immediate public message.
   - "workflow_name" is one of the workflows above. Never invent a workflow. A quiet type can leave it empty.

@@ -5,26 +5,35 @@ It copies accepted mental state and never fabricates a new appraisal or GWT turn
 """
 from __future__ import annotations
 
+from copy import deepcopy
+
 from pm_workflows.python_role import RoleContext
 
-from pm.utils.llm_validation import format_error
-from pm.llm.role_model import role_model
 from pm.llm.completion import AnswerAttemptsExhausted
-from copy import deepcopy
+from pm.llm.role_model import role_model
 from pm.records.cycle_records import ActionDecision
+from pm.runs.role_io import write_report
 from pm.utils import yaml_util
+from pm.utils.llm_validation import format_error
 from workflows.interaction.schemas import (
-    InteractionDecision, InteractionOutcome, InteractionReceipt, InteractionRequest,
+    InteractionDecision,
+    InteractionOutcome,
+    InteractionReceipt,
+    InteractionRequest,
 )
-from workflows.public_speech.situational_guidance import GuidanceDisposition
 from workflows.main_cognition.affect import describe_mental_state, regulation_mode
 from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
-from workflows.main_cognition.schemas import ActionArguments, InhibitionVerdict, RouteChoice
-from pm.runs.role_io import write_report
 from workflows.main_cognition.phases import decide, intake, route, triage
 from workflows.main_cognition.phases.model import complete, phase_prompts
-from workflows.main_cognition.schemas import AppraisalAffect, DecisionCheck
+from workflows.main_cognition.schemas import (
+    ActionArguments,
+    AppraisalAffect,
+    DecisionCheck,
+    InhibitionVerdict,
+    RouteChoice,
+)
 from workflows.main_cognition.story_prefix import StoryPrefix
+from workflows.public_speech.situational_guidance import GuidanceDisposition
 
 
 def prepare_work(request: InteractionRequest) -> CycleWork:
@@ -71,6 +80,21 @@ def classified_minecraft_start(cycle: CycleRequest, choice: RouteChoice) -> Acti
     return ActionArguments(instructions=source.text, constraints=list(task.constraints))
 
 
+def quiet_receipt(request: InteractionRequest, original: InteractionDecision,
+                  selection: decide.DecisionSelection[InteractionDecision]) -> InteractionReceipt:
+    """Keep the withheld proposal for interval review and the final guidance for reconsideration."""
+    decision = selection.proposal
+    inhibition = selection.inhibition
+    if inhibition is not None and inhibition.verdict is InhibitionVerdict.SILENCE and not decision.variants:
+        decision = decision.model_copy()
+        decision.variants = list(original.variants)
+    outcome = InteractionOutcome.Quiet
+    if decision.guidance_disposition != GuidanceDisposition.Follow:
+        outcome = InteractionOutcome.Reconsider
+    return InteractionReceipt(selection_id=request.selection_id, source_ids=[item.knoxel_id for item in request.cycle.stimuli],
+        outcome=outcome, decision=decision, inhibition=inhibition, dependencies=request.dependencies)
+
+
 def select_interaction(context: RoleContext, request: InteractionRequest) -> InteractionReceipt:
     """Choose one local reply, quiet outcome, or consequential reconsideration."""
     work = prepare_work(request)
@@ -104,23 +128,19 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
         answer = decide.retained_decision(InteractionDecision, error, check)
         if not answer.variants:
             answer = InteractionDecision(variants=["Answer the partner's latest message from the available evidence."])
-    source_ids = [item.knoxel_id for item in request.cycle.stimuli]
-    originally_requested = answer.explicit_workflow_request
-    selection = decide.review_selection(context, work, group, answer, messages, InteractionDecision, check)
+    original = answer
+    selection = decide.review_selection(context, work, group, original, messages, InteractionDecision, check)
     answer = selection.proposal
     inhibition = selection.inhibition
     if not answer.variants or (inhibition is not None and inhibition.verdict is InhibitionVerdict.SILENCE):
-        outcome = InteractionOutcome.Quiet
-        if answer.guidance_disposition != GuidanceDisposition.Follow:
-            outcome = InteractionOutcome.Reconsider
-        return InteractionReceipt(selection_id=request.selection_id, source_ids=source_ids,
-            outcome=outcome, decision=answer, inhibition=inhibition, dependencies=request.dependencies)
+        return quiet_receipt(request, original, selection)
+    source_ids = [item.knoxel_id for item in request.cycle.stimuli]
     work.state.decisions = [ActionDecision(group=group.key, text=answer.variants[0],
         variants=list(answer.variants), stimulus_ids=source_ids)]
     work = route.select_routes(context, work)
     choice = work.routes[0].route
     classified_start = classified_minecraft_start(request.cycle, choice)
-    explicit_request = (originally_requested and answer.explicit_workflow_request) or classified_start is not None
+    explicit_request = (original.explicit_workflow_request and answer.explicit_workflow_request) or classified_start is not None
     classified_source_id: int | None = None
     # One ordinary decision has one primary route. An optional parallel assistant inquiry
     # cannot delay a partner's admissible request to start or update a worker.

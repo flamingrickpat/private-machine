@@ -1,17 +1,102 @@
 """Check which managed task evidence reaches the model choosing its next move."""
 import unittest
 
-from pm.context_render.prompt import RenderSettings
-from pm.records.cycle_records import StimulusGroup
-from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
-from workflows.main_cognition.phases.decide import build_messages
-from workflows.main_cognition.phases.model import phase_prompts
 from pydantic import ValidationError
-from workflows.main_cognition.schemas import AppraisalAffect, ManagedRunView, RouteAnswer, RouteCheck
+
+from pm.context_render.prompt import RenderSettings
+from pm.records.base import RecordScope
+from pm.records.cycle_records import StimulusGroup
+from pm.records.workspace import ShardKey
+from workflows.interaction.schemas import (
+    InteractionDecision,
+    InteractionOutcome,
+    InteractionReceipt,
+    InteractionRequest,
+)
+from workflows.interaction.steps import quiet_receipt
+from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
+from workflows.main_cognition.phases.decide import DecisionSelection, build_messages
+from workflows.main_cognition.phases.model import phase_prompts
+from workflows.main_cognition.phases.route import action_dispatches, retained_route
+from workflows.main_cognition.schemas import (
+    AppraisalAffect,
+    DecisionInhibition,
+    InhibitionVerdict,
+    ManagedRunView,
+    RouteAnswer,
+    RouteCheck,
+    RoutedDecision,
+    Stimulus,
+)
 from workflows.main_cognition.story_prefix import StoryPrefix
+from workflows.public_speech.dependencies import WorkDependencies
+from workflows.public_speech.situational_guidance import GuidanceDisposition
 
 
 class DecisionTaskReceiptTest(unittest.TestCase):
+    def test_revision_to_quiet_keeps_the_withheld_move_and_final_guidance(self) -> None:
+        request = InteractionRequest(selection_id="select-1", cycle=CycleRequest(stimuli=[Stimulus(knoxel_id=7)]),
+            dependencies=WorkDependencies(sources=[], input_commit_ids=[], guidance_tick=1, critical_epoch=0,
+                partner_entity_id=1, scopes=[RecordScope()], source_ids=[7], latest_partner_input_id=7))
+        original = InteractionDecision(variants=["Ask the same question again."],
+            guidance_disposition=GuidanceDisposition.Suspend, guidance_reason="Press for an answer first.")
+        revised = InteractionDecision(variants=[])
+        inhibition = DecisionInhibition(verdict=InhibitionVerdict.SILENCE, reason="The question can rest.")
+        receipt = quiet_receipt(request, original, DecisionSelection(revised, inhibition))
+        payload = receipt.model_dump_json()  # pm-lint: allow PM007 -- check the stored receipt round trip
+        stored = InteractionReceipt.model_validate_json(payload)
+        self.assertEqual(stored.outcome, InteractionOutcome.Quiet)
+        self.assertFalse(stored.needs_reconsideration)
+        self.assertEqual(stored.decision.variants, original.variants)
+        self.assertEqual(stored.inhibition, inhibition)
+        self.assertIsNone(stored.dispatch)
+        self.assertIsNone(stored.action_request)
+        self.assertEqual(revised.variants, [])
+
+    def test_only_direct_speech_uses_a_dialogue_workflow(self) -> None:
+        check = RouteCheck(workflow_names=["dialogue_story", "dialogue_assistant", "minecraft", "self_management"])
+        mismatches = (
+            '{"action_type":"ToolCallAndReply","workflow_name":"dialogue_story"}',
+            '{"action_type":"ToolCall","workflow_name":"dialogue_assistant"}',
+            '{"action_type":"Reply","workflow_name":"minecraft"}',
+            ('{"action_type":"ToolCallAndReply","workflow_name":"self_management",'
+             '"arguments":{"operation":"start","workflow_name":"dialogue_story"}}'),
+        )
+        for sample in mismatches:
+            with self.subTest(sample=sample):
+                with self.assertRaises(ValidationError):
+                    RouteAnswer.model_validate_json(sample, context=check)
+                self.assertEqual(retained_route((sample,), check, partner_reply=False).action_type, "Idle")
+
+    def test_private_hold_and_separate_audit_release_only_the_requested_reply(self) -> None:
+        check = RouteCheck(workflow_names=["dialogue_story"])
+        invalid = '{"action_type":"ToolCallAndReply","workflow_name":"dialogue_story"}'
+        hold = retained_route((invalid, invalid), check, partner_reply=False)
+        speech = RouteAnswer.model_validate_json('{"action_type":"Reply"}', context=check)
+        routes = [RoutedDecision(group=ShardKey(kind="workflow", ref="minecraft"), stimulus_ids=[10],
+                                 decision="Hold position and keep quiet.", route=hold),
+                  RoutedDecision(group=ShardKey(kind="entity", ref="1"), stimulus_ids=[11],
+                                 decision="Answer the audit.", route=speech)]
+        [dispatch] = action_dispatches(routes, decision_tick=2)
+        self.assertEqual(dispatch.action_type, "Reply")
+        self.assertEqual(dispatch.workflow_name, "dialogue_story")
+        self.assertEqual(dispatch.stimulus_ids, [11])
+        self.assertEqual(dispatch.content, "Answer the audit.")
+
+    def test_workers_can_still_return_private_and_public_results(self) -> None:
+        check = RouteCheck(workflow_names=["minecraft", "tool_call", "self_management"])
+        for sample in (
+            '{"action_type":"ToolCall","workflow_name":"tool_call"}',
+            '{"action_type":"ToolCallAndReply","workflow_name":"minecraft"}',
+            ('{"action_type":"ToolCallAndReply","workflow_name":"self_management",'
+             '"arguments":{"operation":"start","workflow_name":"minecraft"}}'),
+        ):
+            with self.subTest(sample=sample):
+                answer = RouteAnswer.model_validate_json(sample, context=check)
+                [dispatch] = action_dispatches([RoutedDecision(decision="Check the site.", route=answer)], decision_tick=2)
+                self.assertEqual(dispatch.workflow_name, answer.workflow_name)
+                self.assertEqual(dispatch.action_type, answer.action_type)
+
     def test_pending_revision_needs_a_new_partner_source(self) -> None:
         check = RouteCheck(workflow_names=["self_management"], visible_run_ids=frozenset({"shelter"}),
             updatable_run_ids=frozenset({"shelter"}), pending_revision_run_ids=frozenset({"shelter"}),
