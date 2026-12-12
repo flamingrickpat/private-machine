@@ -125,12 +125,17 @@ class StoryRequest(BaseModel):
     required_evidence_ids: tuple[int, ...] = Field(default=(), description="Evidence the reviewer must retain because it was supplied to speech generation.")
 
 
+def _unseeded(value: int | None) -> bool:
+    return value is None
+
+
 class StoryReplayRequest(BaseModel):
     """Run one frozen Story request with an explicit trial copy of its prompt settings."""
 
     model_config = ConfigDict(extra="forbid")
     request: StoryRequest
     prompts: StoryPrompts
+    study_seed: int | None = Field(default=None, ge=0, lt=2**31, exclude_if=_unseeded)  # pm-lint: allow PM003 -- preserve existing replay payloads
 
 
 class OntologyViolation(BaseModel):

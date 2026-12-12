@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from pm.utils.llm_validation import format_error
 from pm.constants import Sampler
 from pm.context_render.compiler import BuiltPrompt, ResolvedSpec, TaskContract
+from pm.context_render.compiler_trace import SavedBuild
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.generation import GenerationSettings
 from pm.llm.prompt_compiler import CompilerRuntime
@@ -89,6 +90,7 @@ class InputTriageCompiler:
     def classify(self, request: InputTriageRequest, spec: ResolvedSpec | None = None, *,
                  fresh_sample: bool = False, seed: int | None = None,
                  experiment_generation: GenerationSettings | None = None,
+                 recorded: SavedBuild | None = None,
                  use_study_limits: bool = False) -> ClassifiedInput:
         """Run production or a named candidate on the same captured workload and validators."""
         generation = GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=True, fresh_sample=fresh_sample)
@@ -98,6 +100,8 @@ class InputTriageCompiler:
             generation = experiment_generation.for_request(fresh_sample=True)
         extraction = request.entity_extraction_input
         target = TriageTarget.for_request(request)
+        if recorded is not None and spec is None:
+            raise ValueError("Recorded preparation requires an explicit study candidate.")
         if use_study_limits and spec is None:
             raise ValueError("Study limits require an explicit triage candidate.")
         context_cap = None if use_study_limits else TRIAGE_CONTEXT_WINDOW_TOKENS
@@ -108,7 +112,7 @@ class InputTriageCompiler:
             plan = self.runtime.candidate_plan(target.contract, spec, binding)
 
         snapshot = traced_triage_snapshot(self.runtime.store, request, plan.spec)
-        built = self.runtime.build(plan, snapshot)
+        built = self.runtime.build(plan, snapshot, recorded=recorded)
         self.runtime.record_input(built, request)
         current_ids = tuple(item.knoxel_id for item in request.cycle.stimuli)
         references = TriageReferences.from_prompt(request, built)

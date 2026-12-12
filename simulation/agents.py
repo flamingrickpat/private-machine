@@ -17,7 +17,7 @@ from asyncio import CancelledError
 from pathlib import Path
 import threading
 from uuid import uuid4
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TypeVar, cast
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -235,7 +235,7 @@ class Agents:
         return result
 
     def call(self, role: SimulationOperation, instruction: str, payload: BaseModel, *, schema: type[T],
-             actor_case: Path | None = None) -> T:
+             actor_case: Path | None = None, study_seed: int | None = None) -> T:
         """Run a harness decision and retain the evidence for rejected attempts.
 
         ``schema`` is the accepted contract; an unparsable or invalid answer is
@@ -259,7 +259,7 @@ class Agents:
         rejected_answer = ""
         rejected_diagnostics: list[str] = []
         failure_delay = AGENT_RETRY_DELAY_SECONDS
-        generation = GenerationSettings()
+        generation = GenerationSettings(study_seed=study_seed)
         while True:
             call_id = uuid4().hex
             if writer and correction:
@@ -311,6 +311,8 @@ class Agents:
                 failure_delay = min(failure_delay * 2, AGENT_RETRY_MAX_DELAY_SECONDS)
                 continue
             except (JsonOutputError, ValidationError) as error:
+                if study_seed is not None:
+                    generation = generation.for_request(fresh_sample=True)
                 correction = format_error(error)
                 atomic_json(path, {"id": call_id, "status": "rejected", "request": request,
                                    "output": output, "error": correction})
@@ -327,17 +329,30 @@ class Agents:
 
     def review(self, context: ActorContext, draft: ActorTurn, future_facts: list[Fact]) -> ActorDraftReview:
         """Only actionable, quoted findings can request a private rewrite."""
+        case = self.draft_case(context, draft, future_facts)
+        return self.draft_verdict(self.reviewers.evaluate(case))
+
+    @staticmethod
+    def draft_case(context: ActorContext, draft: ActorTurn, future_facts: list[Fact]) -> ReviewCase:
         request = ReviewRequest(context=context, draft=draft, future_facts=future_facts)
         prompt = rendering.actor_review_input(request)
         directions = (context.intent, *(fact.text for fact in context.current_facts))
         case = ReviewCase.capture(ReviewTask.Actor, draft.content, prompt, directions=directions)
-        last = context.conversation[-1] if context.conversation else None
-        words = draft.content.casefold().split()
+        Agents.mark_repetition(case, context.identity.speaker_name, context.conversation)
+        return case
+
+    @staticmethod
+    def mark_repetition(case: ReviewCase, speaker_name: str, conversation: list[ConversationTurn]) -> None:
+        last = conversation[-1] if conversation else None
+        case.verbatim_repeat = None
+        words = case.subject.casefold().split()
         # Short echoes and laughter can be natural; the host certifies only a complete repeated sentence.
-        if (last is not None and last.speaker == context.identity.speaker_name and len(words) >= 8
+        if (last is not None and last.speaker == speaker_name and len(words) >= 8
                 and words == last.text.casefold().split()):
-            case.verbatim_repeat = VerbatimRepeat(excerpt=draft.content[:120])
-        result = self.reviewers.evaluate(case)
+            case.verbatim_repeat = VerbatimRepeat(excerpt=case.subject[:120])
+
+    @staticmethod
+    def draft_verdict(result: ReviewResult) -> ActorDraftReview:
         blocked = result.answer.blocking_findings() if result.answer is not None else ()
         issues = {finding.kind for finding in blocked}
         reason = "; ".join(f"{finding.effective_severity.value} {finding.kind.value}: {finding.quote}" for finding in blocked)
@@ -390,6 +405,8 @@ class Agents:
     def evaluate_actor_draft(self, case: ActorWritingCase) -> ActorWritingResult:
         """Write and review one draft. An isolated replay uses this path without delivery."""
         capture = self.evidence / "actor-cases" / uuid4().hex
+        capture.mkdir(parents=True, exist_ok=True)
+        (capture / "case.json").with_suffix(".utc").write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
         atomic_json(capture / "case.json", case.model_dump(mode="json"))  # pm-lint: allow PM007 -- frozen actor evidence file
         atomic_json(capture / "recipe.json", self.actor_writer_recipe.model_dump(mode="json"))  # pm-lint: allow PM007 -- frozen actor evidence file
         draft = self.call(SimulationOperation.Actor, self.actor_writer_recipe.instruction, case.request,
@@ -442,6 +459,14 @@ class Agents:
 
     def judge(self, context: StageContext) -> StageJudgment:
         """Count semantic delivery against recorded IDs, target and fact time."""
+        case = self.stage_case(context)
+        if case is None:
+            return StageJudgment(step_complete=False, supported_fact_ids=[], fact_evidence={},
+                                 reason="No actor delivery to this target at an eligible time.")
+        return self.stage_verdict(self.reviewers.evaluate(case))
+
+    @staticmethod
+    def stage_case(context: StageContext) -> ReviewCase | None:
         eligible: list[FactDeliveries] = []
         for fact in context.scenario.facts:
             if fact.id not in context.stage.fact_ids or fact.id in context.delivered_fact_ids:
@@ -451,14 +476,16 @@ class Agents:
                                  and (fact.at is None or row.timestamp == fact.at))
             eligible.append(FactDeliveries(fact_id=fact.id, delivery_ids=delivery_ids))
         if eligible and not any(row.delivery_ids for row in eligible):
-            return StageJudgment(step_complete=False, supported_fact_ids=[], fact_evidence={},
-                                 reason="No actor delivery to this target at an eligible time.")
+            return None
         messages = "\n".join(turn.content for turn in context.conversation
                              if turn.kind == "actor" and turn.timestamp >= context.stage.at and turn.target == context.stage.target)
         case = ReviewCase.capture(ReviewTask.Stage, messages, rendering.stage_input(context), tuple(eligible))
         case.earlier_source_by_delivery = {turn.delivery_id: f"delivery:{index}"
             for index, turn in enumerate(context.conversation) if turn.delivery_id and turn.timestamp < context.stage.at}
-        result = self.reviewers.evaluate(case)
+        return case
+
+    @staticmethod
+    def stage_verdict(result: ReviewResult) -> StageJudgment:
         answer = result.answer
         if not isinstance(answer, StageAnswer):
             raise TypeError("Stage review requires a validated delivery certificate.")

@@ -50,7 +50,7 @@ def controller_cases(source: StudySource, task: ReviewTask) -> list[StudyCase]:
             scene = timeline.scene(case.subject)
             if scene:
                 scenes[capture.key] = scene
-    return [StudyCase(key=row.key, group="controller", scene=scenes.get(row.key, "")) for row in captures]
+    return [StudyCase(key=row.key, group=row.group, scene=scenes.get(row.key, "")) for row in captures]
 
 
 def review_recipes(task: ReviewTask, title: str, instruction: str) -> list[Recipe]:

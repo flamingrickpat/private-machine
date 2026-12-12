@@ -190,8 +190,14 @@ def convert_recommendation(runtime: CompilerRuntime, request: PerceptRequest,
         evidence_ids=references)  # pm-lint: allow PM005 -- exact displayed-label to record-ID map
     answer = runtime.complete(prompt, PerceptAnswer, choices, include_failed_output=True, max_attempts=max_attempts,
         max_attempts_before_disable_thinking=runtime.session.model.connection.io.max_attempts_before_disable_thinking)
+    variant = resolve_variant(request, choices, answer)
+    return ConvertedPercepts(prompt, answer, variant, runtime.last_accepted_samples)
+
+
+def resolve_variant(request: PerceptRequest, choices: PerceptChoices, answer: PerceptAnswer) -> CodeletVariant | None:
+    """Resolve the fitted references and inherited endorsements of a validated conversion."""
     if answer.decision == "quiet":
-        return ConvertedPercepts(prompt, answer, None, runtime.last_accepted_samples)
+        return None
     percepts: list[VariantPercept] = []
     for draft in answer.percepts:
         if draft.kind is None:
@@ -201,7 +207,6 @@ def convert_recommendation(runtime: CompilerRuntime, request: PerceptRequest,
             appraisal_social=draft.appraisal_social)
         percept.details["content"] = draft.content
         percepts.append(percept)
-    about_ids = [references[label] for label in answer.about]
-    variant = CodeletVariant(recommendation=request.recommendation, target_shard=request.targets[answer.target],
+    about_ids = [choices.evidence_ids[label] for label in answer.about]
+    return CodeletVariant(recommendation=request.recommendation, target_shard=request.targets[answer.target],
         percepts=percepts, about_ids=list(dict.fromkeys([*about_ids, *request.agent_evidence_ids])))
-    return ConvertedPercepts(prompt, answer, variant, runtime.last_accepted_samples)

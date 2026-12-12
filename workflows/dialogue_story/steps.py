@@ -16,6 +16,7 @@ is requested from the generation model. ``build_story_messages`` is pure and
 is tested directly without a kernel, model, or MemoryStore.
 """
 from __future__ import annotations
+from datetime import datetime, timezone
 
 import asyncio
 import re
@@ -581,10 +582,12 @@ def run(context: RoleContext) -> StoryRoleResult:
     if isinstance(payload, StoryReplayRequest):
         request = payload.request
         prompts = payload.prompts
-        prompts["generation"] = prompts.get("generation", GenerationSettings()).for_request(fresh_sample=True)
+        generation = prompts.get("generation", GenerationSettings()).for_request(fresh_sample=True)
+        prompts["generation"] = generation.model_copy(update={"study_seed": payload.study_seed})  # pm-lint: allow PM005 -- isolated initial replay draw
     else:
         request = payload
         prompts = load_prompts()
+    (context.kernel_data / "story-request.json").with_suffix(".utc").write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
     atomic_json(context.kernel_data / "story-request.json", request.model_dump(mode="json"))  # pm-lint: allow PM007 -- frozen input for dialogue replay
     session = role_model(runtime)
     settings = session.render_settings()

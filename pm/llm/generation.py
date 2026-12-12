@@ -46,6 +46,8 @@ class ProviderRouting(BaseModel):
 
 class GenerationSettings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
+    study_seed: int | None = Field(default=None, ge=0, lt=2**31, exclude=True,
+        description="Matched initial draw for uncompiled study calls. Compiler bindings own compiled seeds.")
     fresh_sample: bool = Field(default=False, exclude=True, description="Bypass local completion replay for a new model sample.")
     temperature: float | None = None
     top_p: float | None = None
@@ -93,6 +95,7 @@ class GenerationSettings(BaseModel):
                     output_tokens: int | None = None, fresh_sample: bool = False) -> GenerationSettings:
         """Carry the sampler and schema into a tool turn or a retry with revised output controls."""
         return GenerationSettings(
+            study_seed=None if fresh_sample else self.study_seed,
             fresh_sample=self.fresh_sample or fresh_sample,
             temperature=self.temperature,
             top_p=self.top_p,

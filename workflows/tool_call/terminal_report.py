@@ -116,6 +116,11 @@ def assess_terminal_report(case: TerminalReportCase, runtime: CompilerRuntime,
         build_id = prompt.build_id
         assessment = result.outcome_record()
 
+    return reconcile_report(case, assessment, build_id)
+
+
+def reconcile_report(case: TerminalReportCase, assessment: AgentOutcome, build_id: str | None) -> TerminalReportResult:
+    """Resolve local claims against the stopped worker's actual inventory without repeating any tools."""
     files: dict[Path, ArtifactEvidence] = {}  # pm-lint: allow PM004 -- inventory keyed by outbox path
     for item in case.outbox:
         if item.claim.path is None:

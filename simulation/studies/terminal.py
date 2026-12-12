@@ -67,7 +67,9 @@ class TerminalStudy:
 
         compiled_runs = {case.group for case in compiled}
         packet_runs: dict[str, TerminalReportCase] = {}  # pm-lint: allow PM004 -- worker run IDs
-        for path in sorted(source.packets.rglob("*.json")):
+        kernel = source.database.parent / "runtime" / "kernel"
+        paths = [*kernel.glob("*/terminal-report-case.json"), *source.packets.rglob("*.json")]
+        for path in sorted(paths):
             raw = path.read_bytes()
             packet = TerminalReportCase.model_validate_json(raw)
             if packet.run_id in compiled_runs:

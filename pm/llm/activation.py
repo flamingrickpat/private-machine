@@ -338,7 +338,8 @@ class ChatClient:
             output_tokens=request.limits.reserved_output_tokens)
         generation = request.generation.with_default_effort(self.connection.io.reasoning_effort)
         request = FittedChatRequest(request.prompt, generation, request.limits, request.expected_load_epoch)
-        wire = prepare_chat(request, profile, secrets.randbelow(2**31), canonical=False)
+        seed = generation.study_seed if generation.study_seed is not None else secrets.randbelow(2**31)
+        wire = prepare_chat(request, profile, seed, canonical=False)
         return await self.send_prepared(request, wire, cancel)
 
     async def send_prepared(self, request: FittedChatRequest, wire: PreparedChat, cancel: Event | None,

@@ -11,6 +11,7 @@ The workflow sends no public speech and commits no memory. The supervisor's
 terminal hook consolidates the report, and the reply path reads it.
 """
 from __future__ import annotations
+from datetime import datetime, timezone
 
 from collections.abc import Iterator
 from contextlib import nullcontext
@@ -494,6 +495,7 @@ def _execute(context: RoleContext, report: ToolCallReport, *, private: bool) -> 
     case = TerminalReportCase(run_id=request.run_id, companion=tool_context.companion_name,
         revision=report.instruction_revision, instruction=report.instruction, tool_goal=request.tool_goal,
         worker_return=worker_return, calls=tuple(report.tool_calls), outbox=tuple(inspected))
+    (context.kernel_data / "terminal-report-case.json").with_suffix(".utc").write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
     atomic_json(context.kernel_data / "terminal-report-case.json", case.model_dump(mode="json"))  # pm-lint: allow PM007 -- frozen repair and replay evidence
     report_session = agent_report_session(model, runtime.stop_event)
     journal = report_session.model.owner.database or context.kernel_data / "terminal-report.sqlite"

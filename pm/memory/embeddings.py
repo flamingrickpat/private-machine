@@ -267,6 +267,18 @@ class EmbeddingResponse(BaseModel):
         return [valid_vector(rows[index].embedding, config.dimensions) for index in range(count)]
 
 
+class EmbeddingUsage(BaseModel):
+    total_tokens: int | None = None
+    cost: float | None = None
+
+
+class EmbeddingReceipt(BaseModel):
+    """Non-secret provider receipt for a metered batch. Missing usage stays unknown."""
+    id: str | None = None
+    model: str
+    usage: EmbeddingUsage | None = None
+
+
 def parse_embedding_response(response: dict[str, JsonValue], config: EmbeddingConfig) -> list[float]:
     """Read a single provider vector and validate its configured model alias."""
     try:
@@ -290,6 +302,7 @@ class EmbeddingService:
         self.dimensions = config.dimensions
         self.tokenizer_route = TokenizerRoute()
         self.last_response_model: str | None = None
+        self.last_receipt: EmbeddingReceipt | None = None
 
     async def embed(self, text: str, *, cancel: Event | None = None) -> list[float]:
         """Embed text without a cache. Complete image alt text before inference.
@@ -343,6 +356,8 @@ class EmbeddingService:
         except ValueError as error:
             raise ModelError("The embedding service returned incompatible vector data.") from error
         self.last_response_model = parsed.model
+        if self.client.study_budget is not None:
+            self.last_receipt = EmbeddingReceipt.model_validate(response)
         return vectors
 
     async def smoke_test(self) -> dict[str, float]:

@@ -197,11 +197,18 @@ def actor_writer_input(request: DraftRequest, recipe: ActorWriterRecipe) -> Simu
 
 def actor_review_input(request: ReviewRequest) -> SimulationPromptInput:
     context = request.context
-    required = actor_required(context) + "\nDraft to review:\n" + request.draft.content
-    required += "\nLatest exchange:\n" + "\n".join(conversation_text(turn) for turn in context.conversation[-2:])
-    evidence = list(actor_evidence(context, draft=request.draft.content))
-    for index, fact in enumerate(request.future_facts):
-        score = relevance(fact.text, request.draft.content)
+    return actor_review_evidence(actor_required(context), request.draft.content, context.conversation,
+                                 actor_evidence(context, draft=request.draft.content), request.future_facts)
+
+
+def actor_review_evidence(frame: str, draft: str, conversation: list[ConversationTurn],
+                          public: tuple[PromptEvidence, ...], future: list[Fact]) -> SimulationPromptInput:
+    """Keep the draft-specific evidence and private future constraints on the checker side."""
+    required = frame + "\nDraft to review:\n" + draft
+    required += "\nLatest exchange:\n" + "\n".join(conversation_text(turn) for turn in conversation[-2:])
+    evidence = list(public)
+    for index, fact in enumerate(future):
+        score = relevance(fact.text, draft)
         evidence.append(PromptEvidence(f"future:{fact.id}", "Future constraint: " + fact_text(fact),
                                        score * 10, 100000 + index))
     return SimulationPromptInput("simulation actor review", "", None, required, tuple(evidence))

@@ -184,19 +184,26 @@ class StructureBinder:
             return BindingResult(receipt=BinderReceipt(disposition=BinderDisposition.Exhausted,
                 build_id=built.build_id, attempt_id=self.runtime.last_attempt_id, displayed_ids=fitted_ids))
 
-        drafts: list[StructureDraft] = []
-        for group in answer.structures:
-            chosen = [members[label] for label in group.members]
-            links = [StructureRelation(source_id=chosen[edge.source - 1].record_id, relation=edge.relation,
-                    target_id=chosen[edge.target - 1].record_id) for edge in group.relations]
-            chronological_ids = [member.record_id for member in request.members if member.label in group.members]
-            affect = [member for member in chosen if member.salience is not None]
-            salience = [member.salience for member in affect if member.salience is not None]
-            target, _ = resolve_target(group.target, request.targets)
-            drafts.append(StructureDraft(builder=BINDER, kind="binding", theme=group.theme, reason=group.reason,
-                record_ids=chronological_ids, target_shard=request.targets[target], relations=links,
-                salience=round(fmean(salience), 4) if salience else 0.0,
-                valence=round(fmean(member.valence or 0.0 for member in affect), 4) if affect else 0.0))
+        drafts = resolve_bindings(request, answer)
         disposition = BinderDisposition.Bound if drafts else BinderDisposition.NoGroup
         return BindingResult(structures=drafts, receipt=BinderReceipt(disposition=disposition,
             build_id=built.build_id, attempt_id=self.runtime.last_attempt_id, displayed_ids=fitted_ids))
+
+
+def resolve_bindings(request: BinderInput, answer: BinderAnswer) -> list[StructureDraft]:
+    """Translate a validated answer into the chronological drafts presented to attention."""
+    members = {member.label: member for member in request.members}
+    drafts: list[StructureDraft] = []
+    for group in answer.structures:
+        chosen = [members[label] for label in group.members]
+        links = [StructureRelation(source_id=chosen[edge.source - 1].record_id, relation=edge.relation,
+                target_id=chosen[edge.target - 1].record_id) for edge in group.relations]
+        chronological_ids = [member.record_id for member in request.members if member.label in group.members]
+        affect = [member for member in chosen if member.salience is not None]
+        salience = [member.salience for member in affect if member.salience is not None]
+        target, _ = resolve_target(group.target, request.targets)
+        drafts.append(StructureDraft(builder=BINDER, kind="binding", theme=group.theme, reason=group.reason,
+            record_ids=chronological_ids, target_shard=request.targets[target], relations=links,
+            salience=round(fmean(salience), 4) if salience else 0.0,
+            valence=round(fmean(member.valence or 0.0 for member in affect), 4) if affect else 0.0))
+    return drafts

@@ -88,7 +88,7 @@ from workflows.main_cognition.codelet_registry import (
     CodeletDefinition, activation_score, add_rating, apply_pathway_boost, fill,
     load_definitions, mark_fired, pathway_boosts, ranked, wave_sizes,
 )
-from workflows.main_cognition.csm_view import Embedder, csm_protected, render_story, story_line, story_tokens
+from workflows.main_cognition.csm_view import Embedder, StoredVectors, csm_protected, render_story, story_line, story_tokens
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.appraise import partner_entity
@@ -325,7 +325,7 @@ def select(context: RoleContext, work: CycleWork, frame: CodeletFrame, candidate
                            validation_context=CodeletRatingCheck(names=frozenset(names))) or CodeletRatings()
 
 
-def enter(work: CycleWork, embedder: Embedder, *, record_id: int, codelet: str, content: str, activation: float,
+def enter(work: CycleWork, embedder: Embedder | StoredVectors, *, record_id: int, codelet: str, content: str, activation: float,
           valence: float, salience: float, shard: ShardKey) -> None:
     """Add one new percept or recommendation record to the CSM under its pending id."""
     tick = provisional_tick(work)
@@ -336,7 +336,25 @@ def enter(work: CycleWork, embedder: Embedder, *, record_id: int, codelet: str, 
         valence=valence, salience=salience, shard_hint=shard), codelet, embedder.comparison_vectors(work.state.csm, record_id))
 
 
-def integrate(work: CycleWork, embedder: Embedder, definition: CodeletDefinition, job: CodeletJob,
+def appraise_variant(work: CycleWork, variant: CodeletVariant) -> float:
+    """Apply mini-appraisals before CSM insertion. Return the recommendation's initial activation."""
+    bias = compute_attention_bias(work.state.mental_state)
+    entity = partner_entity(work)
+    for percept in variant.percepts:
+        appraisal_state, delta = percept_affect(work.state.mental_state, percept.appraisal_general,
+                                               percept.appraisal_social, entity_id=entity)
+        percept.appraisal_vec = appraisal_state.to_list()
+        percept.delta_vec = delta
+        percept.activation = round(affect_term(percept.valence, percept.salience, bias), 4)
+    count = len(variant.percepts)
+    variant.salience = round(math.fsum(item.salience for item in variant.percepts) / count, 4)
+    variant.valence = round(math.fsum(item.valence for item in variant.percepts) / count, 4)
+    variant.recommendation_vec = [math.fsum(values) / count for values in zip(*(item.appraisal_vec for item in variant.percepts))]
+    variant.recommendation_delta_vec = [math.fsum(values) for values in zip(*(item.delta_vec for item in variant.percepts))]
+    return round(affect_term(variant.valence, variant.salience, bias), 4)
+
+
+def integrate(work: CycleWork, embedder: Embedder | StoredVectors, definition: CodeletDefinition, job: CodeletJob,
               result: JobResult, registered: set[str], codelets: CodeletsResult) -> None:
     """Apply one codelet run to the cycle. Runs in the phase thread, in run order.
 
@@ -350,33 +368,20 @@ def integrate(work: CycleWork, embedder: Embedder, definition: CodeletDefinition
         return
     state = work.state
     tick = provisional_tick(work)
-    bias = compute_attention_bias(state.mental_state)
-    entity = partner_entity(work)
     for record in result.records:
         work.records.setdefault(record.record_id, record)
     produced: list[int] = []
     for variant in result.variants:
+        activation = appraise_variant(work, variant)
         for percept in variant.percepts:
-            appraisal_state, delta = percept_affect(state.mental_state, percept.appraisal_general,
-                                                    percept.appraisal_social, entity_id=entity)
-            percept.appraisal_vec = appraisal_state.to_list()
-            percept.delta_vec = delta
             percept.record_id = work.allocate_pending_id()
-            percept.activation = round(affect_term(percept.valence, percept.salience, bias), 4)
             enter(work, embedder, record_id=percept.record_id, codelet=definition.name, content=percept.text,
                   activation=percept.activation, valence=percept.valence, salience=percept.salience,
                   shard=variant.target_shard)
             produced.append(percept.record_id)
-        # The recommendation record carries the mean appraisal state and the
-        # summed delta of its percepts, like the old CodeletOutput feature.
-        count = len(variant.percepts)
-        variant.salience = round(math.fsum(item.salience for item in variant.percepts) / count, 4)
-        variant.valence = round(math.fsum(item.valence for item in variant.percepts) / count, 4)
-        variant.recommendation_vec = [math.fsum(values) / count for values in zip(*(item.appraisal_vec for item in variant.percepts))]
-        variant.recommendation_delta_vec = [math.fsum(values) for values in zip(*(item.delta_vec for item in variant.percepts))]
         variant.recommendation_id = work.allocate_pending_id()
         enter(work, embedder, record_id=variant.recommendation_id, codelet=definition.name,
-              content=variant.recommendation, activation=round(affect_term(variant.valence, variant.salience, bias), 4),
+              content=variant.recommendation, activation=activation,
               valence=variant.valence, salience=variant.salience, shard=variant.target_shard)
         produced.append(variant.recommendation_id)
         for record_id in variant.about_ids:

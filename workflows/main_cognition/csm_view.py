@@ -126,6 +126,29 @@ class Embedder:
                 record.embedding = vector
 
 
+class StoredVectors:
+    """Supply recorded vectors to the same merge operation during isolated replay."""
+
+    def __init__(self, records: dict[int, RecordView], by_content: dict[str, list[float]]) -> None:
+        self.records = records
+        self.by_content = by_content
+
+    def comparison_vectors(self, csm: SituationalModel, record_id: int) -> dict[int, list[float]]:
+        if any(existing.represents({record_id}) for existing in csm.items.values()):
+            return {}
+        vectors: dict[int, list[float]] = {}
+        for key in [*csm.items, record_id]:
+            record = self.records.get(key)
+            if record is None:
+                raise MissingRetrievalVectors([key])
+            if not record.embedding and key < 0:
+                record.embedding = self.by_content.get(record.content, [])
+            if not record.embedding:
+                raise MissingRetrievalVectors([key])
+            vectors[key] = record.embedding
+        return vectors
+
+
 def workspace_requirements() -> WorkspaceRequirementConfig:
     """Read the content requirements of ``workspace.yaml``. An invalid file raises."""
     return load_workspace_requirements(WORKSPACE_FILE)
@@ -148,7 +171,7 @@ def csm_protected(work: CycleWork) -> set[int]:
     return protected_ids(work.state.csm, workspace_requirements().csm, work.records, match_context(work))
 
 
-def enter_retrieval(work: CycleWork, embedder: Embedder, expectation_ids: Iterable[int] = ()) -> list[int]:
+def enter_retrieval(work: CycleWork, embedder: Embedder | None, expectation_ids: Iterable[int] = ()) -> list[int]:
     """Add the retrieval candidates of this cycle to the CSM. Return the removed ids.
 
     Entries and their start activation:
@@ -195,12 +218,27 @@ def enter_retrieval(work: CycleWork, embedder: Embedder, expectation_ids: Iterab
                    for goal in request.active_goal_records)
     expected = [SituationalItem(record_id=record_id, entered_tick=tick, last_boost_tick=tick,
                                 activation=CSM_EXPECTATION_ACTIVATION) for record_id in expectation_ids]
-    embedder.prefetch_records([*csm.items, *(entry.record_id for entry in [*entries, *expected])])
+    keys = [*csm.items, *(entry.record_id for entry in [*entries, *expected])]
+    # Historical replay has only the frozen vectors. Never fetch replacements for it.
+    if embedder is not None:
+        embedder.prefetch_records(keys)
+    vectors = {key: work.records[key].embedding for key in keys}
+    missing = [key for key, vector in vectors.items() if not vector]
+    if missing:
+        raise MissingRetrievalVectors(missing)
     for entry in entries:
-        csm.add_or_boost(entry, RETRIEVAL, embedder.comparison_vectors(csm, entry.record_id))
+        csm.add_or_boost(entry, RETRIEVAL, vectors)
     for entry in expected:
-        csm.add_or_boost(entry, EXPECTATION, embedder.comparison_vectors(csm, entry.record_id))
+        csm.add_or_boost(entry, EXPECTATION, vectors)
     return csm.prune(csm_protected(work))
+
+
+class MissingRetrievalVectors(ValueError):
+    """Records required for content merging had no vector at the retrieval boundary."""
+
+    def __init__(self, record_ids: list[int]) -> None:
+        super().__init__(f"Missing retrieval vectors for records {record_ids}.")
+        self.record_ids = record_ids
 
 
 __all__ = ["EXPECTATION", "Embedder", "RETRIEVAL", "WORKSPACE_FILE", "csm_protected", "enter_retrieval", "match_context",

@@ -74,7 +74,7 @@ def replied_after(rows: Sequence[Mapping[str, JsonValue]], delivery_id: str, sou
             return True
     return False
 from simulation.personas import fork_home
-from simulation.plans import ActorPacing, ScenarioPlan, SceneCompletion, SimulationTiming, Step, facts_for_scene
+from simulation.plans import ActorPacing, ScenarioPlan, SceneCompletion, SimulationTiming, StageJudgment, Step, facts_for_scene
 from simulation.run_files import RunFiles
 from simulation.source import FrozenSource, freeze_source
 from simulation.analysis import AnalysisSettings, analyze_run
@@ -142,6 +142,28 @@ class StagePosition(BaseModel):
     pending_input: PendingActorInput | None
     participants: list[ParticipantSelection]
     timeline: list[DeliveryEvidence]
+
+
+@dataclass(frozen=True, slots=True)
+class StageTransition:
+    """Directive applied after one successful delivery, before the next turn."""
+
+    scene_turns: int
+    new_fact_ids: tuple[str, ...]
+    advance: bool
+
+
+def stage_transition(run_id: str, step: Step, deliveries: Sequence[DeliveryEvidence],
+                     delivered_facts: set[str], judgment: StageJudgment) -> StageTransition:
+    """Apply the director's fact and minimum-turn gates without saving or starting another turn."""
+    if judgment.failure:
+        raise RuntimeError(f"Scenario director reported failure: {judgment.failure}")
+    new_facts = tuple(set(judgment.supported_fact_ids) - delivered_facts)
+    prefix = f"{run_id}:stage:{step.id}:turn:"
+    turns = sum(1 for row in deliveries
+                if row.kind == "actor" and row.delivery_id and row.delivery_id.startswith(prefix))
+    complete = judgment.step_complete and set(step.fact_ids).issubset(delivered_facts.union(new_facts))
+    return StageTransition(turns, new_facts, complete and turns >= step.minimum_turns)
 
 
 def participant_body_endpoint(participant: Mapping[str, JsonValue]) -> str | None:
@@ -758,16 +780,11 @@ class RunEngine:
         judgment = agents.judge(StageContext(scenario=self.plan, stage=step,
             companion_name=profile.companion_name,
             conversation=deliveries, delivered_fact_ids=list(facts)))
-        if judgment.failure:
-            raise RuntimeError(f"Scenario director reported failure: {judgment.failure}")
-        supported = set(judgment.supported_fact_ids)
-        for fact_id in supported - delivered_facts:
+        transition = stage_transition(self.root.name, step, deliveries, delivered_facts, judgment)
+        for fact_id in transition.new_fact_ids:
             evidence = judgment.fact_evidence[fact_id]
             facts[fact_id] = {"delivery_id": evidence[0], "delivery_ids": list[JsonValue](evidence), "reason": judgment.reason}
-        scene_prefix = f"{self.root.name}:stage:{step.id}:turn:"
-        scene_turns = sum(1 for row in deliveries
-                          if row.kind == "actor" and row.delivery_id and row.delivery_id.startswith(scene_prefix))
-        if judgment.step_complete and set(step.fact_ids).issubset(facts) and scene_turns >= step.minimum_turns:
+        if transition.advance:
             self.state["step_index"] = position.step_index + 1
         self.state["turn"] = turn + 1
         self.state["pending_input"] = None

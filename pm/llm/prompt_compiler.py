@@ -1,4 +1,4 @@
-﻿"""Run one compiled prompt with the configured model session and its existing owners.
+"""Run one compiled prompt with the configured model session and its existing owners.
 
 The workflow supplies the response model and its semantic validation context.
 The runtime pins deployment before selection, persists the build before sending
@@ -197,14 +197,21 @@ class CompilerRuntime:
         candidate = binding.model_copy(update={"bundle_id": candidate_id, "offline_experiment": True})  # pm-lint: allow PM005 -- frozen experiment identity
         return PromptCompiler().compile(contract, spec, candidate)
 
-    def build(self, plan: Plan, snapshot: BuildSnapshot) -> BuiltPrompt:
+    def build(self, plan: Plan, snapshot: BuildSnapshot, *, recorded: SavedBuild | None = None) -> BuiltPrompt:
+        """Only isolated candidates may reuse exact recorded preparation without a service call."""
         self.session.check_cancelled()
         prepared: PreparedInputs | None = None
         try:
             started = monotonic()
             control = self.control
             inputs = PromptInputs()
-            if plan.spec.oracles:
+            if recorded is not None:
+                if (not plan.binding.offline_experiment or not recorded.plan.binding.offline_experiment
+                        or recorded.plan.contract != plan.contract or recorded.plan.spec != plan.spec
+                        or recorded.snapshot != snapshot or recorded.continuation is not None):
+                    raise ValueError("Preparation requires an identical captured experiment, recipe and snapshot.")
+                prepared = recorded.prepared
+            elif plan.spec.oracles:
                 service = CompilerAssessmentService.from_connection(self.session.model.connection, self.session.model.live_test, self.embedding)
                 service.client.study_budget = self.study_budget
                 if service.embedding_client is not None:
@@ -213,7 +220,7 @@ class CompilerRuntime:
                 prepared = asyncio.run(inputs.prepare(plan, snapshot, control))
             else:
                 prepared = inputs.capture(plan, snapshot, control)
-            if any(policy.brief is not None for policy in plan.spec.sources):
+            if recorded is None and any(policy.brief is not None for policy in plan.spec.sources):
                 briefs = BriefStore(self.store.path).capture(plan.contract,plan.spec,snapshot)
                 prepared = prepared.model_copy(update={"briefs":briefs})  # pm-lint: allow PM005 -- captured available and unavailable artifacts
             self.session.check_cancelled()

@@ -4,6 +4,8 @@ See :mod:`workflows.input_triage.host` for classification and dispatch ordering.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from pm.memory.snapshot import Snapshot
 from pm.memory.store import MemoryStore
 from pm.memory.write_batch import WriteBatch
@@ -11,9 +13,9 @@ from pm.records.enums import ActionType, FeatureType, InterlocusType, SourceKind
 from pm.records.lineage import RecordLineage
 from pm.records.memory_records import ActionSchemaRecord, Feature
 from pm.records.workspace import SELF_SHARD, ShardKey
-from workflows.input_triage.schemas import EarlyTriageAssessment
+from workflows.input_triage.schemas import BodyRunTarget, EarlyTriageAssessment
 from workflows.main_cognition.catalogue import WorkflowCatalogue
-from workflows.main_cognition.schemas import ActionArguments, ActionRequest, RecordMetadataView, Stimulus
+from workflows.main_cognition.schemas import ActionArguments, ActionRequest, RecordMetadataView, Stimulus, TriageItem
 from workflows.public_speech.dependencies import latest_partner_input
 
 
@@ -22,6 +24,31 @@ def is_public_player_dialogue(source: Feature) -> bool:
     return (source.feature_type == FeatureType.Dialogue and source.causal
             and source.interlocus == InterlocusType.Public and source.provenance is not None
             and source.provenance.source_kind == SourceKind.User)
+
+
+@dataclass(frozen=True, slots=True)
+class RequestedControl:
+    """A possible control before checking the live source and committing any action."""
+    workflow: str
+    arguments: ActionArguments
+
+
+def select_control(item: TriageItem, target: BodyRunTarget | None, enabled: set[str], *,
+                   allow_start: bool) -> RequestedControl | None:
+    """Resolve the control offered by the catalogue or an existing body run."""
+    if item.body_operation and target:
+        if item.body_operation == "resume" and target.state != "cancelled":
+            return None
+        if item.body_operation in {"stop", "update"} and target.state == "cancelled":
+            return None
+        operation = "terminate" if item.body_operation in {"stop", "yield"} else item.body_operation
+        arguments = ActionArguments(operation=operation, run_id=target.run_id, expected_epoch=target.execution_epoch,
+                                    yield_body=item.body_operation == "yield")
+        return RequestedControl("self_management", arguments)
+    task = item.workflow_task
+    if allow_start and task is not None and task.workflow_name in enabled:
+        return RequestedControl(task.workflow_name, ActionArguments(constraints=list(task.constraints)))
+    return None
 
 
 def stage_workflow_requests(ghost: MemoryStore, view: Snapshot, batch: WriteBatch,
@@ -35,22 +62,11 @@ def stage_workflow_requests(ghost: MemoryStore, view: Snapshot, batch: WriteBatc
     admitted: dict[int, int] = {}  # pm-lint: allow PM004 -- action IDs indexed by source knoxel ID
     enabled = {option.name for option in catalogue.direct_request_options()}
     for item in assessment.result.items:
-        task = item.workflow_task
-        target = assessment.body_target
-        if item.body_operation and target:
-            if item.body_operation == "resume" and target.state != "cancelled":
-                continue
-            if item.body_operation in {"stop", "update"} and target.state == "cancelled":
-                continue
-            name = "self_management"
-            operation = "terminate" if item.body_operation in {"stop", "yield"} else item.body_operation
-            arguments = ActionArguments(operation=operation, run_id=target.run_id, expected_epoch=target.execution_epoch,
-                                        yield_body=item.body_operation == "yield")
-        elif allow_start and task is not None and task.workflow_name in enabled:
-            name = task.workflow_name
-            arguments = ActionArguments(constraints=list(task.constraints))
-        else:
+        control = select_control(item, assessment.body_target, enabled, allow_start=allow_start)
+        if control is None:
             continue
+        name = control.workflow
+        arguments = control.arguments
         source = view.get(item.knoxel_id)
         if not isinstance(source, Feature) or source.feature_type != FeatureType.Dialogue:
             raise TypeError(f"Workflow request {item.knoxel_id} requires a dialogue input.")

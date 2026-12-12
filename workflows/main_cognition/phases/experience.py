@@ -284,7 +284,7 @@ def enter_self_tail(work: CycleWork, record_id: int) -> None:
     change.tail_ids = list(shard.tail_ids)
 
 
-def _record(work: CycleWork, text: str) -> int:
+def record_experience(work: CycleWork, text: str) -> int:
     """Add a pending ``SubjectiveExperience`` view to the cycle records and return its id."""
     request = work.request
     record_id = work.allocate_pending_id()
@@ -317,7 +317,7 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
             capture_settings=role_model(context.runtime).capture_settings("main-cognition"))
     raw = experience_continuation(context, build_messages(work, prompts, prefix, seed))
     text = f"{seed}{continuation(raw, seed)}{focus_phrase(work, prompts)}".strip()
-    record_id = _record(work, text)
+    record_id = record_experience(work, text)
     enter_self_tail(work, record_id)
     work.experience = ExperienceResult(text=text, seed=seed, record_id=record_id)
 
@@ -340,7 +340,7 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
             texts = wait_model_futures(futures, session.cancel)
     for item, raw_group in zip(work.experience.groups, texts, strict=True):
         item.text = f"{seed}{continuation(raw_group, seed)}{focus_phrase(work, prompts, item.key)}".strip()
-        item.record_id = _record(work, item.text)
+        item.record_id = record_experience(work, item.text)
         enter_self_tail(work, item.record_id)
     work.receipt("experience", f"experience of {len(text)} characters, {len(seed)} seed characters; "
                                f"{len(keys)} group experiences")
@@ -361,6 +361,7 @@ __all__ = [
     "experience_groups",
     "focus_phrase",
     "load_experience_prompts",
+    "record_experience",
     "render_entered",
     "run",
     "seed_phrases",

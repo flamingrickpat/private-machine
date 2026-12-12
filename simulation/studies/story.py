@@ -91,7 +91,7 @@ class StoryStudy:
         wire = TypeAdapter(StoryPrompts).dump_python(prompts, mode="json", exclude_unset=True)
         return Recipe(title, safe_dump(wire, sort_keys=False, allow_unicode=True), baseline.editable)
 
-    def replay(self, trial: Trial) -> Product:
+    def replay(self, trial: Trial, *, study_seed: int | None = None) -> Product:
         """Run the kernel with the study cancellation signal and charge every physical POST."""
         path = trial.case.packet
         if path is None:
@@ -135,7 +135,7 @@ class StoryStudy:
         profile = ExperienceProfile.load(WORKFLOW_DIR / "optimization.yaml")
         rubric = "\n".join(f"{aspect.id}: {aspect.rubric}" for aspect in profile.aspects)
         prompts = TypeAdapter(StoryPrompts).validate_python(safe_load(trial.recipe.yaml_text))
-        payload = StoryReplayRequest(request=request, prompts=prompts)
+        payload = StoryReplayRequest(request=request, prompts=prompts, study_seed=study_seed)
         job = WorkflowRequest("replay", payload.model_dump(mode="json"))  # pm-lint: allow PM007 -- kernel inbox
         stage = LazyStageModel(resolve_connection(trial.config), ModelActivation(trial.output / "replay.db"))
         stage.ensure_client(cancel=trial.stop).client.study_budget = trial.budget
