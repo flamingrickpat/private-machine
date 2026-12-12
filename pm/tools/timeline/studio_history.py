@@ -125,7 +125,7 @@ class StudyIndex:
                 recipes = self.database.execute("""SELECT DISTINCT json_extract(b.body,'$.prompt_id')
                     FROM compiler_study_events e JOIN compiler_blobs b ON b.digest=e.detail
                     WHERE e.run_id=? AND json_extract(e.event,'$.kind') IN
-                    ('baseline','context proposal','layout proposal','instruction proposal','reflection')""", (key,))
+                    ('baseline','agent recipe','context proposal','layout proposal','instruction proposal','reflection')""", (key,))
                 agents.update(name for (name,) in recipes if name)
                 runs[key] = StudySummary(run_id=key, events=count, updated=updated,
                                          agents=tuple(sorted(agents)), ghost_run=False)
@@ -138,22 +138,23 @@ class StudyIndex:
         owner = jobs[0].agents[0] if jobs else None
         rows = self.database.execute("""SELECT e.id,e.created_utc,e.event,b.prompt_id,
             CASE WHEN json_valid(d.body) THEN json_extract(d.body,'$.split') END,
-            CASE WHEN json_valid(d.body) THEN json_extract(d.body,'$.source_build') END,
+            CASE WHEN json_valid(d.body) THEN coalesce(json_extract(d.body,'$.source_build'),json_extract(d.body,'$.case.key')) END,
             CASE WHEN json_valid(d.body) THEN coalesce(json_extract(d.body,'$.replay_attempt'),
                 json_extract(d.body,'$.attempt_id')) END,
             CASE WHEN json_valid(d.body) THEN coalesce(json_extract(d.body,'$.prompt_id'),
                 json_extract(d.body,'$.spec.prompt_id')) END,
             CASE WHEN json_valid(d.body) THEN json_extract(d.body,'$.source_valid') END,
-            CASE WHEN json_valid(d.body) THEN json_extract(d.body,'$.valid') END
+            CASE WHEN json_valid(d.body) THEN coalesce(json_extract(d.body,'$.valid'),json_extract(d.body,'$.product.valid')) END,
+            CASE WHEN json_valid(d.body) THEN json_extract(d.body,'$.generation.calls') END
             FROM compiler_study_events e LEFT JOIN compiler_builds b ON b.build_id=json_extract(e.event,'$.build_id')
             LEFT JOIN compiler_blobs d ON d.digest=e.detail AND json_extract(e.event,'$.kind') IN
-                ('sample','agent replay','baseline','context proposal','layout proposal','instruction proposal','reflection','request preview',
+                ('sample','agent replay','agent recipe','baseline','context proposal','layout proposal','instruction proposal','reflection','request preview',
                  'request sample','preview','selection')
             WHERE e.run_id=? ORDER BY e.id""", (run,))
         summary_rows: list[EventSummary] = []
-        for number, utc, body, agent, split, source, attempt, spec_agent, source_valid, replay_valid in rows:
+        for number, utc, body, agent, split, source, attempt, spec_agent, source_valid, replay_valid, calls in rows:
             event = StudyEvent.model_validate_json(body)
-            retry_count: int | None = None
+            retry_count: int | None = max(0, calls - 1) if calls is not None else None
             initial_build: str | None = None
             if attempt and "compiler_attempts" in self.tables:
                 # A repair can have its own compiled build. Follow the saved call lineage.

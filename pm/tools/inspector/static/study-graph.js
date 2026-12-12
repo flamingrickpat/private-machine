@@ -18,6 +18,7 @@ import { renderedChanges, rendererChanges } from "./projection-comparison.js";
 import { knoxelLink } from "./record-links.js";
 
 const declarations = new Set([
+  "agent recipe",
   "baseline",
   "context proposal",
   "layout proposal",
@@ -28,6 +29,7 @@ const declarations = new Set([
   "preview",
 ]);
 const outcomes = new Set([
+  "agent replay",
   "sample",
   "accepted sample",
   "retained after rejection",
@@ -140,10 +142,46 @@ function replayScorecard(decision, nodes) {
   return fold("Replay performance by version", panel, true);
 }
 
+function rankingScorecard(report) {
+  const panel = make("section", null, "inv-scorecard");
+  panel.append(make("p", report.decision));
+  const paired = report.ranking.some((entry) => entry.development.quality);
+  if (paired) {
+    panel.append(
+      make("p", "Margins compare each version with the baseline, from −1 to +1. Positive values favor the version. Each time block has equal weight. Coverage excludes unknown verdicts.", "inv-note"),
+      make("p", "Serving model " + report.model + " · Reviewer " + report.reviewer + " · Proposer " + report.proposer),
+      make("p", report.missed_controls + " missed checks out of " + report.controls + " controls"),
+    );
+  }
+  const clip = make("div", null, "inv-score-table");
+  const table = make("table");
+  const heading = table.createTHead().insertRow();
+  const columns = paired ? ["Margin", "Coverage", "Downstream", "Critical", "Retries"] : ["Mean points"];
+  for (const label of ["Version", "Split", "Cases", ...columns, "Failures"]) heading.append(make("th", label));
+  const body = table.createTBody();
+  const margin = (metric) => metric?.coverage > 0 ? metric.margin.toFixed(3) : "—";
+  for (const entry of report.ranking) {
+    const title = entry.title + (entry.file === report.selected ? " (selected)" : entry.file === report.development_winner ? " (development winner)" : "");
+    for (const split of ["development", "confirmation"]) {
+      const score = entry[split];
+      if (!score) continue;
+      const row = body.insertRow();
+      const values = paired
+        ? [margin(score.quality), pct(score.quality.coverage), margin(score.consequence), score.critical, score.repairs]
+        : [score.mean_points.toFixed(2)];
+      for (const value of [title, pretty(split), score.cases, ...values, score.failures]) row.insertCell().textContent = value;
+    }
+  }
+  clip.append(table);
+  panel.append(clip);
+  return fold("Replay performance by version", panel, true);
+}
+
 function sampleResult(event) {
   if (event.source_valid === false)
     return event.replay_valid ? "Valid · unscored" : "Rejected · unscored";
   if (event.replay_valid === false) return "Rejected";
+  if (event.kind === "agent replay" && event.replay_valid) return "Valid";
   return pct(event.quality);
 }
 function retryLabel(retries) {
@@ -185,6 +223,7 @@ export function versions(events) {
     node.events.push(e);
     if (declaration && e.parent && e.parent !== e.candidate) node.parents.add(e.parent);
     if (e.kind === "baseline") node.title = "Baseline";
+    if (e.kind === "agent recipe" || e.kind === "agent replay") node.title = e.title;
     if (e.kind === "context proposal") {
       const cap = e.title.match(/up to (\d+) optional candidates/i);
       node.title = cap
@@ -603,7 +642,7 @@ export async function renderStudy(root, run, agent, params, signal) {
   section.append(header);
   const workspace = run.run_id.startsWith("playground-");
   header.append(
-    make("h2", workspace ? "Playground history" : run.ghost_run ? "Triage optimization" : pretty(run.run_id)),
+    make("h2", workspace ? "Playground history" : run.ghost_run ? pretty(agent) + " optimization" : pretty(run.run_id)),
   );
   const when = stamp(run.updated);
   const sampleCount = nodes.reduce((n, node) => n + node.samples.length, 0);
@@ -670,7 +709,9 @@ export async function renderStudy(root, run, agent, params, signal) {
     section.append(report);
     await showEvaluation(String(initialReport.id));
   }
-  if (run.ghost_run) {
+  const ranking = events.findLast((e) => e.kind === "agent ranking");
+  const agentStudy = ranking || events.some((e) => e.kind === "agent replay" || e.kind === "agent recipe");
+  if (run.ghost_run && !agentStudy) {
     const guide = make("div");
     for (const [label, explanation] of [
       ["Case replay", "One recipe processes one saved input. Each retry adds another model call for that same input."],
@@ -692,8 +733,17 @@ export async function renderStudy(root, run, agent, params, signal) {
   };
   const selection = events.findLast((e) => e.kind === "selection");
   let winner;
+  if (ranking) {
+    const report = JSON.parse(await read("event", { record: ranking.id }));
+    const chosen = report.ranking.find((entry) => entry.file === report.selected);
+    if (chosen) {
+      const matches = nodes.filter((n) => chosen.fingerprint ? n.id === chosen.fingerprint : n.title === chosen.title);
+      if (matches.length === 1) winner = matches[0];
+    }
+    section.append(rankingScorecard(report));
+  }
   if (status.run_id === run.run_id) {
-    statusBar.textContent = status.message;
+    statusBar.textContent = (status.adopted ? "Active on this ghost · " : "") + status.message;
     if (selection) {
       const decision = JSON.parse(await read("event", { record: selection.id }));
       const chosen = nodes.find((n) => n.id === decision.selected);
@@ -740,7 +790,7 @@ export async function renderStudy(root, run, agent, params, signal) {
       statusBar.append(make("small", status.route_warning));
       statusBar.classList.add("inv-error");
     }
-    if (status.candidate_bundle) {
+    if (status.candidate_bundle || status.yaml_path || (ranking && status.state === "completed")) {
       const recipe = make("a", "Download selected YAML");
       const file = new URL("api/optimization/recipe", document.baseURI);
       file.search = new URLSearchParams(location.search);
@@ -750,6 +800,17 @@ export async function renderStudy(root, run, agent, params, signal) {
       recipe.title = status.yaml_path || "Saved in ghost.db";
       header.append(recipe);
     }
+    if (status.can_rollback)
+      header.append(
+        control(
+          "Restore previous recipe",
+          async () => {
+            await api("api/optimization/rollback", {}, signal, { run_id: run.run_id });
+            location.reload();
+          },
+          error,
+        ),
+      );
     if (status.can_adopt)
       header.append(
         control(
@@ -757,7 +818,7 @@ export async function renderStudy(root, run, agent, params, signal) {
           async () => {
             const result = await api("api/optimization/adopt", {}, signal, { run_id: run.run_id });
             statusBar.textContent = result.message || "Adopted by this ghost.";
-            header.querySelector("button")?.remove();
+            location.reload();
           },
           error,
         ),
@@ -966,6 +1027,7 @@ export async function renderStudy(root, run, agent, params, signal) {
     return;
   }
   const numeric = events.filter((e) => e.kind === "sample" && Number.isFinite(e.quality));
+  const filterable = agentStudy ? events.filter((e) => e.kind === "agent replay") : numeric;
   let scope = params.get("split") || "all",
     expanded = params.get("attempts") === "1";
   const first =
@@ -1003,14 +1065,15 @@ export async function renderStudy(root, run, agent, params, signal) {
   expandLabel.append(expand, run.ghost_run ? " Show case replays" : " Show attempts");
   const filter = make("select");
   filter.setAttribute("aria-label", "Rating sample split");
-  filter.append(new Option("All scored samples", "all"));
-  for (const key of new Set(numeric.map((e) => e.split).filter(Boolean)))
+  filter.append(new Option(agentStudy ? "All replays" : "All scored samples", "all"));
+  for (const key of new Set(filterable.map((e) => e.split).filter(Boolean)))
     filter.append(new Option(pretty(key) + " samples", key));
   filter.value = scope;
   graphHeader.append(expandLabel);
   if (filter.options.length > 1) graphHeader.append(filter);
   const legend = make("p", null, "inv-legend");
-  if (run.ghost_run) legend.append(make("strong", "Agreement on validated source decisions"));
+  if (run.ghost_run && !agentStudy) legend.append(make("strong", "Agreement on validated source decisions"));
+  if (agentStudy) legend.hidden = true;
   for (const [cls, text] of [
     ["high", "90–100%"],
     ["mid", "50–89%"],
@@ -1171,10 +1234,10 @@ export async function renderStudy(root, run, agent, params, signal) {
           valid +
             " of " +
             measured.length +
-            " replays passed validation. " +
-            fallbacks +
+            " replays passed validation." +
+            (agentStudy ? "" : " " + fallbacks +
             (fallbacks === 1 ? " original run used" : " original runs used") +
-            " the host fallback. Agreement uses only scored cases.",
+            " the host fallback. Agreement uses only scored cases."),
         ),
       );
     }
@@ -1211,7 +1274,7 @@ export async function renderStudy(root, run, agent, params, signal) {
       const rows = make("div", null, "inv-samples");
       function fill() {
         const matches = subset.filter((e) =>
-          (e.kind + " " + e.title + " " + (e.split || "")).toLowerCase().includes(search.value.toLowerCase()),
+          (e.kind + " " + e.title + " " + (e.split || "") + " " + (e.source_build || "")).toLowerCase().includes(search.value.toLowerCase()),
         );
         if (order.value === "Lowest score")
           matches.sort((a, b) => (a.quality ?? Infinity) - (b.quality ?? Infinity));
@@ -1222,14 +1285,14 @@ export async function renderStudy(root, run, agent, params, signal) {
         rows.replaceChildren();
         for (const e of matches) {
           const button = control("", () => showEvent(e), error, "inv-sample");
-          const title = workspace ? pretty(e.kind) : e.title;
+          const title = workspace ? pretty(e.kind) : e.kind === "agent replay" ? pretty(e.split) + " · " + e.source_build : e.title;
           button.append(
             make("strong", title),
             e.source_build ? retryLabel(e.retry_count) : make("span", e.split || pretty(e.kind)),
             make("span", e.input_tokens == null ? "—" : count(e.input_tokens) + " tok"),
             make("b", sampleResult(e), "score " + ratingClass(e.quality)),
           );
-          if (e.source_build) button.lastChild.title = e.source_valid === false
+          if (e.source_build && !agentStudy) button.lastChild.title = e.source_valid === false
             ? "The original run used a fallback, so agreement cannot be scored."
             : "Agreement with the recorded category and controls.";
           rows.append(button);
@@ -1246,7 +1309,7 @@ export async function renderStudy(root, run, agent, params, signal) {
     const [left, right] = await Promise.all([spec(base), spec(selected)]);
     if (epoch !== revision || signal.aborted) return;
     const projectionChanged = left && right && left.projection !== right.projection;
-    if (mode === "yaml") {
+    if (mode === "yaml" && left && right) {
       const key = base + ":" + selected;
       if (!cache.has(key)) cache.set(key, read("recipe_comparison", { before: base, after: selected }));
       const saved = await cache.get(key);

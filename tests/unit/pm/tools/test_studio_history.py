@@ -14,6 +14,30 @@ from pm.tools.timeline.studio_history import StudyIndex
 
 
 class StudyIndexTests(unittest.TestCase):
+    def test_agent_replays_keep_validation_separate_from_agreement(self) -> None:
+        spec = ResolvedSpec.load(REPO_ROOT / "workflows/input_triage/compiler.yaml")
+        with TemporaryDirectory() as output:
+            path = Path(output) / "ghost.db"
+            store = TraceStore(path)
+            journal = StudyHistory(path, "paired")
+            journal.append(StudyEvent(run_id="paired", kind="agent recipe", title="Baseline", candidate=spec.fingerprint()),
+                           spec.model_dump_json())  # pm-lint: allow PM007 -- stored resolved recipe
+            event = StudyEvent(run_id="paired", kind="agent replay", title="Baseline", candidate=spec.fingerprint())
+            journal.append(event, '{"case":{"key":"decision"},"split":"confirmation","product":{"valid":true},"generation":{"calls":3}}')
+            journal.append(event, '{"case":{"key":"other"},"split":"development","product":{"valid":false},"generation":null}')
+            with closing(store.connect()) as db:
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                index = StudyIndex(db, store, tables)
+                self.assertEqual(index.summaries()[0].agents, ("input_triage",))
+                recipe, passed, failed = index.events("paired")
+                self.assertEqual(recipe.agent, "input_triage")
+                self.assertEqual(index.recipe("paired", spec.fingerprint()), spec)
+                self.assertEqual((passed.source_build, passed.split, passed.retry_count), ("decision", "confirmation", 2))
+                self.assertTrue(passed.replay_valid)
+                self.assertIsNone(passed.quality)
+                self.assertFalse(failed.replay_valid)
+                self.assertIsNone(failed.retry_count)
+
     def test_registered_run_visible_before_worker_starts(self) -> None:
         with TemporaryDirectory() as output:
             path = Path(output) / "ghost.db"

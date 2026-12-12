@@ -60,13 +60,27 @@ async function overview(signal) {
     fields.append(container);
     return field;
   }
-  const cases = numberField("Latest captures", 24, 100, 1),
+  const depth = make("select");
+  for (const [key, title] of [["fast", "Fast – skip downstream checks"], ["balanced", "Balanced – check finalists"], ["deep", "Deep – check every candidate"]]) {
+    const option = make("option", title);
+    option.value = key;
+    depth.append(option);
+  }
+  depth.value = "balanced";
+  const level = make("label", "Evaluation depth");
+  level.append(depth);
+  fields.append(level);
+  const cases = numberField("Sampled decisions", 24, 1000000, 1),
     rounds = numberField("Rounds", 1, 20, 1),
     minutes = numberField("Time limit (minutes)", 30, 1440, 0.1);
+  depth.onchange = () => {
+    cases.value = depth.value === "deep" ? "80" : "24";
+    rounds.value = depth.value === "deep" ? "3" : "1";
+  };
   limits.append(
     make(
       "p",
-      "Versions replay the same inputs. The optimizer checks their decisions against a separate review, then tests its choice on reserved captures when available.",
+      "Versions replay the same inputs. Reserved captures check the winner. Fast skips evidence investigation and order checks. Deep repeats comparisons and checks downstream results for every candidate, increasing time and cost.",
       "muted",
     ),
   );
@@ -120,6 +134,7 @@ async function overview(signal) {
           cancel
             ? { run_id: state.run_id }
             : {
+                evaluation: depth.value,
                 max_cases: cases.valueAsNumber,
                 rounds: rounds.valueAsNumber,
                 max_minutes: minutes.valueAsNumber,

@@ -125,7 +125,8 @@ class GhostInspector:
         if path == "/api/reality/history":
             if not query_text(query, "kind") and not query_text(query, "key"):
                 return InspectorResponse.document(self.reviews.history())
-            target = RealityTarget(kind=query_text(query, "kind"), key=query_text(query, "key"))
+            target = RealityTarget.model_validate({  # pm-lint: allow PM005 -- validate untrusted query fields at the HTTP boundary
+                "kind": query_text(query, "kind"), "key": query_text(query, "key")})
             return InspectorResponse.document(self.reviews.history(target))
         if path == "/api/reality/session":
             return InspectorResponse.document(self.reviews.thread(UUID(query_text(query, "id"))))
@@ -246,9 +247,15 @@ class GhostInspector:
             self.reviews.close(review.session_id)
             return InspectorResponse.document(review)
         if path == "/api/optimization/start":
-            return InspectorResponse.document(self.optimization.start(OptimizationSettings.model_validate_json(body)), 202)
+            supplied = OptimizationSettings.model_validate_json(body)
+            settings = OptimizationSettings.preset(supplied.evaluation)
+            overrides = supplied.model_dump(exclude_unset=True)  # pm-lint: allow PM007 -- only explicit HTTP fields override the preset
+            options = settings.model_copy(update=overrides)
+            return InspectorResponse.document(self.optimization.start(options), 202)
         if path == "/api/optimization/cancel":
             return InspectorResponse.document(self.optimization.cancel(RunChoice.model_validate_json(body).run_id))
+        if path == "/api/optimization/rollback":
+            return InspectorResponse.document(self.optimization.rollback(RunChoice.model_validate_json(body).run_id))
         if path == "/api/optimization/adopt":
             return InspectorResponse.document(self.optimization.adopt(RunChoice.model_validate_json(body).run_id))
         if path == "/api/studio/experiment":
