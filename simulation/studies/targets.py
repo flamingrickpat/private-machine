@@ -2,6 +2,7 @@
 from enum import StrEnum
 
 from simulation.studies.binder import BinderStudy
+from simulation.studies.triage import TriageStudy
 from simulation.studies.percept import PerceptStudy
 from simulation.studies.history import HistoryStudy
 from simulation.studies.claim import ClaimStudy
@@ -16,7 +17,8 @@ from simulation.studies.vignette import VignetteStudy
 
 
 type Target = (
-    BinderStudy
+    TriageStudy
+    | BinderStudy
     | PerceptStudy
     | HistoryStudy
     | ClaimStudy
@@ -51,7 +53,7 @@ class StudyAgent(StrEnum):
     Vignette = "tom_vignette"
 
     def target(self) -> Target:
-        """Triage has its own existing selection and adoption path."""
+        """Return the concrete replay owner for this invocation."""
         match self:
             case StudyAgent.Binder:
                 return BinderStudy()
@@ -82,4 +84,4 @@ class StudyAgent(StrEnum):
             case StudyAgent.Vignette:
                 return VignetteStudy()
             case StudyAgent.Triage:
-                raise ValueError("Triage uses GhostTrials.")
+                return TriageStudy()
