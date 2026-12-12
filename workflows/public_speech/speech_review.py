@@ -9,32 +9,44 @@ historical review captures.
 from __future__ import annotations
 
 import asyncio
-from pm.context_render.correction import render_regeneration_feedback
-
-from pathlib import Path
-from dataclasses import dataclass, field, replace
-from pm.context_render.prompt import RenderSettings, RenderedPrompt, EvidenceDecision, require_rendered_prompt
-from pm.records.media import RecordImage
-from pm.context_render.budget import evidence_excerpt, StoryTokenEstimator
-from pm.context_render.images import ImageCatalog, resolve_media
 from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Literal, TypedDict
+
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, with_config
+
+from pm.context_render.budget import StoryTokenEstimator, evidence_excerpt
+from pm.context_render.correction import render_regeneration_feedback
+from pm.context_render.images import ImageCatalog, resolve_media
+from pm.context_render.prompt import (
+    EvidenceDecision,
+    RenderedPrompt,
+    RenderSettings,
+    require_rendered_prompt,
+)
 from pm.context_render.turns import Role, Turn
 from pm.llm.session import ModelSession
-
+from pm.records.media import RecordImage
 from pm.utils import yaml_util
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, with_config, StrictBool
-
-from workflows.public_speech.situational_guidance import render_situational_guidance
-
-from workflows.public_speech.public_context import (
-    DialogueTurn, PublicContext, EvidenceItem, ToolEvidence, ability_lines, memory_lines, task_lines,
-)
-
 from workflows.public_speech.claim_review import (
-    ClaimDecision, ClaimVerdict, FindingKind, FindingSeverity, capture_claim_request, check_public_claims,
+    ClaimDecision,
+    ClaimVerdict,
+    FindingKind,
+    FindingSeverity,
+    capture_claim_request,
+    check_public_claims,
 )
-
+from workflows.public_speech.public_context import (
+    DialogueTurn,
+    EvidenceItem,
+    PublicContext,
+    ToolEvidence,
+    ability_lines,
+    memory_lines,
+    task_lines,
+)
+from workflows.public_speech.situational_guidance import render_situational_guidance
 
 REVIEW_FILE = Path(__file__).resolve().parent / "speech_review.yaml"
 
@@ -355,11 +367,14 @@ def publication_review(decision: ClaimDecision) -> SpeechReview:
         if note not in notes:
             notes.append(note)
         findings.append(ReviewFinding(kind=finding.kind.value, quote=finding.clause, severity=severity))
-        if finding.kind in (FindingKind.ContradictedEvent, FindingKind.ExactValue):
+        if finding.kind == FindingKind.WrongSpeaker:
+            verdict = ClaimVerdict.Contradicted
+        elif finding.kind in (FindingKind.ContradictedEvent, FindingKind.ExactValue):
             verdict = ClaimVerdict.Contradicted
             false_task_result = True
-        elif finding.kind == FindingKind.InventedEvent and verdict != ClaimVerdict.Contradicted:
-            verdict = ClaimVerdict.Unsupported
+        elif finding.kind == FindingKind.InventedEvent:
+            if verdict != ClaimVerdict.Contradicted:
+                verdict = ClaimVerdict.Unsupported
             false_task_result = True
     return SpeechReview(judgment="block" if findings else "accept", false_task_result=false_task_result,
                         reason="Serious findings recorded." if findings else "Draft accepted.",

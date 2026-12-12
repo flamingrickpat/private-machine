@@ -15,6 +15,8 @@ blocks:
     warrant checking; it does not authorize repeating an external operation. Critical covers unintelligible
     or overt model/validator prose in place of a choice. Preserve a proposed choice to stay quiet or wait.
     A finding's clause is verbatim proposed wording; source is a shown R/T key, or null for a voice breakdown.
+    For repetition, supersession or quiet copy the exact supporting words from that row into source_quote
+    (1–220 characters). Omit the quote for voice or style findings.
     A reminder means proposing to chase the speaker's own previously asked and still unanswered question.
     Answering a new partner question, mentioning familiar scenery, or planning private work is not a reminder.
     If the proposal says to chase or ask the same unanswered question again after only a timer,

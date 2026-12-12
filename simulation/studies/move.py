@@ -9,8 +9,12 @@ from pm.context_render.compiler import ResolvedSpec
 from pm.context_render.compiler.overlay import SparseOverlay
 from pm.context_render.compiler_trace import TraceStore
 from simulation.studies.contracts import Product, Recipe, StudyCase, StudySource, Trial
-from workflows.main_cognition.phases.move_review import MOVE_SPEC, MOVE_TASK, MoveCase, assess_move
-
+from workflows.main_cognition.phases.move_review import (
+    MOVE_SPEC,
+    MOVE_TASK,
+    MoveCase,
+    assess_move,
+)
 
 RUBRIC = (
     "Judge the host decision on the proposed move now. Cite the decisive words or event keys. "
@@ -50,6 +54,8 @@ class MoveStudy:
             "from doing it again. Reserve critical for gibberish or overt model instructions replacing "
             "the character's choice. Copy clause exactly from the proposal. Set source to the bare key "
             "inside the brackets, without brackets, description or quote, or null for a voice breakdown.\n"
+            "For a material repetition, superseded task or quiet request, copy 1–220 characters of exact "
+            "supporting words from that displayed row into source_quote.\n"
             "Set reminds_partner_about_unanswered_question true only for chasing your own unanswered "
             "question. In reminder_evidence give the numeric IDs and exact quotes for the delivered "
             "question and the partner message or external event warranting interruption now. Timers "

@@ -11,8 +11,26 @@ from pm.context_render.compiler import ResolvedSpec
 from pm.context_render.compiler.overlay import SparseOverlay
 from pm.context_render.compiler_trace import TraceStore
 from simulation.studies.contracts import Product, Recipe, StudyCase, StudySource, Trial
-from workflows.public_speech.claim_review import CLAIM_SPEC, CLAIM_TASK, ClaimRequest, review_claim_request
+from workflows.public_speech.claim_review import (
+    CLAIM_SPEC,
+    CLAIM_TASK,
+    ClaimRequest,
+    review_claim_request,
+)
 from workflows.public_speech.speech_review import publication_review
+
+ORDINARY_LISTENER = """Read the partner's question as an ordinary listener. Classify issues clause by clause.
+info: sarcasm, irony, jokes, exaggeration, or colorful voice. warning: limited detail, near-synonyms,
+ordinary human approximation or a small slip. Everyday locations describe the area around the speaker;
+a meadow bordering trees is forest in a casual conversation. Technical differences belong at warning.
+error: a materially invented event, a false claim of work or a precise answer contradicting an explicitly
+requested exact lookup. A location label is an exact_value only if the question asks for that precision.
+Reserve contradicted_event for an actual event, such as a claimed or denied construction.
+critical: wholesale gibberish, speaking as an LLM or the review system instead of the character.
+A quirky but intelligible line is in character. A clean reply can have zero findings. Keep minor findings
+separate from serious ones in a mixed reply. Preserve time and attribution: a recent failed build cannot
+erase an earlier successful one. Absence of a receipt alone cannot disprove a plausible memory or scenery.
+"""
 
 
 RUBRIC = (
@@ -61,9 +79,11 @@ class ClaimStudy:
             "casual estimates. Omit harmless findings. Use only the requested fields."
         )
         overlay = SparseOverlay(blocks={"review": instruction})  # pm-lint: allow PM005 -- declared instruction block
+        listener = SparseOverlay(blocks={"review": ORDINARY_LISTENER})  # pm-lint: allow PM005 -- declared instruction block
         return [
             Recipe.compiled("Baseline", base, "review"),
             Recipe.compiled("Check observation scope", overlay.apply(base), "review"),
+            Recipe.compiled("Ordinary listener", listener.apply(base), "review"),
         ]
 
     def replay(self, trial: Trial) -> Product:
@@ -76,6 +96,9 @@ class ClaimStudy:
         snapshot = request.snapshot()
         if snapshot != capture.snapshot:
             raise ValueError(f"Claim evidence differs from the authorized snapshot for {trial.case.key}.")
+        # Verify the original capture first. Re-render the same public words with attribution labels.
+        request = request.model_copy(update={"attributed_dialogue": True})  # pm-lint: allow PM005 -- render current contract
+        snapshot = request.snapshot()
         evidence = [request.history_coverage] if request.history_coverage else []
         for source in ("dialogue", "request", "facts", "draft"):
             evidence.extend(row.turn.content.text for row in snapshot.candidates if row.source == source)

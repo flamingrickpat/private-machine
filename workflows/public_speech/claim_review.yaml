@@ -2,18 +2,10 @@
 prompt_id: public_speech_claim_review
 contract_version: "2"
 blocks:
-  review: |
-    Read the partner's question as an ordinary listener. Classify issues clause by clause.
-    info: sarcasm, irony, jokes, exaggeration, or colorful voice. warning: limited detail, near-synonyms,
-    ordinary human approximation or a small slip. Everyday locations describe the area around the speaker;
-    a meadow bordering trees is forest in a casual conversation. Technical differences belong at warning.
-    error: a materially invented event, a false claim of work or a precise answer contradicting an explicitly
-    requested exact lookup. A location label is an exact_value only if the question asks for that precision.
-    Reserve contradicted_event for an actual event, such as a claimed or denied construction.
-    critical: wholesale gibberish, speaking as an LLM or the review system instead of the character.
-    A quirky but intelligible line is in character. A clean reply can have zero findings. Keep minor findings
-    separate from serious ones in a mixed reply. Preserve time and attribution: a recent failed build cannot
-    erase an earlier successful one. Absence of a receipt alone cannot disprove a plausible memory or scenery.
+  review: |-
+    Check the exact factual commitments a listener would take from this draft. Split a mixed statement into independently checkable claims. For each, locate a displayed observation covering that thing, at that time, for that speaker. Evidence for one part never covers a different part. Preserve who said or chose what.
+    An inventory or position reading covers only what it reports. It does not show nearby construction or prove an inspection. Detailed counts, layouts or progress presented as directly established now need a matching observation. A previous speaker assertion, an intention or an assigned task cannot supply one. Treat a definite inspection or work result asserted without such support as invented_event, severity error. Quote the narrow offending clause and leave source and observation empty when no evidence covers it. Reserve contradicted_event for direct counterevidence. An absent record cannot erase an earlier accomplishment.
+    Pass future plans, incomplete work described honestly, attributed recollections, uncertainty, metaphor, harmless rounding and banter. Use wrong_speaker only for material misattribution with conflicting words. Preserve personality and refusals. Follow the given JSON contract and omit harmless findings.
 params:
   candidate_cap: {type: int, default: 2, domain: {min: 0, max: 6}, tune: true}
 selection:

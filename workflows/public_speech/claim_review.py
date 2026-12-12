@@ -6,25 +6,35 @@ later failure. Only the publisher can commit the resulting words.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-import re
 from typing import Self
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 from pm.constants import Sampler
-from pm.context_render.compiler import BuildSnapshot, Candidate, ResolvedSpec, TaskContract
+from pm.context_render.compiler import (
+    BuildSnapshot,
+    Candidate,
+    ResolvedSpec,
+    TaskContract,
+)
 from pm.context_render.turns import Role, Turn
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.generation import GenerationSettings
 from pm.llm.prompt_compiler import CompilerRuntime
 from pm.llm.session import ModelSession
-from pm.runs.review import FindingSeverity as FindingSeverity
-from workflows.public_speech.public_context import DialogueTurn, PublicContext, ToolEvidence, task_lines
+from pm.runs.review import FindingSeverity
+from workflows.public_speech.public_context import (
+    DialogueTurn,
+    PublicContext,
+    ToolEvidence,
+    task_lines,
+)
 
 CLAIM_SPEC = Path(__file__).with_name("claim_review.yaml")
 CLAIM_TASK = TaskContract(prompt_id="public_speech_claim_review", contract_version="2",
@@ -32,11 +42,11 @@ CLAIM_TASK = TaskContract(prompt_id="public_speech_claim_review", contract_versi
 
 _SOCIAL_ONLY = re.compile(
     r"(?:hey|hello|hi|thanks|thank you|good (?:morning|night)|okay|ok|haha+|lol|bye|"
-    r"rude|very funny|you're welcome|you['’]re ridiculous|you wish|nice try)[\s!?.~:3,]*", re.I)
+    r"rude|very funny|you're welcome|you['’]re ridiculous|you wish|nice try)[\s!?.~:3,]*", re.IGNORECASE)
 # Require a precision cue in the actual question before treating a local detail as a veto.
 _PRECISION_CUE = re.compile(
     r"\b(exact(?:ly)?|precise(?:ly)?|specific|biome|coordinates?|which (?:block|cell)|"
-    r"what (?:block|cell)|how many|how much|count|number|timestamp)\b", re.I)
+    r"what (?:block|cell)|how many|how much|count|number|timestamp)\b", re.IGNORECASE)
 
 
 class FindingKind(StrEnum):
@@ -46,6 +56,7 @@ class FindingKind(StrEnum):
     ExactValue = "exact_value"
     ContradictedEvent = "contradicted_event"
     InventedEvent = "invented_event"
+    WrongSpeaker = "wrong_speaker"
     Gibberish = "gibberish"
     OutOfCharacter = "out_of_character"
 
@@ -71,13 +82,20 @@ class ClaimRequest(BaseModel):
     facts: tuple[ClaimFact, ...]
     post_death: bool = False
     history_coverage: str = ""
+    attributed_dialogue: bool = False
+
+    @property
+    def question_label(self) -> str:
+        """The required partner turn follows the numbered history, even if some history is omitted."""
+        return f"D{len(self.conversation) + 1}"
 
     def snapshot(self) -> BuildSnapshot:
+        attribution_kind = "wrong_speaker, " if self.attributed_dialogue else ""
         rules = (
             'Return {"findings":[], "supported_by":[]} when the draft works. supported_by may list displayed E labels. '
             'For each distinct problem return severity, kind, and clause (verbatim draft substring). Severity is '
             'info, warning, error, or critical. Kind is figurative, imprecision, omission, exact_value, '
-            'contradicted_event, invented_event, gibberish, or out_of_character. '
+            f'contradicted_event, invented_event, {attribution_kind}gibberish, or out_of_character. '
             'For a serious factual finding, copy a short complete scene fact verbatim from one displayed E row '
             'into observation and name the row in source. Select the most specific useful fact, 1–220 characters. '
             'For an invented event with no evidence, leave source and observation empty. For wrong exact values '
@@ -85,11 +103,25 @@ class ClaimRequest(BaseModel):
             'Example: {"findings":[{"severity":"warning","kind":"imprecision","clause":"around five"}]}. '
             'An explicit death report establishes a death. A cause or kill needs separate evidence.'
         )
+        question_heading = "Question or request from the partner"
+        if self.attributed_dialogue:
+            if self.question:
+                question_heading = f"[{self.question_label}] {question_heading}"
+            rules += (
+                "\nCheck who said or chose what, including contradictions inside the draft. "
+                "For a material misattribution use kind wrong_speaker, severity error. Quote the incorrect clause "
+                "and copy the conflicting exact words into observation. Use source D0 for a different earlier "
+                "passage of this draft or a displayed D number for public speech including the question. "
+                "D labels establish attribution only. Never cite dialogue to prove an action or world state. "
+                "Compare times only within the same clock. A past task return cannot certify a new action, "
+                "current inventory or a fresh inspection. A later empty inventory does not erase earlier work. "
+                "Distinguish an unsupported present claim from an uncertain report or a joke."
+            )
         if self.history_coverage:
             rules += "\n" + self.history_coverage
         rows = [Candidate(key="rules", source="contract", required=True, turn=Turn(Role.User, rules)),
                 Candidate(key="question", source="request", required=True, turn=Turn(Role.User,
-                    "Question or request from the partner\n" + (self.question or "(none in this turn)")))]
+                    question_heading + "\n" + (self.question or "(none in this turn)")))]
         if not self.facts:
             rows.append(Candidate(key="no-evidence", source="facts", required=True,
                 turn=Turn(Role.User, "No action, tool or world observation is available for this claim.")))
@@ -98,12 +130,39 @@ class ClaimRequest(BaseModel):
             rows.append(Candidate(key=label, source="facts", required=True, record_id=fact.record_id,
                 turn=Turn(Role.User, f"[{label}] {fact.text}")))
         for number, turn in enumerate(self.conversation, 1):
+            if turn.kind != "speech":
+                continue
+            prefix = f"[D{number}] " if self.attributed_dialogue else ""
             rows.append(Candidate(key=f"prior-{number}", source="dialogue", turn=Turn(Role.User,
-                f"Earlier chat, {turn.timestamp or 'time unknown'}: {turn.speaker} said {turn.text}")))
+                f"{prefix}Earlier chat, {turn.timestamp or 'time unknown'}: {turn.speaker} said {turn.text}")))
+        prefix = "[D0] " if self.attributed_dialogue else ""
         rows.append(Candidate(key="draft", source="draft", required=True,
-            turn=Turn(Role.User, f"{self.character}'s draft for review\n{self.draft}")))
+            turn=Turn(Role.User, f"{prefix}{self.character}'s draft for review\n{self.draft}")))
         return BuildSnapshot(invocation_id=self.invocation_id, phase="speech_review", state_revision=0,
             scope=f"public reply by {self.character}", query=self.draft, candidates=tuple(rows))
+
+
+class ClaimGrant(BaseModel, frozen=True):
+    request: ClaimRequest
+    displayed: frozenset[str]
+
+    def check_attribution(self, finding: ClaimFinding) -> None:
+        if finding.severity != FindingSeverity.Error:
+            raise ValueError("A material wrong_speaker finding requires severity error.")
+        if not self.request.attributed_dialogue or not finding.observation.strip():
+            raise ValueError("A wrong_speaker finding needs a displayed D source and its exact words.")
+        if (finding.source == self.request.question_label and "question" in self.displayed
+                and finding.observation in self.request.question):
+            return
+        if finding.source == "D0" and "draft" in self.displayed:
+            before = self.request.draft.partition(finding.clause)[0]
+            if finding.observation in before:
+                return
+        for number, turn in enumerate(self.request.conversation, 1):
+            if (finding.source == f"D{number}" and f"prior-{number}" in self.displayed
+                    and turn.kind == "speech" and finding.observation in turn.text):
+                return
+        raise ValueError("Copy the conflicting words from displayed public speech or an earlier part of the draft.")
 
 
 class ClaimFinding(BaseModel):
@@ -135,6 +194,8 @@ class ClaimFinding(BaseModel):
 
     def director_note(self, character: str) -> str:
         """Only receipt bytes or host-authored scene direction cross into a new generation."""
+        if self.kind == FindingKind.WrongSpeaker:
+            return f"{character} keeps each choice and statement with its original speaker."
         if self.kind in (FindingKind.Gibberish, FindingKind.OutOfCharacter):
             return f"{character} answers the latest exchange in character, in their own spoken words."
         if self.observation:
@@ -149,24 +210,33 @@ class ClaimAnswer(BaseModel):
 
     @model_validator(mode="after")
     def check_claim(self, info: ValidationInfo) -> Self:
-        request = info.context
+        context = info.context
+        request = context.request if isinstance(context, ClaimGrant) else context
         if not isinstance(request, ClaimRequest):
             raise TypeError("ClaimAnswer requires the reviewed ClaimRequest.")
-        evidence = {f"E{number}": fact for number, fact in enumerate(request.facts, 1)}
+        evidence = {f"E{number}": fact for number, fact in enumerate(request.facts, 1)
+                    if not isinstance(context, ClaimGrant) or f"E{number}" in context.displayed}
         if not set(self.supported_by) <= evidence.keys():
             raise ValueError("supported_by can only cite displayed E labels.")
         for finding in self.findings:
             if finding.clause not in request.draft:
                 raise ValueError("Copy the finding clause exactly from the draft.")
+            if len(finding.observation.splitlines()) > 1:
+                raise ValueError("An observation must be one short line.")
+            if finding.kind == FindingKind.WrongSpeaker:
+                if not isinstance(context, ClaimGrant):
+                    raise ValueError("Speaker attribution requires a fitted dialogue grant.")
+                context.check_attribution(finding)
+                continue
             if finding.source and finding.source not in evidence:
                 raise ValueError("A finding can only cite a displayed E label.")
             if finding.observation and (not finding.source or finding.observation not in evidence[finding.source].text):
                 raise ValueError("Copy the short scene observation verbatim from its cited evidence.")
-            if len(finding.observation.splitlines()) > 1:
-                raise ValueError("A scene observation must be one short line.")
             severity = finding.effective_severity(request)
             if severity not in (FindingSeverity.Error, FindingSeverity.Critical):
                 continue
+            if finding.source and not finding.observation:
+                raise ValueError("Copy the cited observation or omit the source for an unsupported invention.")
             if finding.kind in (FindingKind.ExactValue, FindingKind.ContradictedEvent) and not finding.observation:
                 raise ValueError("An exact or contradicted result needs its short verbatim scene observation.")
         return self
@@ -203,7 +273,7 @@ def capture_claim_request(candidate: str, context: PublicContext, conversation: 
                             "matching-period reports. A receipt describes conditions at its own time.")
     return ClaimRequest(invocation_id=uuid4().hex, character=context.companion_name, question=question,
         draft=candidate, conversation=tuple(history_turns), facts=tuple(facts), post_death=death_record is not None,
-        history_coverage=history_coverage)
+        history_coverage=history_coverage, attributed_dialogue=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,9 +305,10 @@ def review_claim_request(runtime: CompilerRuntime, request: ClaimRequest, recipe
         plan = runtime.candidate_plan(CLAIM_TASK, recipe, binding)
     prompt = runtime.build(plan, request.snapshot())
     runtime.record_input(prompt, request)
-    attempts = 1 if max_attempts is None else max_attempts
+    attempts = 2 if max_attempts is None else max_attempts
     try:
-        answer = runtime.complete(prompt, ClaimAnswer, request, include_failed_output=True, max_attempts=attempts)
+        grant = ClaimGrant(request=request, displayed=frozenset(prompt.presentation.displayed_keys))
+        answer = runtime.complete(prompt, ClaimAnswer, grant, include_failed_output=True, max_attempts=attempts)
     except AnswerAttemptsExhausted as error:
         # A reviewer that produced no usable judgment has no publication authority.
         return ClaimDecision(answer=None, request=request, build_id=prompt.build_id, samples=attempts,
@@ -246,7 +317,7 @@ def review_claim_request(runtime: CompilerRuntime, request: ClaimRequest, recipe
     citations = list(answer.supported_by)
     for finding in answer.findings:
         severity = finding.effective_severity(request)
-        if finding.source and severity in (FindingSeverity.Error, FindingSeverity.Critical):
+        if finding.source.startswith("E") and severity in (FindingSeverity.Error, FindingSeverity.Critical):
             citations.append(finding.source)
     for label in citations:
         source_id = request.facts[int(label[1:]) - 1].record_id

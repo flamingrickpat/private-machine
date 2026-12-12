@@ -20,7 +20,14 @@ from pm.llm.activation import ModelActivation
 from pm.llm.config import load_config, resolve_connection
 from pm.llm.session import ModelSession
 from pm.llm.stage_model import LazyStageModel
-from workflows.public_speech.claim_review import CLAIM_SPEC, CLAIM_TASK, ClaimRequest, ClaimVerdict, FindingSeverity, check_public_claims
+from workflows.public_speech.claim_review import (
+    CLAIM_SPEC,
+    CLAIM_TASK,
+    ClaimRequest,
+    ClaimVerdict,
+    FindingSeverity,
+    check_public_claims,
+)
 from workflows.public_speech.speech_review import SpeechReview, publication_review
 
 
@@ -73,7 +80,7 @@ def main() -> None:
     parser.add_argument("--config", type=Path, default=Path("config.yaml"))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--max-attempts", type=int)
+    parser.add_argument("--max-attempts", type=int, help="Total attempts per review, including the first (default 2).")
     args = parser.parse_args()
     if args.max_attempts is not None and args.max_attempts < 1:
         parser.error("--max-attempts must be at least one.")
@@ -85,9 +92,13 @@ def main() -> None:
         if args.checkpoint is None:
             parser.error("--build-id needs its --checkpoint.")
         store = TraceStore(args.checkpoint, read_only=True)
-        if store.load(args.build_id).plan.contract.prompt_id != CLAIM_TASK.prompt_id:
+        capture = store.load(args.build_id)
+        if capture.plan.contract.prompt_id != CLAIM_TASK.prompt_id:
             parser.error("The selected build belongs to another agent.")
         request = ClaimRequest.model_validate_json(store.read_input(args.build_id))
+        if request.snapshot() != capture.snapshot:
+            parser.error("The input no longer matches the original claim review capture.")
+    request = request.model_copy(update={"attributed_dialogue": True})  # pm-lint: allow PM005 -- current speaker labels
     if args.verdict is None and args.judgment is None:
         parser.error("Freeze at least one of --verdict and --judgment.")
     expected = ClaimExpectation(verdict=args.verdict, judgment=args.judgment, severity=args.severity,

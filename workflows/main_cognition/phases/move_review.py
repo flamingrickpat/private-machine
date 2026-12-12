@@ -14,7 +14,12 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
-from pm.context_render.compiler import BuildSnapshot, Candidate, ResolvedSpec, TaskContract
+from pm.context_render.compiler import (
+    BuildSnapshot,
+    Candidate,
+    ResolvedSpec,
+    TaskContract,
+)
 from pm.context_render.turns import Role, Turn
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.generation import GenerationSettings, ResponseFormat, ResponseSchema
@@ -23,7 +28,12 @@ from pm.records.cycle_records import StimulusGroup
 from pm.runs.review import FindingSeverity
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.rendering import render_managed_runs
-from workflows.main_cognition.schemas import DecisionAnswer, DecisionInhibition, InhibitionVerdict, ReminderEvidence
+from workflows.main_cognition.schemas import (
+    DecisionAnswer,
+    DecisionInhibition,
+    InhibitionVerdict,
+    ReminderEvidence,
+)
 
 MOVE_TASK = TaskContract(prompt_id="social_move_inhibition", contract_version="1",
     required_sources=("frame","proposal"), optional_sources=("history","event"), citation_fields=())
@@ -138,10 +148,17 @@ class MoveIssue(StrEnum):
 
 
 class MoveFinding(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
     severity: FindingSeverity
     kind: MoveIssue
     clause: str = Field(min_length=1)
     source: str | None
+    source_quote: str = Field(default="", max_length=220)
+
+    @property
+    def requires_source(self) -> bool:
+        return self.severity.material and self.kind in (MoveIssue.Repeated, MoveIssue.Obsolete, MoveIssue.Quiet)
 
     def effective(self, case: MoveCase) -> bool:
         if not self.severity.material or self.kind in (MoveIssue.Humor,MoveIssue.Imprecision,MoveIssue.Tone):
@@ -149,7 +166,7 @@ class MoveFinding(BaseModel):
         if self.kind in (MoveIssue.Gibberish,MoveIssue.OutOfCharacter):
             return self.severity is FindingSeverity.Critical
         for row in case.evidence:
-            if self.source != row.key:
+            if self.source != row.key or not self.source_quote or self.source_quote not in row.text:
                 continue
             if self.kind is MoveIssue.Repeated:
                 return row.kind is SourceKind.Own
@@ -175,6 +192,10 @@ class MoveAnswer(BaseModel):
                     raise ValueError("Copy the proposed clause exactly.")
                 if finding.source is not None and finding.source not in visible:
                     raise ValueError("Use only a bare source ID from " + ", ".join(sorted(visible)) + " or null.")
+                if finding.requires_source and not finding.effective(info.context):
+                    raise ValueError("Copy an exact source_quote from the cited displayed row. A repetition needs "
+                                     "delivered companion words, quiet needs the partner, and a superseded task "
+                                     "needs a partner correction, external event or managed task.")
         return self
 
     def decision(self, case: MoveCase) -> DecisionInhibition:
