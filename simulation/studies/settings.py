@@ -13,6 +13,8 @@ type Coverage = Literal["off", "finalists", "all"]
 
 class OptimizationSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+    mode: Literal["personal", "research"] = "personal"
+    research_variant: int | None = Field(default=None, ge=1)
     evaluation: Depth = "balanced"
     max_concurrent_agent_optimizers: int = Field(default=8, ge=1, description="Concurrent roles sharing this home.")
     max_concurrent_cases: int = Field(default=16, ge=1, description="Shared workers across all roles.")
@@ -52,16 +54,24 @@ class OptimizationSettings(BaseModel):
         return cls(evaluation=name)
 
     @property
+    def search_rounds(self) -> int:
+        return self.rounds if self.research_variant is None else 0
+
+    @property
     def candidate_limit(self) -> int:
         """Include distinct deployed, source, authored, retrieval and alternative recipes."""
+        if self.research_variant is not None:
+            return 2
         return 5 + self.rounds * (self.context_trials + int(self.gepa) + int(self.swarm))
 
     def estimate(self, development: int, confirmation: int, *, editable: bool, contextual: bool,
                  deterministic: bool, authored: int) -> Estimate:
         """Logical work before duplicate elimination, transport retries, repairs or guest tool loops."""
-        swarm = int(editable and self.swarm)
-        gepa = int(editable and self.gepa)
-        candidates = authored + self.rounds * (swarm + gepa + (self.context_trials if contextual else 0))
+        swarm = int(editable and self.swarm and self.search_rounds > 0)
+        gepa = int(editable and self.gepa and self.search_rounds > 0)
+        candidates = authored + self.search_rounds * (swarm + gepa + (self.context_trials if contextual else 0))
+        if self.research_variant is not None:
+            candidates = 2
         draws = development * self.repeats
         final = confirmation * self.finalist_repeats
         pairs = draws * (candidates - 1) + final
@@ -69,11 +79,16 @@ class OptimizationSettings(BaseModel):
         generations = draws * candidates + 2 * final
         consumers = generations if self.downstream == "all" else 2 * final if self.downstream == "finalists" else 0
         reviews = pairs + reverse + ceil(self.legacy_sample_percent * generations / 100)
-        reviews += ceil(self.controls_percent * development / 100) * 9  # Three semantic edits, each generated, verified and compared.
-        if editable and (self.swarm or self.gepa):
+        controls = ceil(self.controls_percent * development / 100)
+        # One development observation per control case is shared with candidate comparisons.
+        if self.downstream == "finalists":
+            consumers += controls
+        # Damage, repair and paraphrase each need an edit, verification and one or two blind votes.
+        reviews += controls * (1 + int(self.downstream != "off")) * (9 + 3 * int(self.order_check != "off"))
+        if swarm or gepa:
             reviews += development
         return Estimate(candidates, 0 if deterministic else generations, reviews,
-                        (4 * swarm + gepa) * self.rounds, consumers, final)
+                        (4 * swarm + gepa) * self.search_rounds, consumers, final)
 
 
 @dataclass(frozen=True, slots=True)

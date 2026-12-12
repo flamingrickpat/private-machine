@@ -9,32 +9,35 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
+from math import ceil
 from pathlib import Path
 import sqlite3
 from threading import Event
 from time import monotonic, time
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import BaseModel
 
+from pm.app.character_home import CharacterHome
 from pm.context_render.budget import RequiredContextTooLarge
 from pm.context_render.compiler_deployment import BundleService
 from pm.context_render.compiler_history import StudyEvent, StudyHistory
 from pm.llm.compiler_exchange import StudyPostBudget
 from pm.llm.completion import AnswerAttemptsExhausted
-from pm.llm.config import ModelConfig, load_config, resolve_connection
+from pm.llm.config import Connection, ModelConfig, load_config, resolve_connection
 from pm.llm.http_client import EmptyCompletionError
 from pm.llm.session import ModelSession
 from simulation.studies.actor import ActorStudy
 from simulation.studies.contracts import Product, Recipe, StudyCase, StudySource, Trial
 from simulation.studies.deployment import Incumbent
 from simulation.studies.evaluation import consumer
-from simulation.studies.evaluation.controls import Calibration, calibrate
+from simulation.studies.evaluation.controls import Calibration, calibrate, calibration_issue
 from simulation.studies.evaluation.contracts import Control, Generated, Observation, Record, digest, save
+from simulation.studies.evaluation.independent import preserve_pair, request_review
 from simulation.studies.evaluation.review import (
-    Judgment, Packet, Review, Vote, accepted_raw, legacy, plain, resolve_review_route, session, visible, without_layout,
+    Judgment, Packet, Review, Vote, accepted_raw, comparison_source, legacy, resolve_review_route, session, visible, without_layout,
 )
-from simulation.studies.evaluation.selection import Match, Score
+from simulation.studies.evaluation.selection import Match, Score, Verdict
 from simulation.studies.sampling import Decision, Split
 from simulation.studies.settings import OptimizationSettings
 from simulation.studies.story import StoryStudy
@@ -42,9 +45,16 @@ from simulation.studies.targets import StudyAgent, Target
 from simulation.studies.triage import TriageStudy
 
 
+def route_id(route: Connection) -> str:
+    """Compare model and budget policies across independent runs without persisting credentials."""
+    limits = route.model_dump_json(exclude={"api_key", "startup_script"})  # pm-lint: allow PM007 -- study identity
+    return digest(f"{limits}/{route.io.reasoning_effort}/{route.io.validation_attempts}")
+
+
 class Usage(BaseModel):
     calls: int
     tokens: int | None
+    completion_tokens: int | None = None
     usd: float | None
 
     @classmethod
@@ -55,11 +65,13 @@ class Usage(BaseModel):
         with closing(sqlite3.connect(database, timeout=30)) as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='model_call_instances'").fetchone():
                 return None
-            count, tokens, cost, measured, priced = db.execute("""
-                SELECT count(*),sum(tokens),sum(cost),count(tokens),count(cost) FROM (
+            count, tokens, output, cost, measured, counted, priced = db.execute("""
+                SELECT count(*),sum(tokens),sum(output),sum(cost),count(tokens),count(output),count(cost) FROM (
                 SELECT CASE WHEN json_valid(response) THEN json_extract(response,'$.usage.total_tokens') END tokens,
+                       CASE WHEN json_valid(response) THEN json_extract(response,'$.usage.completion_tokens') END output,
                        CASE WHEN json_valid(response) THEN json_extract(response,'$.usage.cost') END cost FROM model_call_instances)""").fetchone()
-        return cls(calls=count, tokens=tokens if measured == count else None, usd=cost if priced == count else None)
+        return cls(calls=count, tokens=tokens if measured == count else None,
+                   completion_tokens=output if counted == count else None, usd=cost if priced == count else None)
 
 
 class Result(Record):
@@ -78,8 +90,14 @@ class Result(Record):
                          seconds=self.seconds)
 
     @property
-    def calls(self) -> int:
-        return self.generation.calls if self.generation else 0
+    def calls(self) -> int | None:
+        return self.generation.calls if self.generation else None
+
+
+class FrozenChallenge(Record):
+    variant: int
+    baseline: str
+    candidate: str
 
 
 class Candidate(Record):
@@ -92,6 +110,11 @@ class Candidate(Record):
 
 class Comparison(Record):
     agent: StudyAgent
+    source_run_id: str
+    character_id: str
+    outcome: Literal["selected", "retain", "inconclusive"]
+    needs_review: bool
+    profile_id: str
     baseline: str
     development_winner: str
     selected: str
@@ -192,7 +215,8 @@ class Search:
         sample = Generated(product=product, raw=accepted_raw(journal, product), journal=journal, seconds=elapsed)
         usage = Usage.read(journal)
         diagnostic = Judgment(points=2 if product.valid else 0, reason=product.failure or "Unscored")
-        if not self.confirming and repeat == 0 and self.baseline.editable and (self.settings.swarm or self.settings.gepa):
+        if (self.settings.search_rounds and not self.confirming and repeat == 0 and self.baseline.editable
+                and (self.settings.swarm or self.settings.gepa)):
             if recipe.fingerprint() == self.baseline.fingerprint() or recipe.title.startswith("GEPA"):
                 diagnostic = self.review.diagnose(sample, folder)
         old_score = None
@@ -240,19 +264,15 @@ class Search:
         observe = self.settings.downstream == "all" or self.confirming and self.settings.downstream == "finalists"
         effect: Vote | None = None
         if not a.product.valid or not b.product.valid:
-            choice = "tie" if a.product.valid == b.product.valid else "A" if a.product.valid else "B"
-            vote = Vote(preference=choice, critical=choice == "A", structural=True, reason="Host validity.")
+            vote = Vote(preference="unknown", critical=a.product.valid and not b.product.valid,
+                        structural=True, reason="At least one generation failed. No quality comparison.")
             if observe:
-                effect = vote
+                effect = Vote(preference="unknown", reason="No pair of usable inputs reached the consumer.")
         else:
             grant_a, grant_b = visible(a), visible(b)
-            evidence = plain(a.product.evidence)
-            if plain(b.product.evidence) != evidence:
-                evidence += "\nAdditional archived context\n" + plain(b.product.evidence)
-            source = evidence + "\nFitted source material\n" + grant_a
+            source = comparison_source(a, b, grants={grant_a, grant_b})
             left, right = without_layout(a.raw), without_layout(b.raw)
             if grant_a != grant_b:
-                source += "\nOther fitted source material\n" + grant_b
                 left, right = grant_a + "\nDecision\n" + left, grant_b + "\nDecision\n" + right
             if a.product.outcome != b.product.outcome:
                 left += "\nHost receipt\n" + a.product.outcome
@@ -264,7 +284,8 @@ class Search:
                                                         self.review.config, self.budget, self.stop)
                 if controls.critical or (controls.unknown and not vote.critical):
                     vote = Vote(preference="unknown" if controls.unknown else "A",
-                                critical=controls.critical or vote.critical, reason=controls.reason, aspect="control")
+                                critical=controls.critical or vote.critical, reason=controls.reason, aspect="control",
+                                additional_evidence=vote.additional_evidence)
             if observe:
                 first = self.downstream(base, self.baseline, seed)
                 second = first if vote.structural else self.downstream(next_result, recipe, seed)
@@ -273,12 +294,20 @@ class Search:
                                           left=first.evidence + "\nScope: " + first.limitation,
                                           right=second.evidence + "\nScope: " + second.limitation, effect=True)
                     effect = self.review.compare(row.case, consequences, root, reverse=reverse)
+                    if self.confirming:
+                        preserve_pair(self.directory / next_result.folder, packet.investigated(vote.additional_evidence),
+                                      consequences.investigated(effect.additional_evidence))
                 else:
                     effect = Vote(preference="unknown", reason=first.limitation or second.limitation or "Endpoint mismatch")
-        sample = Match(case=row.case.key, window=row.window, seed=seed, original=base.folder,
+        sample = Match(case=row.case.key, window=row.window, group=row.group,
+                       scene=row.case.scene if self.split.source_run_id else "",
+                       seed=seed, original=base.folder,
                        candidate=next_result.folder, decision=vote, effect=effect, original_calls=base.calls,
                        calls=next_result.calls, valid=b.product.valid, base_valid=a.product.valid,
-                       seconds=b.seconds, cost=next_result.generation.usd if next_result.generation else None)
+                       seconds=b.seconds, cost=next_result.generation.usd if next_result.generation else None,
+                       original_seconds=a.seconds, original_cost=base.generation.usd if base.generation else None,
+                       original_completion_tokens=base.generation.completion_tokens if base.generation else None,
+                       completion_tokens=next_result.generation.completion_tokens if next_result.generation else None)
         save(self.directory / next_result.folder / "match.json", sample)
         return sample
 
@@ -317,6 +346,28 @@ class Search:
             BundleService(self.source.database).expose_development_cases(self.incumbent.baseline.scope, keys)
         self.split.record(self.source.database, self.agent, self.history.run_id, confirmation)
 
+    def calibration(self, training: list[StudyCase]) -> list[Control]:
+        """Select controls before considering quality, without ever touching the confirmation slice."""
+        size = ceil(len(training) * self.settings.controls_percent / 100)
+        sample = sorted((digest(self.history.run_id + case.key), case.key) for case in training)
+        chosen = {key for _, key in sample[:size]}
+        receipts: list[Control] = []
+        for case in training:
+            if case.key not in chosen or not self.room_for_search():
+                continue
+            self.progress("Checking reviewer sensitivity on a development decision.")
+            result = self.draw(case, self.baseline, 0)
+            folder = self.directory / result.folder / "calibration"
+            seed = self.draw_seed(case, 0)
+            trial = self.make_trial(case, self.baseline, folder, seed)
+            answer = result.generated(self.directory)
+            receipts.extend(calibrate(self.review, trial, answer))
+            if self.settings.downstream != "off" and self.room_for_search():
+                self.progress("Checking reviewer sensitivity on an immediate outcome.")
+                observed = self.downstream(result, self.baseline, seed)
+                receipts.extend(calibrate(self.review, trial, answer, observed))
+        return receipts
+
     def compare(self) -> None:
         from simulation.studies.context_search import alternatives
         from simulation.studies.gepa_search import InstructionSearch
@@ -325,9 +376,17 @@ class Search:
         save(self.directory / "settings.json", self.settings)
         self.expose(confirmation=False)
         authored = self.target.recipes()
-        recipes: list[Recipe] = self.incumbent.recipes(authored) if self.incumbent else authored
+        personal = self.settings.mode == "personal"
+        recipes: list[Recipe] = self.incumbent.recipes(authored) if self.incumbent and personal else authored
         self.baseline = recipes[0]
-        if isinstance(self.target, TriageStudy):
+        fixed = self.settings.research_variant
+        if fixed is not None:
+            if personal or fixed >= len(authored):
+                raise ValueError("Choose a valid authored alternative in research mode.")
+            recipes = [self.baseline, authored[fixed]]
+            save(self.directory / "preregistered.json", FrozenChallenge(
+                variant=fixed, baseline=self.baseline.fingerprint(), candidate=authored[fixed].fingerprint()))
+        elif isinstance(self.target, TriageStudy):
             recipes.extend(self.target.alternatives(self.baseline.spec(), self.serving))
 
         training = [row.case for row in self.split.development]
@@ -337,7 +396,7 @@ class Search:
         checks: list[Control] = []
         winner = 0
         # Round zero measures authored choices. All generators in round one share the same parent.
-        for round_number in range(self.settings.rounds + 1):
+        for round_number in range(self.settings.search_rounds + 1):
             if round_number:
                 if not self.room_for_search():
                     break
@@ -373,52 +432,66 @@ class Search:
                     self.history.append(StudyEvent(run_id=self.history.run_id, kind="agent recipe",
                                         candidate=key, title=recipe.title), recipe.spec().model_dump_json())  # pm-lint: allow PM007 -- persist the full compiler recipe
                 score = self.measure(recipe)
-                if ranking and score.better_than(ranking[winner].development, self.settings):
+                if ranking and (fixed is not None or score.better_than(ranking[winner].development, self.settings)):
                     winner, best = len(ranking), recipe
                 ranking.append(Candidate(title=recipe.title, file=path.name, fingerprint=key, development=score))
                 if len(ranking) == 1 and self.settings.controls_percent:
-                    for case in training:
-                        if int(digest(self.history.run_id + case.key)[:8], 16) % 100 >= self.settings.controls_percent:
-                            continue
-                        if not self.room_for_search():
-                            break
-                        result = self.draw(case, self.baseline, 0)
-                        trial = self.make_trial(case, recipe, self.directory / result.folder / "calibration", self.draw_seed(case, 0))
-                        checks.extend(calibrate(self.review, trial, result.generated(self.directory)))
+                    checks = self.calibration(training)
         summary = Calibration.measure(checks)
-        breakdown = [Calibration.measure(checks, aspect) for aspect in sorted({c.aspect for c in checks})]
+        breakdown = [Calibration.measure(checks, endpoint=name) for name in ("decision", "consequence")]
+        for endpoint, aspect in sorted({(check.endpoint, check.aspect) for check in checks}):
+            breakdown.append(Calibration.measure(checks, aspect, endpoint))
         save(self.directory / "calibration.json", summary)
         if self.stop.is_set():
             raise asyncio.CancelledError
         save(self.directory / "challenger.json", ranking[winner])
         selected = self.baseline
-        decision = "Retained the incumbent on development."
+        verdict = Verdict(outcome="retain", reason="Retained the incumbent on development.")
         selection = None
+        if fixed is not None and not winner:
+            verdict = Verdict(outcome="inconclusive", reason="The fixed challenger did not complete screening.")
         if winner and not self.split.confirmation:
-            decision = "Development only. No fresh chronological confirmation available."
+            verdict = Verdict(outcome="inconclusive", reason="Development only. No fresh confirmation available.")
         elif winner:
             self.expose(confirmation=True)
             self.confirming = True
             score = self.measure(best)
             ranking[winner] = ranking[winner].model_copy(update={"confirmation": score})  # pm-lint: allow PM005 -- attach typed finalist score
-            approved, decision = score.decision(self.settings)
-            if summary.misses >= 2 or summary.false_alarms >= 2:
-                approved, decision = False, "Repeated verified control errors. See calibration.json."
-            if approved:
+            verdict = score.verdict(self.settings)
+            if verdict.needs_review:
+                count = request_review(self.directory)
+                verdict = Verdict(outcome=verdict.outcome, needs_review=True,
+                                  reason=f"{verdict.reason} Independent review requested on {count} blind pairs.")
+            if verdict.approved and ranking[winner].development.critical:
+                verdict = Verdict(outcome="retain", reason="Critical regression during development.")
+            if verdict.approved and self.settings.controls_percent:
+                issue = calibration_issue(breakdown, self.settings.downstream != "off", self.settings.minimum_coverage)
+                if issue:
+                    verdict = Verdict(outcome="inconclusive", reason=issue + " See the calibration breakdown in ranking.json.")
+            if verdict.approved:
                 selected = best
+        decision = f"{verdict.outcome.capitalize()}. {verdict.reason}"
         if self.stop.is_set():
             raise asyncio.CancelledError
         export = self.directory / "selected.yaml"
         export.write_text(selected.yaml_text, encoding="utf-8")
-        if selected != self.baseline and self.incumbent:
+        if personal and selected != self.baseline and self.incumbent:
             selection = self.incumbent.propose(selected, self.history.run_id,
                                                export.relative_to(self.source.database.parent).as_posix())
         posts, cost, unknown = self.total_usage()
-        model = self.incumbent.serving.connection.model if self.incumbent else resolve_connection(self.serving).model
+        route = self.incumbent.serving.connection if self.incumbent else resolve_connection(self.serving)
+        judge = resolve_connection(self.review.config)
+        home = CharacterHome(self.source.database.parent)
+        character = ""
+        if not personal and home.character_yaml.is_file():
+            character = digest(home.load_character().companion_name.strip().casefold())
+        warning = self.incumbent.warning if self.incumbent and personal else "Export only."
         report = Comparison(agent=self.agent, baseline=ranking[0].file, development_winner=ranking[winner].file,
+            source_run_id=self.split.source_run_id, character_id=character, outcome=verdict.outcome,
+            needs_review=verdict.needs_review, profile_id=digest(route_id(route) + route_id(judge)),
             selected=ranking[winner if selected != self.baseline else 0].file, ranking=ranking, decision=decision,
-            model=model, reviewer=resolve_connection(self.review.config).model, proposer=resolve_connection(self.proposer).model,
-            settings=self.settings, warning=self.incumbent.warning if self.incumbent else "Export only",
+            model=route.model, reviewer=judge.model, proposer=resolve_connection(self.proposer).model,
+            settings=self.settings, warning=(warning + " " + self.split.warning).strip(),
             posts=posts, priced_usd=cost, unpriced=unknown, controls=summary.harmful + summary.equivalent,
             missed_controls=summary.misses, calibration=[summary, *breakdown])
         save(self.directory / "ranking.json", report)

@@ -31,7 +31,7 @@ from pm.llm.compiler_exchange import StudyPostBudget
 from pm.context_render.compiler.retrieval import ReviewedRetrieval
 from pm.llm.config import ModelConfig, load_config, resolve_connection
 from pm.utils.operating_system import OperatingSystem
-from simulation.studies.contracts import StudySource
+from simulation.studies.contracts import SceneTimeline, StudySource
 from simulation.studies.search import Search
 from simulation.studies.targets import StudyAgent, Target
 from simulation.ghost_trials import (
@@ -294,13 +294,18 @@ class GhostOptimization:
 
     def plan(self, agents: list[StudyAgent], settings: OptimizationSettings, config_path: Path) -> list[StudyJob]:
         """Read eligible inputs without starting a worker or contacting a model."""
+        if settings.research_variant is not None and (settings.mode != "research" or len(agents) != 1):
+            raise ValueError("A fixed research variant requires research mode and one role.")
         jobs: list[StudyJob] = []
+        timeline = SceneTimeline.read(self.database)
         for agent in agents:
             run_id = agent.value + "-" + uuid4().hex
             target = agent.target()
             source = StudySource(self.database, self.home.root / "optimization-inputs" / agent.value)
-            split = sample(source, agent, target.cases(source), settings)
+            split = sample(source, agent, target.cases(source), settings, timeline)
             recipes = target.recipes()
+            if settings.research_variant is not None and settings.research_variant >= len(recipes):
+                raise ValueError(f"{agent} has {len(recipes) - 1} authored alternatives. Check --inventory.")
             estimate = settings.estimate(len(split.development), len(split.confirmation),
                 editable=bool(recipes[0].editable), contextual=bool(recipes[0].resolved and recipes[0].spec().tunables),
                 deterministic=agent is StudyAgent.History,

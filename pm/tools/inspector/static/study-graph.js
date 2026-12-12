@@ -142,34 +142,65 @@ function replayScorecard(decision, nodes) {
   return fold("Replay performance by version", panel, true);
 }
 
+function usageColumns(usage) {
+  return [usage?.seconds_per_usable?.toFixed(1) ?? "n/a", usage?.completion_tokens ?? "n/a",
+    usage?.usd_per_usable?.toFixed(5) ?? "n/a"];
+}
+
 function rankingScorecard(report) {
   const panel = make("section", null, "inv-scorecard");
   panel.append(make("p", report.decision));
   const paired = report.ranking.some((entry) => entry.development.quality);
   if (paired) {
+    const research = report.settings?.mode === "research";
+    panel.append(make("p", research ? "Research - whole scenes, export only" : "Personal - later decision windows"));
+    if (report.needs_review)
+      panel.append(make("p", "Independent review requested. Share only the independent-review folder with your reviewer."));
     panel.append(
-      make("p", "Margins compare each version with the baseline, from −1 to +1. Positive values favor the version. Each time block has equal weight. Coverage excludes unknown verdicts.", "inv-note"),
+      make("p", "Margins compare each version with the baseline, from −1 to +1. Positive values favor the version. Each group has equal weight. Failed pairs and unknown votes reduce coverage.", "inv-note"),
       make("p", "Serving model " + report.model + " · Reviewer " + report.reviewer + " · Proposer " + report.proposer),
-      make("p", report.missed_controls + " missed checks out of " + report.controls + " controls"),
+      make("p", report.controls + " verified controls across all checks"),
     );
+  }
+  for (const check of report.calibration || []) {
+    if (check.aspect !== "all" || !["decision", "consequence"].includes(check.endpoint)) continue;
+    if (!check.harmful && !check.equivalent && !check.skipped) continue;
+    panel.append(make("p", pretty(check.endpoint) + " controls: " + check.caught + "/" + check.harmful +
+      " defects detected, " + check.false_alarms + " false alarms, " + check.unresolved +
+      " unresolved, " + check.skipped + " skipped", "inv-note"));
   }
   const clip = make("div", null, "inv-score-table");
   const table = make("table");
   const heading = table.createTHead().insertRow();
-  const columns = paired ? ["Margin", "Coverage", "Downstream", "Critical", "Retries"] : ["Mean points"];
+  const columns = paired ? ["Resolved groups", "Windows", "Scenes", "Margin", "Coverage", "Downstream", "Critical", "Retries", "Seconds / usable", "Completion tokens", "USD / usable"] : ["Mean points"];
   for (const label of ["Version", "Split", "Cases", ...columns, "Failures"]) heading.append(make("th", label));
   const body = table.createTBody();
   const margin = (metric) => metric?.coverage > 0 ? metric.margin.toFixed(3) : "—";
   for (const entry of report.ranking) {
-    const title = entry.title + (entry.file === report.selected ? " (selected)" : entry.file === report.development_winner ? " (development winner)" : "");
+    const title = entry.title + (entry.file === report.selected ? " (selected)" : entry.file === report.development_winner ? " (challenger)" : "");
     for (const split of ["development", "confirmation"]) {
       const score = entry[split];
       if (!score) continue;
+      if (!paired) {
+        const row = body.insertRow();
+        for (const value of [title, pretty(split), score.cases, score.mean_points.toFixed(2), score.failures])
+          row.insertCell().textContent = value;
+        continue;
+      }
+      const quality = score.quality;
+      const groups = quality.resolved_groups == null ? "n/a" : quality.resolved_groups + "/" + quality.groups;
+      const counts = [pretty(split), score.cases, groups, score.windows ?? "n/a", score.scenes ?? "n/a"];
+      // A confirmation stores both recipes on the challenger. Show its matched baseline, too.
+      if (split === "confirmation" && score.baseline_use) {
+        const baseline = body.insertRow();
+        const values = ["Baseline", ...counts, "—", pct(quality.coverage), "—", "—",
+          score.baseline_repairs, ...usageColumns(score.baseline_use), score.baseline_failures];
+        for (const value of values) baseline.insertCell().textContent = value;
+      }
       const row = body.insertRow();
-      const values = paired
-        ? [margin(score.quality), pct(score.quality.coverage), margin(score.consequence), score.critical, score.repairs]
-        : [score.mean_points.toFixed(2)];
-      for (const value of [title, pretty(split), score.cases, ...values, score.failures]) row.insertCell().textContent = value;
+      const values = [title, ...counts, margin(quality), pct(quality.coverage), margin(score.consequence),
+        score.critical, score.repairs, ...usageColumns(score.candidate_use), score.failures];
+      for (const value of values) row.insertCell().textContent = value;
     }
   }
   clip.append(table);

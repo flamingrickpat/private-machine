@@ -22,12 +22,14 @@ EXAMPLES = """Examples
   python optimize.py --home .runtime/jesse --evaluation fast --max-minutes 15 --no-swarm
   python optimize.py --home .runtime/jesse --agents cycle_memory_selection codelet_percept_conversion
   python optimize.py --home .runtime/jesse --evaluation deep --history-days 7 --max-minutes 240
+  python optimize.py --home ARCHIVED_HOME --mode research --agents all --dry-run
   python optimize.py --home .runtime/jesse --status RUN_ID
   python optimize.py --home .runtime/jesse --adopt RUN_ID
   python optimize.py --home .runtime/jesse --rollback RUN_ID
 
-Each role runs its own clock and POST budget. The newest unused decision windows
-confirm one finalist. Evidence from a single conversation is valid for this home.
+Each role runs its own clock and POST budget. Personal tuning can use many
+decision windows from one conversation. Research reserves complete scenes
+and exports candidates for source review. It cannot change a companion.
 Rankings and recipes live in HOME/optimizations/RUN_ID/. Adoption is manual.
 Actor, story, Minecraft history and both simulation reviewers are export-only.
 """
@@ -64,6 +66,13 @@ def arguments(argv: list[str] | None) -> argparse.ArgumentParser:
     mode.add_argument("--rollback", metavar="RUN_ID", help="Restore the exact previous recipe if this adoption is still current.")
 
     data = parser.add_argument_group("Decision history")
+    data.add_argument("--mode", choices=("personal", "research"), default=defaults.mode,
+        help="Personal tunes the active recipe on later decisions. Research compares repository defaults on "
+             "unseen simulation scenes and exports candidates only. Without verified scenes it can only screen.")
+    data.add_argument("--research-variant", type=int, default=None, metavar="N",
+        help="Preselect an authored alternative by its --inventory number for a single research role. "
+             "Compares only that variant and repository source, skipping proposals. Confirmation runs even "
+             "if the variant loses development, so another character can reveal a regression.")
     data.add_argument("--history-days", type=int, default=defaults.history_days,
         help="Look back this many days. Zero includes all available history.")
     data.add_argument("--max-cases", type=int, default=defaults.max_cases,
@@ -71,9 +80,9 @@ def arguments(argv: list[str] | None) -> argparse.ArgumentParser:
     data.add_argument("--min-replay-cases-for-optimization", type=int, default=defaults.min_replay_cases_for_optimization,
         help="Skip a role with fewer eligible decisions after sampling.")
     data.add_argument("--holdout-fraction", type=float, default=defaults.holdout_fraction,
-        help="Fraction of recent time groups held for confirmation (0 to 1, exclusive). A larger share leaves less training data.")
+        help="Fraction of recent windows or complete research scenes held for confirmation (0 to 1, exclusive). A larger share leaves less training data.")
     data.add_argument("--minimum-confirmation-groups", type=int, default=defaults.minimum_confirmation_groups,
-        help="Minimum fresh time groups required to select a new recipe. Repeats cannot replace groups.")
+        help="Minimum fresh windows or research scenes with resolved evidence for selection. Repeats cannot replace groups.")
 
     search = parser.add_argument_group("Proposals and comparison")
     search.add_argument("--gepa", action=argparse.BooleanOptionalAction, default=defaults.gepa,
@@ -101,7 +110,7 @@ def arguments(argv: list[str] | None) -> argparse.ArgumentParser:
     checks.add_argument("--order-check", choices=("off", "finalists", "all"), default=defaults.order_check,
         help="Reverse the presentation order in blind comparisons. Roughly doubles paired judging where enabled.")
     checks.add_argument("--controls-percent", type=int, default=defaults.controls_percent,
-        help="Percent of development cases sampled for equivalent and deliberately wrong controls (0 to 100). Adds validation calls.")
+        help="Percent of development cases sampled for harmless and harmful edits (0 to 100). With downstream checks, also runs a consumer and calibrates the effect reviewer. Adds generation, verification and review calls.")
     checks.add_argument("--legacy-sample-percent", type=int, default=defaults.legacy_sample_percent,
         help="Percent of outputs also scored by the old judge for comparison only (0 to 100).")
     checks.add_argument("--tie-margin", type=float, default=defaults.tie_margin,
@@ -122,7 +131,8 @@ def arguments(argv: list[str] | None) -> argparse.ArgumentParser:
 
 
 def settings_from(args: argparse.Namespace) -> OptimizationSettings:
-    return OptimizationSettings(evaluation=args.evaluation, history_days=args.history_days, max_cases=args.max_cases,
+    return OptimizationSettings(mode=args.mode, evaluation=args.evaluation, research_variant=args.research_variant,
+        history_days=args.history_days, max_cases=args.max_cases,
         min_replay_cases_for_optimization=args.min_replay_cases_for_optimization,
         holdout_fraction=args.holdout_fraction, minimum_confirmation_groups=args.minimum_confirmation_groups,
         gepa=args.gepa, swarm=args.swarm, rounds=args.rounds, context_trials=args.context_trials,
@@ -227,16 +237,24 @@ def preview(ghost: GhostOptimization, agents: list[StudyAgent], settings: Optimi
     eligible = 0
     for job in jobs:
         split = job.inputs.split
-        groups = len({row.window for row in split.confirmation})
+        groups = split.confirmation_groups
         admitted = job.count >= settings.min_replay_cases_for_optimization
         state = "eligible" if admitted else "insufficient evidence"
         if admitted and groups < settings.minimum_confirmation_groups:
             state = "too few fresh groups to select a new recipe"
-        if job.agent in (StudyAgent.Actor, StudyAgent.Story, StudyAgent.History, StudyAgent.Draft, StudyAgent.Stage):
+        if settings.mode == "research" or job.agent in (StudyAgent.Actor, StudyAgent.Story, StudyAgent.History, StudyAgent.Draft, StudyAgent.Stage):
             state += ", export only"
         unit = "case" if job.count == 1 else "cases"
         print(f"{job.agent} | {job.count} {unit} | {len(split.development)} development, "
               f"{len(split.confirmation)} confirmation in {groups} groups | {state}")
+        print(f"  {split.development_windows} development and {split.confirmation_windows} confirmation windows, "
+              f"{split.development_scenes} development and {split.confirmation_scenes} confirmation verified scenes")
+        if split.warning:
+            print(f"  {split.warning}")
+        if settings.mode == "research":
+            for number, option in enumerate(job.inputs.target.recipes()[1:], start=1):
+                if settings.research_variant is None or settings.research_variant == number:
+                    print(f"  Variant {number} {option.title} ({option.fingerprint()[:12]})")
         if not dry_run or not admitted:
             continue
         eligible += 1
@@ -300,7 +318,7 @@ def show_result(ghost: GhostOptimization, status: OptimizationStatus) -> None:
     print(f"{status.run_id} | {status.state} | {status.completed}/{status.total}{budget_receipt(ghost, status)}")
     print(status.message)
     folder = ghost.home.root / "optimizations" / status.run_id
-    for name in ("settings.json", "split.json", "challenger.json"):
+    for name in ("settings.json", "split.json", "challenger.json", "calibration.json", "independent-review"):
         path = folder / name
         if path.is_file():
             print(path)
@@ -377,13 +395,16 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--max-minutes must be finite.")
         if settings.max_posts is not None and settings.max_posts > 2**63 - 1:
             parser.error("--max-posts exceeds SQLite's supported integer range.")
+        print(f"Optimization mode {settings.mode}")
+        if settings.research_variant is not None:
+            print(f"Fixed research variant {settings.research_variant}. Proposal rounds disabled.")
         print_budget(settings)
         if args.inventory or args.dry_run:
             preview(ghost, agents, settings, args.config, args.dry_run)
             return 0
+        return run_studies(ghost, agents, settings)
     except ValueError as error:
         parser.error(str(error))
-    return run_studies(ghost, agents, settings)
 
 
 if __name__ == "__main__":

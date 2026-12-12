@@ -60,6 +60,15 @@ async function overview(signal) {
     fields.append(container);
     return field;
   }
+  const mode = make("select");
+  for (const [key, title] of [["personal", "Personal - later decision windows"], ["research", "Research - complete scenes, export only"]]) {
+    const option = make("option", title);
+    option.value = key;
+    mode.append(option);
+  }
+  const scope = make("label", "Optimization mode");
+  scope.append(mode);
+  fields.append(scope);
   const depth = make("select");
   for (const [key, title] of [["fast", "Fast – skip downstream checks"], ["balanced", "Balanced – check finalists"], ["deep", "Deep – check every candidate"]]) {
     const option = make("option", title);
@@ -80,7 +89,7 @@ async function overview(signal) {
   limits.append(
     make(
       "p",
-      "Versions replay the same inputs. Reserved captures check the winner. Fast skips evidence investigation and order checks. Deep repeats comparisons and checks downstream results for every candidate, increasing time and cost.",
+      "Personal tunes this companion. Research compares repository defaults and needs a simulation archive with scene boundaries for confirmation. Fast skips evidence investigation and order checks. Deep repeats comparisons and checks downstream results for every candidate, increasing time and cost.",
       "muted",
     ),
   );
@@ -134,6 +143,7 @@ async function overview(signal) {
           cancel
             ? { run_id: state.run_id }
             : {
+                mode: mode.value,
                 evaluation: depth.value,
                 max_cases: cases.valueAsNumber,
                 rounds: rounds.valueAsNumber,
