@@ -4,8 +4,8 @@
     {
       "id": 17,
       "title": "Run concurrent per-agent studies on working ghosts",
-      "description": "Core in 6d99ccd. Fifteen study targets across thirteen ranked areas. Live Qwen smoke results and remaining checks in .runtime/agent-studies/review.md. Twelve-case minimum leaves Story, terminal report, body handoff and vignette short on both ghosts. Terminal report still requires a complete replay packet. Full paired search and independent review remain open.",
-      "status": "doing"
+      "description": "Personal decision groups, paired review, guest evidence, downstream checks, GEPA and Qwen proposals. See dev/work_items/personal-optimization.md for evidence and remaining coverage. Next data collection uses fresh history.",
+      "status": "done"
     },
     {
       "id": 16,

@@ -42,6 +42,6 @@ Start with a change whose effect you can predict on a particular prompt: a corre
 
 ## 5. Decide from outcomes and iterate
 
-Freeze the evaluation before searching. Use [the evaluation procedure](references/evaluation.md) for whole-conversation splits, agent-specific scoring, independent reviewer calibration and adoption. Keep realism and immersion central by evaluating the concrete behavior this agent can influence. A high score can be a reason to inspect a case; a single lucky generation is weak evidence for a new default.
+Freeze the evaluation before searching. Use [the evaluation procedure](references/evaluation.md) for personal decision groups, cross-history research, agent-specific scoring, independent reviewer calibration and adoption. Keep realism and immersion central by evaluating the concrete behavior this agent can influence. A high score can be a reason to inspect a case; a single lucky generation is weak evidence for a new default.
 
 Conclude with the implemented entry point, one readable before/after case, the baseline and candidate scores with denominators, real cost including repairs, failures and disagreements, and the resulting decision. Distinguish a source baseline from a recipe adopted for one ghost/model. When evidence is mixed, name the specific matched case or repeat that would resolve it. Respect the scope of the invocation: an audit can finish at diagnosis; an implementation request continues through live verification when prerequisites are available.

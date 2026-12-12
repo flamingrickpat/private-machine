@@ -27,7 +27,7 @@ Relative cache, log, lease, and startup script paths start at the YAML file.
 
 ## Optimizer limits
 
-Ghost studies can spend longer reasoning about a decision than the companion can afford during a conversation. The optimizer reads these settings once when the batch starts. It keeps the configured chat models, credentials, compiler routes and embedding service.
+The optimizer generates candidate decisions with the companion's normal model, sampler and context budget. It can spend longer on proposal and review work through these settings. OpenRouter uses Qwen for the latter jobs by default, with explicit model overrides in [personal optimization](subsystems/timeline.md#personal-optimization). Credentials, endpoints and the embedding service come from the supplied model configuration.
 
 ```yaml
 optimizer:
