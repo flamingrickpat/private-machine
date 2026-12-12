@@ -112,6 +112,11 @@ class ClaimRequest(BaseModel):
                 "For a material misattribution use kind wrong_speaker, severity error. Quote the incorrect clause "
                 "and copy the conflicting exact words into observation. Use source D0 for a different earlier "
                 "passage of this draft or a displayed D number for public speech including the question. "
+                "Check whether the draft actually switches the speaker or decision maker. A paraphrase, "
+                "a question clarifying the same person's request, or an added detail does not establish "
+                "a speaker switch. If the person stays the same, omit wrong_speaker. "
+                "An attribution conflict within this draft uses wrong_speaker with D0 and the earlier words "
+                "in observation. A contradicted_event instead requires a displayed E observation. "
                 "D labels establish attribution only. Never cite dialogue to prove an action or world state. "
                 "Compare times only within the same clock. A past task return cannot certify a new action, "
                 "current inventory or a fresh inspection. A later empty inventory does not erase earlier work. "
@@ -228,6 +233,10 @@ class ClaimAnswer(BaseModel):
                     raise ValueError("Speaker attribution requires a fitted dialogue grant.")
                 context.check_attribution(finding)
                 continue
+            if finding.source.startswith("D"):
+                raise ValueError("Only wrong_speaker can use a D source. For a speaker switch, set kind "
+                                 "wrong_speaker, severity error and keep the exact D quote. For a world event "
+                                 "cite a displayed E observation or omit any ungrounded contradiction.")
             if finding.source and finding.source not in evidence:
                 raise ValueError("A finding can only cite a displayed E label.")
             if finding.observation and (not finding.source or finding.observation not in evidence[finding.source].text):

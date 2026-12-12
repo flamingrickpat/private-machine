@@ -88,6 +88,19 @@ class GradedClaimReviewTests(unittest.TestCase):
         self.assertEqual((), review.reviewed_evidence_ids)
         self.assertNotIn("sister text", review.director_notes[0])
 
+    def test_draft_evidence_must_precede_the_conflicting_clause(self) -> None:
+        request = ClaimRequest(invocation_id="sequence", character="Spamuel", question="Choose one.",
+                               draft="I picked it. You picked it.", facts=(), attributed_dialogue=True)
+        grant = ClaimGrant(request=request, displayed=frozenset({"draft"}))
+        with self.assertRaisesRegex(ValidationError, "earlier"):
+            ClaimAnswer.model_validate_json(
+                '{"findings":[{"kind":"wrong_speaker","severity":"error","clause":"I picked it.",'
+                '"source":"D0","observation":"You picked it."}]}', context=grant)
+        with self.assertRaisesRegex(ValidationError, "wrong_speaker"):
+            ClaimAnswer.model_validate_json(
+                '{"findings":[{"kind":"contradicted_event","severity":"error","clause":"You picked it.",'
+                '"source":"D0","observation":"I picked it."}]}', context=grant)
+
     def test_unfitted_dialogue_and_hearsay_cannot_be_used_as_world_evidence(self) -> None:
         request = ClaimRequest(invocation_id="speech", character="Spamuel", question="Which wall?",
             draft="You said west.", facts=(), attributed_dialogue=True,
