@@ -368,15 +368,8 @@ class TriageResult(BaseModel):
         return self
 
 
-class AppraisalResult(BaseModel):
-    """The model answer of the appraise phase.
-
-    ``appraisal`` holds the appraisal axes by their ``AppraisalGeneral`` and
-    ``AppraisalSocial`` field names. ``emotion_delta`` and ``need_delta`` use
-    the ``StateEmotions`` and ``StateNeeds`` field names. An unknown name or
-    a value outside the axis bounds is invalid model output. The repair loop
-    asks the model to fix it.
-    """
+class AppraisalDraft(BaseModel):
+    """Typed first judgment. Axis names and levels still need the mental-state checks."""
 
     feeling: str = ""
     emotion_delta: dict[str, float] = Field(default_factory=dict[str, float])
@@ -391,6 +384,10 @@ class AppraisalResult(BaseModel):
     )
     reasoning: str = ""
     evidence_ids: list[int] = Field(default_factory=list[int])
+
+
+class AppraisalResult(AppraisalDraft):
+    """Validated judgment accepted by the affect calculation and memory commit."""
 
     @model_validator(mode="after")
     def _known_names(self) -> Self:
