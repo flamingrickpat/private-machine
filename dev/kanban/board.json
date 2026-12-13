@@ -1,6 +1,12 @@
 {
-  "next_id": 25,
+  "next_id": 26,
   "cards": [
+    {
+      "id": 25,
+      "title": "Keep shard dialogue and inner thoughts current across workflows",
+      "description": "Refresh accepted main workspaces with scoped speech and labeled thoughts. All 78 reconstructed replies kept the latest eligible line and all 72 with prior thoughts kept the newest label. Live fast, main and Minecraft probes passed. See dev/work_items/shard-context.md for the two-partner checks, occasional invented thoughts, timing and remaining risks.",
+      "status": "done"
+    },
     {
       "id": 24,
       "title": "Restore the conversation around task replies",
