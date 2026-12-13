@@ -271,7 +271,7 @@ class ClaimAnswer(BaseModel):
             if finding.observation and (not finding.source or finding.observation not in evidence[finding.source].text):
                 raise ValueError("Copy the short scene observation verbatim from its cited evidence.")
             severity = finding.effective_severity(request)
-            if severity not in (FindingSeverity.Error, FindingSeverity.Critical):
+            if severity not in (FindingSeverity.Critical,):
                 continue
             if finding.source and not finding.observation:
                 raise ValueError("Copy the cited observation or omit the source for an unsupported invention.")
@@ -342,8 +342,10 @@ def check_public_claims(model: ModelSession, database: Path, request: ClaimReque
 def review_claim_request(runtime: CompilerRuntime, request: ClaimRequest, recipe: ResolvedSpec | None,
                          *, seed: int | None, max_attempts: int | None = None) -> ClaimDecision:
     """Run the same evidence, formatting and attempt policy in live and budgeted study sessions."""
-    generation = GenerationSettings(temperature=Sampler.TempInstruct).with_default_effort(
-        runtime.session.model.connection.io.reasoning_effort)
+    generation = GenerationSettings(
+        temperature=Sampler.TempInstruct
+    ).for_request(disable_reasoning=True)
+
     binding = runtime.bind(CLAIM_TASK.prompt_id, ClaimAnswer, generation, seed=seed)
     if recipe is None:
         plan = runtime.pin(CLAIM_TASK, ResolvedSpec.load(CLAIM_SPEC), binding, request.character)

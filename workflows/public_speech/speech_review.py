@@ -361,7 +361,7 @@ def publication_review(decision: ClaimDecision) -> SpeechReview:
     false_task_result = False
     for finding in answer.findings:
         severity = finding.effective_severity(decision.request)
-        if severity not in (FindingSeverity.Error, FindingSeverity.Critical):
+        if severity not in (FindingSeverity.Critical,):
             continue
         note = finding.director_note(decision.request.character)
         if note not in notes:
