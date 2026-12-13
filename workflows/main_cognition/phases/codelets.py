@@ -292,7 +292,7 @@ def echoes(work: CycleWork, embedder: Embedder) -> list[int]:
     """
     found: list[int] = []
     for group in work.state.stimulus_groups:
-        if group.key.kind != "entity" or not work.state.workspace.has_shard(group.key):
+        if group.key.kind != "entity":
             continue
         entity = int(group.key.ref)
         lines = [record_id for record_id in work.state.workspace.shard(group.key).tail_ids

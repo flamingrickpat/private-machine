@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel, ConfigDict, JsonValue
 from pm.context_render.prompt import RenderSettings, RenderedPrompt
 from workflows.minecraft.execution_contracts import LeafSpecification, ActorAcceptance, UncertainWorldEffect
+from workflows.minecraft.persona import MinecraftPersona
 from workflows.minecraft_project.planning.context_contracts import RecoveryFacts, GameplayHistory
 from workflows.minecraft_project.planning.context_text import (condition_text, identity_text, intent_text, node_text,
     read_text, recovery_text, gameplay_sections, caller_requirements_text)
@@ -28,6 +29,7 @@ class SpecialistRenderInput:
     server_rules: str
     recovery: RecoveryFacts | None
     reconciliation: ReconciliationEvidence
+    persona: MinecraftPersona
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,7 +110,8 @@ def render_specialist(input: SpecialistRenderInput, settings: RenderSettings) ->
     previous = input.acceptance.previous_attempt
     if previous is not None:
         sections.append(TechnicalSection("Previous actor handoff", f"{previous.scope}\nSource={previous.identity.path}\n{previous.handoff}", False))
-    return render_project_decision(ProjectDecisionRenderInput("Minecraft specialist", input.skill, tuple(sections)), settings)
+    return render_project_decision(ProjectDecisionRenderInput("Minecraft specialist", input.skill, tuple(sections),
+                                    companion_context=input.persona.orientation()), settings)
 
 
 def render_gameplay_archive(input: GameplayHistory, settings: RenderSettings) -> RenderedPrompt:

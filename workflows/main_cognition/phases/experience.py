@@ -39,7 +39,7 @@ import logging
 from pm_workflows.python_role import RoleContext
 from pydantic import BaseModel, ConfigDict, Field
 
-from pm.constants import WORKSPACE_TAIL_TOKENS
+from pm import shard_constants
 from pm.context_render.turns import Turn
 from pm.records.base import persisted_type_name
 from pm.records.enums import FeatureType
@@ -279,7 +279,7 @@ def enter_self_tail(work: CycleWork, record_id: int) -> None:
     exclude = {item.knoxel_id for item in work.request.stimuli}
     stream_ids = [*shard.tail_ids, record_id]
     token_costs = {key: record_tokens(work.records, key) for key in stream_ids}
-    shard.tail_ids = select_tail(stream_ids, token_costs, WORKSPACE_TAIL_TOKENS, exclude)
+    shard.tail_ids = select_tail(stream_ids, token_costs, shard_constants.WORKSPACE_TAIL_TOKENS, exclude)
     change = next(change for change in work.attention.changes if change.key == SELF_SHARD)
     change.tail_ids = list(shard.tail_ids)
 

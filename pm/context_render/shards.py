@@ -7,6 +7,7 @@ from pm.context_render.prompt import EvidenceDecision, RenderSettings, RenderedP
 from pm.context_render.turns import Content, Role, TemplateValues, Turn, format_content
 from pm.records.media import RecordImage
 from pm.context_render.story import RecordView, ShardLabels, shard_block_text, shard_name, story_shards
+from pm.context_render.window import ShardContextWindow
 from pm.records.workspace import GlobalWorkspace, ShardKey
 
 
@@ -34,19 +35,28 @@ def select_shards(workspace: GlobalWorkspace, keys: list[ShardKey], *, hidden_ta
 
 
 def render_shards(shards: tuple[ShardRenderInput, ...], records: dict[int, RecordView],  # pm-lint: allow PM004 -- keyed by entity or knoxel identity
-                  selected: frozenset[int], companion: str, template: str, labels: ShardLabels) -> str:
+                  selected: frozenset[int], companion: str, template: str, labels: ShardLabels,
+                  *, shown_elsewhere: frozenset[int] = frozenset()) -> str:
     """Render only fitted evidence, retaining its source IDs, shard order and chronology."""
     displayed: dict[int, RecordView] = {}  # pm-lint: allow PM004 -- keyed by entity or knoxel identity
     for record_id in selected:
         source = records[record_id].model_copy()
-        source.content = f"[source {record_id}] " + source.content
+        source.display_content = f"[source {record_id}] " + source.prompt_content()
         displayed[record_id] = source
     blocks: list[str] = []
+    emitted: set[int] = set()
+    tail_ids = {key for shard in shards for key in shard.tail_ids}
     for shard in shards:
-        items = [key for key in shard.item_ids if key in selected]
-        tails = [key for key in shard.tail_ids if key in selected and key not in items]
+        items = [key for key in shard.item_ids if key in selected and key not in emitted and key not in tail_ids]
+        tails = [key for key in shard.tail_ids if key in selected and key not in emitted]
+        emitted.update(items)
+        emitted.update(tails)
+        elsewhere = not shown_elsewhere.isdisjoint(shard.tail_ids)
+        fitted_labels = labels
+        if shard.tail_ids and not tails and not elsewhere:
+            fitted_labels = labels.model_copy(update={"empty_tail": "(recent records omitted for space)"})  # pm-lint: allow PM005 -- label replacement
         blocks.append(shard_block_text(shard.key, shard.name, companion, displayed, items, tails,  # pm-lint: allow PM005 -- source views indexed by knoxel ID
-                                      template=template, labels=labels))
+                                      template=template, labels=fitted_labels, verbatim_tail=elsewhere and not tails))
     return "\n\n".join(blocks)
 
 
@@ -93,6 +103,7 @@ class ShardPromptInput:
     instruction: str = ""
     optional_ceiling: int = 0
     images: tuple[RecordImage, ...] = ()
+    window: ShardContextWindow | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,8 +145,11 @@ class RankedStoryRecord:
 
 
 def shard_prompt_turns(input: ShardPromptInput, selected: frozenset[int]) -> tuple[Turn, ...]:
-    shards = render_shards(input.shards, input.records, selected, input.companion_name,
-                           input.shard_template, input.shard_labels)
+    separate: frozenset[int] = frozenset(input.window.source_ids) if input.window is not None else frozenset()
+    shards = render_shards(input.shards, input.records, selected - separate - input.new_ids, input.companion_name,
+                           input.shard_template, input.shard_labels, shown_elsewhere=separate | input.new_ids)
+    if input.window is not None and separate:
+        shards += "\n\n" + input.window.render()
     story = format_content(input.story_template, ShardTemplateValues(
         character_card=input.character,
         shards=shards,
@@ -153,9 +167,19 @@ def fit_story_frame(input: ShardPromptInput, settings: RenderSettings) -> ShardP
     estimator = TokenEstimator(estimate_factor=settings.estimate_factor)
     retained = max(len(input.character), len(input.feeling), len(input.guidance), len(input.new_events))
     frame = input
+    # Keep the newest speech and thought with their labels. Reduce the recent
+    # windows before cutting current events, and never split a disclosure tag.
+    recent = input.window
+    if recent is not None:
+        dialogue = recent.dialogue_tokens
+        thoughts = recent.thought_tokens
+        while max(dialogue, thoughts) > 256 and estimator.estimate(shard_prompt_turns(frame, frozenset())) > settings.input_ceiling:
+            dialogue = min(dialogue, max(256, dialogue // 2))
+            thoughts = min(thoughts, max(256, thoughts // 2))
+            frame = replace(input, window=recent.fitted(dialogue, thoughts))
     while retained and estimator.estimate(shard_prompt_turns(frame, frozenset())) > settings.input_ceiling:
         retained //= 2
-        frame = replace(input, character=evidence_excerpt(input.character, retained),
+        frame = replace(frame, character=evidence_excerpt(input.character, retained),
                         feeling=evidence_excerpt(input.feeling, retained),
                         guidance=evidence_excerpt(input.guidance, retained),
                         new_events=evidence_excerpt(input.new_events, retained))
@@ -164,44 +188,49 @@ def fit_story_frame(input: ShardPromptInput, settings: RenderSettings) -> ShardP
 
 def render_shard_prompt(input: ShardPromptInput, settings: RenderSettings) -> RenderedPrompt:
     estimator = TokenEstimator(estimate_factor=settings.estimate_factor)
+    original_ids: set[int] = set(input.window.source_ids) if input.window is not None else set()
     input = fit_story_frame(input, settings)
+    recent_ids: set[int] = set(input.window.source_ids) if input.window is not None else set()
+    already_present = input.new_ids | recent_ids
     required: set[int] = set()
     priority: dict[int, float] = {}  # pm-lint: allow PM004 -- keyed by entity or knoxel identity
     for shard in input.shards:
         if shard.key.kind == "entity":
             required.update(shard.tail_ids[-2:])
         for position, record_id in enumerate(shard.tail_ids):
-            if record_id in input.new_ids:
+            if record_id in already_present:
                 continue
             weight = (5 if shard.key.kind == "entity" else 3) + (position + 1) / max(1, len(shard.tail_ids))
             priority[record_id] = max(priority.get(record_id, 0), weight)
         for record_id in shard.item_ids:
-            if record_id in input.new_ids:
+            if record_id in already_present:
                 continue
             weight = 2 + shard.activation[record_id]
             if record_id in shard.entity_context_ids:
                 weight += 2
             priority[record_id] = max(priority.get(record_id, 0), weight)
-    required.difference_update(input.new_ids)
+    required.difference_update(already_present)
     selected: frozenset[int] = frozenset(required)
     limits = shard_prompt_turns(input, selected)
     excerpted: set[int] = set()
     if required and estimator.estimate(limits) > settings.input_ceiling:
         # Preserve both speakers' recent words when whole pinned records would displace the exchange.
         originals = input.records
-        retained = max(len(originals[key].content) for key in required)
-        while retained and estimator.estimate(limits) > settings.input_ceiling:
-            retained //= 2
+        retained = max(len(originals[key].prompt_content()) for key in required)
+        while retained > 1 and estimator.estimate(limits) > settings.input_ceiling:
+            retained = max(1, retained // 2)
             records = originals.copy()
             for key in required:
-                if len(originals[key].content) > retained:
+                if len(originals[key].prompt_content()) > retained:
                     excerpted.add(key)
                     record = originals[key].model_copy()
-                    record.content = evidence_excerpt(record.content, retained)
+                    record.display_content = evidence_excerpt(record.prompt_content(), retained)
                     records[key] = record
             input = replace(input, records=records)
             limits = shard_prompt_turns(input, selected)
-    relax_pins = bool(required) and estimator.estimate(limits) > settings.input_ceiling
+    # Live entity tails must still represent the most recent exchange even
+    # when the shared window shrinks. Legacy captures allowed pin relaxation.
+    relax_pins = input.window is None and bool(required) and estimator.estimate(limits) > settings.input_ceiling
     if relax_pins:
         selected = selected.difference(required)
         limits = shard_prompt_turns(input, selected)
@@ -213,24 +242,30 @@ def render_shard_prompt(input: ShardPromptInput, settings: RenderSettings) -> Re
     decisions = [EvidenceDecision(record_id, priority.get(record_id, 0), True,
                                   "latest partner dialogue excerpt" if record_id in excerpted else "latest partner dialogue")
                  for record_id in sorted(selected)]
-    seen_texts = {input.records[record_id].content.strip() for record_id in selected | set(input.new_ids)}
+    for record_id in sorted(original_ids - priority.keys()):
+        included = record_id in recent_ids
+        decisions.append(EvidenceDecision(record_id, 7, included,
+            "recent shard context" if included else "recent context shortened to fit the model"))
+    full: set[ShardKey] = set()
     for ranked_record in ranked:
         record_id = ranked_record.record_id
         if record_id in selected:
             continue
-        text = input.records[record_id].content.strip()
-        if text in seen_texts:
-            decisions.append(EvidenceDecision(record_id, ranked_record.priority, False, "duplicate source content"))
+        conversations = {shard.key for shard in input.shards
+                         if shard.key.kind == "entity" and record_id in shard.tail_ids}
+        if conversations.intersection(full):
+            decisions.append(EvidenceDecision(record_id, ranked_record.priority, False, "older than dialogue cutoff"))
             continue
         trial = selected | {record_id}
         limit = min(settings.input_ceiling, input.optional_ceiling or settings.input_ceiling)
         included = estimator.estimate(shard_prompt_turns(input, trial)) <= limit
         if included:
             selected = trial
-            seen_texts.add(text)
+        else:
+            full.update(conversations)
         decisions.append(EvidenceDecision(record_id, ranked_record.priority, included,
                                           "workspace salience" if included else "workspace budget"))
     groups = ("workspace evidence pins relaxed",) if relax_pins or excerpted else ()
     rendered = require_rendered_prompt(input.operation, shard_prompt_turns(input, selected), settings,
                                       tuple(decisions), selected_groups=groups)
-    return replace(rendered, required_source_ids=tuple(sorted((required & selected) - excerpted)))
+    return replace(rendered, required_source_ids=tuple(sorted(((required & selected) - excerpted) | recent_ids)))

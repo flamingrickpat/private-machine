@@ -267,7 +267,7 @@ def _managed_workflows(
             direct_request="Carry out the accepted goal in Minecraft, including gathering, exploring, or building.",
             resumable=True,
             singleton=True, singleton_key="minecraft_body", routine_start=True,
-            request_context_owner=MinecraftContextOwner(),
+            dispatch_context_owner=MinecraftContextOwner("minecraft"),
             runtime_owner=body_runtime, reservation=ownership,
         ),
         "minecraft_project": WorkflowSpec(
@@ -275,7 +275,7 @@ def _managed_workflows(
             namespace="minecraft_project",
             resumable=True,
             singleton=True, singleton_key="minecraft_body", routine_start=True,
-            request_context_owner=MinecraftContextOwner(),
+            dispatch_context_owner=MinecraftContextOwner("minecraft_project"),
             runtime_owner=body_runtime, reservation=ownership,
             memory_config_owner=ProjectMemoryOwner(embeddings) if stage_model is not None else None,
         ),

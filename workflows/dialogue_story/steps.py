@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 import asyncio
 import re
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -44,7 +44,7 @@ from pm.memory.retrieval import utc_time
 from pm.memory.reconsolidation.assessment import StoryHistoryObservation
 from pm.records.enums import FeatureType
 from workflows.public_speech.public_context import (
-    ability_lines, plain_memory_text, task_lines, time_lines,
+    ability_lines, plain_memory_text, task_lines, thought_direction, time_lines,
 )
 from workflows.public_speech.public_context import Presentation, PublicContext, PromptNames
 from workflows.public_speech.situational_guidance import render_situational_guidance
@@ -184,6 +184,7 @@ def build_opening_text(request: StoryRequest, prompts: StoryPrompts) -> str:
                         [prompts["architecture_text"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip()])]
     if request.public_context is not None:
         stable = set(request.opening_reference_ids)
+        stable.difference_update(visible_background_ids(request))
         references = [plain_memory_text(row.text) for row in request.public_context.evidence if row.knoxel_id in stable]
         opening.append(_section("Enduring facts and self-narratives", references))
     return "\n\n".join(part for part in opening if part)
@@ -240,6 +241,9 @@ def build_directive_text(request: StoryRequest, prompts: StoryPrompts) -> str:
             directive.append(_section("Recollections", request.memories))
         directive.append(_section(prompts["goals_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), [f"- {goal}" for goal in request.goals]))
         directive.append(_section(prompts["inner_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), _inner_lines(request, prompts, names)))
+    if context is not None and context.shard_window is not None and context.shard_window.thoughts:
+        directive.append(context.shard_window.render_thoughts())
+        directive.append(thought_direction(context))
     directive.append(prompts["continue_directive"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip())
     return "\n\n".join(part for part in directive if part)
 
@@ -270,6 +274,21 @@ def _split_dialogue(request: StoryRequest) -> StoryDialogueParts:
         current_parts = split_story_attachments([current])
         speech.extend(dialogue_lines(current_parts.speech, current=True))
         attachments.extend(current_parts.artifacts)
+    context = request.public_context
+    if context is not None and context.shard_window is not None:
+        # A coalesced scene can contain more than one explicit speaker.
+        # The current input does not establish a legacy outgoing listener.
+        listeners = {line.record_id: line.listener for line in context.shard_window.dialogue}
+        outsiders = {line.speaker for line in speech if line.speaker != request.companion_name}
+        outsiders.update(name for name in listeners.values() if name and name != request.companion_name)
+        if len(outsiders) > 1:
+            addressed: list[DialogueLine] = []
+            for line in speech:
+                listener = listeners.get(line.record_id)
+                if listener is None and line.speaker != request.companion_name:
+                    listener = request.companion_name
+                addressed.append(replace(line, listener=listener or "unknown listener"))
+            speech = addressed
     return StoryDialogueParts(speech, [turn for turn in turns if turn.kind == "thought"], attachments)
 
 
@@ -286,6 +305,22 @@ def _thought_lines(thought_turns: list[DialogueTurn], prompts: StoryPrompts) -> 
     return lines
 
 
+def visible_background_ids(request: StoryRequest) -> set[int]:
+    """The final directive owns current thoughts even when the frame is historical."""
+    seen: set[int] = set()
+    context = request.public_context
+    if context is None:
+        return seen
+    if context.shard_window is not None:
+        seen.update(record.record_id for record in context.shard_window.thoughts)
+    if request.guidance is not None:
+        if request.guidance.shard_story:
+            seen.update(request.guidance.shard_story_ids)
+    elif context.shard_story:
+        seen.update(context.shard_story_ids)
+    return seen
+
+
 def story_artifact_lines(request: StoryRequest, prompts: StoryPrompts) -> list[ArtifactLine]:
     """Evidence records as ArtifactLine items, excluding verbatim transcript lines."""
     context = request.public_context
@@ -298,6 +333,7 @@ def story_artifact_lines(request: StoryRequest, prompts: StoryPrompts) -> list[A
     shown_texts = {" ".join(text.split()) for text in transcript_texts}
     lines: list[ArtifactLine] = []
     shown.update(request.opening_reference_ids)
+    shown.update(visible_background_ids(request))
     for item in context.evidence:
         if item.knoxel_id in shown or item.evidence_role in {"user_report", "companion_utterance"}:
             continue
@@ -348,7 +384,7 @@ def clean_reply(raw: str, companion_name: str, partner_name: str, *, prefill: st
         if header_end != -1:
             reply = reply[header_end + 2:].lstrip()
     leading_marker = False
-    for prefix in (f"{companion_name} says:", f"{companion_name}:"):
+    for prefix in (f"{companion_name} says:", f"{companion_name}:", f"{companion_name} to {partner_name}:"):
         if reply.lower().startswith(prefix.lower()):
             reply = reply[len(prefix):].lstrip()
             if reply.startswith('"'):
@@ -374,10 +410,15 @@ def clean_reply(raw: str, companion_name: str, partner_name: str, *, prefill: st
         "*(",
     ]
     foreign_cut = len(reply)
+    other_listener = re.search(
+        rf"^[ \t]*{re.escape(companion_name)} to (?!{re.escape(partner_name)}:)[^:\n]+:",
+        reply, flags=re.MULTILINE | re.IGNORECASE)
+    if other_listener is not None:
+        foreign_cut = other_listener.start()
     for name in {partner_name, *other_speakers}:
         if name and name.casefold() != companion_name.casefold():
             # A complete turn can also be enclosed in angle brackets by the writer.
-            label = rf"{re.escape(name)}(?: says| thinks)?:"
+            label = rf"{re.escape(name)}(?: says| thinks| to [^:\n]+)?:"
             boundary = re.search(rf"^[ \t]*(?:{label}|<{label}[^\n]*>[ \t]*\r?$)",
                                  reply, flags=re.MULTILINE | re.IGNORECASE)
             if boundary is not None:
@@ -398,7 +439,8 @@ def clean_reply(raw: str, companion_name: str, partner_name: str, *, prefill: st
     # after the last own marker delivered the fourth line of a multi-line
     # completion and dropped the first one, which was the line that answered
     # the user (run bz_p_e2e_live_7530, call 502).
-    own_bubbles = re.split(rf"^{re.escape(companion_name)}(?: says)?[ \t]*:", reply, flags=re.MULTILINE)
+    own_bubbles = re.split(rf"^{re.escape(companion_name)}(?: says| to {re.escape(partner_name)})?[ \t]*:",
+                           reply, flags=re.MULTILINE | re.IGNORECASE)
     lead, segments = own_bubbles[0], own_bubbles[1:]
     bubbles: list[str] = []
     # The marker strip above already removed a leading own marker, so that lead
@@ -440,7 +482,7 @@ def review_context(request: StoryRequest) -> PublicContext:
 def review_conversation(request: StoryRequest) -> list[DialogueTurn]:
     """Return the recent speech plus the current user line for the review."""
     recent = [turn for turn in request.prior_dialogue if turn.kind == "speech" and
-              (request.current_message_id is None or turn.knoxel_id != request.current_message_id)][-16:]
+              (request.current_message_id is None or turn.knoxel_id != request.current_message_id)]
     if request.current_user_message:
         recent.append(DialogueTurn(speaker=request.current_message_speaker or request.partner_name,
             text=request.current_user_message, knoxel_id=request.current_message_id, timestamp=request.current_message_timestamp))
@@ -483,11 +525,14 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
     Generation includes required repair turns. Review includes the complete
     candidate. Their separate selection receipts remain on ``StoryAttempt``.
     """
-    context = review_deps.context or request.public_context or review_context(request)
-    conversation = list(review_deps.conversation) if review_deps.conversation else review_conversation(request)
-    from workflows.dialogue_story.context import StoryRenderInput, render_story, with_director_notes
+    from workflows.dialogue_story.context import render_story_selection, select_story_prompt, with_director_notes
     from pm.context_render.budget import SelectionReceipt
-    original = render_story(StoryRenderInput(request, prompts), generate.settings)
+    packet = request.model_copy()
+    packet.input_budget_tokens = generate.settings.input_ceiling
+    planned = select_story_prompt(packet, prompts, settings=generate.settings)
+    original = render_story_selection(packet, planned, generate.settings)
+    context = review_deps.context or planned.request.public_context or review_context(request)
+    conversation = list(review_deps.conversation) if review_deps.conversation else review_conversation(planned.request)
     director_notes: tuple[str, ...] = ()
     prefill = ""  # The interleaved layout has no assistant prefill.
     recorder = review_deps.recorder

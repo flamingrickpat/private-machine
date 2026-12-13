@@ -114,7 +114,7 @@ def attributed_claim(cycle: CycleRequest, family: EntityContextKey, item: Entity
         labels.append("applies until " + claim.applicable_until_utc.isoformat())
     if claim.review_after_utc is not None:
         labels.append("review after " + claim.review_after_utc.isoformat())
-    sources = []
+    sources: list[str] = []
     for attribution in item.attributions:
         name = attribution.speaker
         if attribution.source_kind:
@@ -216,6 +216,19 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
                 if record_id not in priorities:
                     priorities[record_id] = RecordPriority("workspace", 0.4 * recency)
 
+    # Older saved compiler inputs predate window capture. Never retrieve a
+    # fresh history while replaying those. A live host always freezes one.
+    recent: dict[int, str] = {}  # pm-lint: allow PM004 -- fitted passages by record ID
+    window = cycle.shard_window
+    if window is not None:
+        for line in window.dialogue:
+            recent[line.record_id] = line.render()
+            priorities[line.record_id] = RecordPriority("dialogue", 1.0)
+            memberships.setdefault(line.record_id, set()).add("dialogue")
+        for thought in window.thoughts:
+            recent[thought.record_id] = thought.render()
+            priorities[thought.record_id] = RecordPriority("workspace", 1.0)
+            memberships.setdefault(thought.record_id, set()).add("workspace")
     catalog = ImageCatalog(cycle.images)
     current_ids = {item.knoxel_id for item in cycle.stimuli}
     for record_id, priority in priorities.items():
@@ -231,6 +244,11 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
             speaker, kind, occurred_at, body = record.source, record.kind, record.timestamp, record.content
             if record_id in metadata:
                 kind += ", " + metadata[record_id].evidence_role
+        view = cycle.records.get(record_id)
+        if view is not None and view.display_source is not None:
+            speaker = view.display_source
+        if view is not None and view.display_content is not None:
+            body = view.display_content
         time_label = occurred_at.isoformat() + " UTC" if occurred_at is not None else "unknown time"
         event_time = occurred_at
         record_type = kind
@@ -259,11 +277,17 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
                     attribution = "Recorded state update for " + subject
             if purpose:
                 attribution += " (" + purpose + ")"
-            turn = Turn(Role.User, attribution + ": " + envelope.content)
+            displayed = view.display_content if view is not None else None
+            turn = Turn(Role.User, attribution + ": " + (displayed if displayed is not None else envelope.content))
+        if record_id in recent:
+            passage = recent[record_id]
+            if purpose:
+                passage = f"({purpose}) " + passage
+            turn = Turn(Role.User, passage)
         resolved = resolve_media((turn,), catalog)[0]
         fields = (EVIDENCE, CLAIM_SOURCE) if record_id in claim_source_ids else (EVIDENCE,)
         candidates.append(Candidate(key=f"record:{record_id}", source=priority.source, turn=resolved,
-                                    required=record_id == request.pending_report_id,
+                                    required=record_id == request.pending_report_id or record_id in recent,
                                     record_id=record_id, revision=request.evidence.record_fingerprints[record_id],
                                     salience=priority.salience, cite_fields=fields, label="" if timeline else priority.source.capitalize(),
                                     membership=tuple(sorted(memberships[record_id])), record_type=record_type, event_time=compiler_time(event_time)))
@@ -405,9 +429,15 @@ def chronological_triage(request: InputTriageRequest, snapshot: BuildSnapshot) -
             record = originals.get(candidate.record_id)
             if record is None:
                 raise ValueError(f"Chronological triage needs the captured original for {candidate.key}.")
-            speaker = cycle.records[candidate.record_id].source if candidate.record_id in cycle.records else ""
-            observation = Turn(Role.User, dated_observation(candidate, record, speaker))
-            turn = resolve_media((observation,), catalog)[0]
+            view = cycle.records.get(candidate.record_id)
+            if cycle.shard_window is not None and candidate.record_id in cycle.shard_window.source_ids:
+                turn = candidate.turn
+            else:
+                if view is not None and view.display_content is not None:
+                    record = record.model_copy(update={"content": view.display_content})  # pm-lint: allow PM005 -- render a labeled copy, retain original evidence
+                speaker = (view.display_source or view.source) if view is not None else ""
+                observation = Turn(Role.User, dated_observation(candidate, record, speaker))
+                turn = resolve_media((observation,), catalog)[0]
             history.append(candidate.model_copy(update={"source": "workspace", "label": "", "turn": turn}))  # pm-lint: allow PM005 -- reframe the frozen candidate for chronological history
         else:
             fixed.append(candidate)

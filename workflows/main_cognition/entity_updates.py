@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from pydantic import BaseModel, ConfigDict, Field
 
 from pm.utils.llm_validation import format_error
-from pm.constants import WORKSPACE_TAIL_TOKENS
+from pm import shard_constants
 from pm.llm.structured import ModelFormatError
 from pm.memory.snapshot import Snapshot
 from pm.records.enums import FeatureType, InterlocusType, SourceKind
@@ -90,7 +90,7 @@ def prepare_perspective_revisions(owner: EntityContextOwner, view: Snapshot, sti
         as_of_utc = max(cited_times)
         extraction = capture_entity_extraction(owner, view, subject_ids=[revision.subject_entity_id],
             observer_entity_id=observer_entity_id, source_ids=cited_ids, evidence_ids=cited_ids,
-            as_of_utc=as_of_utc, token_budget=WORKSPACE_TAIL_TOKENS)
+            as_of_utc=as_of_utc, token_budget=shard_constants.WORKSPACE_TAIL_TOKENS)
         try:
             proposals = hydrate_entity_extraction(extraction,
                 EntityExtractionDraft(claims=list(revision.claims)), producer="tom")
@@ -152,7 +152,7 @@ def prepare_entity_beliefs(owner: EntityContextOwner, view: Snapshot, updates: l
     if drafts:
         extraction = capture_entity_extraction(owner, view, subject_ids=subject_ids,
             observer_entity_id=observer_entity_id, source_ids=source_ids, evidence_ids=source_ids,
-            as_of_utc=max(view.get(key).timestamp_world_begin for key in source_ids), token_budget=WORKSPACE_TAIL_TOKENS)
+            as_of_utc=max(view.get(key).timestamp_world_begin for key in source_ids), token_budget=shard_constants.WORKSPACE_TAIL_TOKENS)
         ordinary: list[EntityClaimDraft] = []
         corrections: list[EntityContextProposal] = []
         used_targets: set[str] = set()

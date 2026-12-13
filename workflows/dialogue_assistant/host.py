@@ -23,6 +23,7 @@ from pm.host.mcp_listeners import McpServerDescriptor
 from pm.memory.bash_view import MemoryBashEnvironment
 from pm.memory.store_tools import build_mcp
 from pm.memory.write_batch import WriteBatch
+from pm.records.memory_records import Feature
 from pm.runs.management_api import management_mcp
 from workflows.dialogue_assistant.runtime import AssistantRuntime
 from workflows.dialogue_assistant.schemas import (
@@ -60,33 +61,11 @@ if TYPE_CHECKING:
 
 
 def task_reply_history(context: PublicContext) -> list[DialogueTurn]:
-    """Read the scoped public exchange already frozen for this task's publication.
-
-    A status request can have no shards. An admission can carry shards from
-    before the latest conversation. The situation already tracks revisions
-    of the partner's recent public turns. Stop before the original request
-    so a later acknowledgment or unrelated question cannot precede it.
-    """
-    guidance = context.situational_guidance
-    if not context.stimulus_user_ids or guidance is None or guidance.partner is None:
-        return []
-    if guidance.partner.name != context.partner_name:
-        # An unresolved agent must not inherit the default user's conversation.
-        return []
-    first_input = min(context.stimulus_user_ids)
-    history = [
-        DialogueTurn(
-            speaker=source.source,
-            text=source.text,
-            knoxel_id=source.record_id,
-            timestamp=source.occurred_at_utc.isoformat(),
-        )
-        for source in guidance.partner.recent_dialogue
-        if source.record_id < first_input
-        and source.text.strip()
-        and source.source in {context.companion_name, context.partner_name}
-    ]
-    return order_dialogue(history)
+    """Recover the request's scoped live transcript, including linked acknowledgments."""
+    if context.shard_window is None:
+        raise ValueError(f"Task reply at tick {context.state_tick} requires a live shard context window.")
+    return [DialogueTurn(speaker=line.speaker, text=line.text, knoxel_id=line.record_id,
+                         timestamp=line.timestamp.isoformat()) for line in context.shard_window.dialogue]
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,9 +154,8 @@ class AssistantDialogue(PublicDialogue):
     def prepare_input(self, batch: list[Envelope]) -> dict[str, object]:
         """Build the typed Assistant request from the typed action request.
 
-        A cycle supplies its own transcript. Task receipts use the frozen
-        partner conversation up to the request being answered. A terminal
-        receipt requests a report of existing work, with no tool grant.
+        Keep a previously answered task question beside its acknowledgment.
+        A terminal receipt requests a report of existing work, with no tool grant.
         """
         assert self.ghost is not None
         action_request = ActionRequest.model_validate(batch[0].payload)
@@ -191,8 +169,25 @@ class AssistantDialogue(PublicDialogue):
                 raise ValueError("A direct body observation requires its own status exchange.")
             action_request.task_receipt = idle_body_receipt(self.ghost, receipt.status_source_id)
         current_lines, planned, public = self.prepare_reply(action_request)
-        current = "\n".join(item.text for item in current_lines)
+        if public.shard_window is None:
+            raise ValueError(f"Assistant reply at main tick {action_request.gwt_tick} requires a live window.")
         history = task_reply_history(public) if public.action_origin == "task_reply" else planned.dialogue
+        acknowledged = any(turn.knoxel_id in public.shard_window.request.dialogue_after_ids for turn in history)
+        if acknowledged:
+            # Put the original question where it occurred. Reminders are still
+            # current input. A terminal report alone needs no new user turn.
+            source_ids = {item.knoxel_id for item in action_request.stimuli}
+            with self.ghost.lock:
+                for item in current_lines:
+                    if item.knoxel_id in source_ids:
+                        source = self.ghost.get_knoxel_by_id(item.knoxel_id)
+                        if not isinstance(source, Feature):
+                            raise ValueError(f"Task question {item.knoxel_id} must identify a feature.")
+                        history.append(DialogueTurn(speaker=public.partner_name, text=item.text, knoxel_id=source.id,
+                                                    timestamp=source.timestamp_world_begin.isoformat()))
+            history = order_dialogue(history)
+            current_lines = [item for item in current_lines if item.knoxel_id not in source_ids]
+        current = "\n".join(item.text for item in current_lines)
         task_receipt = action_request.task_receipt
         # Receipt replies render the accepted evidence. Re-reading a run can
         # return its entire event history and does not prove any further work.
@@ -211,8 +206,9 @@ class AssistantDialogue(PublicDialogue):
             abilities="\n".join(ability_lines(public)),
             time="\n".join(time_lines(vclock.utcnow().isoformat(), history, load_prompts(), names)),
             feelings=public.feelings,
-            prior_dialogue=self._prior_dialogue(current, history, public),
-            current_user_message=current,
+            prior_dialogue=self._prior_dialogue(history, public),
+            current_user_message=current, acknowledged_task=acknowledged,
+            current_message_id=current_lines[0].knoxel_id if len(current_lines) == 1 else None,
             memories=public.memories,
             workspace=public.workspace,
             tools=tools,
@@ -222,7 +218,8 @@ class AssistantDialogue(PublicDialogue):
             minecraft_read=action_request.arguments.minecraft_read,
         )
         from pm.records.media import IMAGE_TAG, RecordImage
-        texts = [request.current_user_message, request.workspace, request.selected_action]
+        texts = [request.current_user_message, request.workspace, request.selected_action,
+                 public.shard_window.render_thoughts(), public.shard_story]
         texts.extend(item.text for item in public.evidence)
         texts.extend(public.memories)
         if public.temporal_history is not None:
@@ -240,24 +237,22 @@ class AssistantDialogue(PublicDialogue):
         return request.model_dump(mode="json")
 
     @staticmethod
-    def _prior_dialogue(current: str, turns: Sequence[DialogueTurn],
+    def _prior_dialogue(turns: Sequence[DialogueTurn],
                         public: PublicContext) -> list[AssistantMessage]:
         """Turn the speech of the transcript into user and assistant chat messages.
 
         A line of the partner becomes a user message. A line of the companion
         becomes an assistant message. Private thoughts stay out.
         """
-        turns = [turn for turn in turns if turn.kind == "speech"]
         messages: list[AssistantMessage] = []
-        for index, turn in enumerate(turns):
-            is_last = index == len(turns) - 1
-            # Task history already excludes current inputs by ID. An earlier
-            # turn with the same words is still a distinct event.
-            if (public.action_origin != "task_reply" and is_last
-                    and turn.speaker == public.partner_name and turn.text == current):
+        for turn in turns:
+            if turn.kind != "speech":
                 continue
+            if turn.speaker not in {public.companion_name, public.partner_name}:
+                raise ValueError(f"Direct Assistant reply cannot adopt {turn.speaker}'s voice.")
             role = Role.Assistant if turn.speaker == public.companion_name else Role.User
-            messages.append(AssistantMessage(role=role, content=turn.text))
+            messages.append(AssistantMessage(role=role, content=turn.text, knoxel_id=turn.knoxel_id,
+                                             timestamp=turn.timestamp))
         return messages
 
     def publish_output(self, report: dict[str, object], batch: list[Envelope]) -> None:

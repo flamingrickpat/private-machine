@@ -9,8 +9,9 @@ story prefix and end with their instruction.
    Their valence impacts become the ``expectation_error`` of the appraisal,
    and their fear impacts join its fear delta. The commit stores the new
    fulfillment and status of each checked expectation.
-2. Appraisal. The model appraises the triaged situation and reads the
-   expectation outcomes.
+2. Appraisal. The model reads the triage ratings and expectation outcomes.
+   Each rating points to its event in the story, even when an early rating
+   arrived before the rest of the batch.
 
 Then the phase computes the affect of the cycle (D27):
 
@@ -32,12 +33,15 @@ memory.
 """
 from __future__ import annotations
 
+from datetime import datetime
+
 from workflows.main_cognition.prompt_values import AppraisalTemplateValues
 
 from pm.llm.role_model import role_model
 
 from pm_workflows.python_role import RoleContext
 
+from pm.context_render.story import TimedStoryRecord
 from pm.context_render.turns import Turn, format_content
 from pm.records.enums import FeatureType
 from pm.records.mental_state import (
@@ -63,16 +67,34 @@ from workflows.main_cognition.schemas import AppraisalAffect, AppraisalResult, E
 from workflows.main_cognition.story_prefix import StoryPrefix
 
 
-def render_triage(work: CycleWork) -> str:
-    """Render each triage item with its reasoning and the matching stimulus text."""
+def new_event_references(work: CycleWork, prefix: StoryPrefix) -> dict[int, str]:  # pm-lint: allow PM004 -- visible story position by source ID
+    """Number the prefix's new events in the same world-time order as render_story."""
+    story = prefix.render_input
+    ordered: list[TimedStoryRecord] = []
+    for position, event in enumerate(work.request.stimuli):
+        if event.knoxel_id in story.new_ids:
+            record = story.records[event.knoxel_id]
+            ordered.append(TimedStoryRecord(record.timestamp or datetime.max, position, record))
+    references: dict[int, str] = {}  # pm-lint: allow PM004 -- visible story position by source ID
+    for number, item in enumerate(sorted(ordered), 1):
+        record = item.view
+        speaker = record.display_source or record.source or record.kind
+        references[record.record_id] = f"new event {number} ({speaker})"
+    return references  # pm-lint: allow PM005 -- visible story position by source ID
+
+
+def render_triage(work: CycleWork, prefix: StoryPrefix | None = None) -> str:
+    """Keep the text for standalone evaluations and captures predating the shared window."""
     stimuli = {item.knoxel_id: work.prompt_summaries.get(item.knoxel_id, item.text) for item in work.request.stimuli}
+    references = new_event_references(work, prefix) if prefix is not None and prefix.render_input.window is not None else None
     lines: list[str] = []
     for item in work.triage.items:
+        event = references[item.knoxel_id] if references is not None else f"text={stimuli.get(item.knoxel_id, '')!r}"
         lines.append(
             f"- id={item.knoxel_id} category={item.category} "
             f"input_kind={item.input_kind} "
             f"urgency={item.urgency} relevance={item.relevance} "
-            f"text={stimuli[item.knoxel_id] if item.knoxel_id in stimuli else ''!r} "
+            f"{event} "
             f"reasoning={item.reasoning!r}"
         )
     return "\n".join(lines) or "(none)"
@@ -88,7 +110,7 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix) 
         interval_review=render_interval_review(review, companion_name=request.companion_name),
         state_summary=work.state_summary or "(no feeling recorded yet)",
         active_goals="; ".join(request.active_goals) or "(nothing in particular)",
-        triage=render_triage(work),
+        triage=render_triage(work, prefix),
         expectations=expectations.render_outcomes(work.expectations)))
     instruction = user.text
     if request.public_context is not None:
@@ -212,4 +234,5 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
     return work
 
 
-__all__ = ["build_messages", "merge_expectations", "partner_entity", "render_triage", "run", "update_affect"]
+__all__ = ["build_messages", "merge_expectations", "new_event_references", "partner_entity",
+           "render_triage", "run", "update_affect"]

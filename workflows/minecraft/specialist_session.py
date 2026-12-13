@@ -157,7 +157,8 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
             resources = [RESOURCES / "shared.md", RESOURCES / "navigator.md", RESOURCES / f"{request.specialist}.md"]
             skill = "\n\n".join(path.read_text(encoding="utf-8") for path in dict.fromkeys(resources))
             skill += ("\n\nYou are a private specialist of the same companion. Do not address the user. "
-                      "Read inbox/persona.yaml and inbox/request.yaml. Tools use the live MCP schemas. "
+                      "The companion context is supplied with this task. Its archived copy is inbox/persona.yaml. "
+                      "Consult inbox/request.yaml for the full execution contract. Tools use the live MCP schemas. "
                       "Read inbox/server-rules.md before choosing recovery. It contains the current server rules. "
                       "If natural regeneration is off, full food and waiting cannot heal damage. Check enabled nutrition effects. "
                       "Ordinary food and saturation do not heal with natural regeneration off. Nutrition penalties are not healing effects. "
@@ -278,7 +279,8 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
                 recovery = gateway.gameplay.recovery_guidance()
                 actor_input = SpecialistRenderInput(skill, current_leaf, request.acceptance, initial["result"],
                     server_info["result"].get("server_rules", ""),
-                    RecoveryFacts.model_validate(recovery) if recovery is not None else None, reconciliation_input)
+                    RecoveryFacts.model_validate(recovery) if recovery is not None else None, reconciliation_input,
+                    request.persona_context)
                 actor_prompt = render_specialist(actor_input, settings)
                 result = driver.run_session(run_id=context.task_id + "-actor", attempt=1,
                     skill=str(skill_path), prompt=actor_prompt.turns[1].content.text,

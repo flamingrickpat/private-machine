@@ -96,8 +96,9 @@ def history_review_context(context: PublicContext, items: tuple[TemporalHistoryI
 
 def visible_history_ids(request: StoryRequest, prompts: StoryPrompts) -> set[int]:
     """Identify records actually rendered in Story after duplicate artifact text is filtered."""
-    from workflows.dialogue_story.steps import story_artifact_lines
-    shown = {line.record_id for line in story_artifact_lines(request, prompts)}
+    from workflows.dialogue_story.steps import story_artifact_lines, visible_background_ids
+    shown = visible_background_ids(request)
+    shown.update(line.record_id for line in story_artifact_lines(request, prompts))
     if request.public_context is not None:
         shown.update(item.knoxel_id for item in request.public_context.evidence if item.knoxel_id in request.opening_reference_ids)
     shown.update(turn.knoxel_id for turn in request.prior_dialogue if turn.knoxel_id is not None)

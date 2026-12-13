@@ -21,7 +21,7 @@ from datetime import datetime
 
 from pydantic import Field
 
-from pm.constants import WORKSPACE_TAIL_TOKENS
+from pm import shard_constants
 from pm.memory.snapshot import Snapshot
 from pm.records.memory_records import Entity
 from workflows.entity_context.owner import active_claims
@@ -68,7 +68,7 @@ def capture_perspective_context(view: Snapshot, *, subject_entity_id: int, grant
                            observer_entity_id=grant.observer_entity_id, scope=grant.scope)
     claim_keys = list(dict.fromkeys(claim.claim_key for claim in active_claims(view, key=key)))
     entity_view = project_entity_context(view,
-        query=EntityProjectionQuery(key=key, claim_keys=claim_keys, token_budget=WORKSPACE_TAIL_TOKENS),
+        query=EntityProjectionQuery(key=key, claim_keys=claim_keys, token_budget=shard_constants.WORKSPACE_TAIL_TOKENS),
         as_of_utc=as_of_utc)
     evidence_source_ids: list[int] = []
     for dependency in entity_view.source_dependencies:

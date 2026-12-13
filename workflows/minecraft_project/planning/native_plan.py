@@ -1,6 +1,7 @@
 """Provide a task group's draft tools and validator to a native session."""
 from __future__ import annotations
 from workflows.minecraft.runtime import require_minecraft_runtime
+from workflows.minecraft.host import MinecraftContextOwner
 from pm.runs.managed_boundary import BoundaryReadSettings
 
 from contextlib import nullcontext
@@ -22,7 +23,7 @@ from workflows.minecraft_project.evidence_selection import catalog, read_source
 from pm_workflows.python_role import RoleContext
 from workflows.minecraft_project.schemas import EvidenceRead, PlanProposal
 from workflows.minecraft_project.planning.draft import TaskDraft, DraftSettings, PlanningBoundary
-from workflows.minecraft_project.planning.run_context import identity
+from workflows.minecraft_project.planning.run_context import identity, request
 from workflows.minecraft_project.planning.context_selection import native_decision_context
 from workflows.minecraft_project.tree_store import TreeStore
 from pm.llm.role_model import role_model
@@ -168,7 +169,10 @@ def plan_session(context: RoleContext, store: TreeStore, payload: PlanningContex
         "actor instructions and a world criterion such as the original cell becoming air. Zero drops is a "
         "valid observed outcome. Keep the original block in the baseline. Remove tautological count tests and "
         "speech predicates if an earlier proposal invented them.")
-    initial_input = NativePlannerRenderInput(prompt, payload.goal)
+    persona = MinecraftContextOwner("minecraft_project").refresh(
+        require_minecraft_runtime(runtime), request(context).persona_context)
+    store.write(name + "/persona.json", persona)
+    initial_input = NativePlannerRenderInput(prompt + "\n" + persona.orientation(), payload.goal)
     initial_prompt = render_native_planner(initial_input, render_settings)
     prompt = initial_prompt.turns[0].content.text
     session = (nullcontext(runtime.agent_model) if runtime.agent_model is not None else

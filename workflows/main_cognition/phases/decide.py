@@ -4,7 +4,8 @@ A19F step 8 and decision D28. The phase runs one story-framed call for each
 stimulus group that triage did not mark insignificant. The calls run in
 parallel. Each call reads the story prefix of its own group (the self shard
 and the group's shard after attention, the group's subjective experience in
-the self tail, the group's new events) and then the group instruction: the group's stimuli, the feeling, the subjective experience,
+the self tail, the group's new events). Its instruction identifies the events
+still awaiting a decision and gives the feeling, the subjective experience,
 the causal codelet percepts in the self shard and the group shard, the goals,
 and the current receipts for managed work.
 
@@ -59,6 +60,7 @@ from workflows.main_cognition.csm_view import render_story
 from workflows.main_cognition.rendering import render_managed_runs
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.prompt_config import PhasePrompts
+from workflows.main_cognition.phases.appraise import new_event_references
 from workflows.main_cognition.phases.model import complete, phase_prompts
 from workflows.main_cognition.phases.move_review import MOVE_TASK, MoveCase, ReviewedMove, assess_move
 from workflows.main_cognition.phases.selection_input import cycle_compiler
@@ -123,8 +125,11 @@ def group_part(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, grou
     return prefix.fill(prompts.part_self)
 
 
-def group_stimuli(work: CycleWork, group: StimulusGroup) -> str:
-    """Return the story lines of the group's stimuli, in world-time order."""
+def group_stimuli(work: CycleWork, group: StimulusGroup, prefix: StoryPrefix | None = None) -> str:
+    """Point to this decision's events. The story can also contain events reserved for other work."""
+    if prefix is not None and prefix.render_input.window is not None:
+        references = new_event_references(work, prefix)
+        return "\n".join(references[key] for key in group.stimulus_ids) or "(nothing new)"
     return render_story(work.records, group.stimulus_ids, with_id=False) or "(nothing new)"
 
 
@@ -158,7 +163,7 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
     """Return the shared story prefix and then the decision instruction for one group as the last turn."""
     values = DecisionTemplateValues(
         part=group_part(work, prompts, prefix, group),
-        stimuli=group_stimuli(work, group),
+        stimuli=group_stimuli(work, group, prefix),
         affect=work.affect.felt or work.state_summary or "(no feeling recorded)",
         regulation_words=prompts.regulation_words[work.affect.regulation],
         experience=work.experience.text_for(group.key) or "(nothing)",

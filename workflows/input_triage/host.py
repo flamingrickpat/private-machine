@@ -40,17 +40,19 @@ from __future__ import annotations
 import traceback
 from collections import deque
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, JsonValue
 
-from pm import vclock
+from pm import shard_constants, vclock
 from pm.utils.llm_validation import format_error
 from pm.bus.envelopes import Envelope, new_envelope
-from pm.constants import WORKSPACE_TAIL_CANDIDATES, CYCLE_RETRY_DELAY_SECONDS, CYCLE_RETRY_MAX_DELAY_SECONDS, WORKSPACE_TAIL_TOKENS
+from pm.constants import CYCLE_RETRY_DELAY_SECONDS, CYCLE_RETRY_MAX_DELAY_SECONDS
 from pm.context_render.story import record_view
+from pm.context_render.window import ShardContextCandidates, ShardContextRequest, native_private_feature
 from pm.context_render.provenance import REPOSITORY, RuleCapture
 from pm.context_render.compiler.records import CommittedRecordKey, GrantedRecord, ReadGrant, RecordEnvelope
 from pm.context_render.budget import RequiredContextTooLarge
@@ -63,7 +65,6 @@ from pm.llm.concurrency import InferenceRole, inference_role
 from pm.memory.snapshot import GhostConflict, Snapshot
 from pm.records.enums import FeatureType
 from pm.records.base import persisted_type_name
-from copy import deepcopy
 from pm.records.memory_records import Entity, Feature
 from pm.records.media import RecordImage, image_ids
 from pm.records.workspace import SELF_SHARD, ShardKey
@@ -241,7 +242,7 @@ class InputTriage(CognitiveWorkflow):
                 subject_ids=[item.entity_id for item in request.cycle.stimuli if item.entity_id is not None],
                 observer_entity_id=observer_id, source_ids=[item.knoxel_id for item in request.cycle.stimuli],
                 evidence_ids=list(request.evidence.record_fingerprints), as_of_utc=request.cycle.cycle_time,
-                token_budget=WORKSPACE_TAIL_TOKENS)
+                token_budget=shard_constants.WORKSPACE_TAIL_TOKENS)
         return request.model_dump(mode="json")  # pm-lint: allow PM007 -- serialize request to the workflow driver
 
     def publish_output(self, report: dict[str, JsonValue], batch: list[Envelope]) -> None:  # pm-lint: allow PM004 -- incoming workflow driver report
@@ -274,9 +275,7 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
         names = {name: entity.id for entity in entities for name in [entity.content, *entity.aliases]}
         user_id = names.get(user)
         self_id = names.get(companion)
-        previous = next((state for state in reversed(ghost.states)
-                         if state.tick_id in view.gwt_turns and view.gwt_turns[state.tick_id].slot_id == "main"), None)
-        previous = deepcopy(previous) if previous is not None else None
+        previous = deepcopy(ghost.latest_main_state(view))
         sources = [view.all_knoxels[InputSourcePayload.model_validate(item.payload).knoxel_id] for item in batch]
         stimuli = [Stimulus(knoxel_id=source.id, source="user_input", text=source.content,
             correlation_id=envelope.correlation_id,
@@ -288,19 +287,53 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
         partner_scopes = {partner_id: tuple(source.scope for stimulus, source in zip(stimuli, sources, strict=True)
                                             if stimulus.entity_id == partner_id)
                           for partner_id in partner_ids}
+        now = vclock.utcnow()
+        direct_partner = next(iter(partner_ids)) if len(partner_ids) == 1 else None
+        shared = len(partner_ids) > 1
+        audience = ShardContextRequest(companion_name=companion, user_name=user, as_of_utc=now,
+            main_tick=previous.tick_id if previous is not None else None,
+            scopes=source_scopes, excluded_ids=frozenset(source.id for source in sources),
+            partner_entity_id=direct_partner, partner_entity_ids=frozenset(partner_ids) if shared else frozenset(),
+            partner_name=None if partner_ids else user, address_dialogue=shared)
+        candidates = ShardContextCandidates.read(view, audience)
+        if shared and len(set(source_scopes)) > 1:
+            # Each speaker contributes history in just the scopes of their own inputs.
+            candidates = replace(candidates, dialogue=tuple(line for line in candidates.dialogue
+                if line.partner_id is not None and line.scope in partner_scopes[line.partner_id]))
+        window = candidates.capture()
+        dialogue = {line.record_id: line for line in candidates.dialogue}
+        ordered_features = sorted(TimedFeature(record.timestamp_world_begin, record.id, record)
+            for record in view.features() if record.id in view.revisions and audience.visible(record)
+            and native_private_feature(record, companion, self_id))
+        features = [item.record for item in ordered_features]
         keys = [SELF_SHARD, *(ShardKey(kind="entity", ref=str(key)) for key in sorted(partner_ids))]
         streams: list[ShardStream] = []
         records = {source.id: record_view(source) for source in sources}
+        for record_id in window.source_ids:
+            records[record_id] = record_view(view.get(record_id))
         if previous is not None:
+            previous.workspace.entity_shards = {key: shard for key, shard in previous.workspace.entity_shards.items()
+                                                if key in partner_ids}
+            previous.workspace.workflow_shards.clear()
             for shard in previous.workspace.all_shards():
-                scopes = partner_scopes[int(shard.key.ref)] if shard.key.kind == "entity" and int(shard.key.ref) in partner_scopes else source_scopes
-                shard.items = [item for item in shard.items if view.get(item.record_id).scope in scopes]
-                shard.tail_ids = [record_id for record_id in shard.tail_ids if view.get(record_id).scope in scopes]
-            for record_id in [*previous.workspace.item_ids(), *previous.workspace.tail_ids()]:
-                records[record_id] = record_view(view.get(record_id))
-        ordered_features = sorted(TimedFeature(record.timestamp_world_begin, record.id, record)
-            for record in view.all_knoxels.values() if isinstance(record, Feature) and record.scope in source_scopes)
-        features = [item.record for item in ordered_features]
+                scopes = partner_scopes[int(shard.key.ref)] if shard.key.kind == "entity" else source_scopes
+                eligible: set[int] = set()
+                for record_id in [*shard.item_ids(), *shard.tail_ids]:
+                    record = view.get(record_id)
+                    if (record_id not in view.all_knoxels or record_id not in view.revisions
+                            or record.scope not in scopes or not audience.visible(record)):
+                        continue
+                    if isinstance(record, Feature) and not native_private_feature(record, companion, self_id):
+                        continue
+                    if isinstance(record, Feature) and record.feature_type == FeatureType.Dialogue:
+                        if record_id not in dialogue:
+                            continue
+                        if shard.key.kind == "entity" and dialogue[record_id].partner_id != int(shard.key.ref):
+                            continue
+                    eligible.add(record_id)
+                    records[record_id] = record_view(record)
+                shard.items = [item for item in shard.items if item.record_id in eligible]
+                shard.tail_ids = [record_id for record_id in shard.tail_ids if record_id in eligible]
         for key in keys:
             if key == SELF_SHARD:
                 thought_types = {FeatureType.Thought, FeatureType.ExternalThought,
@@ -308,16 +341,18 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
                 selected = [record for record in features if record.feature_type in thought_types]
             else:
                 partner_id = int(key.ref)
-                selected = [record for record in features if record.feature_type == FeatureType.Dialogue
-                            and record.scope in partner_scopes[partner_id]
-                            and dialogue_partner(record, names, user_id, self_id) == partner_id]  # pm-lint: allow PM005 -- entity identities indexed by name or alias
-            selected = selected[-WORKSPACE_TAIL_CANDIDATES:]
+                selected = [record for record in features if record.id in dialogue and dialogue[record.id].partner_id == partner_id]
+            selected = selected[-shard_constants.WORKSPACE_TAIL_CANDIDATES:]
             streams.append(ShardStream(key=key, record_ids=[record.id for record in selected]))
             for record in selected:
                 records[record.id] = record_view(record)
         for record in records.values():
+            if record.record_id in dialogue:
+                line = dialogue[record.record_id]
+                record.dialogue_partner_id = line.partner_id
+                if shared:
+                    record.display_source = f"{line.speaker} to {line.listener or 'unknown listener'}"
             record.embedding = []  # Triage renders text and performs no similarity calculation.
-        now = vclock.utcnow()
         guidance_partners: list[int | None] = list(sorted(partner_ids)) if partner_ids else [user_id]
         guidance = [build_situational_guidance(
             view, as_of_utc=now, companion_name=companion, user_name=user,
@@ -341,7 +376,7 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
             if image is not None:
                 images.append(image)
         cycle = CycleRequest(
-            images=tuple(images),
+            images=tuple(images), shard_window=window,
             latest_body_observation_id=world.id if world else None,
             latest_body_observation=(f"Last observed at {world.timestamp_world_begin} [source {world.id}]: {world.content[:1200]}"
                                      if world else ""),
@@ -355,6 +390,7 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
             situational_guidance=guidance,
         )
         evidence_ids = set(records.keys())
+        evidence_ids.update(window.source_revisions())
         if world is not None:
             evidence_ids.add(world.id)
         evidence_ids.update(item.id for item in goals)

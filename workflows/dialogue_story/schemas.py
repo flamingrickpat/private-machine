@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, with_config
 from pm.context_render.budget import SelectionReceipt
 from pm.memory.dependencies import SourceDependency
 from pm.memory.reconsolidation.assessment import StoryHistoryObservation
-from workflows.public_speech.public_context import DialogueTurn, MemoryLaneTemplate, PublicContext, TimeTemplates
+from workflows.public_speech.public_context import DialogueTurn, MemoryLaneTemplate, PublicContext, ShardStoryLine, TimeTemplates
 from workflows.public_speech.story_rendering import DialogueTemplates
 from workflows.public_speech.speech_review import SpeechReview
 
@@ -78,12 +78,23 @@ class StoryGuidance(BaseModel):
     through_record_id: int = Field(description="Last record in the main cycle's frozen input view.")
     observed_at_utc: datetime
     shard_story: str
+    shard_story_ids: tuple[int, ...] = ()
+    shard_lines: tuple[ShardStoryLine, ...] = ()
     workspace: str
     feelings: str
     regulation: str
     goals: tuple[str, ...]
     selected_action: str
     sources: tuple[SourceDependency, ...] = Field(description="Exact historical meanings; no current-head authority.")
+
+    def with_workspace_lines(self, lines: tuple[ShardStoryLine, ...]) -> StoryGuidance:
+        """Fit only background from this frame, never transplanting a more recent workspace."""
+        return StoryGuidance(tick_id=self.tick_id, through_record_id=self.through_record_id,
+            observed_at_utc=self.observed_at_utc, workspace=self.workspace,
+            shard_story="\n".join(line.text for line in lines), shard_lines=lines,
+            shard_story_ids=tuple(line.record_id for line in lines),
+            feelings=self.feelings, regulation=self.regulation, goals=self.goals,
+            selected_action=self.selected_action, sources=self.sources)
 
 
 class StoryRequest(BaseModel):

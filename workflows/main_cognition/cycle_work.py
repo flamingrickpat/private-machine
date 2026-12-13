@@ -22,6 +22,7 @@ No phase writes the memory store. The host owns the store and the bus.
 from __future__ import annotations
 
 from pm.llm.session import ModelSession
+from pm.context_render.window import ShardContextWindow
 
 from pm.memory.retrieval import RetrievalTrace
 
@@ -151,6 +152,7 @@ class CycleRequest(BaseModel):
     recent_dialogue_ids: list[int] = Field(default_factory=list[int])
     narrative_ids: list[int] = Field(default_factory=list[int])
     streams: list[ShardStream] = Field(default_factory=list[ShardStream])
+    shard_window: ShardContextWindow | None = None
     open_expectations: list[OpenExpectation] = Field(default_factory=list[OpenExpectation])
     #: Stimuli that report an observed event. A thought, a reconsideration
     #: marker, or another derived stimulus is left out and moves no expectation.

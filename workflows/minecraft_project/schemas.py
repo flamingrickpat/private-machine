@@ -119,7 +119,7 @@ class ProjectRequest(Contract):
     question_id: str = ""
     resume_phase: str = ""
     body_id: str = "body"
-    persona_context: MinecraftPersona = Field(default_factory=MinecraftPersona)
+    persona_context: MinecraftPersona
     plan_only: bool = False
     review_mode: ReviewMode = Field(default="flexible", description="Flexible review accepts good enough or equivalent improvements. Explicit requirements and completion evidence still apply.")
     constraints: list[str] = Field(default_factory=list[str])

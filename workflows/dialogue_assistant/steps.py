@@ -30,12 +30,13 @@ from pm.llm.generation import GenerationSettings, ToolSchema, ToolFunctionSchema
 from pm.llm.role_model import role_model
 from pm.context_render.turns import Turn, ToolCall, Role
 from pm.context_render.prompt import RenderedPrompt
+from pm.context_render.budget import SelectionReceipt
 
 from workflows.dialogue_assistant.rendering import (AssistantPrompts, AssistantRenderInput, AssistantContinuationInput,
-    render_assistant_prompt, render_assistant_continuation, assistant_transcript)
+    select_assistant_prompt, render_assistant_continuation, assistant_transcript)
 from pm.utils import yaml_util
 import httpx
-from workflows.public_speech.public_context import DialogueTurn, memory_sections, task_lines
+from workflows.public_speech.public_context import DialogueTurn, memory_sections, task_lines, thought_direction
 from workflows.public_speech.speech_text import (
     SpeechOutputError, strip_classifier_report, strip_narrator_setup, validate_public_speech,
 )
@@ -76,30 +77,41 @@ def render_memories(request: AssistantRequest, prompts: AssistantPrompts) -> str
     if request.public_context is None:
         return "## What comes back to you right now\n" + _bullets(request.memories)
     context = request.public_context
-    shown = [message.content for message in request.prior_dialogue if message.role in {"user", "assistant"}]
-    blocks = memory_sections(context, prompts["memory_lanes"],
-                             exclude_texts=[*shown, request.current_user_message])
+    shown = {message.knoxel_id for message in request.prior_dialogue if message.knoxel_id is not None}
+    shown.update(context.stimulus_user_ids)
+    if context.shard_story:
+        shown.update(context.shard_story_ids)
+    if context.shard_window is not None:
+        shown.update(context.shard_window.source_ids)
+    blocks = memory_sections(context, prompts["memory_lanes"], exclude_ids=shown)
     if context.shard_story.strip():
         title = prompts["shards_title"].format(companion_name=request.companion_name,
                                                partner_name=request.partner_name)
         blocks.insert(0, title + "\n" + context.shard_story.strip())
+    if context.shard_window is not None and context.shard_window.thoughts:
+        blocks.append(context.shard_window.render_thoughts())
+        blocks.append(thought_direction(context))
     return "\n\n".join(blocks) or "## What comes back to you right now\n(nothing in particular)"
 
 
 def build_messages(request: AssistantRequest, prompts: AssistantPrompts) -> list[AssistantMessage]:
     """Return the system message, the preserved prior transcript, then input.
 
-    A context turn holds the derived sections and task receipts. The final
-    user turn holds the current message verbatim. Tool calls and their results
-    follow as normal chat messages. An older quoted request cannot replace
-    the final user turn.
+    A context turn holds the derived sections and task receipts. The current
+    partner turn stays verbatim. A new Minecraft job adds private direction
+    after it. Tool calls and their results follow as normal chat messages.
     """
     system = prompts["system_prompt"].format(
         companion_name=request.companion_name,
         partner_name=request.partner_name,
         abilities=request.abilities.strip() or "- Text conversation only.",
     ).strip()
-    tasks = task_lines(request.public_context) if request.public_context is not None else []
+    context = request.public_context
+    receipt = context.task_receipt if context is not None else None
+    admission = (receipt is not None and receipt.admission_only and not receipt.blocked_by_run_id
+                 and receipt.workflow_name in {"minecraft", "minecraft_project"}
+                 and not request.acknowledged_task and not request.minecraft_read)
+    tasks = task_lines(context, shown_request=request.current_user_message) if context is not None else []
     tool_guidance = "Answer in ordinary speech from the supplied observations and task results."
     if request.tool_grant and request.max_tool_turns > 1 and not request.minecraft_read:
         tool_guidance = "Use a granted tool if the reply needs a fresh observation."
@@ -116,11 +128,23 @@ def build_messages(request: AssistantRequest, prompts: AssistantPrompts) -> list
         tool_guidance=tool_guidance,
         current_user_message=request.current_user_message,
     ).strip()
+    if request.acknowledged_task:
+        user += ("\n\nYou already responded to this request in the conversation above. "
+                 "Give a follow-up with what you learned since that reply. "
+                 "If the result changes what you said, correct yourself naturally. Do not start the task again.")
     messages = [AssistantMessage(role=Role.System, content=system)]
     messages.extend(request.prior_dialogue)
     messages.append(AssistantMessage(role=Role.User, content=user))
     if request.current_user_message:
         messages.append(AssistantMessage(role=Role.User, content=request.current_user_message))
+    if admission:
+        # This private direction belongs after the question. It is never a
+        # spoken turn or evidence that the worker has done anything yet.
+        messages.append(AssistantMessage(role=Role.User, content=(
+            "Private direction. Give a quick acknowledgment in character before this Minecraft task begins. "
+            "One short line about what you'll try, naming the target if clear. Save observations, measurements, "
+            "movement and results for later. If they also asked an independent question, answer it briefly "
+            "from what you know.")))
     return messages
 
 
@@ -299,10 +323,11 @@ def review_conversation(request: AssistantRequest) -> list[DialogueTurn]:
     attributed to their own turn instead of becoming current instructions.
     """
     turns = [DialogueTurn(speaker=request.partner_name if message.role == "user" else request.companion_name,
-                          text=message.content)
+                          text=message.content, knoxel_id=message.knoxel_id, timestamp=message.timestamp)
              for message in request.prior_dialogue if message.role in {"user", "assistant"} and message.content.strip()]
     if request.current_user_message.strip():
-        turns.append(DialogueTurn(speaker=request.partner_name, text=request.current_user_message))
+        turns.append(DialogueTurn(speaker=request.partner_name, text=request.current_user_message,
+                                  knoxel_id=request.current_message_id))
     return turns
 
 
@@ -388,7 +413,9 @@ def run(context: RoleContext) -> AssistantRoleResult:
         "current partner message", settings.input_ceiling // 3)
     schemas = tool_schemas(request)
     render_input = AssistantRenderInput(request, prompts, schemas)
-    initial = render_assistant_prompt(render_input, settings)
+    fitted = select_assistant_prompt(render_input, settings)
+    request = fitted.request
+    initial = fitted.rendered
     messages = assistant_transcript(initial)
     servers = runtime.mcp_endpoints
 
@@ -435,6 +462,10 @@ def run(context: RoleContext) -> AssistantRoleResult:
     messages.append(AssistantMessage(role=Role.Assistant, content=final_text))
     report = AssistantReport(
         companion_name=request.companion_name,
+        context_selection=SelectionReceipt(
+            included=initial.selected_groups,
+            omitted=tuple(f"{item.record_id}: {item.reason}" for item in initial.evidence if not item.included),
+            estimated_tokens=initial.estimated_tokens, source_ids=initial.visible_source_ids, episode_ids=()),
         message_roles=[message.role for message in messages],
         messages=messages,
         final_text=final_text,

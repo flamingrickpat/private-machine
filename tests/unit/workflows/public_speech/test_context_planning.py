@@ -6,10 +6,12 @@ history keep their source IDs and their prompt roles through final Story fitting
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 import unittest
 
 from pm.memory.store import MemoryStore
 from pm.context_render.turns import Role
+from pm.context_render.window import ShardContextRequest
 from pm.records.base import RecordBase
 from pm.records.cycle_state import PersonaConfig
 from pm.records.enums import EntityClass, FeatureType, InterlocusType, SourceKind
@@ -37,6 +39,22 @@ class ContextPlanningTests(unittest.TestCase):
         focus = FocusInput(current_message=self.current.content, exclude_ids=[self.current.id],
                            current_ids=(self.current.id,), required_ids=list(required_ids))
         return asyncio.run(plan_reply_context(self.ghost.snapshot(), "story", focus))
+
+    def test_scoped_retrieval_cannot_reintroduce_an_alternative_or_another_mind(self) -> None:
+        proposal = new_feature(self.ghost, "A rejected interpretation of the leaf.", FeatureType.Thought,
+            source="Spamuel", metadata={"inquiry_alternative": True})
+        foreign = new_feature(self.ghost, "Frank's private interpretation.", FeatureType.InnerMonologue,
+            source="Frank", source_kind=SourceKind.Agent)
+        audience = ShardContextRequest(companion_name="Spamuel", user_name="Jesse", main_tick=None,
+                                       as_of_utc=foreign.timestamp_world_begin + timedelta(seconds=1))
+        focus = FocusInput(current_message=self.current.content, exclude_ids=[self.current.id],
+                           current_ids=(self.current.id,), audience=audience)
+        planned = asyncio.run(plan_reply_context(self.ghost.snapshot(), "story", focus))
+        assert planned.temporal_history is not None
+        retained = {item.record_id for item in planned.temporal_history.items}
+        retained.update(item.knoxel_id for item in planned.evidence)
+        self.assertIn(self.thought.id, retained)
+        self.assertTrue(retained.isdisjoint({proposal.id, foreign.id}))
 
     def test_story_window_keeps_spoken_dialogue_and_private_thought_in_their_roles(self) -> None:
         planned = self.plan()

@@ -71,6 +71,18 @@ class CleanReplyBubblesTest(unittest.TestCase):
 
 
 class TurnBoundaryTest(unittest.TestCase):
+    def test_addressed_reply_keeps_only_the_requested_exchange(self) -> None:
+        own = 'Spamuel to Jesse: "Yes."'
+        wrong = 'Spamuel to Frank: "A."'
+        self.assertEqual(clean_reply(own, "Spamuel", "Jesse"), "Yes.")
+        self.assertEqual(clean_reply(wrong + "\n" + own, "Spamuel", "Jesse", other_speakers=("Frank",)), "")
+        repeated = own + '\nSpamuel to Jesse: "At the bridge."'
+        for foreign in (wrong, 'Frank to Jesse: "B."', 'Jesse to Spamuel: "C."'):
+            with self.subTest(foreign=foreign):
+                raw = repeated + "\n" + foreign + "\n" + own
+                self.assertEqual(clean_reply(raw, "Spamuel", "Jesse", other_speakers=("Frank",)),
+                                 "Yes.\nAt the bridge.")
+
     def test_user_line_is_not_a_reply_to_another_companion(self) -> None:
         raw = '\nJesse says: "you know what, i\'m not even going to fight you on the dish."'
         self.assertEqual(clean_reply(raw, "Spamuel", "Spamuel Alpha", other_speakers=("Jesse",)), "")

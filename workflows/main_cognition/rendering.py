@@ -7,6 +7,7 @@ from pm.context_render.budget import TokenEstimator
 from pm.records.media import RecordImage
 from pm.context_render.prompt import RenderedPrompt, RenderSettings
 from pm.context_render.story import RecordView, ShardLabels
+from pm.context_render.window import ShardContextWindow
 from pm.context_render.shards import ShardRenderInput as CognitionShardInput, ShardPromptInput, shard_prompt_turns, render_shard_prompt
 from pm.context_render.turns import Role, Turn
 from workflows.main_cognition.schemas import AppraisalView, GoalsResult, ManagedRunView, ReflectionGuidance
@@ -26,12 +27,12 @@ def situation_source_text(source: SituationSource) -> str:
 
 
 def render_cognition_guidance(situations: list[SituationalGuidance], settings: RenderSettings, *,
-                              reserved_story_tokens: int = 0) -> str:
+                              reserved_story_tokens: int = 0, represented_ids: frozenset[int] = frozenset()) -> str:
     required = ["Partner statements are attributed evidence. Interpretations remain uncertain. "
                 "Silence does not establish a new state. Delivered speech remains delivered."]
     optional: list[SituationEvidence] = []
     pinned: list[SituationEvidence] = []
-    shown_ids: set[int] = set()
+    shown_ids: set[int] = {*represented_ids}
     for situation in situations:
         required.append(f"World time: {situation.as_of_utc.isoformat(timespec='minutes')} UTC.")
         partner = situation.partner
@@ -44,6 +45,8 @@ def render_cognition_guidance(situations: list[SituationalGuidance], settings: R
                     pinned.append(SituationEvidence(-6, -source.record_id, text))
                     shown_ids.add(source.record_id)
             for source in partner.context:
+                if source.record_id in shown_ids:
+                    continue
                 optional.append(SituationEvidence(-2, source.record_id, situation_source_text(source)))
             for context in partner.entity_contexts:
                 for row in context.claims:
@@ -132,13 +135,23 @@ class CognitionStoryInput:
     instruction: str = ""
     optional_ceiling: int = 0
     images: tuple[RecordImage, ...] = ()
+    window: ShardContextWindow | None = None
+
+    def represented_ids(self) -> frozenset[int]:
+        """Sources shown by the current events and shard history, including ordinary tails."""
+        ids = set(self.new_ids)
+        for shard in self.shards:
+            ids.update(shard.tail_ids)
+        if self.window is not None:
+            ids.update(self.window.source_ids)
+        return frozenset(ids)
 
 
 def shard_prompt(input: CognitionStoryInput) -> ShardPromptInput:
     return ShardPromptInput(input.operation, input.companion_name, input.system, input.story_template,
         input.acknowledgement, input.shard_template, input.shard_labels, input.character, input.feeling,
         input.guidance, input.new_events, input.new_ids, input.records, input.shards, input.instruction,
-        input.optional_ceiling, input.images)
+        input.optional_ceiling, input.images, input.window)
 
 
 def cognition_story_turns(input: CognitionStoryInput, selected: frozenset[int]) -> tuple[Turn, ...]:
@@ -149,7 +162,7 @@ def fit_story_frame(input: CognitionStoryInput, settings: RenderSettings) -> Cog
     from pm.context_render.shards import fit_story_frame as fit_shard_frame
     fitted = fit_shard_frame(shard_prompt(input), settings)
     return replace(input, character=fitted.character, feeling=fitted.feeling, guidance=fitted.guidance,
-                   new_events=fitted.new_events)
+                   new_events=fitted.new_events, window=fitted.window)
 
 
 def render_cognition_story(input: CognitionStoryInput, settings: RenderSettings) -> RenderedPrompt:
@@ -158,6 +171,7 @@ def render_cognition_story(input: CognitionStoryInput, settings: RenderSettings)
         estimator = TokenEstimator(estimate_factor=settings.estimate_factor)
         mandatory = shard_prompt_turns(replace(prompt, guidance=""), frozenset())
         guidance = render_cognition_guidance(list(input.situations), settings,
-                                             reserved_story_tokens=estimator.estimate(mandatory))
+                                             reserved_story_tokens=estimator.estimate(mandatory),
+                                             represented_ids=input.represented_ids())
         prompt = replace(prompt, guidance=guidance)
     return render_shard_prompt(prompt, settings)

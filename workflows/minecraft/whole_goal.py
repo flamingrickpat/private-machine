@@ -23,6 +23,7 @@ from pm.llm.prompt_log import log_directory
 from pm.runs.managed_boundary import BoundaryReadSettings
 from pm.utils import yaml_util
 from workflows.minecraft.runtime import require_minecraft_runtime
+from workflows.minecraft.host import MinecraftContextOwner
 from workflows.minecraft.schemas import BodyRoleResult, MinecraftRequest, render_goal
 from workflows.minecraft.execution_contracts import UncertainWorldEffect
 from workflows.minecraft.goal_handoff import GoalHandoffRequest
@@ -211,11 +212,9 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                 "A block inspection locates material. To claim you dug down to it, verify the open descent "
                 "or the body's position at the landing. "
                 "For a shelter verify walls, roof, usable entrance and interior. If blocked, describe the concrete blocker.\n"
-                + json.dumps(GoalOutcome.model_json_schema()) + f"\nChat partner: {request.persona_context.user_name}"
+                + json.dumps(GoalOutcome.model_json_schema())  # pm-lint: allow PM007 -- exact schema of the agent's required JSON output
                 + "\nIdentify nearby players by their observed Minecraft usernames. A chat partner can be outside the world."
                 + "\nConstraints: " + json.dumps(request.constraints)
-                + "\nCompanion: " + request.persona_context.companion_name
-                + "\nCurrent companion context: " + request.persona_context.workspace
                 + "\nUncertain actions: " + "\n".join(effect.model_dump_json() for effect in uncertainty)
             )
             avatar = runtime.minecraft_transport.avatar_identity
@@ -236,9 +235,16 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                 attempt = 1
                 while True:
                     runtime.check_cancelled()
+                    # Every new pm-coder session gets its own capture. An
+                    # uninterrupted tool loop keeps its original prompt.
+                    if attempt > 1:
+                        request.persona_context = MinecraftContextOwner("minecraft").refresh(runtime, request.persona_context)
+                    persona = request.persona_context
+                    environment.write_text(f"scratch/goal-persona-{attempt}.json", persona.model_dump_json())  # pm-lint: allow PM007 -- archived request on disk
+                    prompt = instructions + "\n" + persona.orientation()
                     turn_revision = gateway.revision
                     result = driver.run_session(run_id=context.task_id + "-body", attempt=attempt,
-                        skill="", prompt=instructions, work_dir=context.workspace, runtime=actor_runtime,
+                        skill="", prompt=prompt, work_dir=context.workspace, runtime=actor_runtime,
                         mcp_config=config, trace_file=context.kernel_data / "body-agent-trace.jsonl")
                     if result.exit_code:
                         raise RuntimeError(f"Minecraft body session failed: {result.error}")

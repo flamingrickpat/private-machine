@@ -12,20 +12,18 @@ applies the changes. This phase never writes memory.
 """
 from __future__ import annotations
 
-from workflows.main_cognition.prompt_values import GoalsTemplateValues
-
-from pm.llm.role_model import role_model
-
 from pm_workflows.python_role import RoleContext
-from workflows.main_cognition.response_checks import CheckedGoals
 
 from pm.context_render.turns import Turn, format_content
-
-from workflows.main_cognition.rendering import render_managed_runs
+from pm.llm.role_model import role_model
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.interval_review import render_interval_review
-from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.model import optional_answer, phase_prompts
+from workflows.main_cognition.phases.selection_input import additional_memories
+from workflows.main_cognition.prompt_config import PhasePrompts
+from workflows.main_cognition.prompt_values import GoalsTemplateValues
+from workflows.main_cognition.rendering import render_managed_runs
+from workflows.main_cognition.response_checks import CheckedGoals
 from workflows.main_cognition.schemas import GoalsResult, MentalProposal
 from workflows.main_cognition.story_prefix import StoryPrefix, conscious_percepts
 
@@ -74,7 +72,7 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix) 
         regulation_words=prompts.regulation_words[work.affect.regulation],
         current_goals=render_goals(request.active_goals),
         appraisal=work.appraisal.feeling or "(no judgement recorded)",
-        context=render_goals(work.context.memories),
+        context=render_goals([item.text for item in additional_memories(work, prefix)]),
         managed_runs=render_managed_runs(request.managed_runs) if request.managed_runs else "(none)",
         inner_proposals=render_inner_proposals(conscious_percepts(work)),
         deliberate_proposals=render_deliberate_proposals(request.mental_proposals)))

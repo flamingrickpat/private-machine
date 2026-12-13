@@ -3,6 +3,7 @@ from __future__ import annotations
 from pm.utils.llm_validation import format_error
 from workflows.minecraft_project.schemas import ProjectPhaseResult
 from workflows.minecraft.runtime import require_minecraft_runtime
+from workflows.minecraft.host import MinecraftContextOwner
 from pm.runs.managed_boundary import BoundaryReadSettings
 
 from dataclasses import replace
@@ -122,7 +123,8 @@ def act(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
     actor_identity.actor_attempt = attempt_id
     payload = MinecraftRequest(mode="actor", goal=node.instruction, instruction=node.instruction, body_id=req.body_id,
         project_intent=decision_intent(context, store), specialist=node.specialist,
-        persona_context=req.persona_context, include_image=req.include_image,
+        persona_context=MinecraftContextOwner("minecraft").refresh(runtime, req.persona_context),
+        include_image=req.include_image,
         acceptance=acceptance, task_reference=actor_identity).model_dump(mode="json")
     runner = WorkflowRunner(ROOT / "workflows/minecraft/minecraft.workflow.md", store.root / "kernel-children", namespace="minecraft_leaf")
     try:

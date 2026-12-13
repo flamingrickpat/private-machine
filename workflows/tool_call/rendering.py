@@ -40,6 +40,7 @@ def render_tool_session(input: ToolSessionRenderInput, settings: RenderSettings)
     decisions: list[EvidenceDecision] = []
     seen: set[int] = set()
     reduced = False
+    window = context.shard_window
     while True:
         lines = [f"You are {context.companion_name}. Carry out your selected decision with your own tools.",
             "Character:\n" + evidence_excerpt(context.character_card.strip(), retained),
@@ -70,6 +71,11 @@ def render_tool_session(input: ToolSessionRenderInput, settings: RenderSettings)
                 lines.append("Feeling when selected: " + evidence_excerpt(source.affect, retained))
         else:
             lines.append("This task starts from the operator's instruction and current accepted context.")
+        if window.source_ids:
+            lines.append(window.render())
+            seen.update(window.source_ids)
+            decisions.extend(EvidenceDecision(record_id, 100, record_id in seen, "captured conversation or thought"
+                if record_id in seen else "outside the fitted recent window") for record_id in context.shard_window.source_ids)
         lines.append("MCP servers: " + ", ".join(input.server_names) + ". Tool names use server_name prefixes.")
         lines.append("Ground external work in actual tool returns. Resolve a named site or object against its "
                      "original task and check it before acting. If its identity is ambiguous, inspect or report "
@@ -84,7 +90,9 @@ def render_tool_session(input: ToolSessionRenderInput, settings: RenderSettings)
         if estimator.estimate(turns) <= settings.input_ceiling:
             break
         reduced = True
-        if retained:
+        if window.source_ids and window.dialogue_tokens + window.thought_tokens > max(1, settings.input_ceiling // 3):
+            window = window.fitted(window.dialogue_budget // 2, window.thought_budget // 2)
+        elif retained:
             retained //= 2
         elif selected_count:
             selected_count //= 2

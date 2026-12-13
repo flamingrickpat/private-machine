@@ -468,10 +468,10 @@ class ManagedRunSupervisor:
                 singleton_key=singleton_key,
             )
             persisted = self._persist(receipt)
-            self._launch(receipt, resume=False, payload=None)
+            self._launch(receipt, answering=False)
             return self.status(run_id) if self.workflows[workflow_name].reservation is not None else persisted
 
-    def _launch(self, receipt: ManagedRunReceipt, *, resume: bool, payload: dict[str, Any] | None) -> None:
+    def _launch(self, receipt: ManagedRunReceipt, *, answering: bool) -> None:
         """Hold the worker fence, then start one worker thread. A stopping app cancels."""
         if self._stopping.is_set():
             self._transition(receipt.run_id, state="cancelled", latest_event="application stopping")
@@ -497,7 +497,7 @@ class ManagedRunSupervisor:
         self._cancels.setdefault(receipt.run_id, threading.Event())
         thread = threading.Thread(
             target=self._worker,
-            args=(receipt, resume, payload),
+            args=(receipt, answering),
             name=f"managed-{receipt.run_id[:8]}",
             daemon=True,
         )
@@ -510,22 +510,22 @@ class ManagedRunSupervisor:
 
     # ----------------------------------------------------------- worker
 
-    def _worker(self, receipt: ManagedRunReceipt, resume: bool, payload: dict[str, Any] | None) -> None:
+    def _worker(self, receipt: ManagedRunReceipt, answering: bool) -> None:
         """Capture worker memory reads across the complete real invocation."""
         from pm.llm.prompt_log import invocation_scope
         with ReadScope(), invocation_scope(receipt.workflow_name, receipt.run_id):
-            self._run_worker(receipt, resume, payload)
+            self._run_worker(receipt, answering)
 
     def _run_root(self, receipt: ManagedRunReceipt) -> Path:
         """Resolve the kernel root of one managed execution epoch."""
         return (self.runtime_root if receipt.execution_epoch == 1 else
                 self.runtime_root / "recovery" / receipt.run_id / f"epoch-{receipt.execution_epoch:04d}")
 
-    def _run_worker(self, receipt: ManagedRunReceipt, resume: bool, payload: dict[str, Any] | None) -> None:
+    def _run_worker(self, receipt: ManagedRunReceipt, answering: bool) -> None:
         """Run one real invocation and record exactly the outcome that happened."""
         cancel = self._cancels[receipt.run_id]
         try:
-            if not resume:
+            if not answering:
                 with self._lock:
                     if cancel.is_set():
                         return
@@ -537,8 +537,9 @@ class ManagedRunSupervisor:
             if spec.reservation is not None:
                 spec.reservation.activate(receipt.run_id)
             environment = self._environment(receipt)
-            if payload is None:
-                payload = self._request_payload(receipt)
+            # A resumed kernel reads a new inbox. Capture at the same memory
+            # boundary as a fresh launch, before writing that inbox.
+            payload = self._request_payload(receipt, answering=answering)
             if spec.tools_factory is not None:
                 tools = dict(spec.tools_factory(receipt.run_id, environment))
             elif self.worker_tools is not None:
@@ -574,19 +575,19 @@ class ManagedRunSupervisor:
                 base_dir=self.base_dir,
                 models=self.workflow_models,
             )
-            if resume:
+            if answering:
                 runner.write_answer(
                     receipt.run_id,
-                    str(payload.get("answer", "")),
-                    question_id=str(payload.get("question_id", "")),
-                    resume_phase=str(payload.get("resume_phase", "")),
+                    receipt.answer,
+                    question_id=receipt.question_id,
+                    resume_phase=receipt.resume_phase,
                 )
             runtime.profiler = self.profiler
             scope = self.profiler.operation(receipt.workflow_name, receipt.run_id, SpanEvidence()) if self.profiler is not None else nullcontext(None)
             with scope as workflow_span:
                 if workflow_span is not None:
                     runtime.workflow_span_id = workflow_span.span_id
-                result = runner.invoke(WorkflowRequest(receipt.run_id, payload), runtime, resume=resume)
+                result = runner.invoke(WorkflowRequest(receipt.run_id, payload), runtime, resume=answering)
             current_reads().collecting = False
             self._finish(receipt.run_id, result, environment, receipt.revision)
         except BaseException as exc:
@@ -677,25 +678,23 @@ class ManagedRunSupervisor:
             return self.environment_factory(receipt.run_id)
         return FolderEnvironment(Path(receipt.artifact_path), "bash")
 
-    def _request_payload(self, receipt: ManagedRunReceipt) -> dict[str, Any]:
+    def _request_payload(self, receipt: ManagedRunReceipt, *, answering: bool) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- kernel request serialization
         """Compose the kernel request from the run identity and its declared context."""
-        payload = {
+        payload: dict[str, JsonValue] = {  # pm-lint: allow PM004 -- kernel request serialization
             **dict(receipt.arguments),
             "run_id": receipt.run_id,
             "instruction": receipt.instructions,
             "artifact_path": receipt.artifact_path,
-            "answer": "",
+            "answer": receipt.answer if answering else "",
         }
-        spec = self.workflows.get(receipt.workflow_name)
-        if spec is not None and spec.request_context_owner is not None:
-            with self.ghost.lock:
-                captured_request = spec.request_context_owner.capture(self.ghost)
-                payload.update(captured_request.model_dump(mode="json", by_alias=True))
-        if spec is not None and spec.dispatch_context_owner is not None:
+        if answering:
+            payload.update(question_id=receipt.question_id, resume_phase=receipt.resume_phase)
+        spec = self.workflows[receipt.workflow_name]
+        if spec.dispatch_context_owner is not None:
             with self.ghost.lock:
                 dispatch_context = spec.dispatch_context_owner.capture(self.ghost, receipt.arguments)
                 payload.update(dispatch_context.model_dump(mode="json", by_alias=True))
-        return payload
+        return payload  # pm-lint: allow PM005 -- kernel request serialization
 
     def _finish(self, run_id: str, result: WorkflowResult, environment: WorkingEnvironment, started_revision: int) -> None:
         """Record the terminal outcome of one kernel invocation.
@@ -985,7 +984,7 @@ class ManagedRunSupervisor:
                 receipt = self._persist(current)
                 self._cancels[run_id] = threading.Event()
                 self._worker_locks[run_id] = lock
-                self._launch(current, resume=False, payload=None)
+                self._launch(current, answering=False)
                 return receipt
             except BaseException:
                 lock.close()
@@ -1035,18 +1034,9 @@ class ManagedRunSupervisor:
         current.latest_event = "answer received; resuming"
         current.updated_at = self.clock()
         receipt = self._persist(current)
-        payload = {
-            **dict(current.arguments),
-            "run_id": run_id,
-            "instruction": current.instructions,
-            "artifact_path": current.artifact_path,
-            "answer": answer,
-            "question_id": current.question_id,
-            "resume_phase": pending["resume_phase"],
-        }
         self._pending.pop(run_id)
         self._answers_on_thaw.discard(run_id)
-        self._launch(current, resume=True, payload=payload)
+        self._launch(current, answering=True)
         self._emit(run_id, "answered", fields=RunEventFields(question_id=current.question_id))
         return receipt
 

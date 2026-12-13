@@ -6,9 +6,15 @@ The separate live gate runs the real decision phase through the workflow kernel.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
-from pm.context_render import render_context
+from pm.bus.bus import BusSystem
+from pm.bus.envelopes import new_envelope
+from pm.context_render.prompt import RenderSettings
+from pm.host.application import Application
+from pm.memory.bash_view import MemoryBashTarget
 from pm.memory.snapshot import GhostConflict
 from pm.memory.store import MemoryStore
 from pm.records.base import Provenance, RecordScope
@@ -18,12 +24,14 @@ from pm.records.cycle_state import PersonaConfig
 from pm.records.enums import ActionType, EntityClass, FeatureType, FrameEnum, InterlocusType, IntentionType, NarrativeTypes, SourceKind
 from pm.records.memory_records import ActionSchemaRecord, Entity, Feature, Narrative, RealityRecord
 from pm.records.workspace import SELF_SHARD, ShardKey
+from workflows.dialogue_story.host import StoryDialogue
 from workflows.dialogue_story.schemas import StoryRequest
+from workflows.dialogue_story.standalone import MANIFEST
 from workflows.dialogue_story.steps import build_story_messages, load_prompts
 from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
-from workflows.main_cognition.schemas import ActionRequest
+from workflows.main_cognition.schemas import ActionRequest, RequestShard, Stimulus
 from workflows.main_cognition.story_prefix import StoryPrefix
-from workflows.public_speech.public_context import PublicContext, build_public_context
+from workflows.public_speech.public_context import PublicContext, render_public_context
 from workflows.public_speech.speech_review import build_review_messages, load_prompts as load_review_prompts
 from workflows.public_speech.publication import acknowledge_reply, commit_public_reply, validate_public_context
 from workflows.public_speech.situational_guidance import (
@@ -53,9 +61,9 @@ def say(store: MemoryStore, speaker: str, text: str, *, addressee: int = 0,
         provenance=Provenance(source_kind=kind, source_ref="scenario"))).id
 
 
-def guidance(store: MemoryStore, partner: int | None = None) -> SituationalGuidance:
+def guidance(store: MemoryStore, partner: int | None = None, *, as_of: datetime = NOW) -> SituationalGuidance:
     """Project one frozen snapshot at an explicit runtime world time."""
-    return build_situational_guidance(store.snapshot(), as_of_utc=NOW,
+    return build_situational_guidance(store.snapshot(), as_of_utc=as_of,
         companion_name="Spamuel", user_name="Jesse", partner_entity_id=partner)
 
 
@@ -68,7 +76,7 @@ class SituationalGuidanceTests(unittest.TestCase):
         messages = build_review_messages("That was real. Filed.", context, load_review_prompts())
         text = str(messages[-1].content)
         self.assertIn("Recent conversation:", text)
-        self.assertIn(f"record {reply_id}] Spamuel said", text)
+        self.assertIn(f"source {reply_id}] Spamuel said", text)
         self.assertIn(NOW.isoformat(), text)
         self.assertIn("Selected purpose: Leave the completed move alone.", text)
 
@@ -125,17 +133,18 @@ class SituationalGuidanceTests(unittest.TestCase):
             cycle_time=NOW, situational_guidance=[jesse, mara])
         work = CycleWork(request=request)
         work.state.stimulus_groups = [StimulusGroup(key=SELF_SHARD)]
-        wake_text = StoryPrefix(work, group=SELF_SHARD).story_text
+        settings = RenderSettings(context_window=32000, reserved_output_tokens=4096, input_fraction=0.8)
+        wake_text = StoryPrefix(work, group=SELF_SHARD, settings=settings).story_text
         self.assertIn("I cannot answer until I return.", wake_text)
         self.assertNotIn("cobalt key", wake_text)
         self.assertIsNotNone(mara_id)
         mara_key = ShardKey(kind="entity", ref=str(mara_id))
         work.state.workspace.ensure_shard(mara_key)
         work.state.stimulus_groups = [StimulusGroup(key=mara_key)]
-        mara_text = StoryPrefix(work, group=mara_key).story_text
+        mara_text = StoryPrefix(work, group=mara_key, settings=settings).story_text
         self.assertIn("cobalt key", mara_text)
         self.assertNotIn("cannot answer until", mara_text)
-        self.assertIn(NOW.isoformat() + " UTC", mara_text)
+        self.assertIn(NOW.isoformat(timespec="minutes") + " UTC", mara_text)
 
     def test_private_noncausal_and_imagined_dialogue_are_not_actual_interaction(self) -> None:
         store = make_store()
@@ -150,6 +159,18 @@ class SituationalGuidanceTests(unittest.TestCase):
         self.assertNotIn("is an AI companion", render_situational_guidance(projected))
         self.assertIn("not supplied in this projection", render_situational_guidance(projected))
 
+    def test_future_partner_dialogue_is_excluded_until_world_time_reaches_it(self) -> None:
+        store = make_store()
+        now = say(store, "Jesse", "At the bridge.")
+        later = NOW + timedelta(hours=1)
+        future = say(store, "Jesse", "At the station.", timestamp=later)
+        snapshot = guidance(store)
+        assert snapshot.partner is not None
+        self.assertEqual([source.record_id for source in snapshot.partner.recent_dialogue], [now])
+        self.assertNotIn(future, snapshot.source_revisions())
+        self.assertNotIn("At the station.", render_situational_guidance(snapshot))
+        self.assertIn(future, guidance(store, as_of=later).source_revisions())
+
     def test_purpose_delivery_and_intention_are_read_from_actual_commits(self) -> None:
         store = make_store()
         intention = store.store_knoxel(Intention(content="Keep the promise to explain tomorrow.", entity_id=0,
@@ -157,14 +178,22 @@ class SituationalGuidanceTests(unittest.TestCase):
         action = store.store_knoxel(ActionSchemaRecord(content="Close this exchange warmly and wait.",
             action_type=ActionType.Reply, intention_ids=[intention.id],
             metadata={"dispatch_status": "pending", "group": {"kind": "self", "ref": ""}}))
-        before = guidance(store)
+        before = guidance(store, as_of=action.timestamp_world_begin)
         self.assertEqual(before.recent_moves[0].status, "selected")
         reply_id = commit_public_reply(store, "Take care. Talk later.", "", commit_id="actual-reply", action_id=action.id)
         self.assertIsNotNone(reply_id)
-        self.assertEqual(guidance(store).recent_moves[0].status, "committed")
         assert reply_id is not None
+        reply_time = store.snapshot().get(reply_id).timestamp_world_begin
+        pending = guidance(store, as_of=reply_time)
+        self.assertEqual(pending.recent_moves[0].status, "committed")
+        self.assertIsNone(pending.recent_moves[0].utterance)
+        self.assertNotIn("Take care. Talk later.", render_situational_guidance(pending))
         acknowledge_reply(store, reply_id)
-        after = guidance(store)
+        earlier = guidance(store, as_of=reply_time - timedelta(microseconds=1))
+        self.assertNotIn("Take care. Talk later.", render_situational_guidance(earlier))
+        self.assertNotIn(reply_id, earlier.source_revisions())
+        after = guidance(store, as_of=reply_time)
+        self.assertGreater(after.source_revisions()[reply_id], pending.source_revisions()[reply_id])
         self.assertEqual(after.recent_moves[0].status, "delivered")
         self.assertEqual(after.intentions[0].record_id, intention.id)
         self.assertEqual(before.recent_moves[0].status, "selected")
@@ -185,11 +214,19 @@ class SituationalGuidanceTests(unittest.TestCase):
     def test_public_and_story_prompts_receive_same_sources_with_revision_guard(self) -> None:
         store = make_store()
         source_id = say(store, "Jesse", "I am disconnected from the game, but reading this chat.")
-        public = build_public_context(store, ActionRequest())
+        action = ActionRequest(partner_name="Jesse", shards=[RequestShard(name="self")],
+                               stimuli=[Stimulus(knoxel_id=source_id, text="summary")])
+        envelope = new_envelope("main_cog", "data", "action.request", "source-revision",
+                                action.payload(), target="dialogue_story")
+        with TemporaryDirectory() as folder:
+            module = StoryDialogue("dialogue_story", Application(BusSystem(), []), None,
+                working_target=MemoryBashTarget(store, "read"), workflow=MANIFEST, tools_factory=None,
+                runtime_root=Path(folder), ghost=store)
+            request = StoryRequest.model_validate(module.prepare_input([envelope]))
+        public = request.public_context
+        assert public is not None
         self.assertIn(source_id, public.revisions)
-        self.assertIn("disconnected from the game", render_context(public).text)
-        request = StoryRequest(companion_name="Spamuel", partner_name="Jesse", character_card_story="",
-                               current_user_message="", public_context=public)
+        self.assertIn("disconnected from the game", render_public_context(public).text)
         texts = "\n".join(turn.content.text for turn in build_story_messages(request, load_prompts()))
         self.assertIn("disconnected from the game", texts)
         edit = store.begin_batch("correct-source")

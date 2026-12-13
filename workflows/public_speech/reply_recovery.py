@@ -32,6 +32,7 @@ from pydantic import AliasPath, BaseModel, ConfigDict, Field, JsonValue
 from workflows.public_speech.task_receipts import AdmissionObservation, TaskReceipt, TaskReportEvidence, TaskVerificationEvidence, recent_body_effects
 
 from pm.utils import yaml_util
+from pm import vclock
 
 from pm.bus.envelopes import Envelope, new_id
 from pm.records.base import RecordBase
@@ -42,6 +43,7 @@ from workflows.public_speech.publication import exchange_record, publish_reply
 from pm.host.application import BusModule
 
 if TYPE_CHECKING:
+    from pm.memory.snapshot import Snapshot
     from pm.memory.store import MemoryStore
     from pm.runs.supervisor import ManagedRunSupervisor
     from workflows.main_cognition.schemas import ActionRequest
@@ -123,35 +125,56 @@ def latest_public_redirect(ghost: MemoryStore, original: Feature, run_id: str,
     return latest
 
 
+def attach_task_workspace(ghost: MemoryStore, view: Snapshot, request: ActionRequest) -> None:
+    """Freeze a directed request built outside main cognition, under the store lock.
+
+    The producer owns these new copies. Refresh the partner's native tail
+    and keep the window receipt, without giving a task the decision authority
+    of the borrowed workspace tick. A later writer takes its own live window.
+    """
+    from pm.records.workspace import GlobalWorkspace, SELF_SHARD
+    from workflows.main_cognition.action_request import partner_key, prepare_request_workspace, request_shards
+    from workflows.public_speech.shard_context import capture_reply_window
+
+    main = ghost.latest_main_state(view)
+    partner = partner_key(request.group, request.partner_entity_id)
+    base = main.workspace if main is not None else GlobalWorkspace()
+    workspace = prepare_request_workspace(base, request.group, partner)
+    window = capture_reply_window(view, request, ghost.get_companion_name(), ghost.get_user_name(),
+                                  vclock.utcnow(), main.tick_id if main is not None else None)
+    labels = {SELF_SHARD: "self"}
+    if partner is not None:
+        labels[partner] = request.partner_name
+        workspace.shard(partner).tail_ids = [line.record_id for line in window.dialogue]
+    request.shards = request_shards(workspace, request.group, partner, labels)  # pm-lint: allow PM005 -- shard names by exact shard key
+    request.workspace_receipt = window.receipt()
+
+
 def user_reply_request(ghost: MemoryStore, *, knoxel_id: int, action_id: str,
                        exchange: RecordBase, task_receipt: TaskReceipt,
                        workspace: str = "") -> ActionRequest:
     """Return the typed request of a task reply to the user, outside a cycle.
 
     The reply answers the speaker of ``exchange``. It carries the self
-    shard and the speaker's shard of the newest cycle state, so the reply reads
-    the same conscious content as a reply that a cycle chose. The caller
-    holds no store lock.
+    shard and the speaker's shard of the latest accepted main cycle. An
+    inner turn can be newer but has no public workspace. The writer captures
+    recent dialogue and thoughts when it actually starts drafting the reply.
     """
-    from pm.records.workspace import GlobalWorkspace, SELF_SHARD
-    from workflows.main_cognition.action_request import partner_key, request_shards
     from workflows.main_cognition.schemas import ActionRequest, Stimulus
     with ghost.lock:
-        workspace_state = ghost.states[-1].workspace if ghost.states else GlobalWorkspace()
         if not isinstance(exchange, Feature):
             raise TypeError(f"Task reply requires a dialogue source, got {exchange.id}.")
         partner_name = exchange.source or ghost.get_user_name()
+        view = ghost.snapshot(capture=False)
         partner_entity_id = exchange.entity_id or ghost.get_entity_id(partner_name)
-    partner = partner_key(SELF_SHARD, partner_entity_id)
-    return ActionRequest(
-        knoxel_id=knoxel_id, action_id=action_id, workflow_name="dialogue_assistant",
-        partner_entity_id=partner_entity_id, partner_name=partner_name,
-        stimuli=[Stimulus(knoxel_id=exchange.id, text=str(exchange.content), source="user_input",
-                          entity_id=partner_entity_id, correlation_id=str(exchange.metadata["exchange_correlation"]))],
-        action_origin="task_reply",
-        shards=request_shards(workspace_state, SELF_SHARD, partner,
-                              {key: partner_name if key.kind == "entity" else "self" for key in (SELF_SHARD, partner) if key is not None}),
-        task_receipt=task_receipt, workspace=workspace)
+        request = ActionRequest(
+            knoxel_id=knoxel_id, action_id=action_id, workflow_name="dialogue_assistant",
+            partner_entity_id=partner_entity_id, partner_name=partner_name,
+            stimuli=[Stimulus(knoxel_id=exchange.id, text=exchange.content, source="user_input",
+                              entity_id=partner_entity_id, correlation_id=str(exchange.metadata["exchange_correlation"]))],
+            action_origin="task_reply", task_receipt=task_receipt, workspace=workspace)
+        attach_task_workspace(ghost, view, request)
+        return request
 
 
 def task_evidence(receipt: TaskReceipt) -> TaskReceipt:
@@ -452,4 +475,4 @@ class ReplyRecovery(BusModule):
                                      correlation_id=correlation, payload={"knoxel_id": item.id, "recovery_outcome": "redispatched"}))
 
 
-__all__ = ["ReplyRecovery", "task_evidence", "user_reply_request"]
+__all__ = ["ReplyRecovery", "attach_task_workspace", "task_evidence", "user_reply_request"]

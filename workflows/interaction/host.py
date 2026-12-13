@@ -51,7 +51,7 @@ from workflows.input_triage.schemas import InputSourcePayload
 from workflows.interaction.records import interaction_owned_sources, interaction_receipts
 from workflows.interaction.schemas import InteractionMetadata, InteractionOutcome, InteractionReceipt, InteractionRequest
 from workflows.interaction.steps import prepare_work
-from workflows.main_cognition.action_request import partner_key, request_shards
+from workflows.main_cognition.action_request import partner_key, prepare_request_workspace, request_shards
 from workflows.main_cognition.cycle_commits import active_intentions
 from workflows.main_cognition.schemas import ActionDispatch, ActionMetadata, ActionRequest
 from workflows.main_cognition.story_prefix import shard_label
@@ -407,12 +407,18 @@ class Interaction(CognitiveWorkflow):
             if receipt.dispatch is not None:
                 dispatch = receipt.dispatch
                 partner = partner_key(dispatch.group, request.user_entity_id)
+                workspace = prepare_request_workspace(request.previous_state.workspace, dispatch.group, partner)
+                if request.shard_window is None:
+                    raise ValueError(f"Interaction at main tick {request.previous_state.tick_id} lost its shard context.")
                 action_request = ActionRequest(action_id=dispatch.action_id, workflow_name=dispatch.workflow_name,
                     content=dispatch.content, arguments=dispatch.arguments, group=dispatch.group,
                     partner_entity_id=int(partner.ref) if partner is not None else None,
                     partner_name=shard_label(partner, request) if partner is not None else request.user_name,
                     stimuli=list(request.stimuli),
-                    shards=request_shards(request.previous_state.workspace, dispatch.group, partner,
+                    shard_window=request.shard_window if dispatch.workflow_name in {"assistant", "tool_call"}
+                                 or dispatch.arguments.workflow_name in {"assistant", "tool_call"} else None,
+                    workspace_receipt=request.shard_window.receipt(),
+                    shards=request_shards(workspace, dispatch.group, partner,
                                           {key: shard_label(key, request) for key in (SELF_SHARD, dispatch.group, partner) if key is not None}),
                     gwt_tick=receipt.dependencies.guidance_tick,
                     presentation=dispatch.presentation, workspace="\n".join((request.runtime_orientation, request.state_summary)),

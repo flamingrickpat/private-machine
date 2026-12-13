@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from pm.constants import WORKSPACE_TAIL_TOKENS
+from pm import shard_constants
 from pm.records.cycle_records import StimulusGroup
 from pm.records.cycle_state import CycleState
 from pm.records.workspace import SELF_SHARD, GlobalWorkspace, ShardKey
@@ -117,7 +117,7 @@ def refresh_workspace_tails(workspace: GlobalWorkspace, request: CycleRequest) -
     for stream in request.streams:
         shard = workspace.ensure_shard(stream.key)
         token_costs = {record_id: record_tokens(request.records, record_id) for record_id in stream.record_ids}
-        shard.tail_ids = select_tail(stream.record_ids, token_costs, WORKSPACE_TAIL_TOKENS, exclude)
+        shard.tail_ids = select_tail(stream.record_ids, token_costs, shard_constants.WORKSPACE_TAIL_TOKENS, exclude)
 
 
 __all__ = ["group_key", "group_stimuli", "set_tails", "start"]

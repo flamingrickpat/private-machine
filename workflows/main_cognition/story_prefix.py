@@ -24,8 +24,7 @@ the selected workspace record IDs so codelet views can reuse that evidence.
 from __future__ import annotations
 
 from dataclasses import replace
-from uuid import uuid4
-from pm.context_render.shards import select_shards, shard_prompt_turns
+from pm.context_render.shards import ShardRenderInput, select_shards, shard_prompt_turns
 from pm.context_render.budget import TokenEstimator
 from pm.context_render.prompt import RenderSettings, RendererCaptureSettings, require_rendered_prompt
 from workflows.main_cognition.rendering import CognitionStoryInput, render_cognition_story, shard_prompt, render_cognition_guidance
@@ -34,6 +33,7 @@ from pm.context_render.story import (
     RecordView, shard_block_text, shard_name, story_entity_names, story_shards,
 )
 from pm.context_render.turns import Turn
+from pm.records.enums import FeatureType
 from pm.records.workspace import SELF_SHARD, ShardKey, WorkspaceShard
 
 from workflows.main_cognition.codelet_registry import fill
@@ -136,6 +136,24 @@ def shard_block(prompts: PhasePrompts, key: ShardKey, name: str, companion: str,
                             verbatim_tail=verbatim_tail)
 
 
+def addressed_record(record: RecordView, request: CycleRequest) -> RecordView:
+    """Attribute both ends of a multi-party exchange without changing any stored record."""
+    if record.feature_type != FeatureType.Dialogue.value:
+        return record
+    displayed = record.model_copy()
+    listener = record.addressee_entity_id
+    if listener == request.self_entity_id or (not listener and record.source != request.companion_name):
+        name = request.companion_name
+    elif listener and listener == request.user_entity_id:
+        name = request.user_name
+    elif listener:
+        name = request.entity_names.get(listener, f"entity {listener}")
+    else:
+        name = "unknown listener"
+    displayed.display_source = f"{record.source} to {name}"
+    return displayed
+
+
 class StoryPrefix:
     """The three shared turns of one cycle and the texts that build them.
 
@@ -177,24 +195,58 @@ class StoryPrefix:
                           if situation.partner is not None and situation.partner.entity_id == target_id]
         shard_inputs = select_shards(work.state.workspace, [item.key for item in groups], hidden_tail=hidden,
             user_id=request.user_entity_id or 0, user_name=request.user_name, entity_names=request.entity_names)
+        window = request.shard_window
+        if window is not None:
+            if group is not None and group.kind == "entity":
+                window = window.for_partner(int(group.ref))
+            # A previous self item or a retrieved memory must not reintroduce
+            # another partner's exchange in a directed prompt. Retain older
+            # attributed memories within this conversation.
+            scoped_shards: list[ShardRenderInput] = []
+            for shard in shard_inputs:
+                items: list[int] = []
+                for key in shard.item_ids:
+                    item = work.records[key]
+                    if item.feature_type == FeatureType.Dialogue.value:
+                        if item.dialogue_partner_id is None:
+                            continue
+                        if group is not None and group.kind == "entity" and item.dialogue_partner_id != int(group.ref):
+                            continue
+                        if shard.key.kind == "entity" and item.dialogue_partner_id != int(shard.key.ref):
+                            continue
+                    items.append(key)
+                scoped_shards.append(replace(shard, item_ids=tuple(items)))
+            shard_inputs = tuple(scoped_shards)
         record_ids = set(new_ids)
         for shard in shard_inputs:
             record_ids.update(shard.item_ids)
             record_ids.update(shard.tail_ids)
+        if window is not None:
+            record_ids.update(window.source_ids)
+        records = {record_id: work.records[record_id] for record_id in record_ids}
+        if window is not None:
+            partners = {int(item.key.ref) for item in groups if item.key.kind == "entity"}
+            partners.update(line.partner_id for line in window.dialogue if line.partner_id is not None)
+            partners.update(record.dialogue_partner_id for record in records.values()
+                            if record.dialogue_partner_id is not None)
+            if len(partners) > 1 or any(line.addressed for line in window.dialogue):
+                window = window.addressed()
+                records = {key: addressed_record(record, request) for key, record in records.items()}
         self.render_input = CognitionStoryInput("main cognition story", self.companion, system,
             self.fill(self.prompts.story_template), self.fill(self.prompts.story_ack).strip(),
             self.prompts.shard_template, self.prompts.shard_labels,
             request.character_card.strip() or "(no character card)",
             work.affect.felt or work.state_summary or "(no feeling recorded)",
             f"Runtime world time: {request.cycle_time.isoformat()} UTC. Partner receptivity is unknown without evidence.",
-            render_story(work.records, new_ids, with_id=False) or "(nothing new happens)",
-            frozenset(new_ids), {record_id: work.records[record_id] for record_id in record_ids}, shard_inputs, situations=tuple(situations), images=request.images)
+            render_story(records, new_ids, with_id=False) or "(nothing new happens)",  # pm-lint: allow PM005 -- views keyed by knoxel ID
+            frozenset(new_ids), records, shard_inputs, situations=tuple(situations), images=request.images,  # pm-lint: allow PM005 -- same knoxel index
+            window=window)
         self.select_context = select_context
         self.settings = settings
         self.capture_settings = capture_settings
         prefix_input = replace(self.render_input, optional_ceiling=settings.input_ceiling * 2 // 3)
         if situations:
-            guidance = render_cognition_guidance(situations, settings)
+            guidance = render_cognition_guidance(situations, settings, represented_ids=prefix_input.represented_ids())
             prefix_input = replace(prefix_input, guidance=guidance, situations=())
         self.shared_input: CognitionStoryInput = prefix_input
         self.prefix_record_ids: frozenset[int]

@@ -46,7 +46,7 @@ from pm.records.codelet_records import ModuleOutput
 from pm.records.cycle_state import CycleState, CycleStateModel, PersonaConfig
 from pm.records.global_workspace import GwtTurnRecord
 from pm.records.base import RecordBase, RecordKind
-from pm.records.memory_records import Entity
+from pm.records.memory_records import Entity, Feature
 from pm.records.enums import RecordSubtypeBase
 from pm.memory.yaml_codec import ghost_state_to_dict, load_ghost_state_from_yaml
 from pm.memory.vector_index import RecordVectors, VectorIndex
@@ -215,6 +215,32 @@ class MemoryStore(RecordIndex):
             states = list(self.states)
             self._observe_ticks(item.tick_id for item in states)
             return states
+
+    def main_state_at(self, view: Snapshot, tick: int) -> CycleState:
+        """Read a specific accepted main workspace and track its creating transaction.
+
+        A snapshot can outlive a rollback. A missing projection must invalidate
+        that read, even when an older workspace would still be available.
+        Callers that update tails or initialize partners must take a copy.
+        """
+        with self.lock:
+            turn = view.gwt_turns.get(tick)
+            if turn is None or turn.slot_id != "main":
+                raise ValueError(f"Main workspace tick {tick} is not a visible main turn in this snapshot.")
+            if self.gwt_turns.get(tick) != turn:
+                raise GhostConflict(f"Main workspace tick {tick} changed after snapshot capture.")
+            for projected_cycle in reversed(self.states):
+                if projected_cycle.tick_id == tick:
+                    self._observe_ticks([tick])
+                    return projected_cycle
+            raise RuntimeError(f"Main workspace tick {tick} has a visible turn but no projected cycle state.")
+
+    def latest_main_state(self, view: Snapshot) -> CycleState | None:
+        """Return the last main state visible at capture, or None before first acceptance."""
+        tick = max((key for key, turn in view.gwt_turns.items() if turn.slot_id == "main"), default=None)
+        if tick is None:
+            return None
+        return self.main_state_at(view, tick)
 
     def read_workspace_turns(self) -> dict[int, GwtTurnRecord]:
         """Read workspace history without depending on unrelated new messages."""
@@ -643,7 +669,8 @@ class MemoryStore(RecordIndex):
                    if set(record.knoxel_ids).issubset(allowed)}
             snapshot = Snapshot(records, gwt, {key: self.revisions[key] for key in allowed}, self.embedding_index,
                                 frozenset(self._live_transactions), historical,
-                                tuple(key for key in self._knoxels_by_class[Entity] if key in records))
+                                tuple(key for key in self._knoxels_by_class[Entity] if key in records),
+                                tuple(key for key in self._knoxels_by_class[Feature] if key in records))
             logging.getLogger(__name__).info(
                 "Memory snapshot knoxels=%s historical=%s gwt=%s seconds=%.3f",
                 len(records), len(historical), len(gwt), _time.monotonic() - _started)

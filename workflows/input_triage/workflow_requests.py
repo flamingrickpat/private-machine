@@ -17,6 +17,7 @@ from workflows.input_triage.schemas import BodyRunTarget, EarlyTriageAssessment
 from workflows.main_cognition.catalogue import WorkflowCatalogue
 from workflows.main_cognition.schemas import ActionArguments, ActionRequest, RecordMetadataView, Stimulus, TriageItem
 from workflows.public_speech.dependencies import is_public_player_dialogue, latest_partner_input
+from workflows.public_speech.reply_recovery import attach_task_workspace
 from workflows.public_speech.task_receipts import TaskReceipt
 
 
@@ -97,6 +98,7 @@ def stage_workflow_requests(ghost: MemoryStore, view: Snapshot, batch: WriteBatc
                               entity_id=partner_id, correlation_id=correlation)],
             action_origin="task_reply" if read_only else "input_triage",
         )
+        attach_task_workspace(ghost, view, request)
         action = batch.create(ActionSchemaRecord(
             content=intent, action_type=ActionType.Reply if read_only else ActionType.ToolCallAndReply, scope=source.scope,
             lineage=RecordLineage(episode_id=action_id, operation="workflow_request", source_event_ids=[source.id]),

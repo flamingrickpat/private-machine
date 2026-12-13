@@ -248,6 +248,8 @@ def triage_context(work: CycleWork, *, pin_dialogue: bool = True) -> TriageConte
     shown workspace record and every retrieved evidence row is optional.
     """
     required_ids: set[int] = set()
+    if work.request.shard_window is not None:
+        required_ids.update(work.request.shard_window.source_ids)
     offers: dict[int, TriageOffer] = {}
     for shard in shown_shards(work):
         _shard_offers(work, shard, required_ids, offers, pin_dialogue=pin_dialogue)
@@ -409,17 +411,22 @@ def fit_prompt(work: CycleWork, budget: ContextBudget, *, prompts: PhasePrompts,
     retained = longest
     while True:
         instruction = triage_instruction(work, template, include_background=False, retained_characters=retained)
-        compact = resolve_media((Turn(Role.System, system), citation_guide({item.knoxel_id for item in work.request.stimuli}),
+        current_ids = {item.knoxel_id for item in work.request.stimuli}
+        window_capture = work.request.shard_window
+        if window_capture is not None:
+            current_ids.update(window_capture.source_ids)
+            instruction = window_capture.render() + "\n\n" + instruction
+        compact = resolve_media((Turn(Role.System, system), citation_guide(current_ids),
                                  Turn(Role.User, instruction), *appended),
                                 ImageCatalog(work.request.images))
         if budget.estimate(compact) <= settings.input_ceiling or retained == 0:
             break
         retained //= 2
     fitted = require_rendered_prompt("compact triage", compact, settings)
-    omitted = ["story and workspace context"]
+    omitted = ["story and workspace context" if window_capture is None else "story and optional workspace evidence"]
     if retained < longest:
         omitted.append(f"stimulus excerpts retain up to {retained} characters per source")
-    sources = tuple(item.knoxel_id for item in work.request.stimuli)
+    sources = tuple(sorted(current_ids))
     selection = PromptSelection(fitted.turns, ("current stimuli",), tuple(omitted),
                                 fitted.estimated_tokens, sources, ())
     return TriagePrompt(turns=list(fitted.turns), selection=selection, input_ceiling=budget.input_ceiling,

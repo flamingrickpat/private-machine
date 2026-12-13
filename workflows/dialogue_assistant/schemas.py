@@ -11,6 +11,7 @@ from typing import Literal
 
 from pm.records.media import RecordImage
 from pm.context_render.turns import Role, ProviderState
+from pm.context_render.budget import SelectionReceipt
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from workflows.public_speech.public_context import PublicContext, ToolEvidence
 from workflows.public_speech.speech_review import SpeechReview
@@ -35,6 +36,10 @@ class AssistantMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     role: Role
+    # Retain attribution for the fitted dialogue on the host. These fields
+    # are never transmitted as tool protocol or inserted in the prose.
+    knoxel_id: int | None = None
+    timestamp: str | None = None
     content: str = ""
     tool_calls: list[AssistantToolCall] = Field(default_factory=list[AssistantToolCall])
     tool_call_id: str = ""
@@ -91,6 +96,8 @@ class AssistantRequest(BaseModel):
     feelings: str = ""
     prior_dialogue: list[AssistantMessage] = Field(default_factory=list[AssistantMessage])
     current_user_message: str
+    current_message_id: int | None = None
+    acknowledged_task: bool = False
     memories: list[str] = Field(default_factory=list)
     workspace: str = ""
     tools: list[ToolDescriptor] = Field(default_factory=list[ToolDescriptor])
@@ -106,6 +113,7 @@ class AssistantReport(BaseModel):
 
     schema_version: Literal["pm.assistant-report.v1"] = "pm.assistant-report.v1"
     companion_name: str
+    context_selection: SelectionReceipt | None = None
     message_roles: list[str]
     messages: list[AssistantMessage]
     final_text: str

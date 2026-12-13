@@ -100,10 +100,12 @@ from typing import TYPE_CHECKING, Callable
 from pydantic import BaseModel, JsonValue, ValidationError
 
 from pm.bus.envelopes import Envelope, new_envelope, new_id
+from pm import shard_constants
+from pm.context_render.window import (
+    PublicLine, ShardContextCandidates, ShardContextRequest, native_private_feature,
+)
 from pm.constants import (
-    WORKSPACE_TAIL_TOKENS,
     CCQ_LENGTH, CSM_RECENT_DIALOGUE_TURNS, CYCLE_RETRY_DELAY_SECONDS, CYCLE_RETRY_MAX_DELAY_SECONDS,
-    WORKSPACE_TAIL_CANDIDATES,
 )
 from pm.llm.stage_model import LazyStageModel
 from pm.host.mcp_listeners import McpServerDescriptor
@@ -229,19 +231,16 @@ def dialogue_partner(feature: Feature, entity_ids: dict[str, int], user_entity_i
                      self_entity_id: int | None) -> int | None:
     """Return the entity that the companion talks with in one dialogue line.
 
-    Only a companion reply names an addressee (``addressee_entity_id``), so
-    a reply belongs to the entity that it answers. Another line belongs to
-    its speaker: ``feature.entity_id``, or the entity of the source name in
-    ``entity_ids`` (entity names and aliases). A line of the user, of the
-    companion without an addressee, or of an unknown speaker belongs to the
-    user, so dialogue without a partner stays in the user's shard.
+    Incoming messages can name the companion as listener. Only outgoing
+    messages are grouped by their listener. Archived outgoing messages
+    without a listener belong to the original user conversation.
     """
-    if feature.addressee_entity_id:
-        return int(feature.addressee_entity_id)
     speaker = feature.entity_id or (entity_ids[feature.source] if feature.source in entity_ids else 0)
-    if speaker and speaker not in {self_entity_id, user_entity_id}:
-        return int(speaker)
-    return user_entity_id
+    if speaker and speaker == self_entity_id:
+        return feature.addressee_entity_id or user_entity_id
+    if feature.addressee_entity_id and feature.addressee_entity_id != self_entity_id:
+        return None
+    return speaker or None
 
 
 def seconds_since_user_input(ghost: MemoryStore, exclude_ids: Iterable[int]) -> float | None:
@@ -347,7 +346,7 @@ class MainCogLoop(CognitiveWorkflow):
         self._focus_family_revisions: dict[int, int] = {}
         self._focus_source_revisions: dict[int, int] = {}
         self._batch_correlation = ""
-        self._memory_view = None
+        self._memory_view: Snapshot | None = None
         self._control_generation = 0
         self._private_only = False
         self._critical_interrupted = threading.Event()
@@ -735,9 +734,7 @@ class MainCogLoop(CognitiveWorkflow):
             for key in sorted(extra_focus.intersection(scoped.records)):
                 self._focus_source_revisions[key] = memory_view.revisions[key]
                 matches.append(candidate(memory_view, key, scoped.records[key], reasons=["deliberate mental recall"]))
-        previous = next((state for state in reversed(self.ghost.read_cycles())
-                         if state.tick_id in memory_view.gwt_turns
-                         and memory_view.gwt_turns[state.tick_id].slot_id == "main"), None)
+        previous = self.ghost.latest_main_state(memory_view)
         # The appraise phase computes the EMA mental state from this history.
         # It reads the live store, like ``previous``: the cycle state and the
         # features that produced it come from the same committed ticks.
@@ -776,19 +773,58 @@ class MainCogLoop(CognitiveWorkflow):
         # The user's shard always gets a tail, so a reply to the user after a
         # thought or a workflow event still reads the latest dialogue.
         user_key = [ShardKey(kind="entity", ref=str(user_entity_id))] if user_entity_id is not None else []
+        window_request = ShardContextRequest(
+            companion_name=self.ghost.get_companion_name(), user_name=self.ghost.get_user_name(),
+            main_tick=previous.tick_id if previous is not None else None, as_of_utc=cycle_time,
+            scopes=tuple(dict.fromkeys(source.scope for source in sources)) or (RecordScope(),),
+            excluded_ids=frozenset(self._stimulus_ids))
+        candidates = ShardContextCandidates.read(memory_view, window_request)
+        window = candidates.capture()
+        dialogue = candidates.dialogue
+        # Older cycles or an explicit recall can bring in a rejected branch
+        # independently of the current native tail. Apply the same boundary
+        # before any compiler can present it as a remembered thought.
+        eligible_dialogue = {line.record_id for line in dialogue}
+        inspected = {match.knoxel_id for match in matches}
+        if previous is not None:
+            inspected.update(previous.workspace.item_ids())
+            inspected.update(previous.csm.items)
+        excluded: set[int] = set()
+        for record_id in inspected:
+            record = memory_view.get(record_id)
+            if not isinstance(record, Feature):
+                continue
+            if record.feature_type == FeatureType.Dialogue and record_id not in eligible_dialogue:
+                excluded.add(record_id)
+            elif record.feature_type in (FeatureType.Thought, FeatureType.InnerMonologue):
+                if (not window_request.visible(record)
+                        or not native_private_feature(record, window_request.companion_name, self_entity_id)):
+                    excluded.add(record_id)
+        matches = [match for match in matches if match.knoxel_id not in excluded]
+        if previous is not None:
+            previous = deepcopy(previous)
+            for record_id in excluded:
+                previous.csm.items.pop(record_id, None)
+            for shard in previous.workspace.all_shards():
+                shard.items = [item for item in shard.items if item.record_id not in excluded]
         streams = self._streams(memory_view, list(dict.fromkeys([*known, *user_key, *keys])),
-                                user_entity_id, self_entity_id)
+                                window_request, dialogue)
         workspace_ids = ([*previous.workspace.item_ids(), *previous.workspace.tail_ids()]
                          if previous is not None else [])
-        extra = [*narrative_ids, *workspace_ids, *(key for stream in streams for key in stream.record_ids),
+        extra = [*window.source_ids, *narrative_ids, *workspace_ids, *(key for stream in streams for key in stream.record_ids),
                  *(int(item.id) for item in active_intentions(memory_view)[:8]),
                  *(item.record_id for item in open_expectations)]
         if world is not None:
             extra.append(world.id)
-        records, recent_dialogue = self._record_views(memory_view, sources, matches, previous, extra)
+        recent_dialogue = [line.record_id for line in dialogue[-CSM_RECENT_DIALOGUE_TURNS:]]
+        records = self._record_views(memory_view, sources, matches, previous, [*extra, *recent_dialogue])
+        for line in dialogue:
+            if line.record_id in records:
+                records[line.record_id].dialogue_partner_id = line.partner_id
+                if line.partner_id is not None and line.partner_id not in entity_names:
+                    entity_names[line.partner_id] = memory_view.get_entity_name(line.partner_id)
         add_entity_context_records(memory_view, records, situational_guidance)
         if previous is not None:
-            previous = deepcopy(previous)
             reserve_entity_context(previous.workspace, records, situational_guidance, tick=previous.tick_id)
         interaction_sources: list[int] = []
         task_sources: set[int] = set()
@@ -892,6 +928,7 @@ class MainCogLoop(CognitiveWorkflow):
             recent_dialogue_ids=recent_dialogue,
             narrative_ids=narrative_ids,
             streams=streams,
+            shard_window=window,
             open_expectations=open_expectations,
             observed_stimulus_ids=observed_stimulus_ids,
             interval_review=interval_review,
@@ -955,18 +992,15 @@ class MainCogLoop(CognitiveWorkflow):
                     newest[key] = (rank, record.id)
         return [newest[key][1] for key in sorted(newest)]
 
-    def _streams(self, memory_view: Snapshot, keys: list[ShardKey], user_entity_id: int | None,
-                 self_entity_id: int | None) -> list[ShardStream]:
+    def _streams(self, memory_view: Snapshot, keys: list[ShardKey], request: ShardContextRequest,
+                 dialogue: tuple[PublicLine, ...]) -> list[ShardStream]:
         """Return the newest stream records of each shard, oldest first.
 
         - Self shard: the companion's thoughts and experiences (``Thought``,
           ``ExternalThought``, ``InnerMonologue``, and ``SubjectiveExperience``
           features).
-        - Entity shard: the dialogue with that entity
-          (:meth:`_dialogue_partner`). A line of another speaker belongs to
-          the speaker. A companion reply belongs to the entity that it
-          addresses. Lines without a known partner belong to the user, so old
-          dialogue stays in the user's shard.
+        - Entity shard: the partner's eligible dialogue from the same
+          capture as the shared public window, before the 2k limit.
         - Workflow shard: the ``WorldEvent`` features that the workflow
           reported.
 
@@ -975,29 +1009,32 @@ class MainCogLoop(CognitiveWorkflow):
         """
         inner = {FeatureType.Thought, FeatureType.ExternalThought, FeatureType.InnerMonologue,
                  FeatureType.SubjectiveExperience}
-        with self.ghost.lock:
-            features = sorted((item for item in self.ghost.all_features if item.id in memory_view.revisions),
-                              key=lambda item: (item.timestamp_world_begin, item.id))
-            names = {name: entity.id for entity in self.ghost.all_entities
-                     for name in [*entity.aliases, entity.content]}
-            partners = {item.id: dialogue_partner(item, names, user_entity_id, self_entity_id)
-                        for item in features if item.feature_type == FeatureType.Dialogue}
-        streams = []
-        for key in keys:
-            if key.kind == "self":
-                chosen = [item for item in features if item.feature_type in inner]
-            elif key.kind == "entity":
-                chosen = [item for item in features if item.id in partners and partners[item.id] == int(key.ref)]
-            else:
-                chosen = [item for item in features
-                          if item.feature_type == FeatureType.WorldEvent and item.source == key.ref]
-            streams.append(ShardStream(key=key, record_ids=[item.id for item in chosen[-WORKSPACE_TAIL_CANDIDATES:]]))
-        return streams
+        streams = {key: ShardStream(key=key, record_ids=[]) for key in keys}
+        for line in dialogue:
+            partner = ShardKey(kind="entity", ref=str(line.partner_id))
+            if partner in streams:
+                streams[partner].record_ids.append(line.record_id)
+        self_id = memory_view.entity_id_for_content(request.companion_name)
+        features = sorted((item for item in memory_view.features()
+                           if item.scope in request.scopes and item.timestamp_world_begin <= request.as_of_utc),
+                          key=lambda item: (item.timestamp_world_begin, item.id))
+        for item in features:
+            if item.feature_type in inner:
+                if not native_private_feature(item, request.companion_name, self_id):
+                    continue
+                streams[SELF_SHARD].record_ids.append(item.id)
+            elif item.feature_type == FeatureType.WorldEvent:
+                workflow = ShardKey(kind="workflow", ref=item.source)
+                if workflow in streams:
+                    streams[workflow].record_ids.append(item.id)
+        for stream in streams.values():
+            stream.record_ids = stream.record_ids[-shard_constants.WORKSPACE_TAIL_CANDIDATES:]
+        return list(streams.values())
 
     def _record_views(self, memory_view: Snapshot, sources: list[RecordBase], matches: list[MemoryCandidate],
                       previous: CycleState | None,
-                      extra_ids: list[int]) -> tuple[dict[int, RecordView], list[int]]:
-        """Return the record views that the CSM can hold, and the recent dialogue ids.
+                      extra_ids: list[int]) -> dict[int, RecordView]:  # pm-lint: allow PM004 -- views keyed by knoxel ID
+        """Return the record views that the CSM and its recent windows can hold.
 
         The views cover the records of the previous CSM, the stimuli, the
         last ``CSM_RECENT_DIALOGUE_TURNS`` dialogue turns before the stimuli,
@@ -1013,18 +1050,11 @@ class MainCogLoop(CognitiveWorkflow):
         hold copies of vectors they may never compare.
         """
         views = {source.id: record_view(source) for source in sources}
-        stimulus_ids = set(views)
-        with self.ghost.lock:
-            dialogue = sorted((item for item in self.ghost.all_features
-                               if item.feature_type == FeatureType.Dialogue and item.id in memory_view.revisions
-                               and item.id not in stimulus_ids),
-                              key=lambda item: (item.timestamp_world_begin, item.id))[-CSM_RECENT_DIALOGUE_TURNS:]
-        recent = [item.id for item in dialogue]
         held = list(previous.csm.items) if previous is not None else []
-        for key in [*recent, *held, *(item.knoxel_id for item in matches), *extra_ids]:
+        for key in [*held, *(item.knoxel_id for item in matches), *extra_ids]:
             if key not in views:
                 views[key] = record_view(memory_view.get(key))
-        return views, recent
+        return views  # pm-lint: allow PM005 -- views keyed by knoxel ID
 
     def _stimulus_from(self, envelope: Envelope) -> tuple[int | None, str, str]:
         """Resolve one envelope to ``(record id, text, kind)``.
@@ -1142,6 +1172,12 @@ class MainCogLoop(CognitiveWorkflow):
         changes.depend_on_commits(self.last_environment.ghost_view.commit_ids)
         tick = changes.tick_id
         view = changes.view()
+        if request.shard_window is None:
+            raise RuntimeError(f"Main cognition tick {tick} has no captured shard context.")
+        if self._memory_view is None:
+            raise RuntimeError(f"Main cognition tick {tick} lost its input snapshot.")
+        for source_id in request.shard_window.source_revisions():
+            changes.expect_source(capture_source(self._memory_view, source_id, current_head=True))
         changes.expect_metadata_version("control_kind", "attention_focus", self._focus_family_revisions)
         for dependency in self._stimulus_dependencies.values():
             changes.expect_source(dependency)
@@ -1346,6 +1382,9 @@ class MainCogLoop(CognitiveWorkflow):
                 partner_entity_id=int(partner.ref) if partner is not None else None,
                 partner_name=shard_label(partner, request) if partner is not None else request.user_name,
                 stimuli=action_stimuli,
+                shard_window=request.shard_window if dispatch.workflow_name in {"assistant", "tool_call"}
+                             or dispatch.arguments.workflow_name in {"assistant", "tool_call"} else None,
+                workspace_receipt=request.shard_window.receipt(),
                 shards=request_shards(work.state.workspace, dispatch.group, partner,
                                       {key: shard_label(key, request) for key in (SELF_SHARD, dispatch.group, partner) if key is not None},
                                       hidden=experience.hidden_for(dispatch.group)),
@@ -1411,7 +1450,8 @@ class MainCogLoop(CognitiveWorkflow):
                 tick_id=tick, stimulus_ids=list(self._stimulus_ids),
                 knoxel_ids=list(dict.fromkeys([*self._stimulus_ids, *created_order,
                                              *(item.knoxel_id for item in work.selected_memories),
-                                             *state.workspace.item_ids(), *state.workspace.tail_ids()])),
+                                             *state.workspace.item_ids(), *state.workspace.tail_ids(),
+                                             *request.shard_window.source_ids])),
                 summary=summary,
                 shard_changes=[deepcopy(change) for change in work.attention.changes],
                 experience_id=experience_feature.id,
@@ -1469,7 +1509,7 @@ class MainCogLoop(CognitiveWorkflow):
                 key = proposal.key
                 query = EntityProjectionQuery(key=key,
                     claim_keys=list(dict.fromkeys(claim.claim_key for claim in active_claims(staged_view, key=key))),
-                    token_budget=WORKSPACE_TAIL_TOKENS)
+                    token_budget=shard_constants.WORKSPACE_TAIL_TOKENS)
                 context = project_entity_context(staged_view, query=query, as_of_utc=vclock.utcnow())
                 situation = next((item for item in request.situational_guidance
                                   if item.partner is not None and item.partner.entity_id == key.subject_entity_id), None)
@@ -1550,6 +1590,8 @@ class MainCogLoop(CognitiveWorkflow):
 
     def _terminal_reconsideration_request(self, dispatch: ActionDispatch) -> TerminalReconsideration:
         """Retain terminal outcome authority when this cause only asks to revise its reply."""
+        if self._memory_view is None:
+            raise RuntimeError(f"Action {dispatch.action_id} has no frozen input for reconsideration.")
         terminal: dict[int, ActionRequest] = {}
         dialogue_ids: set[int] = set()
         for source_id in dispatch.stimulus_ids:

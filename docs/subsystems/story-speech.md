@@ -62,8 +62,8 @@ The memory lane allowance alone cannot establish that the final prompt fits.
 
 The reply addresses the partner of the action request. All `{partner_name}` texts of the prompt name that entity.
 A reply to a second companion therefore reads "<that companion> says: …" lines and is cut at that companion's next line.
-The [shard context](context-planning.md#shard-context) supplies the partner's dialogue and the companion's private thoughts from that exchange.
-It retains at most `DIALOGUE_THOUGHT_LIMIT` thoughts, in recorded time order.
+The [shard context](context-planning.md#shard-context) refreshes the partner's dialogue and the companion's private thoughts independently.
+The newest private direction appears near the continuation request, with age and disclosure labels preserved even when the scene is older.
 Consecutive spoken lines retain their names within an assistant turn. Private thoughts enter user artifact blocks.
 Thoughts and day markers are private director material.
 A standalone situation has no shards. Its context plan fills the transcript and the memory sections.
@@ -89,7 +89,9 @@ The [focused local checks](context-planning.md#empty-history-records) cover norm
 
 ## Agentic review
 
-Story and Assistant share a [publication decision][workflows.public_speech.speech_review.publication_review]. A greeting can pass immediately. For other drafts the host numbers the speaker's words, labels the observations and receipts with E, and labels public speech with D. The first reviewer sees the current question and up to five recent turns. It checks present state and completed events separately. A job starting does not establish a result. An empty inventory today does not erase yesterday's work.
+Story and Assistant share a [publication decision][workflows.public_speech.speech_review.publication_review]. A greeting can pass immediately. For other drafts the host numbers the speaker's words, labels the observations and receipts with E, and labels public speech with D.
+Review v4 requires the current question and offers the writer's fitted spoken history with source IDs. Recent lines have priority when the review budget is tight. Private thoughts stay out of that conversation. Older captures retain their original contract for verification.
+The reviewer checks present state and completed events separately. A job starting does not establish a result. An empty inventory today does not erase yesterday's work.
 
 | First reading | Next step |
 | --- | --- |

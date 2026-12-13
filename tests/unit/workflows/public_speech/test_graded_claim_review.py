@@ -56,6 +56,32 @@ class GradedClaimReviewTests(unittest.TestCase):
             with self.subTest(source=source), self.assertRaises(ValidationError):
                 self.reading("attribution", 1, source)
 
+    def test_spoken_evidence_keeps_writer_ids_and_legacy_capture_limits(self) -> None:
+        context = PublicContext(companion_name="Spamuel", partner_name="Jesse", user_name="Jesse")
+        turns = [DialogueTurn(speaker="Spamuel" if key % 2 else "Jesse", text=f"Line {key}", knoxel_id=key)
+                 for key in range(1, 21)]
+        request = capture_claim_request("I was there.", context, turns, (), None)
+        assert request is not None
+        rows = request.captured_snapshot("4").candidates
+        history = [row for row in rows if row.source == "dialogue"]
+        self.assertEqual(list(range(1, 20)), [row.record_id for row in history])
+        self.assertGreater(history[-1].salience, history[0].salience)
+        question, = [row for row in rows if row.key == "question"]
+        self.assertTrue(question.required)
+        self.assertEqual(20, question.record_id)
+        grant = ClaimGrant(request=request, displayed=frozenset({"draft", "prior-1", "question"}))
+        for label, key in (("D1", 1), ("D20", 20)):
+            answer = ClaimAnswer.model_validate_json(
+                f'{{"kind":"attribution","line":1,"source":"{label}","current":"none","event":"none"}}',
+                context=grant)
+            self.assertEqual((key,), answer.evidence_ids(request))
+        with self.assertRaises(ValueError):
+            request.captured_snapshot("3")
+        old = request.model_copy(update={"question_id": None}).captured_snapshot("3")
+        legacy = [row for row in old.candidates if row.source == "dialogue"]
+        self.assertEqual([f"prior-{key}" for key in range(15, 20)], [row.key for row in legacy])
+        self.assertTrue(all(row.record_id is None and row.salience == 0 for row in legacy))
+
     def test_world_evidence_cannot_be_hearsay_or_an_undisplayed_row(self) -> None:
         self.reading("attribution", 3, "E1")
         for source in ("", "D1", "E2"):

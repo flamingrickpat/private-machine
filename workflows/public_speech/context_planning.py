@@ -27,6 +27,10 @@ from workflows.public_speech.context_trace import ContextPlanningTrace, ContextL
 from workflows.public_speech.public_context import order_dialogue
 
 from pm import vclock
+from pm.context_render.window import (
+    ShardContextRequest, ShardContextWindow, WindowIdentities,
+    native_private_feature, private_thought_text, public_line,
+)
 
 from array import array
 from collections.abc import Mapping, Sequence
@@ -51,7 +55,7 @@ from pm.context_render.memory_tool import render_memory_record, MemoryRecordRend
 from pm.context_render.tokens import text_tokens
 from pm.memory.retrieval import candidate, memory_kind, record_text, scoped_records, utc_time
 from pm.memory.evidence import evidence_role
-from workflows.public_speech.public_context import DialogueTurn, EvidenceItem
+from workflows.public_speech.public_context import DialogueTurn, EvidenceItem, ShardStoryLine
 from workflows.public_speech.utterances import public_utterance
 
 if TYPE_CHECKING:
@@ -73,6 +77,7 @@ class FocusInput(BaseModel):
     exclude_ids: list[int] = Field(default_factory=list[int])
     current_ids: tuple[int, ...] = ()
     selected_action_id: int | None = None
+    audience: ShardContextRequest | None = None
 
 
 class PlannedContext(BaseModel):
@@ -88,6 +93,9 @@ class PlannedContext(BaseModel):
     dialogue: list[DialogueTurn] = Field(default_factory=list[DialogueTurn])
     evidence: list[EvidenceItem] = Field(default_factory=list[EvidenceItem])
     story: str = ""
+    story_ids: tuple[int, ...] = ()
+    shard_lines: tuple[ShardStoryLine, ...] = ()
+    shard_window: ShardContextWindow | None = None
     trace: ContextPlanningTrace = Field(default_factory=ContextPlanningTrace)
     temporal_history: TemporalHistoryInput | None = None
 
@@ -187,6 +195,9 @@ def freeze_temporal_history(view: Snapshot, records: dict[int, RecordBase], focu
                 record, MemoryRecordRenderSettings(include_identity=False))
             if memory_kind(record) == "internal_state":
                 content = record_text(record)
+            if record.feature_type == FeatureType.InnerMonologue:
+                companion = focus.audience.companion_name if focus.audience is not None else record.source
+                content = private_thought_text(record, companion)
             evidence_ids = referenced_ids(record)
         elif isinstance(record, MemoryClusterRecord) and (
                 record.cluster_type == ClusterType.Temporal or is_episode_cluster(record)):
@@ -239,6 +250,27 @@ async def plan_reply_context(view: Snapshot, plan_name: str, focus: FocusInput,
     # current stimuli establish which realities and frames may supply history.
     scope_ids = focus.current_ids or focus.exclude_ids
     records, _ = scoped_records(view, scopes=_scopes(view, scope_ids))
+    if focus.audience is not None:
+        # The lifetime catalog and the ranked lanes must honor the same
+        # addressee boundary as the transcript, including mixed summaries.
+        identities = WindowIdentities.from_view(view, focus.audience)
+        hidden: set[int] = set()
+        for key, record in records.items():
+            if not isinstance(record, Feature):
+                continue
+            if record.feature_type == FeatureType.Dialogue:
+                if public_line(view, record, focus.audience, identities) is None:
+                    hidden.add(key)
+            elif record.feature_type in (FeatureType.InnerMonologue, FeatureType.Thought):
+                if (not focus.audience.visible(record)
+                        or not native_private_feature(record, focus.audience.companion_name, identities.companion_id)):
+                    hidden.add(key)
+        membership = ClusterMembership.from_snapshot(view)
+        for key, record in records.items():
+            if isinstance(record, MemoryClusterRecord) and not hidden.isdisjoint(membership.source_ids(record)):
+                hidden.add(key)
+        for key in hidden:
+            records.pop(key)
     from pm.llm.token_estimate import record_tokens
     token_costs = {key: record_tokens(record_text(record)) for key, record in records.items()}
     # The optimizer needs one entry per candidate and tolerates a missing vector,

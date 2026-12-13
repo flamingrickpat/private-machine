@@ -30,6 +30,7 @@ class DialogueLine:
     speaker: str
     text: str
     current: bool = False
+    listener: str = ""
 
 
 @dataclass(frozen=True)
@@ -116,6 +117,8 @@ def render_interleaved_story(
         # stimulus without a recorded clock follows the rest of that section.
         stamp = line.timestamp if line.timestamp is not None or line.current else _UNDATED
         spoken = f'{line.speaker} says: "{line.text}"'
+        if line.listener:
+            spoken = f'{line.speaker} to {line.listener}: "{line.text}"'
         items.append(StoryItem(Role.Assistant, stamp, line.record_id, spoken, section))
     for line in artifacts:
         section = 0

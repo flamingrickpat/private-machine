@@ -10,6 +10,7 @@ The request and the shared phase state are in
 from __future__ import annotations
 
 from pm.memory.evidence import EvidenceItem as MemoryCandidate
+from pm.context_render.window import ShardContextWindow, WindowReceipt
 from pm.memory.reconsolidation.coordination import ReconsolidationMode
 
 from enum import StrEnum
@@ -193,8 +194,9 @@ class ActionRequest(BaseModel):
       companion is an entity like the user.
     - ``shards`` are the self shard, the partner's entity shard, and the
       group's own shard when it is a workflow shard, each with its tail.
-      The public workflows build their context from these shards. They do
-      not retrieve memory again.
+      The public workflows refresh speech and private activity when drafting.
+      The receipt contains IDs and settings. A pinned tool may also carry
+      the exact text that the deciding cycle read.
     - ``workspace`` is the subjective experience of the cycle. ``affect`` and
       ``regulation`` are the feeling in words and the regulation mode.
 
@@ -217,6 +219,9 @@ class ActionRequest(BaseModel):
     partner_name: str = ""
     stimuli: list[Stimulus] = Field(default_factory=list[Stimulus])
     shards: list[RequestShard] = Field(default_factory=list[RequestShard])
+    shard_window: ShardContextWindow | None = None
+    workspace_receipt: WindowReceipt | None = Field(default=None,
+        description="Sources read at dispatch. The main tick here describes context, not decision authority.")
     presentation: Presentation = Field(default_factory=Presentation)
     workspace: str = ""
     affect: str = ""

@@ -11,11 +11,10 @@ import random
 import unittest
 from datetime import datetime, timedelta
 
+from pm import shard_constants
 from pm.constants import (
     FOCUS_ACTIVATION_WEIGHT,
     FOCUS_MAX_SHARE,
-    WORKSPACE_HOLD_BONUS,
-    WORKSPACE_SHARD_TOKENS,
 )
 from pm.records.situational_model import SituationalItem, SituationalModel
 from pm.records.workspace import (
@@ -85,12 +84,12 @@ def offer(record_id: int, priority: float, *, structure_id: int = -50, bonus: fl
 class BudgetAndTailTests(unittest.TestCase):
     def test_the_budget_stops_the_lower_rated_records(self):
         records = {key: view(key) for key in (1, 2, 3)}
-        tokens = WORKSPACE_SHARD_TOKENS // 2
+        tokens = shard_constants.WORKSPACE_SHARD_TOKENS // 2
         chosen = selection(records, [offer(1, 0.9), offer(2, 0.8), offer(3, 0.7)], tokens=tokens)
         change = select_shards(chosen, matcher(records))[0]
         self.assertEqual([item.record_id for item in chosen.shards[0].items], [1, 2])
         self.assertEqual([item.record_id for item in change.entered], [1, 2])
-        self.assertEqual(sum(item.tokens for item in chosen.shards[0].items), WORKSPACE_SHARD_TOKENS)
+        self.assertEqual(sum(item.tokens for item in chosen.shards[0].items), shard_constants.WORKSPACE_SHARD_TOKENS)
 
     def test_a_tail_is_the_newest_stretch_within_its_budget_without_stimuli(self):
         sizes = {1: 40, 2: 40, 3: 40, 4: 40, 5: 10}
@@ -141,7 +140,7 @@ class RequirementTests(unittest.TestCase):
     def test_max_token_share_caps_the_matching_records_but_not_others(self):
         records = {1: view(1, "CodeletPercept"), 2: view(2, "CodeletPercept"), 3: view(3)}
         rule = requirement("percepts", record=["CodeletPercept"], max_token_share=0.1)
-        tokens = int(WORKSPACE_SHARD_TOKENS * 0.06)
+        tokens = int(shard_constants.WORKSPACE_SHARD_TOKENS * 0.06)
         chosen = selection(records, [offer(1, 0.9), offer(2, 0.8), offer(3, 0.7)], requirements=[rule], tokens=tokens)
         select_shards(chosen, matcher(records))
         self.assertEqual([item.record_id for item in chosen.shards[0].items], [1, 3])
@@ -167,10 +166,10 @@ class IncumbentTests(unittest.TestCase):
         records = {1: view(1), 2: view(2)}
         shard = WorkspaceShard(key=SELF_SHARD, requirement_set="self", items=[
             WorkspaceItem(record_id=1, entered_tick=3, reason="earlier", tokens=10)])
-        tokens = WORKSPACE_SHARD_TOKENS
+        tokens = shard_constants.WORKSPACE_SHARD_TOKENS
         newcomer = 0.6
         chosen = selection(records, [offer(2, newcomer)], shard=shard, tokens=tokens,
-                           activation={1: newcomer - WORKSPACE_HOLD_BONUS / 2})
+                           activation={1: newcomer - shard_constants.WORKSPACE_HOLD_BONUS / 2})
         change = select_shards(chosen, matcher(records))[0]
         self.assertEqual([item.record_id for item in chosen.shards[0].items], [1])
         self.assertEqual(chosen.shards[0].items[0].entered_tick, 3)
@@ -182,7 +181,7 @@ class IncumbentTests(unittest.TestCase):
         records = {1: view(1), 2: view(2)}
         shard = WorkspaceShard(key=SELF_SHARD, requirement_set="self", items=[
             WorkspaceItem(record_id=1, entered_tick=3, reason="earlier", tokens=10)])
-        chosen = selection(records, [offer(2, 0.95)], shard=shard, tokens=WORKSPACE_SHARD_TOKENS,
+        chosen = selection(records, [offer(2, 0.95)], shard=shard, tokens=shard_constants.WORKSPACE_SHARD_TOKENS,
                            activation={1: 0.5})
         change = select_shards(chosen, matcher(records))[0]
         self.assertEqual([item.record_id for item in change.entered], [2])
@@ -302,13 +301,13 @@ class HomeShardTests(unittest.TestCase):
 class FocusTests(unittest.TestCase):
     def test_deliberate_focus_fills_at_most_its_share_of_the_budget(self):
         records = {key: view(key) for key in range(1, 11)}
-        tokens = int(WORKSPACE_SHARD_TOKENS * 0.1)
+        tokens = int(shard_constants.WORKSPACE_SHARD_TOKENS * 0.1)
         # Every record is promoted by focus and rated above the others.
         chosen = selection(records, [offer(key, 0.5, bonus=FOCUS_ACTIVATION_WEIGHT) for key in records],
                            tokens=tokens, focus_ids=list(records))
         select_shards(chosen, matcher(records))
         used = sum(item.tokens for item in chosen.shards[0].items)
-        self.assertLessEqual(used, FOCUS_MAX_SHARE * WORKSPACE_SHARD_TOKENS)
+        self.assertLessEqual(used, FOCUS_MAX_SHARE * shard_constants.WORKSPACE_SHARD_TOKENS)
         self.assertEqual(len(chosen.shards[0].items), 3)
 
     def test_focus_cannot_remove_a_reserved_item(self):

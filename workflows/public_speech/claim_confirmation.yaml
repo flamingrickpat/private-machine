@@ -1,6 +1,6 @@
 spec_version: 2
 prompt_id: public_speech_claim_confirmation
-contract_version: "3"
+contract_version: "4"
 blocks:
   review: |-
     Decide if sending this numbered draft would create a material false belief. You are reviewing an imperfect friend. Keep their voice, decisions, refusals and jokes intact. A line has to be seriously misleading to justify interrupting it.

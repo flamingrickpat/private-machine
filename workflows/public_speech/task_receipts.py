@@ -298,7 +298,8 @@ def read_optional_task_receipt(value: object) -> TaskReceipt | None:
     return TaskReceipt.model_validate(value)
 
 
-def render_task_receipt(receipt: TaskReceipt, *, include_admission_observation: bool = True) -> str:
+def render_task_receipt(receipt: TaskReceipt, *, include_admission_observation: bool = True,
+                        include_instructions: bool = True) -> str:
     identity = f" (run {receipt.run_id})" if receipt.run_id else ""
     if receipt.awaiting_stop_observation:
         return "Stop requested. The worker has not confirmed the stop or its position yet."
@@ -325,7 +326,9 @@ def render_task_receipt(receipt: TaskReceipt, *, include_admission_observation: 
                 f"Admission detail: {receipt.latest_event}. Requested work: {receipt.instructions}")
     if receipt.admission_only:
         text = (f"Task {receipt.workflow_name}{identity}: worker state {receipt.state}. "
-                "This receipt confirms admission only. Original instructions: " + receipt.instructions)
+                "This receipt confirms admission only.")
+        if include_instructions and receipt.instructions:
+            text += " Original instructions: " + receipt.instructions
         observation = receipt.admission_observation
         if include_admission_observation and observation:
             text += (f"\nEarlier body observation [{observation.source_id}, {observation.observed_at}]. "
@@ -335,7 +338,7 @@ def render_task_receipt(receipt: TaskReceipt, *, include_admission_observation: 
         return text
     verified = "verified" if receipt.task_verified else "not verified"
     lines = [f"Task {receipt.workflow_name}{identity}: worker state {receipt.state}; requested effect {verified}."]
-    if receipt.instructions:
+    if include_instructions and receipt.instructions:
         lines.append("Original instructions: " + receipt.instructions)
     if receipt.summary:
         lines.append("Receipt summary: " + receipt.summary)

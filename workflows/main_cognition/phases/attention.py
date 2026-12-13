@@ -42,6 +42,7 @@ from pm.context_render.prompt import RenderedPrompt
 from pm_workflows.python_role import RoleContext
 from workflows.main_cognition.response_checks import CheckedStructureRatings, StructureRatingCheck
 
+from pm import shard_constants
 from pm.constants import (
     ATTENTION_APERTURE_THRESHOLD,
     ATTENTION_WINNERS_BROAD,
@@ -51,7 +52,6 @@ from pm.constants import (
     COALITION_RECENCY_DECAY,
     FOCUS_ACTIVATION_WEIGHT,
     THREAT_APPRAISAL_THRESHOLD,
-    WORKSPACE_HOME_BONUS,
 )
 from pm.context_render.story import shard_focus
 from concurrent.futures import ThreadPoolExecutor
@@ -367,7 +367,7 @@ def newcomers(work: CycleWork, ratings: list[ShardRatings], bonus: dict[int, flo
                 if (record_home(work, record_id) is None and shard.key != SELF_SHARD
                         and structure.target_shard != shard.key):
                     continue
-                home = WORKSPACE_HOME_BONUS if home_shard(work, record_id, structure) == shard.key else 0.0
+                home = shard_constants.WORKSPACE_HOME_BONUS if home_shard(work, record_id, structure) == shard.key else 0.0
                 result.append(Candidate(
                     record_id=record_id, key=shard.key, priority=rated.score + home,
                     focus_bonus=bonus[record_id] if record_id in bonus else 0.0,

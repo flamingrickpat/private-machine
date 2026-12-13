@@ -12,15 +12,19 @@ from workflows.minecraft_body.capabilities import CapabilitySnapshotOwner
 
 import logging
 from typing import TYPE_CHECKING
+from collections.abc import Sequence
 from pm.llm.completion import AnswerAttemptsExhausted
 
 from pm.llm.concurrency import InferenceRole, inference_role
 from pm.utils.llm_validation import format_error
+from pm.records.memory_records import Feature
 
 from pm.bus.envelopes import Envelope, new_id
 from workflows.main_cognition.schemas import ActionMetadata, ActionRequest, Stimulus
 from workflows.public_speech.public_context import build_public_context, order_dialogue
-from workflows.public_speech.shard_context import shard_context
+from workflows.public_speech.shard_context import ReplyLink, capture_reply_window, reply_scopes, shard_context
+from pm import vclock
+from pm.context_render.window import ShardContextRequest, public_line
 from workflows.public_speech.publication import (
     commit_public_reply, exchange_record, publish_reply, retire_answered_action, retire_obsolete_minecraft_reply,
 )
@@ -36,16 +40,10 @@ if TYPE_CHECKING:
     from workflows.public_speech.public_context import PublicContext
 
 
-def _clip(text: str, limit: int = 500) -> str:
-    text = str(text).strip()
-    if len(text) <= limit:
-        return text
-    return text[: limit - 1].rstrip() + "\u2026"
-
-
 class PublicDialogue(CognitiveWorkflow):
     """Shared evidence guards and visible failures for public workflows."""
 
+    WORKFLOW_NAME: str
     capability_owner: CapabilitySnapshotOwner | None = None
     inference_admission = None
 
@@ -69,6 +67,7 @@ class PublicDialogue(CognitiveWorkflow):
         Explicit owner cancellation never sets the reconsideration marker.
         The durable publication guard still rejects a late model completion.
         """
+        assert self.ghost is not None
         with self.ghost.lock:
             if not self._composing_reply or self._reply_committed:
                 return
@@ -85,10 +84,12 @@ class PublicDialogue(CognitiveWorkflow):
         A stimulus that does not exist raises KeyError.
         """
         from pm.records.enums import SourceKind
-        from pm.records.memory_records import Feature
         from workflows.public_speech.utterances import is_public_dialogue
-        result = []
+        result: list[Stimulus] = []
+        assert self.ghost is not None
         with self.ghost.lock:
+            companion = self.ghost.get_entity_id(self.ghost.get_companion_name())
+            partner = request.partner_name or self.ghost.get_user_name()
             for item in request.stimuli:
                 record = self.ghost.get_knoxel_by_id(item.knoxel_id)
                 if record is None:
@@ -96,11 +97,22 @@ class PublicDialogue(CognitiveWorkflow):
                 if (isinstance(record, Feature) and is_public_dialogue(record)
                         and record.provenance is not None
                         and record.provenance.source_kind in {SourceKind.User, SourceKind.Agent}):
-                    result.append(item.model_copy(update={"text": str(record.content)}))
+                    if record.addressee_entity_id and record.addressee_entity_id != companion:
+                        continue
+                    if self.WORKFLOW_NAME == "dialogue_assistant":
+                        # Only the actual partner can issue a direct command.
+                        if request.partner_entity_id and record.entity_id:
+                            if record.entity_id != request.partner_entity_id:
+                                continue
+                        elif record.source != partner:
+                            continue
+                    confirmed = item.model_copy()
+                    confirmed.text = record.content
+                    result.append(confirmed)
         return result
 
     def public_context(self, request: ActionRequest, planned: PlannedContext | None = None,
-                       late_ids: list[int] = ()) -> PublicContext:
+                       late_ids: Sequence[int] = ()) -> PublicContext:
         """Freeze the public context of one reply and keep it for the publication guard.
 
         ``late_ids`` are partner lines that arrived after the deciding cycle.
@@ -110,6 +122,7 @@ class PublicDialogue(CognitiveWorkflow):
         # Refresh the durable private ontology before the snapshot. The review
         # reads the terms and bindings from the frozen public context.
         from workflows.public_speech.ontology import observe_ontology
+        assert self.ghost is not None
         if request.action_origin != "task_reply":
             observe_ontology(self.ghost, authority_id=request.knoxel_id)
         capabilities = self.capability_owner.snapshot() if self.capability_owner is not None else None
@@ -121,7 +134,7 @@ class PublicDialogue(CognitiveWorkflow):
                     request.task_receipt.report_source_id if request.task_receipt else None)
         return self._public_context
 
-    def reply_context(self, request: ActionRequest, late_ids: list[int] = ()) -> PlannedContext:
+    def reply_context(self, request: ActionRequest, late_ids: Sequence[int] = ()) -> PlannedContext:
         """Return the reply context: shard dialogue plus planned retrieval from memory.
 
         The shard tail provides the verbatim transcript with the partner.
@@ -136,9 +149,16 @@ class PublicDialogue(CognitiveWorkflow):
         that arrived after that cycle are read from the live store and added.
         """
         import asyncio
+        assert self.ghost is not None
         with self.ghost.lock:
             view = self.ghost.snapshot()
-        shard = shard_context(view, request, self.ghost.get_companion_name(), late_ids=list(late_ids))
+            state = self.ghost.latest_main_state(view)
+            companion = self.ghost.get_companion_name()
+            user = self.ghost.get_user_name()
+            captured_at = vclock.utcnow()
+        window = capture_reply_window(view, request, companion, user, captured_at,
+                                      state.tick_id if state is not None else None, late_ids)
+        shard = shard_context(view, request, companion, window=window, late_ids=late_ids)
         if request.action_origin == "task_reply":
             return shard
         # Build the focus from the workspace, stimuli, and goals.
@@ -148,13 +168,14 @@ class PublicDialogue(CognitiveWorkflow):
             workspace=request.workspace or "",
             current_message=" ".join(stimulus_texts),
             selected_action_id=request.knoxel_id,
-            current_ids=tuple(stimulus.knoxel_id for stimulus in request.stimuli),
+            current_ids=tuple(window.request.excluded_ids),
+            audience=window.request,
             attention_texts=[request.content] if request.content else [],
             exclude_ids=[s.knoxel_id for s in request.stimuli if s.knoxel_id],
         )
         # Exclude records already shown in the shard transcript.
         shard_ids = {t.knoxel_id for t in shard.dialogue if t.knoxel_id}
-        focus.exclude_ids = list(set(focus.exclude_ids) | shard_ids)
+        focus.exclude_ids = sorted(window.request.excluded_ids.union(window.source_ids, shard_ids))
         planned = asyncio.run(plan_reply_context(
             view, "story", focus, self.context_embeddings,
             total_tokens=self.context_budget,
@@ -203,12 +224,13 @@ class PublicDialogue(CognitiveWorkflow):
 
         The text comes from the accepted record, as in :meth:`partner_stimuli`.
         """
-        result = []
+        result: list[Stimulus] = []
+        assert self.ghost is not None
         with self.ghost.lock:
             for record_id in late_ids:
                 record = self.ghost.get_knoxel_by_id(record_id)
-                if record is None:
-                    raise KeyError(f"Late partner line does not exist: {record_id}")
+                if not isinstance(record, Feature):
+                    raise KeyError(f"Late partner line requires a feature: {record_id}")
                 result.append(Stimulus(knoxel_id=record.id, source=str(record.source or ""),
                                        text=record.content,
                                        entity_id=request.partner_entity_id))
@@ -236,19 +258,21 @@ class PublicDialogue(CognitiveWorkflow):
         if (request.action_origin == "task_reply" and request.task_receipt is not None
                 and request.task_receipt.report_source_id is not None and self.cognitive_control is not None):
             return sorted(self.cognitive_control.report_reminders(request.task_receipt.report_source_id))
-        if request.recovery_outcome or request.action_origin == "task_reply" or not request.shards:
+        if request.recovery_outcome or request.action_origin == "task_reply":
             return []
+        assert self.ghost is not None
         frontier = self.cycle_frontier(request)
         partner = request.partner_name or self.ghost.get_user_name()
         from pm.records.enums import SourceKind
-        from workflows.public_speech.utterances import is_public_dialogue
         with self.ghost.lock:
+            view = self.ghost.snapshot()
+            audience = ShardContextRequest(companion_name=self.ghost.get_companion_name(),
+                user_name=self.ghost.get_user_name(), partner_name=partner, partner_entity_id=request.partner_entity_id,
+                scopes=reply_scopes(view, request), main_tick=request.gwt_tick, as_of_utc=vclock.utcnow())
             return sorted(record.id for record in self.ghost.all_features
-                          if record.id > frontier and is_public_dialogue(record)
-                          and (record.entity_id == request.partner_entity_id if request.partner_entity_id is not None
-                               else record.override_source == partner)
-                          and record.provenance is not None
-                          and record.provenance.source_kind in {SourceKind.User, SourceKind.Agent})
+                          if record.id > frontier and record.provenance is not None
+                          and record.provenance.source_kind in {SourceKind.User, SourceKind.Agent}
+                          and public_line(view, record, audience) is not None)
 
     def stale_reply_reason(self, envelope: Envelope, request: ActionRequest) -> str:
         """Return why this action must not produce a reply now, or an empty string.
@@ -273,6 +297,7 @@ class PublicDialogue(CognitiveWorkflow):
         if (request.action_origin == "task_reply" and request.task_receipt is not None
                 and not request.task_receipt.admission_only):
             return ""
+        assert self.ghost is not None
         exchange = exchange_record(self.ghost, envelope.correlation_id) if envelope.correlation_id else None
         if exchange is None:
             return ""
@@ -283,7 +308,7 @@ class PublicDialogue(CognitiveWorkflow):
             if answered_tick is not None and answered_tick == request.gwt_tick:
                 return (f"Exchange {envelope.correlation_id} already got its reply in cycle "
                         f"{request.gwt_tick} (record {resolver}).")
-            answered = {int(key) for key in (reply.metadata.get("responding_to_ids") or [])} if reply else set()
+            answered = ReplyLink.model_validate(reply.metadata).responding_to_ids if reply is not None else ()
             open_ids = [item.knoxel_id for item in request.stimuli if item.knoxel_id not in answered]
             if not open_ids and not self.late_partner_lines(request):
                 return (f"Every line of exchange {envelope.correlation_id} is already answered "
@@ -336,9 +361,9 @@ class PublicDialogue(CognitiveWorkflow):
             # receipt must never become the recovery evidence for this action.
             self._public_context = None
             try:
+                stop_source = request.task_receipt.report_source_id if request.task_receipt else None
                 if control is not None:
                     control.validate_selection(request.interaction_selection_id)
-                    stop_source = request.task_receipt.report_source_id if request.task_receipt else None
                     if not control.wait_for_reconsideration(self.stop_event, stop_source):
                         if self.application.draining.is_set() and not self.stop_event.is_set():
                             self.supersede_reply(envelope, "Shutdown left required reconsideration pending.")
@@ -432,6 +457,7 @@ class PublicDialogue(CognitiveWorkflow):
         agentic review accepted this reply.
         """
         from pm.memory.snapshot import GhostConflict
+        assert self.ghost is not None
         assert self._public_context is not None, "A public draft requires its captured evidence."
         envelope = batch[0]
         request = ActionRequest.model_validate(envelope.payload)

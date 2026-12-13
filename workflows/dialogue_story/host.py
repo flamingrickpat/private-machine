@@ -27,7 +27,7 @@ from pydantic import JsonValue
 from pm.bus.envelopes import Envelope
 from pm.records.memory_records import Feature
 from workflows.dialogue_story.schemas import StoryGuidance, StoryReport, StoryRequest
-from workflows.dialogue_story.guidance import accepted_story_guidance, death_after_guidance, opening_reference_ids, retain_following_dialogue
+from workflows.dialogue_story.guidance import accepted_story_guidance, death_after_guidance, opening_reference_ids
 from workflows.public_speech.context_planning import PlannedContext
 from workflows.main_cognition.schemas import ActionRequest
 from workflows.public_speech.public_dialogue import PublicDialogue
@@ -45,9 +45,9 @@ class StoryDialogue(PublicDialogue):
         """Keep the original main frame and all speech that followed its snapshot."""
         assert self.ghost is not None
         planned = super().reply_context(request, list(late_ids))
-        self._story_guidance = accepted_story_guidance(self.ghost, request)
-        if self._story_guidance is not None:
-            planned = retain_following_dialogue(self.ghost, request, planned, self._story_guidance)
+        if planned.shard_window is None:
+            raise ValueError(f"Story reply at main tick {request.gwt_tick} requires a live context window.")
+        self._story_guidance = accepted_story_guidance(self.ghost, request, planned.shard_window)
         return planned
 
     def accepts(self, envelope: Envelope) -> bool:
@@ -142,6 +142,10 @@ class StoryDialogue(PublicDialogue):
         )
         from pm.records.media import IMAGE_TAG, RecordImage
         texts = [request.current_user_message, request.workspace, request.selected_action]
+        if public.shard_window is not None:
+            texts.append(public.shard_window.render_thoughts())
+        if self._story_guidance is not None:
+            texts.append(self._story_guidance.shard_story)
         texts.extend(item.text for item in public.evidence)
         texts.extend(public.memories)
         if public.temporal_history is not None:

@@ -76,7 +76,13 @@ def attention_frame(input: AttentionRenderInput, selection: AttentionSelection,
     blocks.append("Member evidence (each source appears once):")
     for record_id in sorted(selection.record_ids):
         record = input.records[record_id]
-        content = record.content
+        if record_id in input.story.new_ids:
+            blocks.append(f"[source {record_id}] Current event shown above.")
+            continue
+        if input.story.window is not None and record_id in input.story.window.source_ids:
+            blocks.append(f"[source {record_id}] Recent context shown above.")
+            continue
+        content = record.prompt_content()
         if member_excerpt_characters is not None:
             content = evidence_excerpt(content, member_excerpt_characters)
         blocks.append(f"[source {record_id}; {record.record_class}; {record.source}] {content}")
@@ -84,13 +90,17 @@ def attention_frame(input: AttentionRenderInput, selection: AttentionSelection,
         attention_narrative=input.attention_narrative, mental_state=input.mental_state,
         shard_focus=input.shard_focus, structures="\n\n".join(blocks), aperture=input.aperture,
         winners=str(min(input.winners, len(selection.structures))), count=str(len(selection.structures)))).text
-    return replace(input.story, operation="attention rating", instruction=instruction)
+    shards = tuple(replace(shard, item_ids=tuple(key for key in shard.item_ids if key not in selection.record_ids),
+                           tail_ids=tuple(key for key in shard.tail_ids if key not in selection.record_ids))
+                   for shard in input.story.shards)
+    return replace(input.story, operation="attention rating", instruction=instruction, shards=shards)
 
 
 def render_attention(input: AttentionRenderInput, settings: RenderSettings) -> AttentionPrompt:
     story = input.story
     if story.situations:
-        story = replace(story, guidance=render_cognition_guidance(list(story.situations), settings), situations=())
+        story = replace(story, guidance=render_cognition_guidance(list(story.situations), settings,
+                        represented_ids=story.represented_ids()), situations=())
     input = replace(input, story=story)
     required_story: set[int] = set()
     for shard in story.shards:

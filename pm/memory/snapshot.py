@@ -5,7 +5,8 @@ from dataclasses import dataclass, field
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, Protocol
 
-from pm.records.memory_records import Entity
+from pm.records.memory_records import Entity, Feature
+from pm.memory.membership import RecordMembership
 from pm.records.base import RecordBase
 from pm.records.global_workspace import GwtTurnRecord
 from pm.memory.vector_index import RecordVectors, VectorIndex
@@ -66,6 +67,28 @@ class Snapshot:
     historical_records: Mapping[int, RecordBase] = field(default_factory=dict)
 
     entity_ids: tuple[int, ...] | None = None
+    feature_ids: tuple[int, ...] | None = None
+
+    def features(self) -> Iterator[Feature]:
+        """Read visible features in one database visit on a cold checkpoint.
+
+        A restricted or manually projected snapshot may have no class index.
+        In that case filter its own membership, never the owner's live index.
+        """
+        records = self._records
+        if self.feature_ids is None:
+            candidates = records.values()
+        elif isinstance(records, RecordMembership):
+            candidates = records.select(self.feature_ids).values()
+        else:
+            for key in self.feature_ids:
+                record = records[key]
+                if isinstance(record, Feature):
+                    yield record
+            return
+        for record in candidates:
+            if isinstance(record, Feature):
+                yield record
 
     def entity_id_for_content(self, name: str) -> int | None:
         keys = self.entity_ids if self.entity_ids is not None else self._records

@@ -48,9 +48,8 @@ This reserve prevents recent recall questions and generated answers from consumi
 A reply that main cognition chose reads the workspace shards of its cycle ([shard context](context-planning.md#shard-context)).
 The reply addresses the partner of the action request: the user, or another entity such as a second companion.
 The prompt names the partner, and the transcript is the dialogue with that partner.
-The [context planner](context-planning.md) selects the dialogue window and the memory lanes only for the standalone Story situation.
+The [context planner](context-planning.md) can add scoped memories to a runtime reply. A standalone Story situation can use the planner on its own.
 The canonical records remain complete.
-This bound gives original evidence space beside conversational voice examples.
 Current input IDs are excluded from that prior transcript.
 Only actual dialogue of the user or another agent appears as the current message ([`partner_stimuli`][workflows.public_speech.public_dialogue.PublicDialogue.partner_stimuli]). Private and system events keep their attribution.
 Both builders repeat original reports at the answer boundary after the voice context.
@@ -81,7 +80,10 @@ Earlier generated speech cannot independently establish its described event.
 Assistant preserves normal user, assistant, and tool messages.
 The action selection set does not offer it, so it answers direct requests and recovered task replies.
 Its derived context has a separate turn. The current partner message stays verbatim.
-For task replies, [the frozen exchange][workflows.dialogue_assistant.host.task_reply_history] supplies recent public turns with that partner before the first current input. This also works when the action has no workspace shards.
+For task replies, [the frozen exchange][workflows.dialogue_assistant.host.task_reply_history] keeps the partner's speech before the original question.
+If the companion has already acknowledged that exact task, the acknowledgment follows the question in its original place.
+Later unrelated requests stay out. Assistant keeps a contiguous recent exchange without a keyword filter.
+Direct and recovered replies require the same workspace sources as other live replies.
 The review receives the partner message and spoken history separately from tool results.
 After a successful automatic Minecraft state read, a private turn asks for a direct spoken answer. It does not become a new partner message or evidence for review.
 An automatic terminal reply reports existing work and receives only tools marked `read_only`.

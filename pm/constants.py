@@ -1,6 +1,6 @@
-"""Every tunable number of the runtime, in one place, with its meaning.
+"""Tunable runtime numbers, with their meanings. Shards use pm.shard_constants.
 
-owns: the constants that the cycle, the workspace, the codelet selector, the
+owns: the constants that the cycle, the codelet selector, the
 appraisal, the memory reconsolidation, the web chat, and the prompt budgets
 read. Each constant carries the unit, the range, and where a past decision set
 its value. Does not own the algorithm that uses a constant; the module that
@@ -60,15 +60,8 @@ CSM_PRECURSOR_BONUS = 0.3  # Snapshot bonus for an item that a pathway precursor
 CSM_SNAPSHOT_NOISE = 0.05  # Maximum absolute snapshot jitter at salience bias 0.
 CSM_SNAPSHOT_EXPLOIT = 0.9  # At or above this salience bias, the snapshot sorts and does not sample.
 
-# Global workspace. Token counts use pm.llm.context_window.estimate_tokens.
-WORKSPACE_SHARD_TOKENS = 12000  # Content budget of each shard, in tokens.
-WORKSPACE_TAIL_TOKENS = 6000  # Separate budget of each shard tail, in tokens.
-WORKSPACE_HOLD_BONUS = 0.1  # Activation bonus that keeps an incumbent item against a newcomer.
-WORKSPACE_MIN_RATING = 0.6  # Lowest entry priority of a newcomer or an incumbent. Reserved places ignore it. Raised from 0.5 after the A19F step 6 replays: ratings ran 0.75-0.95 and everything entered.
-WORKSPACE_HOME_BONUS = 0.05  # Priority bonus in the home shard of a record: the shard of the entity it is about, or the target shard of its structure.
-WORKSPACE_TAIL_CANDIDATES = 96  # Newest stream records that the host offers for each shard tail.
+# Global broadcasts. Shard limits and selection weights live in pm.shard_constants.
 CCQ_LENGTH = 8  # Number of recent broadcasts that the cycle state keeps.
-DIALOGUE_THOUGHT_LIMIT = 12  # Most private thoughts that a reply transcript shows. Only thoughts newer than its oldest dialogue line count.
 
 # Structure builders (port of _build_structures_get_coalitions) and attention into shards
 # (port of _simulate_attention_on_coalitions in private-machine-head/pm/ghosts/ghost_lida.py).

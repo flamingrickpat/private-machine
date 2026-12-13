@@ -29,7 +29,7 @@ class MinecraftRequest(BaseModel):
     allowed_tools: list[str] = Field(default_factory=list)
     mode: Literal["whole_goal", "actor", "boundary_check"] = "whole_goal"
     specialist: Literal["gatherer", "navigator", "recovery", "builder", "miner"] = "gatherer"
-    persona_context: MinecraftPersona = Field(default_factory=MinecraftPersona)
+    persona_context: MinecraftPersona
     acceptance: ActorAcceptance = Field(default_factory=ActorAcceptance)
     task_reference: DecisionIdentity | None = None
     project_intent: ProjectIntent | None = None

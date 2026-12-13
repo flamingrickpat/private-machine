@@ -4,6 +4,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from pm.memory.store import MemoryStore
+from pm.records.cycle_state import PersonaConfig
+from workflows.minecraft.host import MinecraftContextOwner
+
 from pm.runs.review import review_passes
 from workflows.minecraft_project.planning.review import record_review
 from workflows.minecraft_project.schemas import PlanReview, ProjectRequest, TaskTree, VerificationReview
@@ -33,7 +37,9 @@ class ReviewPolicyTests(unittest.TestCase):
             record_review(store, PlanReview(status="good_enough", summary="An approximate result."), mode="strict")
             self.assertNotIn("reviewed_revision", TreeStore(Path(directory)).state)
             self.assertFalse(review_passes("good_enough", "strict"))
-            self.assertEqual(ProjectRequest().review_mode, "flexible")
+            ghost = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"))
+            persona = MinecraftContextOwner("minecraft_project").capture(ghost, {}).persona_context  # pm-lint: allow PM005 -- empty launch arguments
+            self.assertEqual(ProjectRequest(persona_context=persona).review_mode, "flexible")
 
     def test_verification_does_not_require_the_model_to_retype_criterion_ids(self):
         review = VerificationReview(status="equivalent_or_better", summary="The observed result meets the request.")

@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from pm import vclock
+from pm.context_render.window import ShardContextWindow, private_thought_text
+from pm.context_render.budget import TokenEstimator
 from pm.memory.dependencies import SourceDependency, source_fingerprint
 from pm.records.base import RecordScope, RecordBase
 from pm.memory.evidence import EvidenceItem as EvidenceItem, EvidenceScoreComponents as EvidenceScoreComponents
@@ -131,6 +133,7 @@ def order_dialogue(dialogue: Sequence[DialogueTurn]) -> list[DialogueTurn]:
 class PublicDisclosure(BaseModel):
     model_config = ConfigDict(extra="ignore")
     mode: str
+    shareable_summary: str = ""
 
 
 class PublicFeatureMetadata(BaseModel):
@@ -148,6 +151,57 @@ class PublicRecordRank:
     negative_tick: int
     negative_id: int
     record: RecordBase = field(compare=False)
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class ShardStoryLine:
+    """One indivisible, dated workspace line. Its own attribution and disclosure stay attached."""
+
+    timestamp: datetime
+    record_id: int
+    text: str = field(compare=False)
+    activation: float = field(compare=False)
+    required: bool = field(compare=False)
+    feature_type: str = field(compare=False)
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class RankedShardLine:
+    recent_anchor: bool
+    required: bool
+    activation: float
+    line: ShardStoryLine
+
+
+def fit_workspace_lines(lines: tuple[ShardStoryLine, ...], available_tokens: int,
+                        estimator: TokenEstimator) -> tuple[ShardStoryLine, ...]:
+    """Retain current observations and the latest experience before lower-salience background.
+
+    The caller measures the assembled input including its own section titles
+    and images. Complete lines only, so a private label cannot be cut away.
+    """
+    if available_tokens <= 0:
+        return ()
+    ranked: list[RankedShardLine] = []
+    observed = 0
+    experience = False
+    for line in sorted(lines, reverse=True):
+        anchor = False
+        if line.feature_type == FeatureType.WorldEvent.value and observed < 2:
+            observed += 1
+            anchor = True
+        elif line.feature_type == FeatureType.SubjectiveExperience.value and not experience:
+            experience = True
+            anchor = True
+        ranked.append(RankedShardLine(anchor, line.required, line.activation, line))
+    selected: list[ShardStoryLine] = []
+    remaining = int(available_tokens / estimator.estimate_factor)
+    for row in sorted(ranked, reverse=True):
+        cost = estimator.text_tokens(row.line.text + "\n")
+        if cost <= remaining:
+            selected.append(row.line)
+            remaining -= cost
+    return tuple(sorted(selected))
 
 
 class PublicContext(BaseModel):
@@ -173,6 +227,10 @@ class PublicContext(BaseModel):
     memories: list[str] = Field(default_factory=list)
     evidence: list[EvidenceItem] = Field(default_factory=list[EvidenceItem])
     shard_story: str = ""
+    shard_story_ids: tuple[int, ...] = ()
+    shard_lines: tuple[ShardStoryLine, ...] = ()
+    # Absent only for standalone contexts and captures predating live windows.
+    shard_window: ShardContextWindow | None = None
     workspace: str = ""
     selected_action: str = ""
     temporal_context: str = ""
@@ -208,6 +266,23 @@ class PublicContext(BaseModel):
         description="Selected-action and rendered-situation views retained through atomic publication.")
     # The context plan trace (lanes, budgets, semantic status) when planned.
     plan: ContextPlanningTrace | None = None
+
+
+def thought_direction(context: PublicContext) -> str:
+    """Keep the live thought's sharing choice distinct from older reply guidance."""
+    window = context.shard_window
+    if window is None or not window.thoughts:
+        return ""
+    timing = ("This can be newer than the scene or the decision to reply. "
+              "Use the dated thought when asked what was on your mind. "
+              "A break in conversation says nothing about how long an idea has occupied you.")
+    if context.presentation.mode == "deceive":
+        return timing + " Keep any deliberate bluff within the chosen subject."
+    if window.thoughts[-1].mode == "withhold":
+        return timing + (" You wanted to keep this to yourself. If asked, you can say so in your own way, "
+                         "tease or deflect. Don't reveal the subject or invent a different thought. "
+                         "You can say how the question makes you feel now.")
+    return timing + " Respect the sharing choice. You can always keep it private."
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,7 +322,7 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
                          capabilities: CapabilitySnapshot | None = None,
                          planned: PlannedContext | None = None,
                          late_ids: Sequence[int] = ()) -> PublicContext:
-    """Freeze one accepted snapshot without importing raw private thoughts.
+    """Freeze source guards, public evidence, and separate private direction.
 
     ``request`` is the typed action request of the utterance, or None for a
     context without an action (the private grounding turn of main cognition,
@@ -295,6 +370,14 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
     lanes = {item.knoxel_id: item.lane for item in evidence if item.lane}
     ids = {key for item in evidence for key in [item.knoxel_id, *item.source_ids]}
     ids.update(presentation.known_fact_ids)
+    window = planned.shard_window if planned is not None else None
+    if window is not None:
+        # Retrieval can release the store lock. Never validate the old text
+        # against a newer revision or allow a replaced source to keep authority.
+        for key, revision in window.source_revisions().items():
+            if key not in view.all_knoxels or view.revisions[key] != revision:
+                raise InteractionContextChanged(f"Shard window source {key} changed during retrieval.")
+            ids.add(key)
     stimulus_ids = [item.knoxel_id for item in request.stimuli] + list(late_ids)
     ids.update(stimulus_ids)
     if planned is not None:
@@ -311,7 +394,13 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
     # known facts of a deception, and the startup events come first.
     for key in dict.fromkeys([*stimulus_ids, *presentation.known_fact_ids, *startup_ids, *selected_ids]):
         if key in view.revisions and key != action_id:
-            original = candidate(view, key, view.get(key))
+            record = view.get(key)
+            if window is not None and key in window.source_ids:
+                # The transcript and private block already own these IDs.
+                continue
+            original = candidate(view, key, record)
+            if isinstance(record, Feature) and record.feature_type == FeatureType.InnerMonologue:
+                original.text = private_thought_text(record, ghost.get_companion_name())
             if key in ranked_evidence:
                 ranking = ranked_evidence[key]
                 original.score = ranking.score
@@ -322,10 +411,9 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
             if key in lanes:
                 original.lane = lanes[key]
             originals.append(original)
-    # A17 disclosure: private state enters public context only through the
-    # private loop's explicit choice. A reportable felt state names accepted
-    # drivers, and a candid thought carries a disclosure recorded before any
-    # dialogue generation. Withheld material never reaches this evidence.
+    # A live writer already has its private direction. An older candid
+    # thought must not resurface as the current one beside a newer withheld
+    # thought. Standalone contexts can still use the chosen summary.
     private_state: list[EvidenceItem] = []
     ranked_records = sorted(PublicRecordRank(-record.tick_id, -key, record) for key, record in records.items())
     for ranked in ranked_records:
@@ -333,15 +421,22 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
             break
         record = ranked.record
         key = record.id
+        if key in selected_ids or (window is not None and record.scope not in window.request.scopes):
+            continue
         reportable = isinstance(record, QualeRecord) and record.reportable
         candid = False
-        if isinstance(record, Feature) and record.feature_type == FeatureType.InnerMonologue:
+        summary = ""
+        if window is None and isinstance(record, Feature) and record.feature_type == FeatureType.InnerMonologue:
             private_metadata = feature_metadata[key]
             candid = (private_metadata.loop in {"inner", "inquiry"} and private_metadata.disclosure is not None
                       and private_metadata.disclosure.mode == "candid")
+            if candid and private_metadata.disclosure is not None:
+                summary = private_metadata.disclosure.shareable_summary
         if not (reportable or candid):
             continue
         item = candidate(view, key, record)
+        if candid and isinstance(record, Feature):
+            item.text = summary or private_thought_text(record, ghost.get_companion_name())
         item.lane = "private_state"
         private_state.append(item)
         ids.add(key)
@@ -442,6 +537,8 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         goals=active_goal_texts(ghost)[:12],
         memories=[item.text for item in originals],
         evidence=originals, shard_story=planned.story if planned is not None else "",
+        shard_story_ids=planned.story_ids if planned is not None else (), shard_window=window,
+        shard_lines=planned.shard_lines if planned is not None else (),
         workspace=request.workspace,
         selected_action=str(action.content) if action is not None else request.content,
         temporal_context=ghost.build_body_and_situation_addendum(),
@@ -661,7 +758,8 @@ class ToolEvidence:
     source: str = ""
 
 
-def task_lines(context: PublicContext, receipts: Sequence[ToolEvidence] = (), *, include_history: bool = True) -> list[str]:
+def task_lines(context: PublicContext, receipts: Sequence[ToolEvidence] = (), *, include_history: bool = True,
+               shown_request: str = "") -> list[str]:
     """Render task and tool results without removing their verification facts.
 
     The review receives the same result as the generator. A clipped result
@@ -672,14 +770,18 @@ def task_lines(context: PublicContext, receipts: Sequence[ToolEvidence] = (), *,
         lines.extend(context.minecraft_history.lines())
     task = context.task_receipt
     if task:
+        # Only the current receipt can repeat this request. A separate
+        # exchange with identical words retains its own source and position.
+        instructions = not shown_request or task.instructions != shown_request
         body = context.capabilities.minecraft
         reading = body.play_observation or body.observation_summary
         if (task.admission_only and task.workflow_name in {"minecraft", "minecraft_project"}
                 and body.status == "connected" and reading and not task.blocked_by_run_id):
-            lines.append(render_task_receipt(task, include_admission_observation=False))
+            lines.append(render_task_receipt(task, include_admission_observation=False,
+                                             include_instructions=instructions))
             lines.append(reading)
         else:
-            lines.append(render_task_receipt(task))
+            lines.append(render_task_receipt(task, include_instructions=instructions))
     lines.extend(tool_lines(receipts))
     return lines
 

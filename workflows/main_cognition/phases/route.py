@@ -28,43 +28,41 @@ expectations at commit and publishes the released dispatches after it.
 """
 from __future__ import annotations
 
-from pm.utils.llm_validation import format_error
-from workflows.main_cognition.prompt_values import RouteTemplateValues
-
-from pm.llm.role_model import role_model
-from pm.llm.completion import AnswerAttemptsExhausted
-
-from pm_workflows.python_role import RoleContext
-
-from copy import deepcopy
-
-import logging
-import random
-from dataclasses import dataclass
-from pydantic import ValidationError
-from pm.llm.structured import JsonOutputError, extract_json
 import hashlib
 import json
+import logging
+import random
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime
+
+from pm_workflows.python_role import RoleContext
+from pydantic import ValidationError
 
 from pm.constants import EXPECTATION_COUNT
 from pm.context_render.shards import fit_shard_instruction
 from pm.context_render.turns import Turn
-from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
+from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.concurrency import wait_model_futures
+from pm.llm.role_model import role_model
+from pm.llm.structured import JsonOutputError, extract_json
 from pm.records.cycle_records import ActionDecision, ActionDispatchRef, StimulusGroup
 from pm.records.workspace import ShardKey
-
+from pm.utils.llm_validation import format_error
 from workflows.inference_settings import DECISION_WORKERS
 from workflows.main_cognition import expectations
 from workflows.main_cognition.csm_view import Embedder
-from workflows.main_cognition.rendering import render_managed_runs, render_goal_changes
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.dispatch import resolve_prerequisites, resolve_same_cycle
-from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.decide import available_workflows, group_part
 from workflows.main_cognition.phases.model import complete, phase_prompts
+from workflows.main_cognition.phases.selection_input import additional_memories
 from workflows.main_cognition.phases.triage import CATEGORIES
+from workflows.main_cognition.prompt_config import PhasePrompts
+from workflows.main_cognition.prompt_values import RouteTemplateValues
+from workflows.main_cognition.rendering import render_goal_changes, render_managed_runs
 from workflows.main_cognition.schemas import (
     QUIET_ACTIONS,
     ActionArguments,
@@ -112,16 +110,23 @@ def group_of(work: CycleWork, decision: ActionDecision) -> StimulusGroup:
 
 
 def render_group_stimuli(work: CycleWork, group: StimulusGroup) -> str:
-    """Return the group's stimuli with their ids, source, and kind, so routing can cite them."""
-    lines = [f"- id={item.knoxel_id} source={item.source} kind={item.kind} text={work.prompt_summaries.get(item.knoxel_id, item.text)!r}"
-             for item in work.request.stimuli if item.knoxel_id in group.stimulus_ids]
+    """Index the new events in story order so routing can cite them without repeating their bodies."""
+    events = [item for item in work.request.stimuli if item.knoxel_id in group.stimulus_ids]
+    order: list[tuple[bool, datetime, int]] = []
+    for index, event in enumerate(events):
+        timestamp = work.records[event.knoxel_id].timestamp
+        order.append((timestamp is None, timestamp or work.request.cycle_time, index))
+    lines: list[str] = []
+    for _, _, index in sorted(order):
+        item = events[index]
+        lines.append(f"- event {len(lines) + 1} id={item.knoxel_id} source={item.source} kind={item.kind}")
     return "\n".join(lines) or "(none)"
 
 
-def render_memories(work: CycleWork) -> str:
-    """Return the selected memories with their ids and evidence roles."""
+def render_memories(work: CycleWork, prefix: StoryPrefix) -> str:
+    """Return additional memories with their ids and evidence roles."""
     lines = [f"- id={item.knoxel_id} kind={item.memory_kind} evidence_role={item.evidence_role} text={item.text!r}"
-             for item in work.selected_memories]
+             for item in additional_memories(work, prefix)]
     return "\n".join(lines) or "(none)"
 
 
@@ -133,7 +138,7 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
         part=group_part(work, prompts, prefix, group),
         decision=decision.text,
         stimuli=render_group_stimuli(work, group),
-        memories=render_memories(work),
+        memories=render_memories(work, prefix),
         goals=render_goal_changes(work.goals) if work.goals.changes else "(none)",
         managed_runs=render_managed_runs(request.managed_runs) if request.managed_runs else "(none)",
         capabilities="\n".join(f"- {item}" for item in request.capabilities) or "(none)",

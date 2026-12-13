@@ -50,7 +50,7 @@ The host offers the newest stream records of each shard ([`ShardStream`][workflo
 | Shard | Stream |
 | --- | --- |
 | Self | The companion's thoughts and experiences (`Thought`, `ExternalThought`, `InnerMonologue`, and `SubjectiveExperience` features). The experience phase adds the experience of the current cycle at once. |
-| Entity | The dialogue with the entity: its own lines and the companion replies that address it (`Feature.addressee_entity_id`). Lines without a known partner belong to the user's shard. |
+| Entity | Speech with that partner, including outgoing lines addressed to them. Known speakers in imported history can identify the conversation. An ambiguous listener stays unknown. |
 | Workflow | The `WorldEvent` features that the workflow reported. |
 
 The intake phase keeps the newest unbroken stretch of each stream within `WORKSPACE_TAIL_TOKENS` ([`select_tail`][workflows.main_cognition.workspace_selection.select_tail]).
@@ -58,6 +58,38 @@ The current stimuli are not part of a tail, because the prompt shows them as new
 The tails come before the codelets, so the codelets already read the latest dialogue.
 
 Token counts use `pm.llm.context_window.estimate_tokens` on the story line of each record, without its id ([`record_tokens`][workflows.main_cognition.csm_view.record_tokens]).
+
+### What a request can see
+
+[`MemoryStore.latest_main_state`][pm.memory.store.MemoryStore.latest_main_state] finds the latest main tick in the request's snapshot.
+An inner tick can supply a newer thought while the main tick still supplies the workspace.
+Before the first main cycle, or on first meeting a partner or workflow, [the producer][workflows.main_cognition.action_request.prepare_request_workspace] opens the needed shards on a copy.
+Missing required shards, missing records and missing projections of accepted ticks are errors.
+Historical guidance uses the original tick. A pinned tool keeps its original grant.
+
+[`capture_shard_context`][pm.context_render.window.capture_shard_context] collects eligible speech and private thoughts at the start of a request.
+The host applies the snapshot, observer, reality, frame and time boundaries before ordering by world time and record ID.
+In shared scenes it counts listeners as well as speakers. With two partners, outgoing lines read `Spamuel to Jesse` and `Spamuel to Frank`.
+The [direct reply](context-planning.md#shard-context) keeps only its own conversation, including in the self shard.
+
+Edit `pm/shard_constants.py` and restart the workers to change these defaults.
+
+| Allowance | Default | Scope |
+| --- | ---: | --- |
+| `WORKSPACE_SHARD_TOKENS` | 12,000 | Attention items per shard |
+| `WORKSPACE_TAIL_TOKENS` | 6,000 | Native stream per shard, including refreshed partner speech |
+| `RECENT_PUBLIC_DIALOGUE_TOKENS` | 2,000 | One additional exchange shared by self and workflow shards |
+| `RECENT_INNER_THOUGHT_TOKENS` | 1,000 | One additional private block available to every shard |
+
+`ENABLE_RECENT_PUBLIC_DIALOGUE` and `ENABLE_RECENT_INNER_THOUGHTS` default to true.
+Turning either off removes that extra allocation. Existing native tails, ordinary recall and inner cognition continue.
+Larger allowances increase input cost and can displace optional evidence at the model limit.
+Each block includes its heading and attribution. An oversized newest entry gets a marked excerpt. If even the labeled excerpt cannot fit, generation fails.
+
+The window receipt keeps its policy, read boundary, source IDs, revisions and omissions.
+Triage and fast selection can read only records admitted by their recovery snapshot. The final live writer can see a newer committed thought.
+The [Minecraft context owner][workflows.minecraft.host.MinecraftContextOwner] refreshes the persona at launch, resume and new child or specialist sessions.
+An uninterrupted model turn keeps the input it started with.
 
 ## Requirements
 
