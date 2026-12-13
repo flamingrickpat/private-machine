@@ -679,6 +679,13 @@ def task_lines(context: PublicContext, receipts: Sequence[ToolEvidence] = (), *,
             lines.append(reading)
         else:
             lines.append(render_task_receipt(task))
+    lines.extend(tool_lines(receipts))
+    return lines
+
+
+def tool_lines(receipts: Sequence[ToolEvidence]) -> list[str]:
+    """Render only tool results so a reviewer can preserve the row of a fresh observation."""
+    lines: list[str] = []
     for receipt in receipts:
         outcome = "succeeded" if receipt.executed and not receipt.error else "failed"
         lines.append(f"- Tool {receipt.name} {outcome}: {receipt.error or receipt.result_text}")
@@ -688,4 +695,4 @@ def task_lines(context: PublicContext, receipts: Sequence[ToolEvidence] = (), *,
 
 
 __all__ = ["DialogueTurn", "EvidenceItem", "Presentation", "PublicContext", "ability_lines", "build_public_context", "describe_elapsed", "feelings_in_words",
-           "format_moment", "memory_lines", "memory_sections", "plain_memory_text", "time_lines", "task_lines"]
+           "format_moment", "memory_lines", "memory_sections", "plain_memory_text", "time_lines", "task_lines", "tool_lines"]

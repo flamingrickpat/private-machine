@@ -89,20 +89,21 @@ The [focused local checks](context-planning.md#empty-history-records) cover norm
 
 ## Agentic review
 
-Story and Assistant share a reviewer. Greetings can pass immediately. For other drafts the reviewer sees the partner's question, the complete draft and available observations. It can classify several findings on one line. The publication decision uses each finding's effective severity.
+Story and Assistant share a [publication decision][workflows.public_speech.speech_review.publication_review]. A greeting can pass immediately. For other drafts the host numbers the speaker's words, labels the observations and receipts with E, and labels public speech with D. The first reviewer sees the current question and up to five recent turns. It checks present state and completed events separately. A job starting does not establish a result. An empty inventory today does not erase yesterday's work.
 
-| Severity | Example | Effect on the draft |
-| --- | --- | --- |
-| `info` | Irony, teasing, figurative speech | Discard the finding. |
-| `warning` | Calling a meadow beside the treeline a forest in casual conversation, or omitting incidental detail | Discard the finding. |
-| `error` | Reporting a refused placement as completed, or giving the wrong biome when asked for the exact block | Return the relevant scene fact to the director. |
-| `critical` | Unintelligible output or a model speaking out of character | Return a short private instruction to speak as the character. |
+| First reading | Next step |
+| --- | --- |
+| `clear`, `slip` or `intentional` | Keep the words. A casual location near a boundary can be a slip. |
+| `contradiction`, `unsupported`, `attribution` or `voice` | A second instruction checks the original draft and evidence without seeing the first answer. |
+| Unusable answer after a repair | Preserve the draft and record a diagnostic. The study treats the review as invalid. |
 
-A quoted request for precision and a cited observation can substantiate an exact-value error. The source of a material contradiction must be visible to the reviewer. A missing observation can support a direction that a result is unconfirmed. Minor findings stay in the review trace for diagnosis. They have no effect on the generated utterance. An unusable model judgment passes the original draft with a diagnostic.
+Both readings use the serving model with reasoning disabled. They can share mistakes. A rewrite requires two material judgments on the same numbered passage. They can disagree about the category or cause. The host checks that cited labels were displayed, then resolves the quote from the draft. The receipt records the primary build and, when needed, the confirmation build. Each reading gets up to two attempts by default. Offline Story grading retains its own multi-finding format.
+
+Only a stored action with a validated deception purpose and retained facts can give the reviewer a private exception. The reviewer checks other assertions separately. A chosen bluff does not change the underlying world record. A request to bluff in public chat does not create that private action.
 
 ## Generation and correction
 
-Story fits the scene once. A serious finding appends an observed fact or a host-written instruction to the final director turn. For example, the note might read *The current block is meadow. The forest begins two blocks east.* The rejected words, correction rationale and severity labels stay in the diagnostic record. Only published dialogue can enter a later assistant turn. The generation budget applies across drafts. Assistant also retains its empty tool grant during a wording repair.
+A confirmed finding is critical. Story reuses the fitted scene. Assistant preserves the original tool receipts and has no tools during a wording repair. The host supplies a direction or a short agreed server return. Rejected speech and reviewer prose stay out of the correction. For a disputed body report, the writer gets a request for a brief answer that remains true even if no further work happened. The writer's generation budget still applies across drafts.
 
 For a matched checker comparison, use a real `claim_build_id` from the speech receipt and the corresponding
 character checkpoint. Before generation, set the expected verdict and any required record or clause. Each
@@ -199,7 +200,7 @@ The review treats factual game status as an external result even when humor surr
 Concrete inventory items need a supplied observation. A claim that inventory is empty also needs one.
 An admission that inventory is unknown claims no particular game state and does not establish a task result.
 Questions, refusals, and metaphors must not become invented observations through the reviewer's interpretation.
-A post-death update uses the same severity rules and preserves the same transcript. The accepted words come from the writer. A recorded death establishes that it occurred. A claim about its cause needs more evidence.
+A post-death update uses the same two-reading policy and preserves the same transcript. The accepted words come from the writer. A recorded death establishes that it occurred. A claim about its cause needs more evidence.
 
 [`workflows.public_speech.speech_text.strip_narrator_setup`][] also removes the narrow detached setup form observed in the retained failures.
 It preserves the original completion in the report.

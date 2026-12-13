@@ -240,4 +240,5 @@ class Product(BaseModel, frozen=True, ser_json_bytes="base64", val_json_bytes="b
     rubric: str
     valid: bool
     build_id: str = ""
+    confirmation_build_id: str | None = None
     failure: str = ""

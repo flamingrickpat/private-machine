@@ -565,7 +565,7 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
         director_notes = review.director_notes
         if not director_notes:
             raise ValueError("A blocking Story review requires private director's notes.")
-        if len(attempts) >= 2 and any(item.kind == "invented_event" for item in review.findings):
+        if len(attempts) >= 2 and review.false_task_result:
             # A second rejection can otherwise give the writer exactly the
             # same failed direction. Never feed rejected wording back as fact.
             brief_answer = ("Give a short answer to the latest question. Leave out the recap, counts and "

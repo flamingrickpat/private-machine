@@ -41,7 +41,9 @@ from workflows.main_cognition.phases.selection_input import CycleDecisionInput, 
 from workflows.main_cognition.phases.triage import TRIAGE_CONTEXT_WINDOW_TOKENS
 from workflows.minecraft.goal_handoff import HANDOFF_RECIPE, HANDOFF_TASK, GoalHandoffRequest
 from workflows.minecraft_project.acceptance import GoalDecision
-from workflows.public_speech.claim_review import CLAIM_SPEC, CLAIM_TASK, ClaimAnswer, ClaimRequest
+from workflows.public_speech.claim_review import (
+    CLAIM_SPEC, CLAIM_TASK, ClaimAnswer, ClaimRequest, review_generation,
+)
 from workflows.tool_call.terminal_report import TERMINAL_RECIPE, TERMINAL_TASK, TerminalAssessment, TerminalReportCase
 
 
@@ -102,7 +104,7 @@ class WorkflowRole:
                            percept_conversion.PERCEPT_SPEC, instruction, percept.ghost_id)
             case StudyAgent.Claim:
                 claim = ClaimRequest.model_validate_json(body)
-                return cls(CLAIM_TASK, ClaimAnswer, CLAIM_SPEC, instruction, claim.character)
+                return cls(CLAIM_TASK, ClaimAnswer, CLAIM_SPEC, review_generation(), claim.character)
             case StudyAgent.Handoff:
                 handoff = GoalHandoffRequest.model_validate_json(body)
                 sampler = GenerationSettings(temperature=0.1, enable_thinking=True)

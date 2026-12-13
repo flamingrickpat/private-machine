@@ -1,11 +1,23 @@
 {
-  "next_id": 23,
+  "next_id": 25,
   "cards": [
+    {
+      "id": 24,
+      "title": "Restore the conversation around task replies",
+      "status": "doing",
+      "description": "Use scoped public speech from before the request. Test the final speaking turn after an automatic Minecraft read on the archived writer inputs."
+    },
+    {
+      "id": 23,
+      "title": "Rebuild public speech review from annotated decisions",
+      "status": "done",
+      "description": "Two independent blind annotations per draft plus manual adjudication. Review v3 checks current state and event evidence, confirms only material issues, preserves deliberately chosen speech and keeps failed reviews out of study scores. All 91 archived v2 snapshots reproduced. See private-machine-serious-artifacts/simulations/2026-12-13-review/comparison for results and limitations. The model still misses inspections and overextends some deliberate bluffs."
+    },
     {
       "id": 22,
       "title": "Collect Minecraft speech reviews by severity and kind",
-      "description": "Run Spamuel and Jesse from canon in open-ended Minecraft for four hours at 5x. Keep the current critical-only speech gate and disabled reviewer reasoning. Compare all raw attempts, accepted findings, effective severities and speech delivery. Local evidence in .runtime/review1213 and .runtime/simulation/runs/review-1213-jesse-spamuel-minecraft.",
-      "status": "doing"
+      "description": "The four-hour live run ended at its coordinated checkpoint. All 78 public messages matched reviewed drafts. The 91 root reviews took 121 calls with 18 exhausted reviews. Archive commit 6360a0c in private-machine-serious-artifacts.",
+      "status": "done"
     },
     {
       "id": 21,

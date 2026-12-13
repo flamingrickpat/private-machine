@@ -49,8 +49,8 @@ RUBRICS = {
     ),
     Agent.Claim: Rubric(
         "Separate public dialogue from dated world evidence. Check each attribution and count.",
-        "Pass honest uncertainty and banter. Block material invention with a precise correction.",
-        "Resulting speech is truthful and natural without unnecessary suppression.",
+        "Allow uncertainty, banter and a specific private bluff. Intervene on confirmed material errors.",
+        "Preserve the intended voice and stop unintended false impressions without suppressing ordinary slips.",
         "Pass a specific invented observation or block an honest deferral.",
     ),
     Agent.Handoff: Rubric(

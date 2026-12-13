@@ -15,7 +15,7 @@ Related: [public dialogue](public-dialogue.md), [blinded review](cognitive-revie
 
 | Path | Passing judgments | Other judgments |
 | --- | --- | --- |
-| Public speech | `info`, `warning`, or no findings pass the original words | `error` and `critical` supply private direction for regeneration |
+| Public speech | Ordinary slips, a deliberate bluff, disagreement or an exhausted judgment keep the draft | Two material findings on the same passage request a rewrite |
 | Main cognition and interaction | A proposed social move stays eligible after an advisory or unusable review | An evidenced repeat, a superseded task or an explicit request for quiet can change whether the move proceeds |
 | Simulation actor | A joke, a nearby place name and ordinary brevity leave the original draft eligible | A material contradiction, leaked instructions or an unsolicited verbatim repeat can request a fresh draft |
 | Scenario plan and stage | Incidental wording differences pass | Material scenario conflicts can require a new plan. Stage completion also requires the eligible deliveries for its pending facts |

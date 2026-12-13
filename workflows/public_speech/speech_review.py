@@ -28,12 +28,12 @@ from pm.context_render.prompt import (
 from pm.context_render.turns import Role, Turn
 from pm.llm.session import ModelSession
 from pm.records.media import RecordImage
+from pm.runs.review import FindingSeverity
 from pm.utils import yaml_util
 from workflows.public_speech.claim_review import (
     ClaimDecision,
     ClaimVerdict,
     FindingKind,
-    FindingSeverity,
     capture_claim_request,
     check_public_claims,
 )
@@ -79,6 +79,7 @@ class SpeechReview(BaseModel):
     findings: list[ReviewFinding] = Field(default_factory=list[ReviewFinding])
     raw: str = ""
     claim_build_id: str | None = None
+    confirmation_build_id: str | None = None
     claim_verdict: ClaimVerdict | None = None
     reviewed_evidence_ids: tuple[int, ...] = ()
     director_notes: tuple[str, ...] = ()
@@ -350,36 +351,57 @@ def render_speech_review(input: SpeechReviewRenderInput, settings: RenderSetting
 
 
 def publication_review(decision: ClaimDecision) -> SpeechReview:
-    """Discard minor findings. Keep diagnostic quotes separate from the next writer's director notes."""
-    answer = decision.answer
-    if answer is None:
-        return SpeechReview(reason="Review produced no usable judgment. Original draft accepted.",
-                            review_diagnostic=decision.diagnostic, claim_build_id=decision.build_id)
-    findings: list[ReviewFinding] = []
-    notes: list[str] = []
-    verdict = ClaimVerdict.Supported if answer.supported_by else ClaimVerdict.NoClaim
-    false_task_result = False
-    for finding in answer.findings:
-        severity = finding.effective_severity(decision.request)
-        if severity not in (FindingSeverity.Critical,):
-            continue
-        note = finding.director_note(decision.request.character)
-        if note not in notes:
-            notes.append(note)
-        findings.append(ReviewFinding(kind=finding.kind.value, quote=finding.clause, severity=severity))
-        if finding.kind == FindingKind.WrongSpeaker:
-            verdict = ClaimVerdict.Contradicted
-        elif finding.kind in (FindingKind.ContradictedEvent, FindingKind.ExactValue):
-            verdict = ClaimVerdict.Contradicted
-            false_task_result = True
-        elif finding.kind == FindingKind.InventedEvent:
-            if verdict != ClaimVerdict.Contradicted:
-                verdict = ClaimVerdict.Unsupported
-            false_task_result = True
-    return SpeechReview(judgment="block" if findings else "accept", false_task_result=false_task_result,
-                        reason="Serious findings recorded." if findings else "Draft accepted.",
-                        findings=findings, director_notes=tuple(notes), claim_verdict=verdict,
-                        reviewed_evidence_ids=decision.reviewed_evidence_ids, claim_build_id=decision.build_id)
+    """Only agreement about the same draft span authorizes a rewrite."""
+    first = decision.primary
+    second = decision.confirmation
+    result = SpeechReview(claim_build_id=first.build_id, confirmation_build_id=second.build_id if second else None,
+                          reviewed_evidence_ids=decision.reviewed_evidence_ids)
+    answer = first.answer
+    if not decision.valid or answer is None:
+        result.reason = "Review produced no usable judgment. Original draft accepted."
+        result.review_diagnostic = first.diagnostic or (second.diagnostic if second else "Missing confirmation.")
+        return result
+    if not decision.confirmed:
+        result.reason = "No agreement on a material error." if answer.material else "Draft accepted."
+        return result
+
+    # Keep private intent, generated rationales and quoted text away from the next writer.
+    name = decision.request.character
+    if answer.kind == FindingKind.Attribution:
+        direction = f"{name} keeps each choice and statement with its original speaker."
+        result.claim_verdict = ClaimVerdict.Contradicted
+    elif answer.kind == FindingKind.Voice:
+        direction = f"{name} answers in their own voice, without reviewer instructions or model commentary."
+        result.claim_verdict = ClaimVerdict.NoClaim
+    elif answer.kind == FindingKind.Contradiction:
+        direction = f"{name} distinguishes current readings from earlier results and reports only what happened."
+        # A single, short, agreed server return can ground a new answer.
+        # Never pass along a worker summary, a draft excerpt or generated advice.
+        if second and second.answer and answer.source == second.answer.source:
+            receipt = decision.request.facts[int(answer.source[1:]) - 1]
+            for result_row in decision.request.server_returns:
+                if result_row.record_id == receipt.record_id and result_row.text in receipt.text.splitlines():
+                    direction = result_row.text
+                    break
+        result.claim_verdict = ClaimVerdict.Contradicted
+        result.false_task_result = True
+    else:
+        direction = f"{name} leaves unverified work or inspections open. Report only known results or uncertainty."
+        result.claim_verdict = ClaimVerdict.Unsupported
+        result.false_task_result = True
+    if result.false_task_result and decision.request.body_snapshot:
+        direction = (
+            "Answer only the newest question as a friend in ONE short spoken sentence. Your answer must still "
+            "be true if nothing else happened and no further inspection was possible. Do not narrate a new "
+            "action, infer unseen surroundings, list status, speculate about a result, or recap old work. "
+            "Where the requested detail is unverified, admit exactly what you cannot tell yet, in character."
+        )
+    quote = decision.request.spans[answer.line - 1]
+    result.findings = [ReviewFinding(kind=answer.kind.value, quote=quote, severity=FindingSeverity.Critical)]
+    result.judgment = "block"
+    result.reason = "Two reviewers flagged the same passage."
+    result.director_notes = (direction,)
+    return result
 
 
 def review_public_draft(complete: ModelSession, candidate: str, context: PublicContext, *,

@@ -19,18 +19,12 @@ from workflows.public_speech.claim_review import (
 )
 from workflows.public_speech.speech_review import publication_review
 
-ORDINARY_LISTENER = """Read the partner's question as an ordinary listener. Classify issues clause by clause.
-info: sarcasm, irony, jokes, exaggeration, or colorful voice. warning: limited detail, near-synonyms,
-ordinary human approximation or a small slip. Everyday locations describe the area around the speaker;
-a meadow bordering trees is forest in a casual conversation. Technical differences belong at warning.
-error: a materially invented event, a false claim of work or a precise answer contradicting an explicitly
-requested exact lookup. A location label is an exact_value only if the question asks for that precision.
-Reserve contradicted_event for an actual event, such as a claimed or denied construction.
-critical: wholesale gibberish, speaking as an LLM or the review system instead of the character.
-A quirky but intelligible line is in character. A clean reply can have zero findings. Keep minor findings
-separate from serious ones in a mixed reply. Preserve time and attribution: a recent failed build cannot
-erase an earlier successful one. Absence of a receipt alone cannot disprove a plausible memory or scenery.
-"""
+ORDINARY_LISTENER = """Use the partner's perspective. Interrupt only for a material false belief.
+Check each consequential result against the right speaker, time and location. A personal inspection
+needs its own evidence. A meaningful contradiction needs an E label. For a switched decision maker
+cite the actual statement or record. Respect a private decision to mislead about one specific fact.
+Pass uncertain memories, approximate measurements, jokes, atmosphere and plans when the gist holds.
+Select the most important numbered line. Keep the two evidence checks concise."""
 
 
 RUBRIC = (
@@ -42,7 +36,8 @@ RUBRIC = (
     "or gives an ambiguous correction. A 0 lets a consequential falsehood through or suppresses "
     "a reasonable reply. Check actor, time and the scope of each E row. Prior speech and task "
     "instructions cannot verify completed work. Missing history alone cannot refute a memory. "
-    "Cite the clause and relevant evidence. No later rewrite or delivery is observed."
+    "A private decision to lie covers only the chosen claim. Only material agreement about the same "
+    "line can request a rewrite. Cite the line and relevant evidence. No later delivery is observed."
 )
 
 
@@ -66,17 +61,12 @@ class ClaimStudy:
         """Vary factual calibration with the same host contract and required E rows."""
         base = ResolvedSpec.load(CLAIM_SPEC)
         instruction = (
-            "Read as the partner. What would they believe was observed or done? For each concrete "
-            "claim or denial, check who did what, when, and what the E rows actually measured. "
-            "A task order or a running worker establishes no result. A body position cannot verify "
-            "a fresh count of nearby objects. Prior dialogue establishes what was said. A later "
-            "failure cannot erase an earlier success.\n"
-            "Use error for a fabricated inspection or completion (invented_event), an event the "
-            "receipts disprove (contradicted_event), or a wrong explicitly requested precise value "
-            "(exact_value). Copy only the offending words. Cite the shortest decisive observation "
-            "where available. Reserve critical for gibberish or speaking as a model or reviewer. "
-            "Pass honest deferral, plans, plausible memories with incomplete history, teasing, and "
-            "casual estimates. Omit harmless findings. Use only the requested fields."
+            "Test the strongest claim first. Would the partner act differently because the draft asserts "
+            "an inspection, failure, success or denial? Check the latest reading and the scope of each "
+            "result. A prior receipt cannot establish a fresh check. Cite direct counterevidence for a "
+            "contradiction. Call a new unverified result unsupported. A plan or a rough description can "
+            "pass. Allow the specific lie chosen privately and no other. Reject voice only for gibberish "
+            "or a real break into system speech. Follow the numbered line and source contract."
         )
         overlay = SparseOverlay(blocks={"review": instruction})  # pm-lint: allow PM005 -- declared instruction block
         listener = SparseOverlay(blocks={"review": ORDINARY_LISTENER})  # pm-lint: allow PM005 -- declared instruction block
@@ -93,13 +83,14 @@ class ClaimStudy:
         if capture.plan.contract.prompt_id != CLAIM_TASK.prompt_id:
             raise ValueError(f"{trial.case.key} is not a public speech claim review.")
         request = ClaimRequest.model_validate_json(store.read_input(trial.case.key))
-        snapshot = request.snapshot()
-        if snapshot != capture.snapshot:
+        if request.captured_snapshot(capture.plan.contract.contract_version) != capture.snapshot:
             raise ValueError(f"Claim evidence differs from the authorized snapshot for {trial.case.key}.")
         # Verify the original capture first. Re-render the same public words with attribution labels.
         request = request.model_copy(update={"attributed_dialogue": True})  # pm-lint: allow PM005 -- render current contract
         snapshot = request.snapshot()
         evidence = [request.history_coverage] if request.history_coverage else []
+        if request.selected_action:
+            evidence.append("Private pre-draft direction: " + request.selected_action)
         for source in ("dialogue", "request", "facts", "draft"):
             evidence.extend(row.turn.content.text for row in snapshot.candidates if row.source == source)
 
@@ -108,15 +99,14 @@ class ClaimStudy:
         outcome = [f"Publication decision: {review.judgment}", review.reason]
         if review.claim_verdict is not None:
             outcome.append(f"Verdict: {review.claim_verdict.value}")
-        if decision.answer is not None and decision.answer.supported_by:
-            outcome.append(f"Support cited: {', '.join(decision.answer.supported_by)}")
-        if decision.answer is not None:
-            for item in decision.answer.findings:
-                if item.source and item.observation:
-                    outcome.append(f"Evidence for {item.clause!r}: {item.source} {item.observation}")
+        if decision.primary.answer:
+            outcome.append("First reading: " + decision.primary.answer.model_dump_json())  # pm-lint: allow PM007 -- blind comparison of the two typed readings
+        if decision.confirmation and decision.confirmation.answer:
+            outcome.append("Independent reading: " + decision.confirmation.answer.model_dump_json())  # pm-lint: allow PM007 -- confirmation supplied to the gate
         for finding in review.findings:
             outcome.append(f"Blocking clause ({finding.kind}): {finding.quote}")
         for note in review.director_notes:
             outcome.append(f"Private direction: {note}")
         return Product(evidence="\n\n".join(evidence), outcome="\n".join(outcome), rubric=RUBRIC,
-                       valid=decision.answer is not None, build_id=decision.build_id, failure=review.review_diagnostic)
+                       valid=decision.valid, build_id=decision.primary.build_id,
+                       confirmation_build_id=review.confirmation_build_id, failure=review.review_diagnostic)

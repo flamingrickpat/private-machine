@@ -47,9 +47,11 @@ from workflows.dialogue_story.schemas import StoryRequest
 from workflows.public_speech.claim_review import (
     CLAIM_SPEC,
     CLAIM_TASK,
+    CONFIRMATION_TASK,
     ClaimAnswer,
     ClaimDecision,
     ClaimGrant,
+    ClaimReading,
     ClaimRequest,
     capture_claim_request,
     review_claim_request,
@@ -153,23 +155,34 @@ def claim_decision(trial: Trial, product: Product, raw: str, journal: Path) -> C
     archive = TraceStore(trial.source.database, read_only=True)
     original = ClaimRequest.model_validate_json(archive.read_input(trial.case.key))
     capture = archive.load(trial.case.key)
-    if capture.plan.contract != CLAIM_TASK or capture.snapshot != original.snapshot():
+    contract = capture.plan.contract
+    if (contract.prompt_id != CLAIM_TASK.prompt_id or capture.snapshot != original.captured_snapshot(contract.contract_version)
+            or saved.snapshot != request.snapshot()):
         raise ValueError("The archived claim case no longer reproduces the authorized evidence.")
     if request != original and request != original.model_copy(update={"attributed_dialogue": True}):  # pm-lint: allow PM005 -- replay the archived claim with speaker labels
         raise ValueError("Claim request differs from the selected archived draft.")
     labels = frozenset(saved.built.presentation.displayed_keys)
     grant = ClaimGrant(request=request, displayed=labels)
     answer = ClaimAnswer.model_validate_json(raw, context=grant)
-    used = set(answer.supported_by)
-    used.update(f.source for f in answer.findings if f.source.startswith("E"))
-    if not used.issubset(labels):
-        raise ValueError("A claim finding cites an undisplayed receipt.")
-    ids = tuple(
-        fact.record_id for i, fact in enumerate(request.facts, 1) if f"E{i}" in used and fact.record_id is not None
-    )
-    return ClaimDecision(
-        answer=answer, request=request, build_id=product.build_id, samples=1, reviewed_evidence_ids=ids
-    )
+    primary = ClaimReading(product.build_id, answer, len(trace.chain_attempts(product.build_id)))
+    if not answer.material:
+        return ClaimDecision(request, primary)
+    # A changed primary cannot invent a second vote. Replay the recorded,
+    # independently fitted answer on its own grant, including a repair child.
+    key = product.confirmation_build_id
+    if not key:
+        raise ValueError("Material claim review lacks a recorded confirmation.")
+    other = trace.load(key)
+    if (other.plan.contract != CONFIRMATION_TASK or other.snapshot != saved.snapshot
+            or ClaimRequest.model_validate_json(trace.read_input(key)) != request):
+        raise ValueError("Confirmation belongs to a different claim request.")
+    attempts = trace.chain_attempts(key)
+    accepted = [item.parsed for item in attempts if item.status == "accepted"]
+    if len(accepted) != 1 or not accepted[0]:
+        raise ValueError("Claim confirmation needs one accepted answer.")
+    other_grant = ClaimGrant(request=request, displayed=frozenset(other.built.presentation.displayed_keys))
+    confirmation = ClaimReading(key, ClaimAnswer.model_validate_json(accepted[0], context=other_grant), len(attempts))
+    return ClaimDecision(request, primary, confirmation)
 
 
 def validate(agent: StudyAgent, trial: Trial, product: Product, raw: str, journal: Path) -> None:
@@ -236,7 +249,7 @@ def story_review(trial: Trial, raw: str) -> Observation:
             limitation="No publication.",
         )
     decision = review_claim_request(trial.runtime(), request, ResolvedSpec.load(CLAIM_SPEC), seed=trial.seed)
-    if decision.answer is None:
+    if not decision.valid:
         return Observation.missing("Story claim review", "No usable claim assessment. The host fails open.")
     review = publication_review(decision)
     return Observation(
@@ -376,7 +389,7 @@ def claim_effect(trial: Trial, decision: ClaimDecision) -> Observation:
     )
     follow_up = review_claim_request(trial.runtime(), request, ResolvedSpec.load(CLAIM_SPEC), seed=trial.seed)
     gate = publication_review(follow_up)
-    receipt = SpeechRewrite(text=text, gate=gate, attempts=follow_up.samples, valid=follow_up.answer is not None)
+    receipt = SpeechRewrite(text=text, gate=gate, attempts=follow_up.samples, valid=follow_up.valid)
     save(trial.output / "rewrite.json", receipt)
     if not receipt.valid:
         return Observation.missing("Speech rewrite", "The writer responded but the follow-up review was unusable.")

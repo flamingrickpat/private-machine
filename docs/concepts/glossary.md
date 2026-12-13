@@ -293,13 +293,13 @@ A rename changes Python identifiers only.
 
 ### finding
 
-- Definition: one advisory observation that the agentic speech review reports for a draft reply, with a kind, an exact quote, and a short reason. A finding never blocks a reply. A chosen lie, a tease, an exaggeration, and a metaphor are never findings.
+- The publication gate records a finding when both readers flag the same passage. The host resolves its words from the draft and supplies private direction for a new attempt.
 - Owner: `workflows/public_speech/speech_review.py`.
 - Old names: violation, weighted hallucination.
 
 ### false task result
 
-- Definition: a reply that says a task, tool, file, or game action was done or succeeded when no task result shows it. It is the only hard block of the agentic review.
+- A confirmed contradiction or unsupported result about the world, a task or a tool. A speaker switch or broken voice can require a rewrite without setting this flag.
 - Owner: `workflows.public_speech.speech_review.is_blocked`.
 
 ### private ontology

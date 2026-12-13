@@ -21,7 +21,7 @@ from pm.llm.prompt_compiler import CompilerRuntime
 from pm.records.media import RecordImage
 from pm.runs.review import FindingSeverity
 from workflows.dialogue_story.schemas import StoryQualityScore, StoryRequest
-from workflows.public_speech.claim_review import ClaimAnswer, ClaimFact, ClaimRequest, FindingKind
+from workflows.public_speech.claim_grading import ClaimAnswer, ClaimFact, ClaimRequest, FindingKind
 from workflows.public_speech.public_context import task_lines
 
 QUALITY_SPEC = Path(__file__).with_name("evaluator.yaml")
@@ -65,7 +65,7 @@ class StoryGradeRequest(ClaimRequest):
             images=story.images)
 
     def snapshot(self) -> BuildSnapshot:
-        # The public claim reviewer already defines labels, quote validation and the response schema.
+        # Keep the historical grading labels and evidence checks for standalone trials.
         base = super().snapshot()
         catalog = ImageCatalog(self.images)
         rows = [Candidate(key="card", source="card", required=True, turn=Turn(Role.User,
