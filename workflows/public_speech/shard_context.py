@@ -27,22 +27,23 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from workflows.public_speech.context_trace import ContextPlanningTrace, ContextShardTrace
-
 from pm.constants import DIALOGUE_THOUGHT_LIMIT
-from pm.memory.snapshot import Snapshot
 from pm.memory.retrieval import candidate
+from pm.memory.snapshot import Snapshot
 from pm.records.enums import FeatureType
 from pm.records.memory_records import Feature
-
+from workflows.entity_context.projection import render_entity_context
 from workflows.main_cognition.csm_view import record_view
 from workflows.main_cognition.phases.model import phase_prompts
 from workflows.main_cognition.schemas import ActionRequest, RecordView
 from workflows.main_cognition.story_prefix import shard_block
 from workflows.public_speech.context_planning import PlannedContext
+from workflows.public_speech.context_trace import (
+    ContextPlanningTrace,
+    ContextShardTrace,
+)
 from workflows.public_speech.public_context import DialogueTurn, EvidenceItem
 from workflows.public_speech.utterances import public_utterance
-from workflows.entity_context.projection import render_entity_context
 
 #: Feature types of the self tail that the Story transcript shows as thoughts.
 THOUGHT_TYPES = frozenset({FeatureType.Thought, FeatureType.InnerMonologue})
@@ -149,13 +150,21 @@ def shard_context(view: Snapshot, request: ActionRequest, companion_name: str,
     # thoughts that the transcript drops, so they do not come back there.
     verbatim = {record.id for record in [*spoken, *all_thoughts]} | empty
     dropped = {record.id for record in all_thoughts} - {record.id for record in thoughts} - empty
-    shown_tail = {index: [record_id for record_id in item.shard.tail_ids if record_id not in verbatim]
-                  for index, item in enumerate(request.shards)}
-    moved = {index: len(shown_tail[index]) < len(item.shard.tail_ids) for index, item in enumerate(request.shards)}
     prompts = phase_prompts("story")
-    blocks = [shard_block(prompts, item.shard.key, item.name, companion_name, records,
-                          item.shard.item_ids(), shown_tail[index], verbatim_tail=moved[index])
-              for index, item in enumerate(request.shards)]
+    blocks: list[str] = []
+    for item in request.shards:
+        items = item.shard.item_ids()
+        tail = [key for key in item.shard.tail_ids if key not in verbatim]
+        if request.action_origin == "task_reply":
+            # The Assistant gets speech from the scoped situation. An older
+            # workspace must neither repeat it nor assert an empty exchange.
+            items = [key for key in items if records[key].feature_type != FeatureType.Dialogue.value]
+            tail = [key for key in tail if records[key].feature_type != FeatureType.Dialogue.value]
+            if not items and not tail:
+                continue
+        moved = len(tail) < len(item.shard.tail_ids)
+        blocks.append(shard_block(prompts, item.shard.key, item.name, companion_name, records,
+                                  items, tail, verbatim_tail=moved))
     transcript.sort(key=lambda record: (record.timestamp_world_begin, record.id))
     evidence: list[EvidenceItem] = []
     for item in request.shards:

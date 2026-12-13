@@ -20,6 +20,7 @@ from workflows.public_speech.public_context import MemoryLaneTemplate, EvidenceI
 class AssistantPrompts(TypedDict):
     system_prompt: str
     user_template: str
+    after_state_observation: str
     shards_title: str
     memory_lanes: list[MemoryLaneTemplate]
     rejected_reply_recovery: str

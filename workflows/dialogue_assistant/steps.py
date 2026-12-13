@@ -405,6 +405,10 @@ def run(context: RoleContext) -> AssistantRoleResult:
         receipts.extend(observed.receipts)
         environment.write_text("scratch/tool-receipts.json", json.dumps([item.model_dump(mode="json") for item in receipts]))
         messages.extend(observed.messages)
+        if (request.minecraft_read == "state" and len(observed.receipts) == 1
+                and observed.receipts[0].succeeded):
+            # Private generation guidance stays out of review_conversation and tool evidence.
+            messages.append(AssistantMessage(role=Role.User, content=prompts["after_state_observation"]))
         schemas = ()
     turns = request.max_tool_turns
     speech_budget = SampleBudget(completion.validation_attempts)

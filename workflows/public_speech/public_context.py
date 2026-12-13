@@ -401,9 +401,17 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
     rendered_ids = {item.knoxel_id for item in originals}
     domain_capabilities.evidence_limit = CapabilityEvidenceLimit(records=48, record_characters=1200,
         omitted_ids=tuple(sorted(ids - rendered_ids - {action_id})))
+    partner_inputs: list[int] = []
+    for key in stimulus_ids:
+        record = view.get(key)
+        if (isinstance(record, Feature) and record.feature_type == FeatureType.Dialogue
+                and record.interlocus == InterlocusType.Public and record.provenance is not None
+                and record.provenance.source_kind in {SourceKind.User, SourceKind.Agent}):
+            partner_inputs.append(key)
     guidance = build_situational_guidance(view, as_of_utc=vclock.utcnow(),
         companion_name=ghost.get_companion_name(), user_name=ghost.get_user_name(),
         partner_entity_id=request.partner_entity_id,
+        dialogue_before_id=min(partner_inputs, default=None) if request.action_origin == "task_reply" else None,
         supported_capabilities=config.supported_capabilities,
         scopes=tuple(view.get(key).scope for key in stimulus_ids if key in view.revisions)
                or (action.scope if action is not None else RecordScope(),))
@@ -413,13 +421,6 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         for entity_context in guidance.partner.entity_contexts:
             if entity_context not in entity_contexts:
                 entity_contexts.append(entity_context)
-    partner_inputs: list[int] = []
-    for key in stimulus_ids:
-        record = view.get(key)
-        if (isinstance(record, Feature) and record.feature_type == FeatureType.Dialogue
-                and record.interlocus == InterlocusType.Public and record.provenance is not None
-                and record.provenance.source_kind in {SourceKind.User, SourceKind.Agent}):
-            partner_inputs.append(key)
     history = select_minecraft_history(view, max(partner_inputs)) if partner_inputs else None
     if history is not None:
         ids.update(record.record_id for record in history.records)

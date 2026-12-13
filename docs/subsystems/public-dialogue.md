@@ -80,8 +80,10 @@ Earlier generated speech cannot independently establish its described event.
 
 Assistant preserves normal user, assistant, and tool messages.
 The action selection set does not offer it, so it answers direct requests and recovered task replies.
-Its derived context has a separate turn. The final user turn contains the current message verbatim.
-The review receives that message and the same spoken history as generation.
+Its derived context has a separate turn. The current partner message stays verbatim.
+For task replies, [the frozen exchange][workflows.dialogue_assistant.host.task_reply_history] supplies recent public turns with that partner before the first current input. This also works when the action has no workspace shards.
+The review receives the partner message and spoken history separately from tool results.
+After a successful automatic Minecraft state read, a private turn asks for a direct spoken answer. It does not become a new partner message or evidence for review.
 An automatic terminal reply reports existing work and receives only tools marked `read_only`.
 It can inspect status or fresh game state, but it cannot repeat the original task through a new management call.
 New user actions retain the full management grant.

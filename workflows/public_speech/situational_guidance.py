@@ -156,13 +156,16 @@ def build_situational_guidance(view: Snapshot, *, as_of_utc: datetime, companion
                                user_name: str, partner_entity_id: int | None = None,
                                supported_capabilities: Sequence[str] = (),
                                scopes: Sequence[RecordScope] = (RecordScope(),),
+                               dialogue_before_id: int | None = None,
                                entity_context_tokens: int = WORKSPACE_TAIL_TOKENS) -> SituationalGuidance:
     """Read one partner's evidence without retrieval, inference, or mutation.
 
     Self and workflow choices use the configured user, matching the existing
     action-request target convention. Entity choices pass their exact partner.
     New stimuli remain in their existing prompt section, not a second event
-    list here. Sparse identity data remains unknown rather than invented.
+    list here. For delayed replies, select the eight most recent turns in
+    world time from records committed before the original request.
+    Sparse identity data remains unknown rather than invented.
     """
     entities: dict[str, int] = {}
     for record in view.all_knoxels.values():
@@ -192,6 +195,8 @@ def build_situational_guidance(view: Snapshot, *, as_of_utc: datetime, companion
             elif isinstance(record, BeliefRecord) and record.active and target_id in record.about_entity_ids:
                 beliefs.append(record)
             elif isinstance(record, Feature) and record.feature_type == FeatureType.Dialogue:
+                if dialogue_before_id is not None and record.id >= dialogue_before_id:
+                    continue
                 public_origin = record.provenance is not None and record.provenance.source_kind in {
                     SourceKind.User, SourceKind.Agent, SourceKind.Self}
                 if (public_origin and record.causal and record.interlocus == InterlocusType.Public

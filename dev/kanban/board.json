@@ -4,8 +4,8 @@
     {
       "id": 24,
       "title": "Restore the conversation around task replies",
-      "status": "doing",
-      "description": "Use scoped public speech from before the request. Test the final speaking turn after an automatic Minecraft read on the archived writer inputs."
+      "status": "done",
+      "description": "Task replies use the scoped exchange before the original input, including delayed replies with no planned shards. After a successful automatic Minecraft state read, prompt for a direct answer. On eight archived questions at two seeds, blind directness rose from 3/16 to 15/16. Continuity was 11/16 versus 10/16 and grounding 3/16 versus 4/16. Evidence in private-machine-serious-artifacts/simulations/2026-12-13-review/comparison/dialogue.zip."
     },
     {
       "id": 23,

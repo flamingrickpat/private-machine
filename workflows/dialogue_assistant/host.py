@@ -7,38 +7,86 @@ the role can call them over MCP or directly with one implementation.
 """
 from __future__ import annotations
 
-from pm import vclock
-
 import asyncio
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
 from dataclasses import dataclass
-from fastmcp import FastMCP
-from pydantic import JsonValue
-from pm_workflows.working_target import WorkingEnvironment
+from typing import TYPE_CHECKING
 
-from pm.host.mcp_listeners import McpServerDescriptor
-from pm.memory.write_batch import WriteBatch
-from workflows.dialogue_assistant.runtime import AssistantRuntime
-from workflows.dialogue_assistant.schemas import McpEndpoint
-from pm.memory.store_tools import build_mcp
-from pm.memory.bash_view import MemoryBashEnvironment
-from pm.runs.management_api import management_mcp
+from fastmcp import FastMCP
+from pm_workflows.working_target import WorkingEnvironment
+from pydantic import JsonValue
+
+from pm import vclock
 from pm.bus.envelopes import Envelope
 from pm.context_render.turns import Role
-from workflows.dialogue_assistant.schemas import AssistantMessage, AssistantReport, AssistantRequest
-from workflows.dialogue_assistant.steps import ToolExecutionError, load_prompts, unsupported_management_claims
+from pm.host.mcp_listeners import McpServerDescriptor
+from pm.memory.bash_view import MemoryBashEnvironment
+from pm.memory.store_tools import build_mcp
+from pm.memory.write_batch import WriteBatch
+from pm.runs.management_api import management_mcp
+from workflows.dialogue_assistant.runtime import AssistantRuntime
+from workflows.dialogue_assistant.schemas import (
+    AssistantMessage,
+    AssistantReport,
+    AssistantRequest,
+    McpEndpoint,
+)
+from workflows.dialogue_assistant.steps import (
+    ToolExecutionError,
+    load_prompts,
+    unsupported_management_claims,
+)
 from workflows.dialogue_assistant.tools import reply_tools
-from workflows.minecraft_body.mcp_client import MinecraftTransport
-from workflows.minecraft_body.world_text import WorldObservation, render_world_observation
 from workflows.main_cognition.schemas import ActionRequest
+from workflows.minecraft_body.mcp_client import MinecraftTransport
+from workflows.minecraft_body.world_text import (
+    WorldObservation,
+    render_world_observation,
+)
 from workflows.public_speech.body_status import idle_body_receipt
-from workflows.public_speech.public_context import DialogueTurn, ability_lines, time_lines, PromptNames
+from workflows.public_speech.public_context import (
+    DialogueTurn,
+    PromptNames,
+    PublicContext,
+    ability_lines,
+    order_dialogue,
+    time_lines,
+)
 from workflows.public_speech.public_dialogue import PublicDialogue
 from workflows.public_speech.publication import retire_obsolete_minecraft_reply
 
 if TYPE_CHECKING:
     from pm.runs.supervisor import ManagedRunSupervisor
+
+
+def task_reply_history(context: PublicContext) -> list[DialogueTurn]:
+    """Read the scoped public exchange already frozen for this task's publication.
+
+    A status request can have no shards. An admission can carry shards from
+    before the latest conversation. The situation already tracks revisions
+    of the partner's recent public turns. Stop before the original request
+    so a later acknowledgment or unrelated question cannot precede it.
+    """
+    guidance = context.situational_guidance
+    if not context.stimulus_user_ids or guidance is None or guidance.partner is None:
+        return []
+    if guidance.partner.name != context.partner_name:
+        # An unresolved agent must not inherit the default user's conversation.
+        return []
+    first_input = min(context.stimulus_user_ids)
+    history = [
+        DialogueTurn(
+            speaker=source.source,
+            text=source.text,
+            knoxel_id=source.record_id,
+            timestamp=source.occurred_at_utc.isoformat(),
+        )
+        for source in guidance.partner.recent_dialogue
+        if source.record_id < first_input
+        and source.text.strip()
+        and source.source in {context.companion_name, context.partner_name}
+    ]
+    return order_dialogue(history)
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,11 +175,9 @@ class AssistantDialogue(PublicDialogue):
     def prepare_input(self, batch: list[Envelope]) -> dict[str, object]:
         """Build the typed Assistant request from the typed action request.
 
-        The reply answers the partner of the request. The prior chat window,
-        the shard story, and the evidence come from the workspace shards of
-        the cycle that chose the reply (``reply_context``). A terminal task
-        receipt requests a report of existing work. It does not authorize
-        another execution of the original user instruction.
+        A cycle supplies its own transcript. Task receipts use the frozen
+        partner conversation up to the request being answered. A terminal
+        receipt requests a report of existing work, with no tool grant.
         """
         assert self.ghost is not None
         action_request = ActionRequest.model_validate(batch[0].payload)
@@ -146,6 +192,7 @@ class AssistantDialogue(PublicDialogue):
             action_request.task_receipt = idle_body_receipt(self.ghost, receipt.status_source_id)
         current_lines, planned, public = self.prepare_reply(action_request)
         current = "\n".join(item.text for item in current_lines)
+        history = task_reply_history(public) if public.action_origin == "task_reply" else planned.dialogue
         task_receipt = action_request.task_receipt
         # Receipt replies render the accepted evidence. Re-reading a run can
         # return its entire event history and does not prove any further work.
@@ -162,9 +209,9 @@ class AssistantDialogue(PublicDialogue):
             partner_name=public.partner_name,
             character_card=self.ghost.get_simple_character_story_block(),
             abilities="\n".join(ability_lines(public)),
-            time="\n".join(time_lines(vclock.utcnow().isoformat(), planned.dialogue, load_prompts(), names)),
+            time="\n".join(time_lines(vclock.utcnow().isoformat(), history, load_prompts(), names)),
             feelings=public.feelings,
-            prior_dialogue=self._prior_dialogue(current, planned.dialogue, public.partner_name),
+            prior_dialogue=self._prior_dialogue(current, history, public),
             current_user_message=current,
             memories=public.memories,
             workspace=public.workspace,
@@ -181,7 +228,7 @@ class AssistantDialogue(PublicDialogue):
         if public.temporal_history is not None:
             texts.extend(item.content for item in public.temporal_history.items)
         texts.extend(public.goals)
-        texts.extend(item.text for item in planned.dialogue)
+        texts.extend(item.text for item in history)
         images: list[RecordImage] = []
         image_ids = sorted({match.group(1) for text in texts for match in IMAGE_TAG.finditer(text)})
         for image_id in image_ids:
@@ -192,21 +239,24 @@ class AssistantDialogue(PublicDialogue):
         request.images = tuple(images)
         return request.model_dump(mode="json")
 
-    def _prior_dialogue(self, current: str, turns: Sequence[DialogueTurn],
-                        partner_name: str) -> list[AssistantMessage]:
+    @staticmethod
+    def _prior_dialogue(current: str, turns: Sequence[DialogueTurn],
+                        public: PublicContext) -> list[AssistantMessage]:
         """Turn the speech of the transcript into user and assistant chat messages.
 
         A line of the partner becomes a user message. A line of the companion
         becomes an assistant message. Private thoughts stay out.
         """
-        assert self.ghost is not None
         turns = [turn for turn in turns if turn.kind == "speech"]
         messages: list[AssistantMessage] = []
         for index, turn in enumerate(turns):
             is_last = index == len(turns) - 1
-            if is_last and turn.speaker == partner_name and turn.text == current:
+            # Task history already excludes current inputs by ID. An earlier
+            # turn with the same words is still a distinct event.
+            if (public.action_origin != "task_reply" and is_last
+                    and turn.speaker == public.partner_name and turn.text == current):
                 continue
-            role = Role.Assistant if turn.speaker == self.ghost.get_companion_name() else Role.User
+            role = Role.Assistant if turn.speaker == public.companion_name else Role.User
             messages.append(AssistantMessage(role=role, content=turn.text))
         return messages
 

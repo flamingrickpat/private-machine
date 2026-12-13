@@ -72,6 +72,14 @@ user_template: |
 
   {tool_guidance}
 
+# The fresh tool result is usually a long status readout. Return to the conversation.
+after_state_observation: >-
+  Answer the last thing your partner asked, in one or two spoken sentences.
+  Use what you just saw to answer that, then stop. Leave familiar details,
+  coordinates, inventory and status out unless asked. A nearby sample cannot
+  show what lies between points or whether a place is safe. If the view
+  cannot settle it, say what you still cannot tell. No recap or follow-up offer.
+
 time_now: "Now it is {now}."
 time_since: "You and {partner_name} last talked {elapsed} ago, on {last}."
 time_first: "This is your first conversation with {partner_name} that you can recall."
