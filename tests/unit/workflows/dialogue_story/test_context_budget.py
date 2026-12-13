@@ -10,7 +10,7 @@ from pm.records.enums import EntityClass, FeatureType
 
 from pm.context_render.budget import RequiredContextTooLarge, TokenEstimator
 from pm.context_render.prompt import RenderSettings
-from pm.context_render.turns import Role, Turn
+from pm.context_render.turns import Role
 from workflows.dialogue_story.context import StoryRenderInput, render_story, select_story_prompt, with_director_notes
 from workflows.dialogue_story.schemas import StoryGuidance, StoryRequest
 from workflows.minecraft_body.capabilities import ActiveMinecraftWork
@@ -33,6 +33,17 @@ class StoryContextBudgetTests(unittest.TestCase):
             public_context=PublicContext(companion_name="Spamuel", user_name="Jesse", partner_name="Jesse",
                                          shard_story="The accepted shard state.", evidence=evidence),
         )
+
+    def test_current_action_follows_an_older_main_frame(self) -> None:
+        story = self.request([])
+        story.guidance = StoryGuidance(tick_id=1, through_record_id=19,
+            observed_at_utc=datetime(2026, 6, 8, tzinfo=UTC), shard_story="", workspace="",
+            feelings="", regulation="reflective", goals=(), selected_action="Name the ground and inventory.", sources=())
+        story.current_user_message = "Just the inventory. One word."
+        story.selected_action = "Answer the inventory question in one word."
+        turns = build_story_messages(story, load_prompts())
+        self.assertIn(story.selected_action, turns[-1].content.text)
+        self.assertNotIn(story.guidance.selected_action, turns[-1].content.text)
 
     def test_running_body_evidence_follows_a_speculative_mental_move(self) -> None:
         request = self.request([])
@@ -104,6 +115,17 @@ class StoryContextBudgetTests(unittest.TestCase):
         self.assertNotIn('Jesse says: "Anyone home?"', speech)
         self.assertEqual(speech.count('Anyone home?'), 1)
         self.assertEqual(review_conversation(request)[-1].speaker, "Morgan")
+
+    def test_recap_reviewer_can_see_earlier_partner_details_without_private_thoughts(self) -> None:
+        story = self.request([])
+        story.prior_dialogue = [DialogueTurn(speaker="Jesse", text="I put the note under the mug.", knoxel_id=1)]
+        for number in range(2, 15):
+            story.prior_dialogue.append(DialogueTurn(speaker="Jesse", text=f"Line {number}", knoxel_id=number))
+        story.prior_dialogue.append(DialogueTurn(speaker="Spamuel", text="Could be a letter.", kind="thought"))
+        story.prior_dialogue.append(DialogueTurn(speaker="Jesse", text=story.current_user_message, knoxel_id=20))
+        displayed = review_conversation(story)
+        self.assertEqual(displayed[0], story.prior_dialogue[0])
+        self.assertEqual([turn.knoxel_id for turn in displayed], [*range(1, 15), 20])
 
     def test_idle_body_reading_follows_old_survival_dialogue(self) -> None:
         story = self.request([])

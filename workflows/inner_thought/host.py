@@ -97,7 +97,9 @@ from pm.runs.role_runtime import PMWorkflowRuntime
 from pm_workflows.working_target import WorkingEnvironment
 from pm.host.mcp_listeners import McpServerDescriptor
 from workflows.inner_thought.triggers import evaluate_triggers
-from workflows.inner_thought.graph_execution import PrivateGraphResult, PrivateRecall, StageRunner, run_graph_opportunity
+from workflows.inner_thought.graph_execution import (
+    InquiryRetry, PrivateGraphResult, PrivateRecall, StageRunner, run_graph_opportunity,
+)
 from workflows.inner_thought.graph_host import (
     MENTAL_ACTION_KEY, PrivateInquiryOwner, PrivateCommitOwner, accepted_source_ids, pending_findings, private_observer,
 )
@@ -195,6 +197,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
         self._active_goal_ids: list[int] = []
         self.thought_delay: float = thought_delay
         self.last_graph_thought_at: float | None = None
+        self.inquiry_retry: InquiryRetry = InquiryRetry()
 
     def create_runtime(self, environment: WorkingEnvironment, proposal_batch: WriteBatch | None,
                        descriptors: dict[str, McpServerDescriptor] | None) -> PrivateThoughtRuntime:
@@ -302,7 +305,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
                 mental_state=self._mental_state, control_generation=generation,
                 pending_input_ids=tuple(sorted(record.id for record in view.all_knoxels.values()
                     if isinstance(record, Feature) and record.metadata.get("exchange_status") == "pending")), focus=focus,
-                memory_access=memory_access)
+                memory_access=memory_access, retry=self.inquiry_retry)
             if result.receipt_id is not None:
                 self.last_graph_thought_at = monotonic()
             return result
@@ -373,8 +376,9 @@ class PrivateThoughtLoop(CognitiveWorkflow):
         failed, filtered, or cut off a completion, or returned nothing, after
         the client's transport retries) is outside our control and is handled
         the same way: every graph boundary already accepted stays durable, and
-        the next timer opportunity asks again from that state, so the timer
-        period is the retry delay and there is no attempt cap. Other errors
+        later timer opportunities ask again from that state. Repeated inquiry
+        rejections on unchanged evidence use a bounded delay and a fresh sample
+        with the last diagnostic. There is no attempt cap. Other errors
         propagate.
         """
         if self.last_graph_thought_at is not None:

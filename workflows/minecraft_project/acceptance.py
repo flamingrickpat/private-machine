@@ -10,7 +10,7 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 from pm_workflows.python_role import RoleContext
-from pydantic import BaseModel, Field, JsonValue, model_validator
+from pydantic import BaseModel, Field, JsonValue, ValidationInfo, field_validator, model_validator
 from typing import Literal
 
 from workflows.minecraft_project.planning.context_contracts import RecordedRead
@@ -33,6 +33,12 @@ class GoalDecision(BaseModel):
     summary: str = Field(min_length=1)
     blocker: str = Field(default="", description="When blocked, name the exact obstacle in one sentence.")
     conditions: list[WorldCondition] = Field(default_factory=list)
+
+    @field_validator("blocker", mode="before")
+    @classmethod
+    def empty_blocker_for_completion(cls, value: str | None, info: ValidationInfo) -> str | None:
+        """A completed report can explicitly say that no blocker remains."""
+        return "" if value is None and info.data.get("status") == "complete" else value
 
     @model_validator(mode="after")
     def validate_checks(self) -> GoalDecision:

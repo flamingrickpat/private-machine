@@ -18,6 +18,7 @@ class MinecraftRequest(BaseModel):
     schema_version: Literal["pm.minecraft-request.v1"] = "pm.minecraft-request.v1"
     run_id: str = ""
     instruction: str = ""
+    original_request: str = Field(default="", validation_alias="_public_original_request")
     artifact_path: str = ""
     answer: str = ""
     goal: str = ""
@@ -35,6 +36,16 @@ class MinecraftRequest(BaseModel):
     include_image: bool = True
     wait_for_cancel: bool = False
     wait_for_update: bool = False
+
+
+def render_goal(goal: str, revision: int, original_request: str) -> str:
+    """Disambiguate the delegated action without expanding it or reviving an old order."""
+    if revision or not original_request.strip() or original_request.strip() == goal.strip():
+        return f"Current player request (revision {revision})\n{goal}"
+    return (f"Companion's delegated task (revision 0)\n{goal}\n"
+            f"Player's exact wording for this task\n{original_request}\n"
+            "Use the player's wording to resolve ambiguity in the delegation. Keep the requested scope. "
+            "Do not turn a figure of speech into an extra world action or a condition for success.")
 
 
 class BodyRoleResult(TypedDict):

@@ -4,8 +4,7 @@ from dataclasses import dataclass
 import math
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, JsonValue
-from workflows.minecraft_project.schemas import Point
-from workflows.minecraft_body.spatial import WorldPosition
+from workflows.minecraft_body.spatial import Point, WorldPosition
 
 
 class WorldItem(BaseModel):
@@ -70,6 +69,12 @@ class NearbyEntity(BaseModel):
     health: float | None = None
 
 
+class InspectedBlock(BaseModel):
+    """The exact cell returned by minecraft_inspect_block."""
+    position: Point
+    block_name: str
+
+
 class WorldObservation(BaseModel):
     model_config = ConfigDict(extra="ignore")
     camera: WorldCamera
@@ -81,6 +86,20 @@ class WorldObservation(BaseModel):
     nearby_blocks: tuple[NearbyBlock, ...] = ()
     nearby_entities: tuple[NearbyEntity, ...] = ()
     warnings: tuple[str, ...] = ()
+
+    def cell_below(self) -> Point:
+        feet = self.camera.block_position
+        return Point(x=feet.x, y=feet.y - 1, z=feet.z)
+
+    def ground_description(self, inspected: InspectedBlock | None = None) -> str:
+        """A nearby sample is ground evidence only when its cell matches exactly."""
+        below = self.cell_below()
+        name = next((block.block_name for block in self.nearby_blocks if block.nearest == below), None)
+        if inspected is not None and inspected.position == below:
+            name = inspected.block_name
+        if name:
+            return f"Block directly below the body cell: {name} at {coordinates(below)}."
+        return "The sampled block list does not identify the exact block underfoot."
 
 
 @dataclass(frozen=True, order=True, slots=True)
@@ -98,7 +117,11 @@ def block_bearing(origin: Point, target: Point) -> str:
     east = target.x - origin.x
     north = origin.z - target.z
     if east == 0 and north == 0:
-        return "in the body's column"
+        if target.y < origin.y:
+            return "directly below the body cell"
+        if target.y > origin.y:
+            return "directly above the body cell"
+        return "at the body cell"
     directions = ("north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest")
     sector = math.floor(math.atan2(east, north) / (math.pi / 4) + 0.5)
     return directions[sector % 8] + " of the body"
@@ -161,9 +184,8 @@ class BodyAttemptDelta(BaseModel):
         return f"Body observations for this attempt: {inventory}; {deaths}."
 
 
-class MinedBlock(BaseModel):
-    position: Point
-    block_name: str
+class MinedBlock(InspectedBlock):
+    """The target cell in a mining return, whether or not the action succeeded."""
 
 
 class MinecraftToolResult(BaseModel):
@@ -211,7 +233,8 @@ def observation_text(value: JsonValue) -> str:
     return render_world_observation(WorldObservation.model_validate(value))
 
 
-def render_world_observation(observation: WorldObservation) -> str:
+def render_world_observation(observation: WorldObservation, *, include_area_counts: bool = True) -> str:
+    """Keep resource totals for planning. Speech needs the nearest measured positions."""
     camera, player = observation.camera, observation.player
     death_count = str(observation.death_count) if "death_count" in observation.model_fields_set else "unavailable"
     inventory = "; ".join(item_text(item) for item in observation.inventory) or "empty"
@@ -232,8 +255,9 @@ def render_world_observation(observation: WorldObservation) -> str:
     ranked_blocks = sorted(NearbyOrder(block.distance, index) for index, block in enumerate(observation.nearby_blocks))
     for order in ranked_blocks[:12]:
         block = observation.nearby_blocks[order.index]
-        lines.append(f"{block.block_name}: {block.count} blocks across the sampled area. "
-                     f"Nearest single block at {coordinates(block.nearest)}, {block.distance:.2f} blocks away, "
+        total = f"{block.count} blocks across the sampled area. " if include_area_counts else ""
+        lines.append(f"{block.block_name}: {total}Nearest single block at {coordinates(block.nearest)}, "
+                     f"{block.distance:.2f} blocks away, "
                      f"{block_bearing(camera.block_position, block.nearest)}.")
     ranked_entities = sorted(NearbyOrder(entity.distance, index) for index, entity in enumerate(observation.nearby_entities))
     for order in ranked_entities[:8]:
@@ -302,3 +326,17 @@ class StopObservation(BaseModel):
     acknowledged_at: datetime
     uncertain_effects: tuple[str, ...] = ()
     reading: BodyReading
+    ground: InspectedBlock | None = None
+
+    def description(self) -> str:
+        """Ground speech in the settled reading, keeping sampled blocks distinct from the view."""
+        world = self.reading.observation
+        details = [
+            f"Stop confirmed. Measured after stopping at {self.reading.observed_at.isoformat()}.",
+            render_world_observation(world, include_area_counts=False),
+        ]
+        details.append(world.ground_description(self.ground))
+        details.append("A nearby block can be beside or below you. Facing and proximity alone do not prove "
+                       "what is directly ahead. A cancelled walk may have covered part of the route.")
+        details.extend(f"Effect still uncertain: {effect}" for effect in self.uncertain_effects)
+        return "\n".join(details)

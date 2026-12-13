@@ -8,9 +8,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from threading import RLock
-from workflows.minecraft_body.world_text import BodyReading, WorldObservation
+from workflows.minecraft_body.world_text import BodyReading, InspectedBlock, WorldObservation
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from collections.abc import AsyncGenerator
 from typing import TypedDict
@@ -166,6 +167,25 @@ class MinecraftTransport:
                 self.latest = None
                 self.connected = None
             raise
+
+    async def inspect_ground(self, world: WorldObservation, epoch: BodyEpoch | None = None) -> InspectedBlock | None:
+        """Resolve missing floor evidence under the caller's command lock. Never move or retry."""
+        cell = world.cell_below()
+        if "minecraft_inspect_block" not in self.tools or any(block.nearest == cell for block in world.nearby_blocks):
+            return None
+        try:
+            arguments: dict[str, JsonValue] = {"position": {"x": cell.x, "y": cell.y, "z": cell.z}}  # pm-lint: allow PM004 -- MCP tool arguments
+            # A stalled extra read must not hold an already measured stop
+            # for the much longer movement or construction deadline.
+            async with asyncio.timeout(3):
+                result = await self.call_async("minecraft_inspect_block", arguments, BodyCallSettings(epoch=epoch))  # pm-lint: allow PM005 -- serialized MCP tool arguments
+        except (TaskServiceError, ToolError, TimeoutError) as error:
+            logging.getLogger(__name__).warning("Could not check the block below the observed feet: %s", error)
+            return None
+        if not result["ok"]:
+            return None
+        block = InspectedBlock.model_validate(result["result"])
+        return block if block.position == cell else None
 
     def call(self, name: str, arguments: dict[str, JsonValue]) -> MinecraftToolReply:
         return asyncio.run(self.call_async(name, arguments))

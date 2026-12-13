@@ -1,6 +1,24 @@
 {
-  "next_id": 20,
+  "next_id": 23,
   "cards": [
+    {
+      "id": 22,
+      "title": "Collect Minecraft speech reviews by severity and kind",
+      "description": "Run Spamuel and Jesse from canon in open-ended Minecraft for four hours at 5x. Keep the current critical-only speech gate and disabled reviewer reasoning. Compare all raw attempts, accepted findings, effective severities and speech delivery. Local evidence in .runtime/review1213 and .runtime/simulation/runs/review-1213-jesse-spamuel-minecraft.",
+      "status": "doing"
+    },
+    {
+      "id": 21,
+      "title": "Answer body reports promptly and preserve reminders",
+      "description": "Direct reports, reminders and stale receipt isolation verified with real Qwen and Fabric. Two active walks stopped in under two seconds. Speech latency remains variable. 233 focused tests passed. See dev/work_items/immersion-checks.md.",
+      "status": "done"
+    },
+    {
+      "id": 20,
+      "title": "Keep companion behavior natural during gameplay, recovery and checkpointing",
+      "description": "Both fresh Qwen runs completed 6/6 scenes. Corrected private citations, stop and redirect handling, observation freshness, checkpoint admission, speech evidence and scene progression. 180 focused tests passed. Long reply delays remain. See dev/work_items/immersion-checks.md and .runtime/check1212-v5/REPORT.md.",
+      "status": "done"
+    },
     {
       "id": 19,
       "title": "Repair appraisal, private progress, routing and separation cues before simulation",

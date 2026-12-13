@@ -98,7 +98,8 @@ def render_integration(request: IntegrationEnvelope, prompts: IntegrationPrompts
             citable_source_ids=", ".join(str(key) for key in perspective.citable_source_ids), existing_claims=claims)
     return select_private_evidence(PrivatePromptInput("private integration",
         prompts.system_prompt.format(companion_name=request.request.companion_name), required,
-        private_source_blocks(request.request, required_ids=frozenset(pinned)), correction), settings)
+        private_source_blocks(request.request, required_ids=frozenset(pinned)), correction,
+        frame_id=request.request.main_frame.frame_id, outcome=request.graph_outcome_rules), settings)
 
 
 def run(context: RoleContext) -> PrivateRoleResult:
@@ -112,10 +113,9 @@ def run(context: RoleContext) -> PrivateRoleResult:
     while True:
         render_input = IntegrationRenderInput(request, prompts, correction)
         rendered = render_integration(request, prompts, settings, correction)
-        raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
-        known = {item.record_id for item in rendered.evidence if item.included}
-        if request.request.main_frame.frame_id is not None:
-            known.add(request.request.main_frame.frame_id)
+        raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct,
+            enable_thinking=False, fresh_sample=bool(correction)))
+        known = set(rendered.visible_source_ids)
         quote_ids = {item.record_id for item in rendered.evidence if item.included and item.reason != "source excerpt"}
         source_texts = {item.knoxel_id: item.text for item in request.request.candidates if item.knoxel_id in quote_ids}
         try:

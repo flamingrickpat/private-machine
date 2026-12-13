@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from pm.context_render import Content
 from pm.context_render.budget import ContextGroup
@@ -147,7 +147,27 @@ class PrivateReflectionSettings:
     maximum_episodes: int = 3
 
 
-def private_material(value: ReflectionContext | None, settings: PrivateReflectionSettings = PrivateReflectionSettings()) -> Content:
+class PrivateReflectionSource(BaseModel):
+    """One rendered record. IDs appearing inside its text confer no citation authority."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    record_id: int
+    text: str
+
+
+class PrivateReflectionMaterial(BaseModel):
+    """Keep summary references separate from the individual records the prompt can fit."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    summary: str
+    sources: tuple[PrivateReflectionSource, ...] = ()
+
+    def __str__(self) -> str:
+        return "\n".join([self.summary, *(source.text for source in self.sources)])
+
+
+def private_material(value: ReflectionContext | None,
+                     settings: PrivateReflectionSettings = PrivateReflectionSettings()) -> PrivateReflectionMaterial:
     """Render bounded reflection evidence for one shared inquiry step.
 
     The reflection child selects its own groups against a token budget. A
@@ -159,11 +179,11 @@ def private_material(value: ReflectionContext | None, settings: PrivateReflectio
     be cited honestly.
     """
     if value is None:
-        return Content("(no reflection evidence was supplied for this cycle)")
+        return PrivateReflectionMaterial(summary="(no reflection evidence was supplied for this cycle)")
     shown_experiments = value.experiments[:settings.maximum_experiments]
     shown_episodes = value.episodes[:settings.maximum_episodes]
     if not shown_experiments and not shown_episodes:
-        return Content("(no reflection evidence was supplied for this cycle)")
+        return PrivateReflectionMaterial(summary="(no reflection evidence was supplied for this cycle)")
     parts: list[Content] = [render_status(status(value))]
     for entry in shown_experiments:
         parts.append(render_experiment(ExperimentSummary.from_evidence(entry)))
@@ -185,13 +205,9 @@ def private_material(value: ReflectionContext | None, settings: PrivateReflectio
     for episode in shown_episodes:
         named.update(_episode_ids(episode))
     records = {record.knoxel_id: record for record in value.records}
-    supplied = [records[key] for key in sorted(named) if key in records]
-    if supplied:
-        parts.extend(render_source(record) for record in supplied)
-    material = parts[0]
-    for part in parts[1:]:
-        material = material + "\n" + part
-    return material
+    sources = tuple(PrivateReflectionSource(record_id=key, text=str(render_source(records[key])))
+                    for key in sorted(named) if key in records)
+    return PrivateReflectionMaterial(summary="\n".join(str(part) for part in parts), sources=sources)
 
 
 def _sources(records: Mapping[int, ReflectionSource], source_ids: set[int]) -> Content:

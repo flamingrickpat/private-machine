@@ -269,6 +269,9 @@ class Application:
     def close_shutdown_intake(self) -> None:
         """Close external stimulus admission before fencing module work."""
 
+    def resume_checkpoint_work(self) -> None:
+        """Continue work held at a reversible checkpoint, outside the admission lock."""
+
     def capture_shutdown_admissions(self) -> None:
         """Capture active work under the admission lock at the cutoff."""
 

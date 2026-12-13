@@ -84,7 +84,7 @@ def prepare(root: Path, config: Path) -> RunEngine:
         at = start + timedelta(days=index // 2, hours=6 * (index % 2))
         key = f"shift-{index // 2 + 1}-visit-{index % 2 + 1}"
         event = scene.split(". ")[0]
-        facts.append(Fact(id=key, text=event, kind=FactKind.Event, at=at))
+        facts.append(Fact(id=key, text=event, kind=FactKind.Event))
         steps.append(Step(id=key, at=at, instruction=scene, actor_intent=scene,
                           completion="Mara has shared the current event and followed the actual conversation.",
                           fact_ids=[key], speaker="Mara", minimum_turns=5))

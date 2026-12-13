@@ -57,7 +57,7 @@ class BodyLeases:
         self.command_locks: dict[str, Lock] = {}  # pm-lint: allow PM004 -- normalized endpoint identifies each command lock
 
     @contextmanager
-    def command(self, endpoint: str, cancel: Event | None = None) -> Generator[None, None, None]:
+    def command(self, endpoint: str, cancel: Event | None = None, *, wait: bool = True) -> Generator[None, None, None]:
         """Serialize reads and actions. Cancellation stops a queued call."""
         key = body_key(endpoint)
         with self.lock:
@@ -65,7 +65,10 @@ class BodyLeases:
             if lock is None:
                 lock = Lock()
                 self.command_locks[key] = lock
-        if cancel is None:
+        if not wait:
+            if not lock.acquire(blocking=False):
+                raise BodyBusy("The Minecraft body is executing another command. No fresh observation was taken.")
+        elif cancel is None:
             lock.acquire()
         else:
             while not cancel.is_set():

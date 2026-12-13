@@ -143,6 +143,15 @@ class ReviewCase(BaseModel):
                       "Report only newly established facts using exact delivery IDs from the visible messages. "
                       "Eligible new fact IDs: ")
             rules += ", ".join(row.fact_id for row in self.allowed_evidence) or "(none)"
+            rules += ("\nA visible turn can be context without being eligible evidence. Only credit a fact "
+                      "if its eligible deliveries establish every required detail. If a detail is missing, "
+                      "omit that fact from supported and keep step_complete false.")
+            for fact in self.allowed_evidence:
+                # Earlier deliveries can disappear during fitting. Never copy their IDs into required text.
+                if any(key in self.earlier_source_by_delivery for key in fact.delivery_ids):
+                    continue
+                choices = ", ".join(fact.delivery_ids) or "(none)"
+                rules += f"\nOnly eligible delivery IDs for {fact.fact_id}: {choices}"
         rows = (Candidate(key="rules", source="contract", required=True, turn=Turn(Role.User, rules)),
                 *self.optional, Candidate(key="scene", source="scene", required=True, turn=Turn(Role.User, self.required)))
         return BuildSnapshot(invocation_id=invocation_id, phase=self.task.value, state_revision=0,
@@ -210,7 +219,10 @@ class StageAnswer(ReviewAnswer):
             for row in self.supported:
                 if (row.fact_id not in allowed or row.fact_id in seen or not row.delivery_ids
                         or not set(row.delivery_ids).issubset(allowed[row.fact_id])):
-                    raise ValueError("Cite an eligible delivery ID for each distinct newly supported fact.")
+                    # At repair time the case has already been filtered to the fitted history.
+                    eligible = ", ".join(allowed.get(row.fact_id, ())) or "(none)"
+                    raise ValueError(f"Cite each new fact once. Eligible delivery IDs for {row.fact_id}: "
+                                     f"{eligible}. Omit the fact if these deliveries do not establish it.")
                 seen.add(row.fact_id)
             if allowed.keys() - seen:
                 self.step_complete = False  # Pending mandatory facts always keep the stage open.
@@ -263,8 +275,5 @@ class SimulationReviewers:
                                   director_notes=answer.notes(case))
         except AnswerAttemptsExhausted as error:
             result = ReviewResult(build_id=built.build_id, samples=2, answer=None, diagnostic=str(error))
-            if case.task is ReviewTask.Stage and study_runtime is None:
-                atomic_json(capture / "result.json", result.model_dump(mode="json"))  # pm-lint: allow PM007 -- replay file
-                raise  # An unreadable certificate cannot establish a delivery.
         atomic_json(capture / "result.json", result.model_dump(mode="json"))  # pm-lint: allow PM007 -- replay file
         return result

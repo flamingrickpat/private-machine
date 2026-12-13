@@ -1,6 +1,7 @@
 """One endpoint reservation from admission through the final confirmed body read."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -250,7 +251,8 @@ class BodyOwnership:
                     raise TaskServiceError(f"Final Minecraft observation unavailable for {run_id}.")
                 reading = BodyReading(observed_at=datetime.fromisoformat(final["observed_at"]),
                                       observation=WorldObservation.model_validate(final["result"]))
+                ground = asyncio.run(self.transport.inspect_ground(reading.observation, token))
             receipt = StopObservation(run_id=run_id, epoch=epoch, acknowledged_at=acknowledged, reading=reading,
-                                      uncertain_effects=tuple(reconciliation))
+                                      uncertain_effects=tuple(reconciliation), ground=ground)
             atomic_json(path, receipt.model_dump(mode="json"))
             return receipt

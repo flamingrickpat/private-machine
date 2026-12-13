@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pm import vclock
 
+import asyncio
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 from dataclasses import dataclass
@@ -29,9 +30,12 @@ from workflows.dialogue_assistant.schemas import AssistantMessage, AssistantRepo
 from workflows.dialogue_assistant.steps import ToolExecutionError, load_prompts, unsupported_management_claims
 from workflows.dialogue_assistant.tools import reply_tools
 from workflows.minecraft_body.mcp_client import MinecraftTransport
+from workflows.minecraft_body.world_text import WorldObservation, render_world_observation
 from workflows.main_cognition.schemas import ActionRequest
+from workflows.public_speech.body_status import idle_body_receipt
 from workflows.public_speech.public_context import DialogueTurn, ability_lines, time_lines, PromptNames
 from workflows.public_speech.public_dialogue import PublicDialogue
+from workflows.public_speech.publication import retire_obsolete_minecraft_reply
 
 if TYPE_CHECKING:
     from pm.runs.supervisor import ManagedRunSupervisor
@@ -42,13 +46,23 @@ class AssistantMcpServices:
     supervisor: ManagedRunSupervisor
     transport: MinecraftTransport | None
 
-    async def observe_minecraft(self, include_image: bool = False) -> JsonValue:
+    async def observe_minecraft(self, include_image: bool = False, include_ground: bool = False) -> JsonValue:
         if self.transport is None:
             raise ToolExecutionError("No Minecraft body is configured for this character.")
-        with self.transport.leases.command(self.transport.settings.endpoint):
-            result = await self.transport.call_async("minecraft_observe", {"include_image": False})
+        with self.transport.leases.command(self.transport.settings.endpoint, wait=not include_ground):
+            try:
+                async with asyncio.timeout(5 if include_ground else None):
+                    result = await self.transport.call_async("minecraft_observe", {"include_image": False})  # pm-lint: allow PM005 -- MCP observation arguments
+            except TimeoutError as error:
+                raise ToolExecutionError("The live body read timed out. Current state is unconfirmed.") from error
             if not result["ok"]:
                 raise ToolExecutionError(f"Minecraft observation failed: {result['result']}")
+            if include_ground:
+                world = WorldObservation.model_validate(result["result"])
+                ground = await self.transport.inspect_ground(world)
+                return (f"Fresh Minecraft observation at {result['observed_at']}\n"
+                        + render_world_observation(world, include_area_counts=False) + "\n"
+                        + world.ground_description(ground))
             return result["result"]
 
     def services(self, environment: WorkingEnvironment) -> dict[str, FastMCP]:
@@ -86,9 +100,29 @@ class AssistantDialogue(PublicDialogue):
             memory_context=base.memory_context, mcp_endpoints=endpoints)
 
     def accepts(self, envelope: Envelope) -> bool:
+        if envelope.topic == "user.input" and envelope.kind == "data":
+            return self._composing_reply
         if envelope.topic == "action.request" and envelope.kind == "data":
             return envelope.target in {None, self.module_id, self.WORKFLOW_NAME}
         return super().accepts(envelope)
+
+    def deliver(self, envelope: Envelope) -> None:
+        """Stop retries for obsolete game speech without interrupting any tool execution."""
+        if self._composing_reply and envelope.topic in {"user.input", "action.request"}:
+            assert self.ghost is not None
+            with self.ghost.lock:
+                context = self._public_context
+                if (self._composing_reply and not self._reply_committed and context is not None
+                        and context.action_origin == "task_reply" and context.stimulus_user_ids):
+                    receipt = context.task_receipt
+                    source = receipt.report_source_id if receipt is not None else None
+                    reason = retire_obsolete_minecraft_reply(self.ghost, receipt, action_id=context.action_schema_id,
+                        source_id=source or context.stimulus_user_ids[-1], control=self.cognitive_control)
+                    if reason:
+                        self._interrupted_task_reason = reason
+                        self.run_stop.set()
+        if envelope.topic != "user.input":
+            super().deliver(envelope)
 
     def prepare_input(self, batch: list[Envelope]) -> dict[str, object]:
         """Build the typed Assistant request from the typed action request.
@@ -104,12 +138,23 @@ class AssistantDialogue(PublicDialogue):
         action = (self.ghost.get_knoxel_by_id(action_request.knoxel_id)
                   if action_request.knoxel_id is not None else None)
         intent = str(action.content) if action is not None else action_request.content
+        if action_request.arguments.minecraft_read and action_request.action_origin == "task_reply":
+            receipt = action_request.task_receipt
+            if (receipt is None or receipt.status_source_id is None or len(action_request.stimuli) != 1
+                    or action_request.stimuli[0].knoxel_id != receipt.status_source_id):
+                raise ValueError("A direct body observation requires its own status exchange.")
+            action_request.task_receipt = idle_body_receipt(self.ghost, receipt.status_source_id)
         current_lines, planned, public = self.prepare_reply(action_request)
         current = "\n".join(item.text for item in current_lines)
         task_receipt = action_request.task_receipt
         # Receipt replies render the accepted evidence. Re-reading a run can
         # return its entire event history and does not prove any further work.
-        tools = [] if action_request.action_origin == "task_reply" else reply_tools(terminal_receipt=task_receipt is not None)
+        if action_request.arguments.minecraft_read:
+            tools = [tool for tool in reply_tools(terminal_receipt=True) if tool.name == "minecraft_observe"]
+        elif action_request.action_origin == "task_reply":
+            tools = []
+        else:
+            tools = reply_tools(terminal_receipt=task_receipt is not None)
         names = PromptNames(self.ghost.get_companion_name(), public.partner_name)
         request = AssistantRequest(
             task_result_supplied=task_receipt is not None,

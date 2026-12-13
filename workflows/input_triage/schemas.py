@@ -67,6 +67,8 @@ class InputTriageCheck(TriageCheck):
 
     record_scopes: dict[int, RecordScope] = Field(default_factory=dict[int, RecordScope])  # pm-lint: allow PM004 -- captured scopes by record ID
     shown_input_parts: dict[int, list[str]]  # pm-lint: allow PM004 -- each independently displayed source passage by event alias
+    allow_idle_status: bool = False
+    allow_report_reminder: bool = False
     malformed_claims: list[str] = Field(default_factory=list[str])
 
 
@@ -83,8 +85,12 @@ class InputClassification(TriageResult):
         for item in self.items:
             if not (0 <= item.urgency <= 1 and 0 <= item.relevance <= 1):
                 raise ValueError("Urgency and relevance must each be between 0 and 1.")
-            if item.body_operation is not None and not check.classify_body_operation:
-                raise ValueError("Body operations require an offered body target.")
+            if item.body_operation == "reminder":
+                if not check.allow_report_reminder:
+                    raise ValueError("Use reminder only for the offered pending body report.")
+            elif (item.body_operation is not None and not check.classify_body_operation
+                  and not (item.body_operation == "status" and check.allow_idle_status)):
+                raise ValueError("No body run is available to control. Use null or an offered read-only status.")
             if item.workflow_task is not None:
                 for clause in item.workflow_task.constraints:
                     if not any(clause in part for part in check.shown_input_parts[item.knoxel_id]):
@@ -160,6 +166,8 @@ class InputTriageRequest(BaseModel):
     renderer_returns: tuple[RuleReturn, ...] = ()
     tracing_warning: str = ""
     body_target: BodyRunTarget | None = None
+    allow_idle_status: bool = False
+    pending_report_id: int | None = None
     cycle: CycleRequest
     source_fingerprints: dict[int, str]  # pm-lint: allow PM004 -- original input fingerprints by knoxel ID
     guidance_tick: int | None
@@ -198,6 +206,8 @@ class EarlyTriageAssessment(BaseModel):
     source_fingerprints: dict[int, str]  # pm-lint: allow PM004 -- accepted input fingerprints by knoxel ID
     guidance_tick: int | None
     body_target: BodyRunTarget | None = None
+    allow_idle_status: bool = False
+    reminded_source_id: int | None = None
     result: TriageResult
     evidence: TriageEvidence
     reconsideration_epoch: int = Field(default=0, ge=0)

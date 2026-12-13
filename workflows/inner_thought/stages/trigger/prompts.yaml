@@ -51,6 +51,11 @@ attention_system_prompt: |
   concerns. Return only one JSON object: select, defer, or dismiss, with an
   honest reason. Select at most one actual supplied nomination identity.
 
+  To select a new nomination set nomination_id to its integer ID, leave
+  parked_receipt_id and displaced_receipt_id null, and set admitted_operation
+  to "". The nomination already supplies its operation. Only a parked or
+  displaced question needs an admitted_operation.
+
   Consider pending input, accepted focus, intentions, mental aperture, feelings,
   and the distinct proposal judgments. High interestingness is not a command.
   Desire, need pressure, and intensity can make exploration worthwhile without

@@ -10,8 +10,9 @@ from workflows.dialogue_assistant.schemas import ToolDescriptor
 
 TOOL_DESCRIPTORS: list[ToolDescriptor] = [
     ToolDescriptor(name="minecraft_observe", read_only=True,
-        description="Read current Minecraft inventory, position, and vitals. Starts no managed task. Numeric evidence only.",
-        parameters={"type": "object", "properties": {"include_image": {"type": "boolean", "default": False}}}),
+        description="Read current Minecraft inventory, position, and vitals. Optionally inspect the cell below. Starts no task.",
+        parameters={"type": "object", "properties": {"include_image": {"type": "boolean", "default": False},
+                                                     "include_ground": {"type": "boolean", "default": False}}}),
     ToolDescriptor(
         name="ghost_get",
         read_only=True,

@@ -6,7 +6,7 @@ from pydantic import ValidationError
 from pm.context_render.correction import CorrectionHistory
 from pm.llm.generation import GenerationSettings
 from pm.runs.role_io import PythonRoleFiles, read_request, write_report
-from workflows.inner_thought.pipeline import ModelProposalError
+from workflows.inner_thought.pipeline import InquiryCorrectionRejected, ModelProposalError
 from workflows.inner_thought.schemas import InnerRequest, ThoughtResult
 from workflows.inner_thought.stages.thought.rendering import inquiry_correction
 
@@ -33,9 +33,11 @@ class PrivateStageIOTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.assertIn(str(error), inquiry_correction(root, repairs, "first answer", error))
-            with self.assertRaises(ModelProposalError) as rejected:
+            with self.assertRaises(InquiryCorrectionRejected) as rejected:
                 inquiry_correction(root, repairs, "second answer", error)
             self.assertIs(rejected.exception.__cause__, error)
+            self.assertIn(str(error), rejected.exception.feedback)
+            self.assertNotIn(str(root), rejected.exception.feedback)
             self.assertEqual((root / "inquiry-rejected-001.txt").read_text(), "first answer\n" + str(error))
             self.assertEqual((root / "inquiry-rejected-002.txt").read_text(), "second answer\n" + str(error))
 

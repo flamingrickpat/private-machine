@@ -21,8 +21,8 @@ from simulation import rendering
 from simulation.actor_writer import ActorWriterRecipe, DEFAULT_ACTOR_RECIPE
 from simulation.actors import ConversationTurn, DeliveryEvidence
 from simulation.agents import Agents, StageContext, spoken_turn
-from simulation.director_review import ReviewCase, ReviewTask, StageAnswer
-from simulation.plans import Fact, ScenarioPlan, SceneCompletion, Step
+from simulation.director_review import ReviewCase, ReviewResult, ReviewTask, StageAnswer
+from simulation.plans import Fact, ScenarioPlan, SceneCompletion, Step, future_facts
 from simulation.run_files import RunFiles
 from simulation.studies.contracts import Trial
 from simulation.studies.targets import StudyAgent
@@ -114,15 +114,20 @@ def stage_context(archive: Archive, key: str, scene: str) -> StageContext:
             continue
         previous = ReviewCase.model_validate_json(store.read_input(prior))
         grants = previous.shown_to_judge(capture.built)
-        answers = [row.parsed for row in store.chain_attempts(prior) if row.status == "accepted" and row.parsed]
+        attempts = store.chain_attempts(prior)
+        if attempts and all(row.status == "rejected" for row in attempts):
+            continue
+        answers = [row.parsed for row in attempts if row.status == "accepted" and row.parsed]
         if len(answers) != 1:
             raise NoControllerEvidence("An earlier director judgment is unavailable.")
         answer = StageAnswer.model_validate_json(answers[0], context=grants)
-        if answer.blocking_findings():
+        verdict = Agents.stage_verdict(ReviewResult(build_id=prior, samples=len(attempts), answer=answer))
+        if verdict.failure:
             raise NoControllerEvidence("An earlier stage reported a failure.")
-        facts.extend(fact.fact_id for fact in answer.supported if fact.fact_id not in facts)
+        facts.extend(key for key in verdict.supported_fact_ids if key not in facts)
     companion = case.required.splitlines()[0].removeprefix("Companion: ")
     context = StageContext(
+        run_id=archive.state.id,
         scenario=archive.plan,
         stage=step,
         companion_name=companion,
@@ -260,8 +265,9 @@ def pair(archive: Archive, agent: StudyAgent, key: str) -> Writer:
     intent = frame.partition("\nPrivate intent: ")[2].partition("\nVoice guidance: ")[0]
     if scene == "Between scheduled events, the companion has sent a message.":
         cutoff = datetime.fromisoformat(frame.partition("\nCurrent time: ")[2].splitlines()[0])
-        if any(f.at is not None and 0 < (f.at - cutoff).total_seconds() < 60 for f in archive.plan.facts):
+        if any(0 < (step.at - cutoff).total_seconds() < 60 for step in archive.plan.steps):
             raise NoControllerEvidence("Reaction time is not precise enough to determine a future constraint.")
+        first_future = sum(step.at <= cutoff for step in archive.plan.steps)
     else:
         matches = [
             step
@@ -273,8 +279,8 @@ def pair(archive: Archive, agent: StudyAgent, key: str) -> Writer:
         ]
         if len(matches) != 1:
             raise NoControllerEvidence("No unique scheduled writer context.")
-        cutoff = matches[0].at
-    future = [fact for fact in archive.plan.facts if fact.at and fact.at > cutoff]
+        first_future = archive.plan.steps.index(matches[0]) + 1
+    future = future_facts(archive.plan, first_future)
     history: list[HistoricalLine] = []
     focus = "\n".join((scene, intent, original))
     with closing(sqlite3.connect(archive.ghost.resolve().as_uri() + "?mode=ro", uri=True)) as db:

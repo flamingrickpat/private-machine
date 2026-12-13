@@ -58,6 +58,11 @@ class PhaseReceipt(BaseModel):
     summary: str = ""
 
 
+def change_request_id(run_id: str, source_id: int) -> str:
+    """One ordinary management update per source, even across a repeated dispatch."""
+    return f"change:{run_id}:{source_id}"
+
+
 class ActionArguments(BaseModel):
     """Workflow arguments of one action.
 
@@ -299,7 +304,7 @@ class TriageItem(BaseModel):
     relevance: float = 0.0
     reasoning: str = ""
     evidence_ids: list[int] = Field(default_factory=list[int])
-    body_operation: Literal['stop', 'status', 'update', 'resume', 'yield'] | None = None
+    body_operation: Literal['stop', 'status', 'update', 'resume', 'yield', 'reminder'] | None = None
     workflow_task: WorkflowTaskRequest | None = None
 
 

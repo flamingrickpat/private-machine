@@ -30,6 +30,24 @@ class SetupError(ValueError):
     """An installation or local configuration needs an owner correction."""
 
 
+def publish_server_directory(staged: Path, server: Path) -> None:
+    """Let Windows release freshly copied files before publishing the installation.
+
+    Retry the rename alone for up to two seconds. A competing destination or
+    permanent access failure belongs to the caller.
+    """
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            staged.rename(server)
+            return
+        except PermissionError as error:
+            if (os.name != "nt" or error.winerror not in {5, 32, 33}
+                    or server.exists() or time.monotonic() >= deadline):
+                raise
+            time.sleep(0.1)
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -197,7 +215,7 @@ class LocalWorld:
                     source = self.installation / name
                     if source.is_dir():
                         shutil.copytree(source, staged / name)
-                staged.rename(server)
+                publish_server_directory(staged, server)
         (server / "config").mkdir(exist_ok=True)
         for name in ("agentic_babymode.json", "pickup-range-server.json"):
             shutil.copyfile(self.root / name, server / "config" / name)

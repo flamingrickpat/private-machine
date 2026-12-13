@@ -16,12 +16,14 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from pm.constants import STRUCTURE_BINDER_MAX
 from pm.context_render.compiler import BuildSnapshot, Candidate, ResolvedSpec, TaskContract
+from pm.context_render.images import ImageCatalog, resolve_media
 from pm.context_render.story import TimedStoryRecord, render_story, story_line
 from pm.context_render.turns import Role, Turn
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.generation import GenerationSettings, ResponseFormat
 from pm.llm.prompt_compiler import CompilerRuntime
 from pm.records.codelet_records import StructureRelation
+from pm.records.media import RecordImage, image_ids
 from pm.records.workspace import SELF_SHARD, ShardKey
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.schemas import BinderDisposition, BinderReceipt, StructureDraft
@@ -52,6 +54,7 @@ class BinderInput(BaseModel):
     broadcasts: tuple[str, ...]
     members: tuple[BinderMember, ...]
     targets: dict[str, ShardKey]  # pm-lint: allow PM004 -- authorized shard labels map to fragment identities
+    images: tuple[RecordImage, ...] = ()
 
     @classmethod
     def from_cycle(cls, work: CycleWork, view_ids: list[int]) -> Self:
@@ -73,9 +76,13 @@ class BinderInput(BaseModel):
         frame = f"{request.companion_name}'s private attention. Partner: {request.user_name}.\n{request.character_card}"
         if work.affect.felt or work.state_summary:
             frame += "\nCurrent feeling: " + (work.affect.felt or work.state_summary)
+        broadcasts = tuple(b.summary for b in work.state.broadcasts if b.summary.strip())
+        # Freeze only media cited by this binding task. A later replay has no live cycle to consult.
+        texts = (frame, stimuli, *broadcasts, *(member.story for member in members))
+        cited = {image_id for text in texts for image_id in image_ids(text)}
         return cls(invocation=request.run_id, ghost=str(request.self_entity_id) if request.self_entity_id else "unidentified",
             tick=work.state.tick_id, frame=frame, stimuli=stimuli,
-            broadcasts=tuple(b.summary for b in work.state.broadcasts if b.summary.strip()),
+            broadcasts=broadcasts, images=tuple(image for image in request.images if image.id in cited),
             members=tuple(members), targets=targets)  # pm-lint: allow PM005 -- frozen shard-label map
 
     def snapshot(self) -> BuildSnapshot:
@@ -86,20 +93,27 @@ class BinderInput(BaseModel):
                  "(one target shard). Optional relations link positions within that group's members array, "
                  "counting from 1, e.g. {\"source\":1,\"relation\":\"contradicts\",\"target\":2}. "
                  'When no group earns attention, return {"structures":[]}.')
+        catalog = ImageCatalog(self.images)
+
+        def render(role: Role, text: str) -> Turn:
+            # Each option must be self-contained. Fitting can omit another member with the same image.
+            turn, = resolve_media((Turn(role, text),), catalog)
+            return turn
+
         candidates = [
-            Candidate(key="identity", source="frame", required=True, turn=Turn(Role.System, self.frame)),
+            Candidate(key="identity", source="frame", required=True, turn=render(Role.System, self.frame)),
             Candidate(key="rules", source="rules", required=True, turn=Turn(Role.User, rules)),
             Candidate(key="stimulus", source="stimuli", required=True,
-                turn=Turn(Role.User, "Current stimulus (context only):\n" + (self.stimuli or "(none)"))),
+                turn=render(Role.User, "Current stimulus (context only):\n" + (self.stimuli or "(none)"))),
         ]
         for number, summary in enumerate(self.broadcasts, start=1):
             candidates.append(Candidate(key=f"broadcast-{number}", source="broadcasts", salience=0.1,
-                turn=Turn(Role.User, f"Earlier private broadcast {number} (context only): {summary}")))
+                turn=render(Role.User, f"Earlier private broadcast {number} (context only): {summary}")))
         for member in self.members:
             # The durable or pending ID lives in this frozen BinderInput. The compiler key is the
             # local option identity; a broadcast or a number within its text cannot confer membership.
             candidates.append(Candidate(key=member.label, source="members", salience=member.activation,
-                turn=Turn(Role.User, f"{member.label} | {member.story}")))
+                turn=render(Role.User, f"{member.label} | {member.story}")))
         return BuildSnapshot(invocation_id=self.invocation, phase=BINDER, state_revision=self.tick,
             scope=f"ghost:{self.ghost}", query=self.stimuli, candidates=tuple(candidates))
 

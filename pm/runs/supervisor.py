@@ -122,6 +122,7 @@ class ManagedRunSupervisor:
         stage_model: LazyStageModel | None = None,
         profiler: CognitionProfiler | None = None,
         admission_closed: threading.Event | None = None,
+        checkpoint: threading.Event | None = None,
     ) -> None:
         self.ghost = ghost
         self.runtime_root = Path(runtime_root)
@@ -140,11 +141,13 @@ class ManagedRunSupervisor:
         self._lock = threading.RLock()
         self._stopping = threading.Event()
         self._admission_closed = admission_closed if admission_closed is not None else threading.Event()
+        self._checkpoint = checkpoint if checkpoint is not None else threading.Event()
         self._updates = threading.Condition(self._lock)
         self._cancels: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._retiring_threads: dict[threading.Thread, str] = {}
         self._pending: dict[str, ParkedRunPointer] = {}
+        self._answers_on_thaw: set[str] = set()
         self._worker_locks: dict[str, ProcessLock] = {}
         for run_id, row in ghost.managed_runs.items():
             if row["state"] == "waiting_for_input" and row.get("resume_phase") and row["workflow_name"] in self.workflows:
@@ -170,22 +173,30 @@ class ManagedRunSupervisor:
 
     # ------------------------------------------------------------- table
 
-    def receipts(self) -> dict[str, dict]:
+    def receipts(self) -> dict[str, ManagedRunData]:  # pm-lint: allow PM004 -- receipts keyed by run ID
         """Return every stored row, read under the store lock one run at a time."""
         with self.ghost.lock:
             ids = list(self.ghost.managed_runs)
-        return {run_id: self.get(run_id) for run_id in ids}
+        return {run_id: self.status(run_id) for run_id in ids}  # pm-lint: allow PM005 -- run ID to typed receipt
 
     def idle(self) -> bool:
         """Return True when no managed worker can currently make progress."""
-        with self._lock:
-            return all(not thread.is_alive() or run_id in self._pending
-                       for run_id, thread in self._threads.items())
+        # A parked kernel releases its thread. A resumed worker and a
+        # retiring worker can briefly share an ID and both must drain.
+        return not self.active_worker_ids()
+
+    def admission_closed(self) -> bool:
+        """A reversible checkpoint and a permanent shutdown both fence new work.
+
+        Keep this read lock-free. Catalogue reads also occur under the store
+        lock, which must never wait for the supervisor lock.
+        """
+        return self._checkpoint.is_set() or self._admission_closed.is_set()
 
     def wait_for_stop(self, cancel: threading.Event) -> None:
         """Release a worker that explicitly waits at a stop boundary."""
         while not cancel.wait(.1):
-            if self._admission_closed.is_set():
+            if self.admission_closed():
                 cancel.set()
                 return
 
@@ -259,7 +270,14 @@ class ManagedRunSupervisor:
                 path, lock = None, None
             try:
                 with self.ghost.lock:
-                    known = receipt.run_id in self.ghost.managed_runs
+                    previous = self.ghost.managed_runs.get(receipt.run_id)
+                    known = previous is not None
+                    # Keep the original action as causal authority. A new epoch
+                    # or instruction can act again on a world that has moved on.
+                    if (receipt.singleton_key and receipt.state in ACTIVE_STATES
+                            and (previous is None or receipt.execution_epoch > previous["execution_epoch"]
+                                 or receipt.revision > previous["revision"])):
+                        receipt.admitted_through_id = max(self.ghost.all_knoxels, default=0)
                 if known and self._read_control(receipt.run_id).get("control_version", 0) > receipt.control_version:
                     raise ManagedRunError("The accepted Ghost control receipt changed. Read it again before writing.")
                 if path is not None and path.exists():
@@ -317,7 +335,7 @@ class ManagedRunSupervisor:
         state: str,
         latest_event: str,
         changes: RunTransitionChanges = RunTransitionChanges(),
-    ) -> dict:
+    ) -> ManagedRunData:
         """Move an active run to one state and persist the row before returning.
 
         A terminal row cannot be moved again, so a late worker update cannot
@@ -393,8 +411,8 @@ class ManagedRunSupervisor:
             existing = self._find_by_action(action_id)
             if existing is not None:
                 return ManagedRunReceipt.from_dict(existing).to_dict()
-            if self._admission_closed.is_set():
-                raise ManagedRunError("PM is shutting down and cannot start a new workflow.")
+            if self.admission_closed():
+                raise ManagedRunError("PM is saving or shutting down and cannot start a new workflow.")
             if workflow_name not in self.workflows:
                 receipt = ManagedRunReceipt(
                     run_id=run_id or uuid.uuid4().hex,
@@ -707,8 +725,7 @@ class ManagedRunSupervisor:
                 self._transition(run_id, state="waiting_for_input", latest_event=f"waiting for answer: {result.question}", changes=RunTransitionChanges(question_id=str(result.question_id or ""), resume_phase=str(result.resume_phase or ""), parked_state=TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_python(saved)))
                 self._emit(run_id, "waiting_for_input", fields=RunEventFields(question_id=result.question_id, question=result.question))
                 parked = ManagedRunReceipt.from_dict(self.get(run_id))
-                if (not self._admission_closed.is_set() and spec.resumable
-                        and parked.revision > max(parked.applied_revision, started_revision)):
+                if spec.resumable and parked.revision > max(parked.applied_revision, started_revision):
                     self._resume_with_answer(parked, parked.question_id, parked.instructions,
                                              automatic=True)
                 return
@@ -799,6 +816,13 @@ class ManagedRunSupervisor:
         """Return the latest durable receipt of one run."""
         return ManagedRunReceipt.from_dict(self.get(run_id)).to_dict()
 
+    @staticmethod
+    def _amend_instructions(original: str, latest: str) -> str:
+        """Keep the original goal and give a new direction priority over it."""
+        if not latest.strip() or latest.strip() == original.strip():
+            return original
+        return f"{original}\nLatest player instruction (supersedes earlier directions where they conflict): {latest}"
+
     def update(self, run_id: str, instructions: str, *, request_id: str = "",
                expected_epoch: int | None = None, amend: bool = False) -> ManagedRunData:
         """Queue one instruction revision. Duplicate request IDs are idempotent."""
@@ -806,6 +830,8 @@ class ManagedRunSupervisor:
             current = ManagedRunReceipt.from_dict(self.get(run_id))
             if request_id and request_id in current.request_ids:
                 return current.to_dict()
+            if self.admission_closed():
+                raise ManagedRunError("PM is saving or shutting down and cannot revise a workflow.")
             if expected_epoch is not None and current.execution_epoch != expected_epoch:
                 raise ManagedRunError(f"Run {run_id} changed epoch before the instruction could be updated.")
             if current.state not in ACTIVE_STATES:
@@ -822,7 +848,7 @@ class ManagedRunSupervisor:
                     return self._persist(current)
                 return current.to_dict()
             if amend:
-                instructions = f"{current.instructions}\nLatest player instruction (supersedes earlier directions where they conflict): {instructions}"
+                instructions = self._amend_instructions(current.instructions, instructions)
             current.instructions = instructions
             current.revision += 1
             current.latest_event = f"instruction revision {current.revision} queued"
@@ -850,7 +876,7 @@ class ManagedRunSupervisor:
                 while (not self._cancels[run_id].is_set()
                        and self.get(run_id)["state"] != "cancelled"
                        and self.get(run_id)["revision"] <= self.get(run_id)["applied_revision"]):
-                    if self._admission_closed.is_set():
+                    if self.admission_closed():
                         self._cancels[run_id].set()
                         break
                     self._updates.wait(0.1)
@@ -900,7 +926,8 @@ class ManagedRunSupervisor:
                 self._cancels[run_id].set()
             return cancelled
 
-    def resume(self, run_id: str, *, request_id: str = "") -> dict:
+    def resume(self, run_id: str, *, request_id: str = "", instructions: str = "",
+               expected_epoch: int | None = None) -> ManagedRunData:
         """Explicitly resume retained body intent with a new worker epoch.
 
         Cancelled, failed, and interrupted body runs retain their identity.
@@ -911,8 +938,10 @@ class ManagedRunSupervisor:
             current = ManagedRunReceipt.from_dict(self.get(run_id))
             if request_id and request_id in current.resume_requests:
                 return current.to_dict()
-            if self._admission_closed.is_set():
-                raise ManagedRunError("PM is shutting down and cannot resume a workflow.")
+            if self.admission_closed():
+                raise ManagedRunError("PM is saving or shutting down and cannot resume a workflow.")
+            if expected_epoch is not None and current.execution_epoch != expected_epoch:
+                raise ManagedRunError(f"Run {run_id} changed epoch before this resume request.")
             spec = self.workflows.get(current.workflow_name)
             retained_dispatch = spec is not None and spec.dispatch_reservation is not None and spec.dispatch_reservation.owner() == run_id
             if spec is None or not (spec.resumable or retained_dispatch):
@@ -939,6 +968,12 @@ class ManagedRunSupervisor:
                         resource.authorize_resume(run_id)
                     except BodyBusy as error:
                         raise ManagedRunError(str(error)) from error
+                # Commit the revision and the new epoch together. A follow-up
+                # update could otherwise race the first physical action.
+                revised = self._amend_instructions(current.instructions, instructions)
+                if revised != current.instructions:
+                    current.instructions = revised
+                    current.revision += 1
                 current.interrupted_from = current.state
                 current.singleton_key = self._singleton_key(current.workflow_name)
                 current.state, current.updates_open = "accepted", True
@@ -957,19 +992,34 @@ class ManagedRunSupervisor:
                 self._worker_locks.pop(run_id, None)
                 raise
 
-    def answer(self, run_id: str, question_id: str, answer: str) -> dict:
+    def answer(self, run_id: str, question_id: str, answer: str) -> ManagedRunData:
         """Deliver a correlated answer and resume the suspended run."""
         with self._lock:
             current = ManagedRunReceipt.from_dict(self.get(run_id))
             return self._resume_with_answer(current, question_id, answer)
 
+    def resume_checkpoint_answers(self) -> None:
+        """Finish revisions accepted before freeze if this process thaws.
+
+        A cold start deliberately never replays executable work. A question
+        with no accepted revision is still waiting for a real player answer.
+        """
+        with self._lock:
+            for run_id in tuple(self._answers_on_thaw):
+                current = ManagedRunReceipt.from_dict(self.status(run_id))
+                self._answers_on_thaw.discard(run_id)
+                if current.state == "waiting_for_input" and current.revision > current.applied_revision:
+                    self._resume_with_answer(current, current.question_id, current.instructions, automatic=True)
+
     def _resume_with_answer(self, current: ManagedRunReceipt, question_id: str, answer: str,
-                            *, automatic: bool = False) -> dict:
+                            *, automatic: bool = False) -> ManagedRunData:
         """Commit the answer and any new instruction together while holding the supervisor lock."""
-        if self._admission_closed.is_set():
+        if self.admission_closed():
             if automatic:
+                if self._checkpoint.is_set():
+                    self._answers_on_thaw.add(current.run_id)
                 return current.to_dict()
-            raise ManagedRunError("PM is shutting down and cannot resume a parked workflow.")
+            raise ManagedRunError("PM is saving or shutting down and cannot resume a parked workflow.")
         run_id = current.run_id
         pending = self._pending.get(run_id)
         if current.state != "waiting_for_input" or pending is None:
@@ -994,11 +1044,13 @@ class ManagedRunSupervisor:
             "question_id": current.question_id,
             "resume_phase": pending["resume_phase"],
         }
+        self._pending.pop(run_id)
+        self._answers_on_thaw.discard(run_id)
         self._launch(current, resume=True, payload=payload)
         self._emit(run_id, "answered", fields=RunEventFields(question_id=current.question_id))
         return receipt
 
-    def terminate(self, run_id: str, *, request_id: str = "", expected_epoch: int | None = None) -> dict:
+    def terminate(self, run_id: str, *, request_id: str = "", expected_epoch: int | None = None) -> ManagedRunData:
         """Cancel through the owned signal and retain a stable request ID.
 
         Replaying an acknowledged cancel must not cancel a later resumed epoch.

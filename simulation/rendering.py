@@ -249,15 +249,16 @@ def day_input(request: DayRequest, instruction: str, schema: str) -> SimulationP
 
 
 def stage_input(context: StageContext) -> SimulationPromptInput:
+    start = context.scene_start()
     eligible = set(context.stage.fact_ids) | set(context.delivered_fact_ids)
     required = f"Companion: {context.companion_name}\nCurrent scene:\n{scene_text(context.stage)}\nRelevant facts:\n"
     required += "\n".join(fact_text(fact) for fact in context.scenario.facts if fact.id in eligible)
     required += "\nAlready delivered facts: " + ", ".join(context.delivered_fact_ids)
     required += "\nCurrent-stage deliveries:\n" + "\n".join(
-        delivery_text(turn) for turn in context.conversation if turn.timestamp >= context.stage.at)
+        delivery_text(turn) for turn in context.conversation[start:])
     earlier = tuple(PromptEvidence(f"delivery:{index}", delivery_text(turn),
                                   1 + index / max(1, len(context.conversation)), index)
-                    for index, turn in enumerate(context.conversation) if turn.timestamp < context.stage.at)
+                    for index, turn in enumerate(context.conversation[:start]))
     return SimulationPromptInput("simulation stage judgment", "", None, required, earlier)
 
 

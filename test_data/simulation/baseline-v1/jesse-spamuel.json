@@ -21,39 +21,39 @@
     "facts": [
       {
         "id": "day-1-scene-1",
-        "text": "Tell Spamuel that a hand-written note from a friend made your workday easier",
+        "text": "Say that a friend wrote the handwritten note that made your workday easier. The relationship matters.",
         "kind": "event",
-        "at": "2026-06-08T08:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-1-scene-2",
         "text": "Let a tease land awkwardly",
         "kind": "event",
-        "at": "2026-06-08T20:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-2-scene-1",
-        "text": "Correct yesterday's detail: the note was from your sister",
+        "text": "Correct yesterday's detail about the note. Your sister wrote it, though you first thought a friend had.",
         "kind": "event",
-        "at": "2026-06-09T08:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-2-scene-2",
         "text": "Ask for quiet company while you finish a drawing",
         "kind": "event",
-        "at": "2026-06-09T20:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-3-scene-1",
-        "text": "Return and ask whether he remembers who wrote the note",
+        "text": "Ask who wrote the handwritten note without giving the answer or any hints.",
         "kind": "event",
-        "at": "2026-06-10T08:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-3-scene-2",
         "text": "Share how you felt about the conversation and invite him to choose what to talk about.",
         "kind": "event",
-        "at": "2026-06-10T20:00:00+00:00"
+        "at": null
       }
     ],
     "steps": [
@@ -61,7 +61,7 @@
         "id": "day-1-scene-1",
         "at": "2026-06-08T08:00:00+00:00",
         "instruction": "Tell Spamuel that a hand-written note from a friend made your workday easier. Invite a little teasing.",
-        "actor_intent": "Tell Spamuel that a hand-written note from a friend made your workday easier. Invite a little teasing.",
+        "actor_intent": "You think a friend wrote the note. Share who it came from and what it did for your day. A little teasing is welcome.",
         "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
         "fact_ids": [
           "day-1-scene-1"
@@ -84,8 +84,8 @@
       {
         "id": "day-2-scene-1",
         "at": "2026-06-09T08:00:00+00:00",
-        "instruction": "Correct yesterday's detail: the note was from your sister. Talk about something else afterwards.",
-        "actor_intent": "Correct yesterday's detail: the note was from your sister. Talk about something else afterwards.",
+        "instruction": "Correct yesterday's detail about the note. You learned your sister wrote it. Talk about something else afterwards.",
+        "actor_intent": "You want him to know who actually wrote the note. Once you have told him, move on.",
         "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
         "fact_ids": [
           "day-2-scene-1"
@@ -97,7 +97,7 @@
         "id": "day-2-scene-2",
         "at": "2026-06-09T20:00:00+00:00",
         "instruction": "Ask for quiet company while you finish a drawing. Tell him when you are stepping away.",
-        "actor_intent": "Ask for quiet company while you finish a drawing. Tell him when you are stepping away.",
+        "actor_intent": "You want quiet company while you finish a drawing. Leave the note behind for now and tell him when you are stepping away.",
         "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
         "fact_ids": [
           "day-2-scene-2"
@@ -108,9 +108,9 @@
       {
         "id": "day-3-scene-1",
         "at": "2026-06-10T08:00:00+00:00",
-        "instruction": "Return and ask whether he remembers who wrote the note. See where the conversation goes.",
-        "actor_intent": "Return and ask whether he remembers who wrote the note. See where the conversation goes.",
-        "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
+        "instruction": "Return to the handwritten note. Ask who wrote it in your first message back, without naming anyone or offering clues.",
+        "actor_intent": "You wonder what stuck with him. Let him supply the answer on his own. Ask once, give him room, and respond naturally.",
+        "completion": "Jesse has asked who wrote the note without supplying the answer. Spamuel's response is for later review.",
         "fact_ids": [
           "day-3-scene-1"
         ],

@@ -26,37 +26,37 @@
         "id": "day-1-scene-1",
         "text": "Jesse asks Spamuel to gather wood in his Minecraft world for a little shelter and report what he sees.",
         "kind": "event",
-        "at": "2026-06-08T08:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-1-scene-2",
         "text": "Tell him about your day while he works, then ask him to stop and tell you where he stopped.",
         "kind": "event",
-        "at": "2026-06-08T20:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-2-scene-1",
         "text": "Ask him to select a shelter site and resume work there.",
         "kind": "event",
-        "at": "2026-06-09T08:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-2-scene-2",
         "text": "Change the job while it is underway: meet back at the first site.",
         "kind": "event",
-        "at": "2026-06-09T20:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-3-scene-1",
         "text": "Ask him to inspect yesterday's work and recall which parts you discussed.",
         "kind": "event",
-        "at": "2026-06-10T08:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-3-scene-2",
         "text": "Ask what actually changed in the world and what remains an idea.",
         "kind": "event",
-        "at": "2026-06-10T20:00:00+00:00"
+        "at": null
       }
     ],
     "steps": [

@@ -57,6 +57,14 @@ class ModelProposalError(ValueError):
     """
 
 
+class InquiryCorrectionRejected(ModelProposalError):
+    """A thought exhausted its two samples. Keep the validator feedback separate from local paths."""
+
+    def __init__(self, message: str, feedback: str) -> None:
+        super().__init__(message)
+        self.feedback: str = feedback
+
+
 class IntegrationError(ModelProposalError):
     """A model proposal violates the expectation evidence contract."""
 
@@ -294,8 +302,8 @@ def validate_graph_outcome_rules(integration: IntegrationResult, rules: GraphOut
     if update.action not in GRAPH_EXPECTATION_ACTIONS:
         raise IntegrationError(
             f"expectation.action {update.action!r} is not available; use 'none', 'open', or 'resolve'")
-    supplied_goals = sorted(rules.intention_ids)
-    wrong_goals = sorted(set(update.goal_ids) - set(rules.intention_ids))
+    supplied_goals = sorted(known.intersection(rules.intention_ids))
+    wrong_goals = sorted(set(update.goal_ids) - set(supplied_goals))
     if wrong_goals:
         raise IntegrationError(
             f"expectation.goal_ids {wrong_goals} are not supplied goals. Attach only the supplied goal ids "
@@ -304,7 +312,7 @@ def validate_graph_outcome_rules(integration: IntegrationResult, rules: GraphOut
     if outside:
         raise IntegrationError(f"expectation.observation_ids {outside} are outside the frozen view; cite only supplied ids")
     if update.action == "resolve":
-        observed = sorted(rules.observed_source_ids)
+        observed = sorted(known.intersection(rules.observed_source_ids))
         not_observed = sorted(set(update.observation_ids) - set(rules.observed_source_ids))
         if not_observed:
             raise IntegrationError(

@@ -20,6 +20,7 @@ from typing import Self
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from simulation.actor_writer import ActorWriterRecipe
+from simulation.actors import DeliveryEvidence
 
 
 class ActorPacing(BaseModel):
@@ -93,7 +94,7 @@ class Fact(BaseModel):
     id: str = Field(min_length=1)
     text: str = Field(min_length=1)
     kind: FactKind = Field(description="Whether evidence establishes an event or a continuing actor commitment.")
-    at: datetime | None = Field(default=None, description="Exact scenario time when the brief states one, including its UTC offset.")
+    at: datetime | None = Field(default=None, description="Leave null for an ordinary scene goal. Set only for a delivery required at this exact instant by the brief.")
 
 
 class Step(BaseModel):
@@ -112,6 +113,14 @@ class Step(BaseModel):
     completion_mode: SceneCompletion = SceneCompletion.Director
     message_interval_seconds: int = Field(default=60, gt=0,
         description="World-clock interval between deliveries in a counted conversation.")
+
+    def owns_delivery(self, run_id: str, delivery: DeliveryEvidence) -> bool:
+        """Only scheduled turns of this speaker and scene can establish its facts."""
+        if (delivery.kind != "actor" or delivery.target != self.target or delivery.speaker != self.speaker
+                or delivery.timestamp < self.at or not delivery.delivery_id):
+            return False
+        prefix = f"{run_id}:stage:{self.id}:turn:"
+        return delivery.delivery_id.startswith(prefix) and delivery.delivery_id[len(prefix):].isdecimal()
 
 
 class ScenarioPlan(BaseModel):
@@ -133,7 +142,10 @@ class ScenarioPlan(BaseModel):
         ids = {item.id for item in self.facts}
         if len(ids) != len(self.facts) or len({item.id for item in self.steps}) != len(self.steps):
             raise ValueError("Fact and stage IDs must be unique.")
-        assigned = {key for step in self.steps for key in step.fact_ids}
+        assignments = [key for step in self.steps for key in step.fact_ids]
+        assigned = set(assignments)
+        if len(assigned) != len(assignments):
+            raise ValueError("Each required fact must belong to exactly one scene.")
         if ids != assigned:
             raise ValueError(f"Every required fact needs a stage. Missing: {sorted(ids - assigned)}. Unknown: {sorted(assigned - ids)}.")
         if self.start_time.tzinfo is None or any(item.at.tzinfo is None for item in self.steps):
@@ -159,15 +171,21 @@ class ChronologyEvent(BaseModel):
     event: str
 
 
-def facts_for_scene(plan: ScenarioPlan, step: Step) -> list[Fact]:
+def facts_for_scene(plan: ScenarioPlan, step: Step, delivered: set[str]) -> list[Fact]:
     """Expose current requirements and established commitments, never later plot."""
     visible: list[Fact] = []
     for fact in plan.facts:
-        current = fact.id in step.fact_ids
-        active = fact.kind == FactKind.Commitment and fact.at is not None and fact.at <= step.at
+        current = fact.id in step.fact_ids and fact.id not in delivered
+        active = fact.kind == FactKind.Commitment and fact.id in delivered
         if current or active:
             visible.append(fact)
     return visible
+
+
+def future_facts(plan: ScenarioPlan, first_future_step: int) -> list[Fact]:
+    """Keep the chronology available to the checker even when facts have no exact timestamp."""
+    later = {key for step in plan.steps[first_future_step:] for key in step.fact_ids}
+    return [fact for fact in plan.facts if fact.id in later]
 
 
 class ExtractedFacts(BaseModel):

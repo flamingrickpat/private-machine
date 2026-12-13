@@ -1,4 +1,4 @@
-﻿"""Exercise the host decisions between a reviewer, its writer and the delivery ledger."""
+"""Exercise the host decisions between a reviewer, its writer and the delivery ledger."""
 from datetime import datetime, timezone
 import unittest
 
@@ -45,3 +45,16 @@ class DirectorReviewTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             StageAnswer.model_validate_json('{"step_complete":true,"findings":[],'
                 '"supported":[{"fact_id":"invitation","delivery_ids":["other-recipient"]}]}', context=case)
+
+    def test_stage_director_sees_exact_time_restriction_before_citing_later_turns(self) -> None:
+        case = ReviewCase(task=ReviewTask.Stage, required="turn:8 I am drawing. turn:9 Who wrote it?",
+            subject="Who wrote it?", optional=(), allowed_evidence=(
+                FactDeliveries(fact_id="note", delivery_ids=("turn:8",)),
+                FactDeliveries(fact_id="author", delivery_ids=("earlier:2", "turn:8", "turn:9"))),
+            earlier_source_by_delivery={"earlier:2": "delivery:2"})
+        contract = next(row for row in case.snapshot("review").candidates if row.key == "rules")
+        self.assertIn("Only eligible delivery IDs for note: turn:8", contract.turn.content.text.splitlines())
+        self.assertNotIn("earlier:2", contract.turn.content.text)
+        with self.assertRaisesRegex(ValidationError, "Eligible delivery IDs for note: turn:8"):
+            StageAnswer.model_validate_json('{"step_complete":true,"findings":[],'
+                '"supported":[{"fact_id":"note","delivery_ids":["turn:9"]}]}', context=case)

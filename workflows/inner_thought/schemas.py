@@ -164,7 +164,7 @@ class GraphOutcomeRules(BaseModel):
     The integrate stage checks a proposal against it inside its correction
     loop, so a model mistake that ``capture_graph_outcome`` or
     ``stage_graph_outcome`` would refuse is asked again instead of reaching the
-    store owner. It is never rendered into a prompt. A linear-pipeline
+    store owner. The prompt lists only the IDs of displayed records. A linear-pipeline
     integration carries no rules; its store owner is a different function.
     """
 

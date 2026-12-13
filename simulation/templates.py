@@ -113,6 +113,21 @@ class DayRequest(BaseModel):
     previous_scenes: list[Step]
 
 
+class DailyPlan(ScenarioPlan):
+    """A generated exact delivery time needs an instruction independent of the scene schedule."""
+
+    timing_sources: dict[str, str] = Field(default_factory=dict[str, str],
+        description="For each non-null fact.at, map its fact ID to the exact timing instruction in the brief or scheduled events.")
+
+    def check_timing(self, request: DayRequest) -> None:
+        timed = {fact.id for fact in self.facts if fact.at is not None}
+        if timed != self.timing_sources.keys():
+            raise ValueError("Set fact.at=null for ordinary scene goals. Supply timing_sources only for explicit exact delivery times.")
+        for key, source in self.timing_sources.items():
+            if not source.strip() or (source not in request.brief and source not in request.director.scheduled_events):
+                raise ValueError(f"Quote the explicit timing requirement for {key} from the brief or scheduled events, or set fact.at=null.")
+
+
 def generate_plan(template: SimulationTemplate, agents: Agents, profile: ActorProfile) -> ScenarioPlan:
     """Generate one reviewed-shape daily plan at a time and retain progress.
 
@@ -143,7 +158,10 @@ def generate_plan(template: SimulationTemplate, agents: Agents, profile: ActorPr
         daily = agents.call(SimulationOperation.DayPlan,
             "Plan only day_number of an eventful text-based AI companion simulation. The brief and director "
             "define the whole arc. Respect scheduled_events and previous_scenes. Create exactly one step at "
-            "each supplied scene_time. Mix mundane chat, consequences, and developing story threads. "
+            "each supplied scene_time. Those times open scenes. Ordinary goals have fact.at=null and "
+            "can emerge over several turns. Set fact.at only if the brief or scheduled_events explicitly "
+            "requires delivery at that exact instant. Quote any such requirement in timing_sources. "
+            "Mix mundane chat, consequences, and developing story threads. "
             "The user and companion are separate: no physical co-presence or physical companion actions. "
             "Romance, flirting, disagreement, remorse and joy can develop if the characters choose. "
             "Never require the companion to consent, love, forgive, agree, or produce a particular response. "
@@ -153,7 +171,7 @@ def generate_plan(template: SimulationTemplate, agents: Agents, profile: ActorPr
             "from initial choices. Use event or commitment kinds, unique IDs, assigned fact_ids and semantic "
             "completion conditions. Not every exchange needs drama. Avoid checklist dialogue. "
             "start_time is the first scene_time. All timestamps retain the supplied UTC offset.",
-            payload, schema=ScenarioPlan)
+            payload, schema=DailyPlan)
         prefix = f"d{day + 1}-"
         for fact in daily.facts:
             scoped_fact = fact.model_copy()

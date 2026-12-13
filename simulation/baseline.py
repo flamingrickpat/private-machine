@@ -137,7 +137,7 @@ class BaselineCampaign:
     def measure_first_exchange(self, engine: RunEngine) -> None:
         """Run this scenario alone until its first answered delivery or completed stage, then drain."""
         progress = CampaignProgress.model_validate(engine.view())
-        if progress.has_exchange() or progress.status == "completed":
+        if progress.has_exchange() or progress.status in {"completed", "incomplete"}:
             return
         engine.start()
         thread = engine.thread
@@ -158,12 +158,14 @@ class BaselineCampaign:
         finally:
             thread.join()
         result = RunProgress.model_validate(engine.view())
-        if result.status not in {"paused", "completed"}:
+        if result.status not in {"paused", "completed", "incomplete"}:
             raise RuntimeError(f"Isolated exchange ended {result.status}: {engine.root}")
 
     def launch(self, resume: bool, layout: MinecraftSetup | None = None,
-               services: LocalWorld | None = None) -> None:
+               services: LocalWorld | None = None) -> bool:
+        """Return false if a schedule ended with unconfirmed scenes. Other runs can still finish."""
         self.check_inputs()
+        confirmed = True
         engines: list[RunEngine] = []
         locks = ExitStack()
         try:
@@ -177,11 +179,15 @@ class BaselineCampaign:
                     status = run.progress().status
                     if status == "completed":
                         continue
+                    if status == "incomplete":
+                        confirmed = False
+                        print(f"{run.root.name} ended incomplete. Review Required facts in the simulation browser.")
+                        continue
                     if status in {"starting", "running", "pausing", "stopping"}:
                         raise RuntimeError(f"{run.root} already has an active controller ({status}).")
                 pending.append(run)
             if not pending:
-                return
+                return confirmed
             self.check_bodies(pending, layout)
             for run in pending:
                 if run.root.exists():
@@ -196,7 +202,7 @@ class BaselineCampaign:
             if len(engines) > 1:
                 for engine in engines:
                     self.measure_first_exchange(engine)
-            ready = [engine for engine in engines if engine.view()["status"] != "completed"]
+            ready = [engine for engine in engines if engine.view()["status"] not in {"completed", "incomplete"}]
             for engine in ready:
                 engine.start()
             while any(engine.thread is not None and engine.thread.is_alive() for engine in engines):
@@ -214,8 +220,13 @@ class BaselineCampaign:
                 status = engine.view()["status"]
                 if status == "stopped" and (engine.root / "STOP").exists():
                     continue
+                if status == "incomplete":
+                    confirmed = False
+                    print(f"{engine.root.name} ended incomplete. Review Required facts in the simulation browser.")
+                    continue
                 if status != "completed":
                     raise RuntimeError(f"Inspect {engine.root}: {engine.view()['status']}")
+            return confirmed
         finally:
             for engine in engines:
                 if engine.thread is not None and engine.thread.is_alive():
@@ -231,7 +242,7 @@ class BaselineCampaign:
         roots: list[Path] = []
         for run in self.runs:
             progress = run.progress()
-            if progress.status not in {"completed", "failed", "paused", "stopped", "crashed"}:
+            if progress.status not in {"completed", "incomplete", "failed", "paused", "stopped", "crashed"}:
                 raise ValueError(f"Quiesce {run.scenario} before export: {progress.status}")
             roots.append(run.root)
         write_bundle(roots, destination)
@@ -277,10 +288,11 @@ def main() -> None:
             from simulation.baseline_metrics import measure_run
             for run in campaign.runs:
                 print(run.scenario, measure_run(run.root).model_dump_json(indent=2))  # pm-lint: allow PM007 -- CLI output
-        case "launch":
-            campaign.launch(resume=False)
-        case "resume":
-            campaign.launch(resume=True)
+        case "launch" | "resume":
+            if not campaign.launch(resume=args.operation == "resume"):
+                raise SystemExit(1)
+        case _:
+            parser.error(f"Unknown campaign operation {args.operation}.")
 
 
 if __name__ == "__main__":

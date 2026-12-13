@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from pm import vclock
 
-from datetime import datetime, timezone
 from threading import Event
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -23,11 +22,12 @@ from workflows.entity_context.projection import EntityContextChanged, expect_ent
 from workflows.main_cognition.experience import utterance_metadata
 from workflows.public_speech.publication_control import PublicationControl
 from workflows.public_speech.speech_text import reject_classifier_report, validate_public_speech
-from workflows.public_speech.dependencies import InteractionContextChanged, validate_dependencies
+from workflows.public_speech.dependencies import InteractionContextChanged, latest_partner_input, validate_dependencies
 
 if TYPE_CHECKING:
     from pm.memory.store import MemoryStore
     from workflows.public_speech.public_context import ActionOrigin, PublicContext
+    from workflows.public_speech.task_receipts import TaskReceipt
 
 
 class _ExchangeLifecycle(BaseModel):
@@ -69,6 +69,59 @@ def retire_answered_action(ghost: MemoryStore, action: RecordBase, reply_ids: se
     ghost.commit(changes)
 
 
+def retire_obsolete_minecraft_reply(ghost: MemoryStore, receipt: TaskReceipt | None, *,
+                                    action_id: int | None, source_id: int,
+                                    control: PublicationControl | None = None) -> str:
+    """Retire only the unsent speech, leaving the worker, evidence and new exchange intact.
+
+    The caller holds the publication lock. An admission can be overtaken by its
+    result even without another user message. A queued task reply retains its
+    original stimulus even if context capture happened after a newer message.
+    """
+    if receipt is None or receipt.workflow_name not in {"minecraft", "minecraft_project"} or action_id is None:
+        return ""
+    view = ghost.snapshot(capture=False)
+    source = view.get(source_id)
+    if not isinstance(source, Feature):
+        raise TypeError(f"Minecraft reply {action_id} needs an exchange. Got record {source_id}.")
+    latest = latest_partner_input(view, partner_entity_id=source.entity_id or None,
+                                  partner_name=source.source, scopes=[source.scope])
+    reminders: set[int] = set()
+    if control is not None and receipt.report_source_id == source_id:
+        if control.classification_pending():
+            return ""
+        reminders = control.report_reminders(source_id)
+    replacement: int
+    if latest is not None and latest > source.id and latest not in reminders:
+        replacement = latest
+        reason = f"Player message {latest} superseded Minecraft reply to {source.id}."
+    elif receipt.awaiting_stop_observation:
+        replacement = source.id
+        reason = "The final stop reading or failure owns this reply."
+    elif receipt.admission_only or receipt.state in {"accepted", "running", "waiting_for_input"}:
+        successor = next((record for record in view.all_knoxels.values()
+                          if record.id > action_id and isinstance(record, ActionSchemaRecord)
+                          and record.action_type == ActionType.Reply and record.scope == source.scope
+                          and record.metadata.get("task_run_id") == receipt.run_id
+                          and record.metadata.get("dispatch_correlation") == source.metadata.get("exchange_correlation")
+                          and record.metadata.get("dispatch_status") in {"pending", "admitted"}), None)
+        if successor is None:
+            return ""
+        replacement = successor.id
+        reason = f"Newer Minecraft receipt {replacement} superseded progress reply {action_id}."
+    else:
+        return ""
+    action = view.get(action_id)
+    state = _PublicActionLifecycle.model_validate(action.metadata)
+    if state.dispatch_status == "pending" and state.public_reply_id is None:
+        changes = ghost.begin_batch(f"superseded-minecraft-reply:{action_id}", embed=False)
+        changes.depend_on([replacement], authority=action_id)
+        changes.set_lifecycle(action_id, dispatch_status="cancelled", execution_status="cancelled",
+                              recovery_outcome="superseded_task_reply")
+        ghost.commit(changes)
+    return reason
+
+
 def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, commit_id: str,
                         action_id: int | None = None, context: PublicContext | None = None,
                         recovery: str = "", review_reason: str = "", review_judgment: str = "",
@@ -93,7 +146,7 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
             cognitive_control.validate_publication(
                 context.reconsideration_epoch if context is not None else None,
                 action_guidance_tick if action_guidance_tick is not None else context.state_tick if context else None,
-                context.task_receipt.stop_source_id if context and context.task_receipt else None)
+                context.task_receipt.report_source_id if context and context.task_receipt else None)
         exchange = exchange_record(ghost, correlation) if correlation else None
         action = ghost.snapshot({action_id}).get(action_id) if action_id is not None else None
         if action is not None:
@@ -102,10 +155,19 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
                 return None
             if lifecycle.dispatch_status == "deferred":
                 raise InteractionContextChanged("The selected public action already awaits reconsideration.")
-        covered_ids = set(context.stimulus_user_ids) if context is not None else set()
+        covered_ids: set[int] = set(context.stimulus_user_ids) if context is not None else set()
         if exchange is not None:
             covered_ids.add(exchange.id)
         origin = context.action_origin if context is not None else action_origin
+        reminders: set[int] = set()
+        if origin == "task_reply" and context is not None and exchange is not None:
+            if retire_obsolete_minecraft_reply(ghost, context.task_receipt, action_id=action_id,
+                                               source_id=exchange.id, control=cognitive_control):
+                return None
+            if (cognitive_control is not None and context.task_receipt is not None
+                    and context.task_receipt.report_source_id == exchange.id):
+                reminders = cognitive_control.report_reminders(exchange.id)
+                covered_ids.update(reminders)
         if origin != "task_reply" and covered_ids:
             reply_ids: set[int] = set()
             unresolved = False
@@ -125,11 +187,12 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
         batch = ghost.begin_batch(commit_id, cancel=cancel)
         if addressee_entity_id is not None:
             batch.thread_name = f"dialogue:{addressee_entity_id}"
-        inputs = set(context.revisions) if context is not None else set()
+        inputs: set[int] = set(context.revisions) if context is not None else set()
         if context is not None:
             inputs.update(context.input_record_ids)
             inputs.update(source.record_id for source in context.historical_sources)
             batch.depend_on_commits(context.input_commit_ids)
+        inputs.update(reminders)
         if exchange is not None:
             inputs.add(exchange.id)
         authority_id = action_id if action_id is not None else context.action_schema_id if context is not None else None
@@ -150,7 +213,7 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
                     expect_entity_context(batch, entity_context, as_of_utc=vclock.utcnow())
                 except EntityContextChanged as error:
                     raise InteractionContextChanged(str(error)) from error
-            for key, revision in context.revisions.items():
+            for key in context.revisions:
                 batch.expect_revision(key, ghost.revisions[key])
             for source in context.historical_sources:
                 batch.expect_source(source)
@@ -180,13 +243,11 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
                       "generation_user_frontier": context.user_frontier if context is not None else None,
                       "generation_state_tick": context.state_tick if context is not None else None,
                       "generation_source_revisions": dict(context.revisions) if context is not None else {},
-                      "responding_to_ids": list(context.stimulus_user_ids) if context is not None else [],
+                      "responding_to_ids": (sorted(covered_ids) if reminders else
+                                            list(context.stimulus_user_ids) if context is not None else []),
                       "executed_at": vclock.now_aware().isoformat()},
         ))
-        resolved_ids = set(context.stimulus_user_ids) if context is not None else set()
-        if exchange is not None:
-            resolved_ids.add(exchange.id)
-        for key in resolved_ids:
+        for key in covered_ids:
             source = ghost.snapshot({key}).get(key).copy_for_edit()
             if source.metadata.get("exchange_status") == "pending":
                 batch.set_lifecycle(key, exchange_status="resolved", public_reply_id=reply.id, recovery_outcome=recovery)

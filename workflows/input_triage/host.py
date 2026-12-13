@@ -217,11 +217,22 @@ class InputTriage(CognitiveWorkflow):
                 time_provenance="seed_record_time" if seeded else "record_world_time"))
         request.compiler_sources = tuple(sources)
         request.compiler_grant = ReadGrant(ghost_id=ghost_id, invocation_id=request.cycle.run_id, records=tuple(granted))
-        if self.capability_owner is not None:
-            request.cycle.runtime_orientation = self.capability_owner.snapshot().runtime_orientation
         if self.workflow_catalogue is not None:
             request.body_target = self.workflow_catalogue.body_target()
             request.direct_workflows = self.workflow_catalogue.direct_request_options()
+            if len(request.cycle.stimuli) == 1:
+                source_id = request.cycle.stimuli[0].knoxel_id
+                with self.ghost.lock:
+                    current = self.ghost.snapshot(capture=False)
+                    pending = self.cognitive_control.pending_body_report(current, source_id)
+                if pending is not None and pending in request.evidence.record_fingerprints:
+                    request.pending_report_id = pending
+        if self.capability_owner is not None:
+            capabilities = self.capability_owner.snapshot()
+            request.cycle.runtime_orientation = capabilities.runtime_orientation
+            request.allow_idle_status = (
+                self.workflow_catalogue is not None and capabilities.minecraft.status == "connected"
+                and (request.body_target is None or request.body_target.state == "cancelled"))
         if self.entity_context_owner is not None:
             observer_id = request.cycle.self_entity_id
             if observer_id is None:

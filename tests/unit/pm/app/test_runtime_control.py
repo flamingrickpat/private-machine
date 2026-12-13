@@ -8,6 +8,7 @@ from pm.bus.bus import BusSystem
 from pm.memory.checkpoint import write_checkpoint
 from pm.memory.store import MemoryStore
 from pm.records.cycle_state import PersonaConfig
+from pm.runs.run_receipt import ManagedRunError
 from workflows.companion import build_app
 from workflows.public_speech.user_input import UserInputProxy
 
@@ -23,6 +24,10 @@ class RuntimeControlTests(unittest.TestCase):
                 self.assertIs(operator.intake, app.user_input)
                 self.assertIs(operator.ghost, store)
                 operator("/control/freeze", {})  # pm-lint: allow PM005 -- empty HTTP control request
+                self.assertTrue(app.supervisor.admission_closed())
+                with self.assertRaisesRegex(ManagedRunError, "saving"):
+                    app.supervisor.start(action_id="late-task", workflow_name="local_task")
+                self.assertFalse(app.supervisor.receipts())
                 stimulus = OperatorStimulus(text="Good morning.", delivery_id="first").model_dump(mode="json")  # pm-lint: allow PM007 -- HTTP control stimulus
                 with self.assertRaises(RuntimeError):
                     operator("/control/send", stimulus)
@@ -30,6 +35,7 @@ class RuntimeControlTests(unittest.TestCase):
                 self.assertTrue((root / "snapshots" / "first.db").is_file())
                 self.assertFalse((root / "ghost.db").exists())
                 operator("/control/thaw", {})  # pm-lint: allow PM005 -- empty HTTP control request
+                self.assertFalse(app.supervisor.admission_closed())
                 sent = operator("/control/send", stimulus)
                 self.assertEqual(sent, operator("/control/send", stimulus))
                 message = next(row for row in store.all_features if row.content == "Good morning.")

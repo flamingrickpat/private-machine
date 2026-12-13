@@ -209,6 +209,7 @@ class RuntimeControl:
                                 module.draining = False
                                 module.mailbox.wake()
                             app.frozen.clear()
+                        app.resume_checkpoint_work()
                         self.intake.open_intake()
                 return self.state()
             if path == "/control/delivery":

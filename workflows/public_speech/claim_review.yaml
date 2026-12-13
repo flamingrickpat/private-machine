@@ -1,4 +1,4 @@
-﻿spec_version: 2
+spec_version: 2
 prompt_id: public_speech_claim_review
 contract_version: "2"
 blocks:
@@ -7,7 +7,7 @@ blocks:
     An inventory or position reading covers only what it reports. It does not show nearby construction or prove an inspection. Detailed counts, layouts or progress presented as directly established now need a matching observation. A previous speaker assertion, an intention or an assigned task cannot supply one. Treat a definite inspection or work result asserted without such support as invented_event, severity error. Quote the narrow offending clause and leave source and observation empty when no evidence covers it. Reserve contradicted_event for direct counterevidence. An absent record cannot erase an earlier accomplishment.
     Pass future plans, incomplete work described honestly, attributed recollections, uncertainty, metaphor, harmless rounding and banter. Use wrong_speaker only for material misattribution with conflicting words. Preserve personality and refusals. Follow the given JSON contract and omit harmless findings.
 params:
-  candidate_cap: {type: int, default: 2, domain: {min: 0, max: 6}, tune: true}
+  candidate_cap: {type: int, default: 16, domain: {min: 0, max: 16}, tune: true}
 selection:
   candidate_cap: {param: candidate_cap}
 sources:

@@ -20,6 +20,16 @@ class BodyLeaseTests(unittest.TestCase):
         with leases.acquire("http://127.0.0.1:6767/mcp", "second"):
             self.assertEqual(leases.owner("http://127.0.0.1:6767/mcp"), "second")
 
+    def test_opportunistic_read_cannot_wait_on_or_displace_a_command(self) -> None:
+        with (
+            self.leases.command("http://127.0.0.1:6767/mcp"),
+            self.assertRaises(BodyBusy),
+            self.leases.command("http://localhost:6767/mcp/", wait=False),
+        ):
+            self.fail("A direct read displaced an active command.")
+        with self.leases.command("http://localhost:6767/mcp/", wait=False):
+            self.assertIsNone(self.leases.owner("http://127.0.0.1:6767/mcp"))
+
     def test_error_releases_ownership(self) -> None:
         leases = self.leases
         with self.assertRaises(ValueError):

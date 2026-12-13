@@ -23,7 +23,7 @@ from pm.llm.prompt_log import log_directory
 from pm.runs.managed_boundary import BoundaryReadSettings
 from pm.utils import yaml_util
 from workflows.minecraft.runtime import require_minecraft_runtime
-from workflows.minecraft.schemas import BodyRoleResult, MinecraftRequest
+from workflows.minecraft.schemas import BodyRoleResult, MinecraftRequest, render_goal
 from workflows.minecraft.execution_contracts import UncertainWorldEffect
 from workflows.minecraft.goal_handoff import GoalHandoffRequest
 from workflows.minecraft.steps import build_world
@@ -224,7 +224,8 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
             if checkpoint.exists():
                 prior = GoalCheckpoint.model_validate_json(checkpoint.read_bytes())
                 worker_guidance += "\nPrevious session checkpoint: " + prior.model_dump_json()
-            instructions = (f"Player request at revision {gateway.revision}\n{request.goal}\nObserved world: "
+            instructions = (render_goal(request.goal, gateway.revision, request.original_request)
+                            + "\nObserved world: "
                             + render_world_observation(initial) + "\n" + worker_guidance)
             with serve_services({"minecraft_actor": server}) as servers:
                 servers["minecraft_actor"]["requestTimeoutMs"] = 660000
@@ -285,7 +286,7 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                     gateway.revision = ending["revision"]
                     current = progress.observe_current_body()
                     request.goal = gateway.instruction or request.goal
-                    instructions = (f"Player request at revision {gateway.revision}\n{request.goal}"
+                    instructions = (render_goal(request.goal, gateway.revision, request.original_request)
                                     + "\nLatest world: " + render_world_observation(current)
                                     + "\nPrevious attempt: " + outcome.summary + "\nWorld checks: "
                                     + json.dumps(evidence.checks()) + f"\nContinue from the actual world.\n{worker_guidance}")

@@ -1,4 +1,4 @@
-﻿"""Resolve field-specific prompt references to the original triage record IDs.
+"""Resolve field-specific prompt references to the original triage record IDs.
 
 The model sees small local numbers for evidence and opaque claim references.
 Entity identities remain domain identities. Only the displayed field grants may
@@ -87,6 +87,9 @@ class TriageReferences:
         return InputTriageCheck(stimulus_ids=tuple(self.event_ids), shown_evidence_ids=frozenset(self.evidence_ids),
             workflow_task_names=frozenset(option.name for option in request.direct_workflows),
             classify_body_operation=request.body_target is not None,
+            allow_idle_status=request.allow_idle_status,
+            allow_report_reminder=request.pending_report_id is not None and len(request.cycle.stimuli) == 1
+                                  and request.pending_report_id in self.evidence_ids.values(),
             shown_inputs=shown_inputs, original_inputs=original_inputs, shown_input_parts=self.event_parts, record_scopes=wire_scopes)  # pm-lint: allow PM005 -- validator maps keyed by local reference
 
     def resolve_items(self, result: TriageResult) -> TriageResult:

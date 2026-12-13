@@ -42,11 +42,21 @@ class AttemptWindow(BaseModel):
     end_utc: AwareDatetime | None = None
 
 
+class IncompleteScene(BaseModel):
+    """An exhausted scene stays uncredited even when later scenes can proceed."""
+
+    scene_id: str
+    turns: int
+    missing_fact_ids: tuple[str, ...]
+    reason: str
+
+
 class ControllerHistory(BaseModel):
     """Restore the controller database and scene attribution from the same branch."""
 
     study_attempts: list[AttemptWindow] = Field(default_factory=list[AttemptWindow])
     scene_windows: list[SceneWindow] = Field(default_factory=list[SceneWindow])
+    incomplete_scenes: list[IncompleteScene] = Field(default_factory=list[IncompleteScene])
 
     def start_attempt(self, root: Path, number: int, at: datetime) -> None:
         if self.study_attempts:

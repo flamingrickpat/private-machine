@@ -170,7 +170,10 @@ def stage(trial: Trial, result: ReviewResult) -> Observation:
         lines.append(f"Credit {fact} from {', '.join(judgment.fact_evidence[fact])}.")
     delivered.update(transition.new_fact_ids)
     lines.append(f"Pending facts: {sorted(set(context.stage.fact_ids) - delivered)}.")
-    lines.append("Advance to the next scene." if transition.advance else "Keep the scene open.")
+    if transition.incomplete:
+        lines.append("Continue to the next scene without crediting this scene. " + transition.incomplete.reason)
+    else:
+        lines.append("Advance to the next scene." if transition.advance else "Keep the scene open.")
     return Observation(
         endpoint="Director transition",
         evidence="\n".join(lines),

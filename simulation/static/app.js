@@ -130,6 +130,7 @@ function runStatusLabel(status) {
     case "stopped": return "■ Stopped";
     case "crashed": return "⚠ Crashed";
     case "failed": return "⚠ Failed";
+    case "incomplete": return "Incomplete";
     case "completed": return "✓ Completed";
     default: return status;
   }
@@ -265,6 +266,20 @@ async function openRun(id, tab = "conversation") {
   await updateRun();
   await loadWorkspaceRun(id);
 }
+function showIncompleteScenes(panel, state, plan) {
+  for (const scene of state.incomplete_scenes || []) {
+    const details = node("details");
+    const summary = `Scene ${scene.scene_id} incomplete after ${scene.turns} messages`;
+    details.append(node("summary", summary));
+    for (const id of scene.missing_fact_ids) {
+      const fact = plan.facts.find(item => item.id === id);
+      details.append(node("p", `Unconfirmed · ${fact?.text || id}`));
+    }
+    details.append(node("pre", scene.reason));
+    panel.append(details);
+  }
+}
+
 async function updateRun() {
   if (!selectedRun) return;
   const id = selectedRun;
@@ -275,13 +290,17 @@ async function updateRun() {
   const sidebarStatus = document.querySelector(`[data-run-id="${CSS.escape(id)}"] small`);
   if (sidebarStatus) sidebarStatus.textContent = `${statusLabel} · attempt ${runState.attempt}`;
   const active = ["starting", "running"].includes(runState.status);
+  const ended = ["completed", "incomplete"].includes(runState.status);
   const draining = active && runState.requested_status;
   for (const button of document.querySelectorAll("[data-command]")) {
-    button.disabled = !catalog.config || button.hasAttribute("aria-busy") || Boolean(draining) || (button.dataset.command === "start" ? active || runState.status === "completed" : !active || !runState.owns_attempt);
+    button.disabled = !catalog.config || button.hasAttribute("aria-busy") || Boolean(draining) || (button.dataset.command === "start" ? active || ended : !active || !runState.owns_attempt);
   }
   const labels = {title: runState.title,
     status: draining ? `${draining} requested · draining` : statusLabel,
     "run-progress": `${draining ? draining + " requested" : statusLabel} | Stage ${Math.min(runState.step_index + 1, value.plan.steps.length)} / ${value.plan.steps.length} · Story ${runState.clock} | Last saved ${runState.last_saved_at || "unknown"}`};
+  if (runState.status === "incomplete") {
+    labels["run-progress"] = "Schedule ended with unconfirmed scenes. Open Required facts for details.";
+  }
   for (const [name, text] of Object.entries(labels)) if ($(name).textContent !== text) $(name).textContent = text;
   renderChat($("conversation"), runState.timeline);
   const bar = $("scene-progress");
@@ -302,10 +321,11 @@ async function updateRun() {
   await updateGhostActions(id);
   await updateAnalysis(id);
   if (id !== selectedRun) return;
-  const factsKey = JSON.stringify([id, value.plan.facts, runState.facts]);
+  const factsKey = JSON.stringify([id, value.plan.facts, runState.facts, runState.incomplete_scenes]);
   if (factsKey !== factsRenderKey) {
     factsRenderKey = factsKey;
     $("facts").replaceChildren(node("h2", "Required facts"));
+    showIncompleteScenes($("facts"), runState, value.plan);
     if (!value.plan.facts.length) $("facts").append(node("p", "This conversation ends after its scheduled messages. There are no required story facts.", "muted"));
     for (const fact of value.plan.facts) {
       const line = node("div", undefined, "fact");
@@ -314,10 +334,11 @@ async function updateRun() {
       $("facts").append(line);
     }
   }
-  const key = JSON.stringify([id, runState.status, runState.reports, runState.failures.length]);
+  const key = JSON.stringify([id, runState.status, runState.reports, runState.failures.length, runState.incomplete_scenes]);
   if (key !== reportKey) {
     reportKey = key;
     $("reports").replaceChildren(node("h2", "Captured attempts"));
+    showIncompleteScenes($("reports"), runState, value.plan);
     for (const failure of runState.failures) $("reports").append(node("pre", JSON.stringify(failure, null, 2)));
     for (const path of runState.reports) {
       const button = node("button", path, "secondary");
@@ -339,6 +360,7 @@ async function openReport(path) {
   const base = path.slice(0, path.lastIndexOf("/"));
   const panel = $("reports");
   panel.replaceChildren(node("h2", `Attempt ${report.run.attempt} · ${report.run.status}`), node("p", `Human review: ${report.human_review}. Fact checks are automated.`, "muted"));
+  showIncompleteScenes(panel, report.run, report.plan);
   if (report.coordinated_checkpoint) {
     const restore = node("button", "Restore all participants to this checkpoint", "secondary");
     restore.disabled = !catalog.config || ["running", "starting"].includes(runState.status);

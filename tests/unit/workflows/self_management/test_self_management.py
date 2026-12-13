@@ -210,6 +210,47 @@ class SelfManagementModuleTests(unittest.TestCase):
 
 
 class ManagementMcpTests(unittest.TestCase):
+    def test_checkpoint_denial_is_a_failed_tool_result_in_assistant_dialogue(self) -> None:
+        import asyncio
+        from threading import Event
+
+        from pm.context_render.turns import Role
+        from pm.host.mcp_listeners import serve_services
+        from pm.runs.management_api import management_mcp
+        from workflows.dialogue_assistant.schemas import (
+            AssistantFunctionCall,
+            AssistantMessage,
+            AssistantRequest,
+            AssistantToolCall,
+            McpEndpoint,
+        )
+        from workflows.dialogue_assistant.steps import execute_tool_calls
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ghost = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"))
+            checkpoint = Event()
+            checkpoint.set()
+            workflows = {"local_task": WorkflowSpec(LOCAL_TASK / "local_task.workflow.md")}
+            supervisor = ManagedRunSupervisor(ghost, runtime_root=root, checkpoint=checkpoint,
+                workflows=workflows, clock=time.monotonic)  # pm-lint: allow PM005 -- workflow registry keyed by name
+            request = AssistantRequest(companion_name="Spamuel", partner_name="Jesse",
+                current_user_message="Wait here.", tool_grant=["managed_start"])
+            message = AssistantMessage(role=Role.Assistant, tool_calls=[
+                AssistantToolCall(id="during-save", function=AssistantFunctionCall(name="managed_start",
+                    arguments='{"action_id":"during-save","workflow_name":"local_task","instructions":"Wait here."}')),
+                AssistantToolCall(id="bad-input", function=AssistantFunctionCall(name="managed_start", arguments="[]")),
+            ])
+            services = {"workflow_management": management_mcp(supervisor)}
+            with serve_services(services) as endpoints:  # pm-lint: allow PM005 -- MCP services keyed by suite name
+                server = McpEndpoint(url=endpoints["workflow_management"]["url"])
+                result = asyncio.run(execute_tool_calls(message, request, [server]))
+            self.assertEqual(len(result.receipts), 2)
+            self.assertIn("saving", result.receipts[0].error)
+            self.assertIn("JSON object", result.receipts[1].error)
+            self.assertFalse(any(row.succeeded or row.executed for row in result.receipts))
+            self.assertFalse(supervisor.receipts())
+
     def test_management_operations_are_reachable_over_real_mcp(self):
         from fastmcp import Client
         from pm.runs.management_api import management_mcp

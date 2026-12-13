@@ -20,6 +20,12 @@ Open [the simulation workspace](http://127.0.0.1:8095/). The default config is `
 
 The workspace model config applies to new simulations and optimizer runs. A resumed simulation uses its saved model config. Each adopted recipe belongs to its captured model profile.
 
+## Read an unfinished scene
+
+An ordinary scene fact can be established by any eligible delivery in that scene. Set a fact's own time only for a timed event. In that case, earlier conversation remains context and cannot establish the event. A review that cannot supply valid citations earns no credit.
+
+After the minimum turns, a follow-up that adds no evidence can end a stalled scene. Check `incomplete_scenes` in the run's `state.json` for the turn count, missing facts and reason. Later scenes may still run. If the schedule ends with missed scenes, its status is `incomplete`. A run stopped by the operator can also contain missed scenes. Read those alongside the timeline before judging companion quality. A scene score only tells you what the director established.
+
 ## Find the files
 
 For `--home .runtime`, each simulation lives in `.runtime/simulation/runs/<run-id>/`.

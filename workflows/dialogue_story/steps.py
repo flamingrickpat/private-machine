@@ -223,6 +223,10 @@ def build_directive_text(request: StoryRequest, prompts: StoryPrompts) -> str:
                              "Report what you can see and do now. The cause of death and the fate of structures, "
                              "creatures, and dropped gear at the old location require separate observations.")
     if request.guidance is not None:
+        # The historical frame predates the interaction that chose this reply.
+        if request.selected_action.strip() and request.selected_action != request.guidance.selected_action:
+            directive.append(prompts["inner_intent"].format(intent=request.selected_action.strip(),
+                companion_name=names.companion_name, partner_name=names.partner_name))
         presentation = context.presentation if context is not None else Presentation()
         directive.append(prompts["presentation"][presentation.mode].format(summary=presentation.shareable_summary or "nothing",
             purpose=presentation.purpose or "unstated", companion_name=names.companion_name, partner_name=names.partner_name))
@@ -436,7 +440,7 @@ def review_context(request: StoryRequest) -> PublicContext:
 def review_conversation(request: StoryRequest) -> list[DialogueTurn]:
     """Return the recent speech plus the current user line for the review."""
     recent = [turn for turn in request.prior_dialogue if turn.kind == "speech" and
-              (request.current_message_id is None or turn.knoxel_id != request.current_message_id)][-6:]
+              (request.current_message_id is None or turn.knoxel_id != request.current_message_id)][-16:]
     if request.current_user_message:
         recent.append(DialogueTurn(speaker=request.current_message_speaker or request.partner_name,
             text=request.current_user_message, knoxel_id=request.current_message_id, timestamp=request.current_message_timestamp))
@@ -561,6 +565,12 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
         director_notes = review.director_notes
         if not director_notes:
             raise ValueError("A blocking Story review requires private director's notes.")
+        if len(attempts) >= 2 and any(item.kind == "invented_event" for item in review.findings):
+            # A second rejection can otherwise give the writer exactly the
+            # same failed direction. Never feed rejected wording back as fact.
+            brief_answer = ("Give a short answer to the latest question. Leave out the recap, counts and "
+                            "assumptions about what happened. If unsure, say so in your own voice.")
+            director_notes += (brief_answer,)
 
 
 class StoryRoleResult(TypedDict):

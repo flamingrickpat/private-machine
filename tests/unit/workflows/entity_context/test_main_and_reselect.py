@@ -30,7 +30,7 @@ from pm.llm.config import load_config, resolve_connection
 from pm.llm.stage_model import LazyStageModel
 from pm.records.cycle_records import StimulusGroup
 from pm.records.cycle_state import CycleState, PersonaConfig
-from pm.records.enums import EntityClass, FeatureType, SourceKind
+from pm.records.enums import ActionType, EntityClass, FeatureType, SourceKind
 from pm.records.global_workspace import GwtTurnRecord
 from pm.records.memory_records import ActionSchemaRecord, Entity, Feature, RealityRecord
 from pm.records.workspace import ShardKey
@@ -45,8 +45,11 @@ from workflows.interaction.schemas import InteractionDecision, InteractionOutcom
 from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
 from workflows.main_cognition.entity_updates import EntityActionMetadata, prepare_entity_beliefs
 from workflows.main_cognition.host import MainCogLoop, MainCognitionOptions
-from workflows.main_cognition.schemas import ActionDispatch, BeliefUpdate, CorrectionCheck, PendingDispatch, RouteChoice, Stimulus, TriageItem, TriageResult
+from workflows.main_cognition.phases.intake import start
+from workflows.main_cognition.schemas import ActionDispatch, ActionRequest, BeliefUpdate, CorrectionCheck, PendingDispatch, RouteChoice, Stimulus, TriageItem, TriageResult
+from workflows.public_speech.public_context import build_public_context
 from workflows.public_speech.situational_guidance import build_situational_guidance
+from workflows.public_speech.task_receipts import TaskReceipt
 from workflows.public_speech.user_input import UserInputProxy
 from pm.memory.dependencies import source_fingerprint
 
@@ -314,6 +317,92 @@ class MainAndReselectTests(unittest.TestCase):
         self.assertIn("correction_source", by_id[source_id].reasons)
         self.assertIn(quote, by_id[source_id].text)
         self.assertIn("contains_corrected_claim", by_id[InputSourcePayload.model_validate(first.payload).knoxel_id].reasons)
+
+    def defer_task_reply(self, receipt: TaskReceipt) -> Envelope:
+        original = self.submit("Please check the sand.")
+        source_id = InputSourcePayload.model_validate(original.payload).knoxel_id
+        action = self.store.store_knoxel(ActionSchemaRecord(action_type=ActionType.Reply,
+            content="Report what happened.", metadata={"action_id": receipt.run_id,
+                "dispatch_correlation": original.correlation_id, "dispatch_status": "pending"}))
+        self.main.defer_public_action(ActionRequest(action_id=receipt.run_id, knoxel_id=action.id,
+            action_origin="task_reply", task_receipt=receipt, partner_entity_id=self.partner_id,
+            stimuli=[Stimulus(knoxel_id=source_id, source="user_input", correlation_id=original.correlation_id)]))
+        self.assertEqual(self.events[-1].topic, "entity.action_reconsider")
+        return self.events[-1]
+
+    def reconsider(self, batch: list[Envelope], *, action_type: Literal["Reply", "ToolCallAndReply"] = "Reply") -> None:
+        self.main.last_environment = MemoryBashTarget(self.store).open("reconsider")
+        work = start(CycleRequest.model_validate(self.main.prepare_input(batch)))
+        group, = work.state.stimulus_groups
+        work.experience.text = "Considering what Jesse asked."
+        work.experience.record_id = -2
+        work.dispatches = [ActionDispatch(action_id="reconsidered", action_type=action_type,
+            workflow_name="dialogue_story" if action_type == "Reply" else "minecraft",
+            content="Answer Jesse." if action_type == "Reply" else "Check the path to the bridge.",
+            group=group.key, stimulus_ids=group.stimulus_ids,
+            correlation_id=group.correlation_id, status="dispatched")]
+        self.main.publish_output(work.model_dump(mode="json"), batch)
+
+    def test_fresh_dialogue_keeps_old_admission_in_history_only(self) -> None:
+        marker = self.defer_task_reply(TaskReceipt(workflow_name="minecraft", run_id="dig",
+            state="running", admission_only=True))
+        question = self.submit("Which block broke first?")
+        current = self.submit("I'm having a quiet morning. How are you?")
+        self.reconsider([marker, question, current])
+        event, = [item for item in self.events if item.topic == "action.request"]
+        reply = ActionRequest.model_validate(event.payload)
+        self.assertEqual(event.correlation_id, current.correlation_id)
+        self.assertEqual(reply.action_origin, "main")
+        self.assertIsNone(reply.task_receipt)
+        self.assertEqual([item.correlation_id for item in reply.stimuli],
+                         [question.correlation_id, current.correlation_id])
+        assert reply.knoxel_id is not None
+        action = self.store.get_knoxel_by_id(reply.knoxel_id)
+        assert isinstance(action, ActionSchemaRecord)
+        stored = PendingDispatch.model_validate(action.metadata).dispatch_payload
+        self.assertEqual(stored.action_origin, "main")
+        self.assertIsNone(stored.task_receipt)
+        self.assertEqual(stored.stimuli, reply.stimuli)
+        marker_id = InputSourcePayload.model_validate(marker.payload).knoxel_id
+        self.assertIn(marker_id, self.store.states[-1].claimed_ids())
+        public = build_public_context(self.store, reply)
+        self.assertNotIn(marker_id, [item.knoxel_id for item in public.evidence])
+
+    def test_terminal_marker_alone_retains_the_exact_task_receipt(self) -> None:
+        receipt = TaskReceipt(workflow_name="minecraft", run_id="dig", state="cancelled")
+        marker = self.defer_task_reply(receipt)
+        self.reconsider([marker])
+        event, = [item for item in self.events if item.topic == "action.request"]
+        reply = ActionRequest.model_validate(event.payload)
+        self.assertEqual(event.correlation_id, marker.correlation_id)
+        self.assertEqual(reply.action_origin, "task_reply")
+        self.assertEqual(reply.task_receipt, receipt)
+
+    def test_terminal_marker_alone_cannot_restart_a_worker(self) -> None:
+        marker = self.defer_task_reply(TaskReceipt(workflow_name="minecraft", run_id="dig", state="cancelled"))
+        self.reconsider([marker], action_type="ToolCallAndReply")
+        self.assertFalse(any(item.topic == "action.request" for item in self.events))
+        refusal, = [item for item in self.events if item.topic == "action.receipt"]
+        self.assertEqual(refusal.payload["status"], "rejected")
+
+    def test_replaying_the_original_input_does_not_authorize_a_restart(self) -> None:
+        marker = self.defer_task_reply(TaskReceipt(workflow_name="minecraft", run_id="dig", state="cancelled"))
+        original, = [item for item in self.events if item.topic == "user.input"]
+        self.reconsider([original, marker], action_type="ToolCallAndReply")
+        self.assertFalse(any(item.topic == "action.request" for item in self.events))
+        refusal, = [item for item in self.events if item.topic == "action.receipt"]
+        self.assertEqual(refusal.payload["status"], "rejected")
+
+    def test_new_direction_dispatches_with_only_its_own_input(self) -> None:
+        marker = self.defer_task_reply(TaskReceipt(workflow_name="minecraft", run_id="dig", state="cancelled"))
+        current = self.submit("Please check the path to the bridge instead.")
+        self.reconsider([current, marker], action_type="ToolCallAndReply")
+        event, = [item for item in self.events if item.topic == "action.request"]
+        new_task = ActionRequest.model_validate(event.payload)
+        self.assertEqual(event.correlation_id, current.correlation_id)
+        self.assertEqual(new_task.action_origin, "main")
+        self.assertIsNone(new_task.task_receipt)
+        self.assertEqual([item.correlation_id for item in new_task.stimuli], [current.correlation_id])
 
     def test_stale_selected_direction_records_new_reconsideration_cause(self) -> None:
         source = self.submit("I cannot answer for now.")

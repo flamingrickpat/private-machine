@@ -32,6 +32,7 @@ from simulation.actor_writer import ActorWriterRecipe, DEFAULT_ACTOR_RECIPE
 from pm.llm.config import LlmPreset, ModelConfig, load_config, resolve_connection
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.session import ModelSession
+from pm.runs.review import FindingSeverity
 from pm.context_render.prompt import RendererCaptureOptions
 from simulation import rendering
 from simulation.director_review import FactDeliveries, Issue, ReviewCase, ReviewResult, ReviewTask, SimulationReviewers, StageAnswer, VerbatimRepeat
@@ -151,11 +152,19 @@ class PlanningRequest(PlanRequest):
 class StageContext(BaseModel):
     """Actual public deliveries and facts for semantic completion judgment."""
 
+    run_id: str
     scenario: ScenarioPlan
     stage: Step
     companion_name: str
     conversation: list[DeliveryEvidence]
     delivered_fact_ids: list[str]
+
+    def scene_start(self) -> int:
+        """Split the ledger at the scene's first scheduled delivery, even for overlapping clocks."""
+        for index, row in enumerate(self.conversation):
+            if self.stage.owns_delivery(self.run_id, row):
+                return index
+        return len(self.conversation)
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,18 +227,22 @@ class Agents:
 
     def validate_result(self, operation: SimulationOperation, result: BaseModel, payload: BaseModel) -> BaseModel:
         from pm.llm.structured import JsonOutputError
-        from simulation.templates import DayRequest
+        from simulation.templates import DailyPlan, DayRequest
         match operation:
             case SimulationOperation.Plan:
                 assert isinstance(result, ScenarioPlan) and isinstance(payload, PlanningRequest)
                 return ScenarioPlan(title=result.title, brief=payload.brief, start_time=payload.start_time,
                                     facts=payload.extracted.facts, steps=result.steps)
             case SimulationOperation.DayPlan:
-                assert isinstance(result, ScenarioPlan) and isinstance(payload, DayRequest)
+                assert isinstance(result, DailyPlan) and isinstance(payload, DayRequest)
                 if len(result.steps) != len(payload.scene_times) or [step.at for step in result.steps] != payload.scene_times:
                     raise JsonOutputError("Use exactly the supplied scene_times, one scene per time, in order.")
                 if any(step.speaker != payload.speaker or step.target != payload.target for step in result.steps):
                     raise JsonOutputError("Use the supplied target and speaker for every scene.")
+                try:
+                    result.check_timing(payload)
+                except ValueError as error:
+                    raise JsonOutputError(str(error)) from error
             case SimulationOperation.Actor | SimulationOperation.ReplyTiming | SimulationOperation.Facts:
                 pass
         return result
@@ -425,7 +438,8 @@ class Agents:
             facts = self.call(SimulationOperation.Facts,
                 "Extract mandatory events and commitments. kind is event or commitment. Keep semantic meaning, "
                 "not required wording. Use string IDs and ISO timestamps with explicit UTC offsets. Interpret "
-                "hours in start_time's zone. Set at=null only when no time is stated. "
+                "hours in start_time's zone. Set at=null for ordinary scene goals and approximate times. "
+                "Only an explicit requirement to deliver at an exact instant warrants a non-null at. "
                 "Split initial choices from later reaffirmations: initial keeping and still keeping after a setback "
                 "are separate scene facts. NEVER include a later outcome or setback in an earlier fact's text. "
                 "Each text describes only circumstances known at its own time. Separate sleep and waking. "
@@ -467,31 +481,39 @@ class Agents:
 
     @staticmethod
     def stage_case(context: StageContext) -> ReviewCase | None:
+        scene_turns = [row for row in context.conversation if context.stage.owns_delivery(context.run_id, row)]
+        if not scene_turns:
+            return None
         eligible: list[FactDeliveries] = []
         for fact in context.scenario.facts:
             if fact.id not in context.stage.fact_ids or fact.id in context.delivered_fact_ids:
                 continue
-            delivery_ids = tuple(row.delivery_id for row in context.conversation if row.kind == "actor"
-                                 and row.target == context.stage.target and row.delivery_id
-                                 and (fact.at is None or row.timestamp == fact.at))
+            delivery_ids = tuple(row.delivery_id for row in scene_turns
+                                 if row.delivery_id and (fact.at is None or row.timestamp == fact.at))
             eligible.append(FactDeliveries(fact_id=fact.id, delivery_ids=delivery_ids))
         if eligible and not any(row.delivery_ids for row in eligible):
             return None
-        messages = "\n".join(turn.content for turn in context.conversation
-                             if turn.kind == "actor" and turn.timestamp >= context.stage.at and turn.target == context.stage.target)
+        messages = "\n".join(turn.content for turn in scene_turns)
         case = ReviewCase.capture(ReviewTask.Stage, messages, rendering.stage_input(context), tuple(eligible))
         case.earlier_source_by_delivery = {turn.delivery_id: f"delivery:{index}"
-            for index, turn in enumerate(context.conversation) if turn.delivery_id and turn.timestamp < context.stage.at}
+            for index, turn in enumerate(context.conversation[:context.scene_start()]) if turn.delivery_id}
         return case
 
     @staticmethod
     def stage_verdict(result: ReviewResult) -> StageJudgment:
         answer = result.answer
+        if answer is None and result.diagnostic:
+            return StageJudgment(step_complete=False, supported_fact_ids=[],
+                                 reason=f"Unscored director review {result.build_id}: {result.diagnostic}")
         if not isinstance(answer, StageAnswer):
             raise TypeError("Stage review requires a validated delivery certificate.")
-        evidence = {row.fact_id: list(row.delivery_ids) for row in answer.supported}
         failures = answer.blocking_findings()
+        if failures:
+            detail = "; ".join(f"{finding.kind.value}: {finding.quote}" for finding in failures)
+            fatal = any(finding.effective_severity is FindingSeverity.Critical for finding in failures)
+            return StageJudgment(step_complete=False, supported_fact_ids=[], reason=detail,
+                                 failure=detail if fatal else None)
+        evidence = {row.fact_id: list(row.delivery_ids) for row in answer.supported}
         reason = "; ".join(f"{row.fact_id}: {', '.join(row.delivery_ids)}" for row in answer.supported)
-        failure = "; ".join(f"{finding.kind.value}: {finding.quote}" for finding in failures) or None
         return StageJudgment(step_complete=answer.step_complete, supported_fact_ids=list(evidence),
-                             fact_evidence=evidence, reason=reason or "No new fact deliveries.", failure=failure)
+                             fact_evidence=evidence, reason=reason or "No new fact deliveries.")

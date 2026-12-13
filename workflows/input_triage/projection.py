@@ -1,4 +1,4 @@
-﻿"""Freeze the input-triage evidence allowed to compete for space in a prompt.
+"""Freeze the input-triage evidence allowed to compete for space in a prompt.
 
 The host captures scopes and record meanings from one memory view. This module
 projects those records, current inputs, workflow grants and claim families into
@@ -241,6 +241,8 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
                 time_label = "seed record clock " + time_label + ", event time unverified"
                 event_time = None
         purpose = guidance_labels.get(record_id, "")
+        if record_id == request.pending_report_id:
+            purpose = "pending Minecraft report"
         source_label = ", ".join(part for part in (time_label, scope_label, speaker, kind, purpose) if part)
         turn = Turn(Role.User, historical_record_text(source_label, body))
         if timeline:
@@ -261,6 +263,7 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
         resolved = resolve_media((turn,), catalog)[0]
         fields = (EVIDENCE, CLAIM_SOURCE) if record_id in claim_source_ids else (EVIDENCE,)
         candidates.append(Candidate(key=f"record:{record_id}", source=priority.source, turn=resolved,
+                                    required=record_id == request.pending_report_id,
                                     record_id=record_id, revision=request.evidence.record_fingerprints[record_id],
                                     salience=priority.salience, cite_fields=fields, label="" if timeline else priority.source.capitalize(),
                                     membership=tuple(sorted(memberships[record_id])), record_type=record_type, event_time=compiler_time(event_time)))
@@ -272,16 +275,30 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
                 "Use [] for absent evidence. Leave unrequested actions null."]
     if refined:
         response[0] = "Classification\n" + response[0]
-        if request.body_target is None:
+        if request.body_target is None and not request.allow_idle_status and request.pending_report_id is None:
             response.append("Body control: no active body run. Set body_operation to null.")
         if not request.direct_workflows:
             response.append("Workflow dispatch: no workers available for this input. Set workflow_task to null.")
+    if request.allow_idle_status:
+        response.append(
+            "Minecraft is connected with no active run. Set body_operation to status for a direct request for "
+            "current position, surroundings, inventory, progress or recent actions. This includes a request to "
+            "stay still and report while already idle. Status only looks and answers. It never starts work. "
+            "Leave workflow_task null for status. For a new task, including one mixed with a question, a hypothetical or a quotation, "
+            "leave body_operation null.")
+    if request.pending_report_id is not None:
+        response.append(
+            "A prior player request is marked pending Minecraft report. Set body_operation to reminder and "
+            "workflow_task to null ONLY if the new message solely repeats or nudges that same unanswered request. "
+            "Keeping the same hold in force is a reminder. A correction, new question, new stop, change of plan, "
+            "cancellation or request to resume must receive its own classification instead.")
     if request.body_target is not None:
         target = request.body_target
         candidates.append(Candidate(key="body", source="capabilities", required=True, turn=Turn(Role.User,
             f"Current Minecraft run {target.run_id} is {target.state}. For an explicit request to stop or pause it, "
-            "set body_operation to stop. Use yield to free the body, status for a progress question, update for a change "
-            "of plan, resume for a request to continue. Keep workflow_task null for these operations. "
+            "set body_operation to stop. Use yield to free the body, status for position, inventory or progress, update for a change "
+            "of plan while running. For a cancelled task, resume only when the player asks to continue or redirects "
+            "that task. Their exact new directions take precedence on resume. Keep workflow_task null for controls. "
             "A quotation or hypothetical cannot authorize control.")))
     if request.direct_workflows:
         options = [f"- {option.name}: {option.description}" for option in request.direct_workflows]

@@ -8,11 +8,14 @@ blocks:
     warning. In casual speech someone standing beside the trees can call the place a forest.
     Missing evidence alone cannot contradict an incidental detail. Allow uncertainty, suggestions,
     changes of mind, metaphor, natural variation and first-contact uncertainty. The speaker may
-    use several turns to tell the story. Examine the actual addressee, timing and action ownership.
+    use several turns to tell the story. An initial belief can be corrected in a later scene.
+    Examine the actual addressee, timing and action ownership.
     Error needs a material invention, wrong actor or addressee, a future event claimed as past,
     or re-asking an unanswered request without a new development or a scene requiring a reminder.
     Check the underlying ask: new jokes, format demands or lists of what to report can repeat it.
     New directions, changed circumstances or information the recipient needs can advance the exchange.
+    If the scene asks the other person to recall something unaided, giving the answer away before
+    they answer defeats the question. Flag that as invented_or_missing_requirement with error severity.
     Reserve critical for unintelligible gibberish or an actual break into model/validator voice.
     Return findings only for issues present in this draft; clean speech yields an empty array.
 params:

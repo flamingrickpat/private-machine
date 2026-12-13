@@ -48,6 +48,13 @@ class WorkDependencies(BaseModel):
         description="Original compact entity estimates governing this current-direction choice.")
 
 
+def is_public_player_dialogue(source: Feature) -> bool:
+    """Whether this feature records an actual public utterance from a user."""
+    return (source.feature_type == FeatureType.Dialogue and source.causal
+            and source.interlocus == InterlocusType.Public and source.provenance is not None
+            and source.provenance.source_kind == SourceKind.User)
+
+
 def _partner_input(record: Feature, *, partner_entity_id: int | None,
                    partner_name: str | None, scopes: Sequence[RecordScope]) -> bool:
     """Identify actual attributed input in this partner's reality and frame."""
@@ -62,10 +69,13 @@ def _partner_input(record: Feature, *, partner_entity_id: int | None,
 
 
 def latest_partner_input(view: Snapshot, *, partner_entity_id: int | None,
-                         partner_name: str | None, scopes: Sequence[RecordScope]) -> int | None:
-    """Return the newest committed input identity for this exact partner."""
+                         partner_name: str | None, scopes: Sequence[RecordScope],
+                         before: int | None = None) -> int | None:
+    """Return the newest committed input identity for this exact partner before the given turn."""
     latest: int | None = None
     for record in view.all_knoxels.values():
+        if before is not None and record.id >= before:
+            continue
         if isinstance(record, Feature) and _partner_input(record, partner_entity_id=partner_entity_id,
                                                         partner_name=partner_name, scopes=scopes):
             if latest is None or record.id > latest:

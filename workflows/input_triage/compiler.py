@@ -147,5 +147,7 @@ class InputTriageCompiler:
             attempt_id=attempt_id, retained_after_rejection=rejected_answer is not None, omitted_claims=tuple(omitted_claims))
         assessment = EarlyTriageAssessment(source_ids=list(current_ids), source_fingerprints=request.source_fingerprints,
             guidance_tick=request.guidance_tick, result=classification, evidence=request.evidence, body_target=request.body_target,
+            allow_idle_status=request.allow_idle_status,
+            reminded_source_id=request.pending_report_id if classification.items[0].body_operation == "reminder" else None,
             entity_proposals=proposals, compilation=compilation)
         return ClassifiedInput(assessment, built, rejected_answer, tuple(omitted_claims))

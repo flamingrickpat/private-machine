@@ -104,7 +104,8 @@ def render_reflection(call: ReflectionCall, task: str, schema: type[BaseModel], 
         for key in sorted(sources & records.keys()):
             text += "\n" + render_record(records[key]).text
         priority = 10 if metadata.state in {"proposed", "applied", "awaiting_evidence"} else 3
-        blocks.append(PrivateEvidenceBlock(f"Experiment {experiment.record_id}", text, priority, tuple(sorted(sources)), bool(sources & pinned)))
+        blocks.append(PrivateEvidenceBlock(f"Experiment {experiment.record_id}", text, priority,
+            tuple(sorted(sources & records.keys())), bool(sources & pinned)))
         grouped.update(sources)
     for episode in reversed(call.context.episodes):
         sources = set(episode.inputs) | set(episode.outputs)
@@ -115,7 +116,8 @@ def render_reflection(call: ReflectionCall, task: str, schema: type[BaseModel], 
         for key in sorted(sources & records.keys()):
             text += "\n" + render_record(records[key]).text
         required = call.monitor is not None and call.monitor.episode_id == episode.episode_id
-        blocks.append(PrivateEvidenceBlock(f"Episode {episode.episode_id}", text, 6, tuple(sorted(sources)), required))
+        blocks.append(PrivateEvidenceBlock(f"Episode {episode.episode_id}", text, 6,
+            tuple(sorted(sources & records.keys())), required))
         grouped.update(sources)
     for record in call.context.records:
         if record.knoxel_id not in grouped or record.knoxel_id in pinned:
@@ -153,7 +155,8 @@ def _call(context: RoleContext, task: str, schema: type[T], call: ReflectionCall
             episode_limits=call.context.episode_limits,
             records=[record for record in call.context.records if record.knoxel_id in selected],
         )
-        raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempReasoning))
+        raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempReasoning,
+            fresh_sample=bool(correction)))
         try:
             answer = parse_response(raw, schema)
             cited: set[int] = set()

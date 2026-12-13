@@ -69,6 +69,28 @@ Thus, **completed** alone does not prove that consolidation succeeded.
 Check the Ghost consolidation ledger before you archive task evidence.
 This missing visible consolidation-failure state is an implementation gap.
 
+## From a request to a result
+
+The companion delegates a task to the body. The initial worker and any repair of its final report also receive the player's original words to resolve ambiguity. A figure of speech can otherwise turn into a second instruction. Later revisions use their own directions. A normal terminal report goes directly to verification. The separate report repair runs when the actor's answer fails validation.
+
+A position check compares the measured feet against the requested point and radius. Feet can be between blocks. An inspection or region boundary still requires whole block coordinates. When a report needs repair, the worker's latest observation remains available even if it made another read afterward. That lets the reviewer distinguish what the worker saw from what it inferred.
+
+## Interrupt and resume a job
+
+Ask the companion to stop and describe its surroundings. PM waits for a position reading after movement settles, or for a stop failure. The first acknowledgement from the task supervisor only records the request. The public answer can use rounded feet or the containing block. A block coordinate rounds down, including on the negative side of an axis. The speech summary identifies the nearest measured blocks. Area-wide counts remain available for planning. A later sighting can differ from an earlier one. Check the sample times in the actor journal before treating them as contradictory.
+
+When the connected body is idle, a player can request a position, inventory or progress report directly. This also covers asking to freeze and report after a job has already ended. Input triage stages one speech action. The assistant reads the body and can inspect the cell exactly one block below the observed body cell. The observation has a five-second deadline and an optional floor inspection has three seconds. A busy command takes priority. If a read fails, the assistant should explain the gap in character. No worker starts or resumes for the report.
+
+An active job still receives controls through self-management. Stopping waits for the real command to settle. The observation after that stop can differ from the final movement response, especially during a jump. Nearby sand only establishes the block underfoot if the cell matches. For recent actions, the report can include server returns from the latest eligible task for this player in the same scope. A refused attempt alone establishes neither physical contact nor a broken block. The claim reviewer sees separate citation labels for the measurements.
+
+A reminder can keep an unanswered stop or status report alive. Triage must see the earlier request and classify the new turn as a reminder of that same request. The host checks the live exchange and action again before accepting the link. One utterance resolves both exchanges, including a reminder received while the assistant is composing. A different intervening instruction from the same player in the same scope breaks that link. Unknown input still holds publication. Other Critical instructions still require reconsideration.
+
+A final result can overtake an unsent start acknowledgement. A stale report awaiting reconsideration cannot lend its task receipt to a fresh conversation. These decisions affect speech. World actions and their receipts survive.
+
+A player redirecting a paused job can add new directions when asking to resume. PM records those directions before the worker takes its first step in the new execution epoch. A delayed request from a previous epoch cannot resume it again. A passive observation available when a body job starts, changes direction or resumes cannot, on its own, authorize another body job. The supervisor stores the latest record ID at each such boundary while retaining the original action as the cause of the run. Even a failed placement can follow a successful pickup.
+
+During a checkpoint, new jobs, resumptions, answers to parked jobs and instruction revisions are closed. Already admitted workers can finish. You can still inspect or stop them. Thawing the same process reopens admission and lets a parked worker consume any revision accepted just before the save. Cold startup never automatically resumes that work. A checkpoint therefore does not guarantee that the world freezes on the exact tick of the save request.
+
 ## Cleanup policy
 
 Normal runs do not automatically archive or delete their task folders.

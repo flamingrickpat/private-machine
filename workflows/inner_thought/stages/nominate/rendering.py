@@ -86,7 +86,8 @@ def run(context: RoleContext) -> PrivateRoleResult:
     while True:
         render_input = NominationRenderInput(request, prompts, correction)
         rendered = render_nomination(request, prompts, settings, correction)
-        raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
+        raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct,
+            enable_thinking=False, fresh_sample=bool(correction)))
         try:
             result = parse_response(raw, NominationBatch)
             known = {item.record_id for item in rendered.evidence if item.included}

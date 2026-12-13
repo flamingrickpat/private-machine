@@ -7,20 +7,13 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator, ValidationInfo
 from pm.runs.review import ReviewMode
 from workflows.minecraft.persona import MinecraftPersona
+from workflows.minecraft_body.spatial import Point, WorldPosition
 
 
 class Contract(BaseModel):
     """Reject unknown fields before a proposal can change the durable tree."""
 
     model_config = ConfigDict(extra="forbid")
-
-
-class Point(Contract):
-    """An integer block cell in the named game dimension."""
-
-    x: int
-    y: int
-    z: int
 
 
 class Condition(Contract):
@@ -38,10 +31,11 @@ class Condition(Contract):
     node_id: str = ""
     names: list[str] = Field(default_factory=list[str], description="Exact MCP block names or inventory globs. The vanilla minecraft: prefix is optional.")
     minimum: int = Field(default=1, ge=0, description="Inclusive count, food, or health threshold. Food and health use the observed 0..20 scale. For kind=block omit minimum or leave it at 1, even when checking several cells.")
-    position: Point | None = None
+    position: Point | WorldPosition | None = Field(default=None, union_mode="left_to_right",
+        description="Use feet coordinates for position checks. Block and region cells require integer coordinates.")
     positions: list[Point] = Field(default_factory=list[Point], description="For kind=block, list the exact cells to inspect. Every listed cell must match one of the names.")
     end: Point | None = Field(default=None, description="Inclusive opposite corner for region only. For exact blocks, use positions instead.")
-    radius: float = Field(default=2.0, ge=0)
+    radius: float = Field(default=2.0, ge=0, allow_inf_nan=False)
     dimension: str = "overworld"
 
     @model_validator(mode="after")
@@ -57,6 +51,8 @@ class Condition(Contract):
             raise ValueError("This condition needs explicit item or block names.")
         if self.kind in {"block", "region"} and any(any(char in name for char in "*?[") for name in self.names):
             raise ValueError("Block and region conditions need exact block names. Only inventory names accept globs.")
+        if self.kind != "position" and isinstance(self.position, WorldPosition):
+            raise ValueError("Only a feet position check may use fractional coordinates.")
         if self.kind in {"region", "position"} and self.position is None:
             raise ValueError("This condition needs an explicit position.")
         if self.kind == "block" and (self.position is None) == (not self.positions):

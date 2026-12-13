@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from collections.abc import Sequence
 from typing import Literal, TypedDict
 from pm_workflows.python_role import RoleContext
-from pydantic import TypeAdapter, JsonValue
+from pydantic import TypeAdapter, JsonValue, ValidationError
 from pm.utils.llm_validation import format_error
 from pm.llm.completion import Completion
 from pm.llm.session import ModelSession
@@ -211,15 +211,23 @@ def render_mcp_result(value: JsonValue, indentation: int = 0) -> str:
     return str(value)
 
 
+_TOOL_ARGUMENTS = TypeAdapter(dict[str, JsonValue])
+
+
 async def _call_mcp(servers: Sequence[McpEndpoint], invocation: ToolInvocation) -> McpToolResult:
     from fastmcp import Client
-    arguments = TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_json(invocation.arguments_json)
+    try:
+        arguments = _TOOL_ARGUMENTS.validate_json(invocation.arguments_json)
+    except ValidationError as error:
+        raise ToolExecutionError(f"Tool {invocation.name!r} needs a JSON object of arguments.") from error
     for descriptor in servers:
         async with Client(descriptor.url) as client:
             tools = await client.list_tools()
             if not any(tool.name == invocation.name for tool in tools):
                 continue
-            result = await client.call_tool(invocation.name, arguments)
+            # A denied action is evidence for the next utterance. Let the
+            # receipt path handle MCP errors without repeating any prior tools.
+            result = await client.call_tool(invocation.name, arguments, raise_on_error=False)
             if result.is_error:
                 raise ToolExecutionError(f"Tool {invocation.name!r} raised: {result}")
             data = result.structured_content if result.structured_content is not None else result.data
@@ -229,7 +237,7 @@ async def _call_mcp(servers: Sequence[McpEndpoint], invocation: ToolInvocation) 
     raise KeyError(invocation.name)
 
 
-async def execute_tool_calls(context: RoleContext, message: AssistantMessage, request: AssistantRequest,
+async def execute_tool_calls(message: AssistantMessage, request: AssistantRequest,
                              servers: Sequence[McpEndpoint]) -> ToolExecutionBatch:
     receipts: list[ToolReceipt] = []
     tool_messages: list[AssistantMessage] = []
@@ -272,13 +280,15 @@ def final_public_speech(text: str, request: AssistantRequest) -> str:
     if request.public_context and request.public_context.task_receipt:
         from workflows.minecraft_body.spatial import coordinates_in_answer, mentions_coordinates
         receipt = request.public_context.task_receipt
-        if receipt.awaiting_stop_observation and mentions_coordinates(speech):
-            raise SpeechOutputError("Acknowledge receipt of the stop request. Coordinates must wait for the final observation.")
+        if receipt.awaiting_stop_observation:
+            raise SpeechOutputError("The stop is still pending. Wait for its confirmed observation.")
         stopped = receipt.stop_observation
-        if stopped is not None:
-            point = stopped.reading.observation.camera.feet_position
-            if not coordinates_in_answer(speech, point):
-                raise SpeechOutputError(f"Answer from the confirmed post-stop position ({point.x}, {point.y}, {point.z}).")
+        if stopped is not None and mentions_coordinates(speech):
+            camera = stopped.reading.observation.camera
+            point = camera.feet_position
+            if not coordinates_in_answer(speech, point, camera.block_position):
+                raise SpeechOutputError(
+                    f"Use the confirmed stop position ({point.x}, {point.y}, {point.z}) in X, Y, Z order.")
     return speech
 
 
@@ -326,7 +336,7 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
             text = final_public_speech(text, request)
         except SpeechOutputError as error:
             reason = format_error(error)
-            notes = (f"{request.companion_name} speaks directly to {request.partner_name} in character.",)
+            notes = (str(error), f"{request.companion_name} speaks directly to {request.partner_name} in character.")
         else:
             if context is None:
                 return text, None, trail
@@ -389,9 +399,9 @@ def run(context: RoleContext) -> AssistantRoleResult:
     if request.minecraft_read in {"inventory", "state"}:
         # A body-state question needs one fresh observation, then speech.
         call = AssistantMessage(role=Role.Assistant, tool_calls=[AssistantToolCall(id="body-observation",
-            function=AssistantFunctionCall(name="minecraft_observe", arguments='{"include_image":false}'))])
+            function=AssistantFunctionCall(name="minecraft_observe", arguments='{"include_image":false,"include_ground":true}'))])
         messages.append(call)
-        observed = asyncio.run(execute_tool_calls(context, call, request, servers))
+        observed = asyncio.run(execute_tool_calls(call, request, servers))
         receipts.extend(observed.receipts)
         environment.write_text("scratch/tool-receipts.json", json.dumps([item.model_dump(mode="json") for item in receipts]))
         messages.extend(observed.messages)
@@ -407,7 +417,7 @@ def run(context: RoleContext) -> AssistantRoleResult:
         message = parse_completion(raw)
         if message.tool_calls and allow_tools:
             messages.append(message)
-            additions = asyncio.run(execute_tool_calls(context, message, request, servers))
+            additions = asyncio.run(execute_tool_calls(message, request, servers))
             speech_budget = SampleBudget(completion.validation_attempts)  # Tool results supply new evidence.
             messages.extend(additions.messages)
             receipts.extend(additions.receipts)

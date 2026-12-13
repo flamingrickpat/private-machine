@@ -42,7 +42,7 @@ from simulation.actors import ActorProfile, ConversationTurn, DeliveryEvidence, 
 from simulation.client import PMProcess
 from pm.memory.store import MemoryStore
 from simulation.evidence import capture_participant, package_participant
-from simulation.study_archive import ControllerHistory, ControllerSnapshot, StudyArchive, StudyProfile
+from simulation.study_archive import ControllerHistory, ControllerSnapshot, IncompleteScene, StudyArchive, StudyProfile
 from simulation.local_world import ServiceReceipt
 
 #: How often virtual time is pushed to the participants. One push per second
@@ -76,7 +76,7 @@ def replied_after(rows: Sequence[Mapping[str, JsonValue]], delivery_id: str, sou
             return True
     return False
 from simulation.personas import fork_home
-from simulation.plans import ActorPacing, ScenarioPlan, SceneCompletion, SimulationTiming, StageJudgment, Step, facts_for_scene
+from simulation.plans import ActorPacing, FactKind, ScenarioPlan, SceneCompletion, SimulationTiming, StageJudgment, Step, facts_for_scene, future_facts
 from simulation.run_files import RunFiles
 from simulation.source import FrozenSource, freeze_source
 from simulation.analysis import AnalysisSettings, analyze_run
@@ -153,6 +153,7 @@ class StageTransition:
     scene_turns: int
     new_fact_ids: tuple[str, ...]
     advance: bool
+    incomplete: IncompleteScene | None
 
 
 def stage_transition(run_id: str, step: Step, deliveries: Sequence[DeliveryEvidence],
@@ -160,12 +161,17 @@ def stage_transition(run_id: str, step: Step, deliveries: Sequence[DeliveryEvide
     """Apply the director's fact and minimum-turn gates without saving or starting another turn."""
     if judgment.failure:
         raise RuntimeError(f"Scenario director reported failure: {judgment.failure}")
-    new_facts = tuple(set(judgment.supported_fact_ids) - delivered_facts)
-    prefix = f"{run_id}:stage:{step.id}:turn:"
-    turns = sum(1 for row in deliveries
-                if row.kind == "actor" and row.delivery_id and row.delivery_id.startswith(prefix))
-    complete = judgment.step_complete and set(step.fact_ids).issubset(delivered_facts.union(new_facts))
-    return StageTransition(turns, new_facts, complete and turns >= step.minimum_turns)
+    new_facts = tuple(key for key in judgment.supported_fact_ids if key not in delivered_facts)
+    turns = sum(step.owns_delivery(run_id, row) for row in deliveries)
+    missing = tuple(key for key in step.fact_ids if key not in delivered_facts and key not in new_facts)
+    complete = judgment.step_complete and not missing and turns >= step.minimum_turns
+    incomplete = None
+    # Give the actor a focused follow-up after the minimum. Each new fact earns room
+    # to continue. Repeated attempts without new evidence should not crowd out later scenes.
+    if not complete and turns > step.minimum_turns and not new_facts:
+        incomplete = IncompleteScene(scene_id=step.id, turns=turns, missing_fact_ids=missing,
+                                     reason="No new evidence on follow-up. " + judgment.reason)
+    return StageTransition(turns, new_facts, complete, incomplete)
 
 
 def participant_body_endpoint(participant: Mapping[str, JsonValue]) -> str | None:
@@ -274,7 +280,7 @@ class RunEngine:
             "created_at": datetime.now(timezone.utc).isoformat(), "config": str(Path(config).resolve()),
             "participants": prepared, "edges": list(edges), "step_index": 0, "turn": 0, "attempt": 0,
             "clock": plan.start_time.isoformat(), "timeline": [], "transit": [], "facts": {},
-            "study_attempts": [], "scene_windows": [],
+            "study_attempts": [], "scene_windows": [], "incomplete_scenes": [],
             "pending_input": None, "reports": [], "failures": []}
         atomic_json(root / "state.json", initial_state)
         engine = cls(root)
@@ -365,8 +371,8 @@ class RunEngine:
                     checkpoint = (max(barriers, key=lambda path: int(path.parent.name)) if barriers
                                   else self.root / "checkpoints/initial.json")
                     self._prepare_restore(checkpoint)
-                if self.state["status"] == "completed":
-                    raise ValueError("Fork a completed run to start a different scenario.")
+                if self.state["status"] in {"completed", "incomplete"}:
+                    raise ValueError("The schedule has ended. Fork a new run or restore an earlier checkpoint.")
             except BaseException:
                 self._run_lock.close()
                 raise
@@ -582,12 +588,13 @@ class RunEngine:
                 context = ActorContext(identity=identity(profile), at=now, minecraft_recipient=self.minecraft_recipient(target_id),
                     scene="Between scheduled events, the companion has sent a message.",
                     intent="React naturally to the latest message in light of the conversation so far.",
-                    current_facts=[fact for fact in self.plan.facts if fact.id in self.state["facts"]],
+                    current_facts=[fact for fact in self.plan.facts
+                                   if fact.kind == FactKind.Commitment and fact.id in self.state["facts"]],
                     conversation=[ConversationTurn(speaker=row.speaker, at=row.timestamp.isoformat(),
                                                   text=row.content) for row in evidence],
                     guidance=self.plan.director.actor_guidance)
                 if agents.wants_to_reply(context):
-                    draft = agents.actor(context, [fact for fact in self.plan.facts if fact.at and fact.at > now],
+                    draft = agents.actor(context, future_facts(self.plan, sum(step.at <= now for step in self.plan.steps)),
                                          profile=profile, home=Path(participant["home"]))
                     reply = BetweenSceneReply(target=target_id, speaker=profile.speaker_name, content=draft.content,
                                               delivery_id=delivery_id, output_id=latest.output_id)
@@ -730,15 +737,27 @@ class RunEngine:
                 conversation.append(ConversationTurn(speaker=evidence.speaker,
                     at=evidence.timestamp.isoformat(), text=evidence.content))
         turn_time = position.clock
+        facts = self.state["facts"]
+        if not isinstance(facts, dict):
+            raise TypeError("The simulation fact ledger must be keyed by fact ID.")
+        delivered_facts = set(facts)
+        guidance = self.plan.director.actor_guidance
+        if step.fact_ids and any(step.owns_delivery(self.root.name, row) for row in position.timeline):
+            if any(key not in delivered_facts for key in step.fact_ids):
+                guidance += (" Pick up any part of the current topic you haven't shared yet in this message. "
+                             "Use the conversation to avoid repeating what you've already said.")
+            else:
+                guidance += (" You've already brought this up. Follow their actual response, add a small "
+                             "development or let the exchange wind down without repeating the request.")
         context = ActorContext(identity=identity(profile), at=turn_time, minecraft_recipient=self.minecraft_recipient(step.target),
             scene=step.instruction, intent=step.actor_intent,
-            current_facts=facts_for_scene(self.plan, step),
-            conversation=conversation, guidance=self.plan.director.actor_guidance)
+            current_facts=facts_for_scene(self.plan, step, delivered_facts),
+            conversation=conversation, guidance=guidance)
         pending = position.pending_input
         if pending is None:
             # ActorTurn rejects a blank message inside the call, so the actor is asked again.
             home = next(Path(item.home) for item in position.participants if item.id == step.target)
-            actor = agents.actor(context, [fact for fact in self.plan.facts if fact.at is not None and fact.at > step.at],
+            actor = agents.actor(context, future_facts(self.plan, position.step_index + 1),
                                  profile=profile, home=home)
             pending = PendingActorInput(content=actor.content, target=step.target, speaker=step.speaker, delivery_id=delivery_id)
             self.state["pending_input"] = pending.model_dump()  # pm-lint: allow PM007 -- persist delivery before external submission
@@ -784,13 +803,9 @@ class RunEngine:
             self.state["pending_input"] = None
             self.save()
             return
-        facts = self.state["facts"]
-        if not isinstance(facts, dict):
-            raise TypeError("The simulation fact ledger must be keyed by fact ID.")
-        delivered_facts = set(facts)
         deliveries = TypeAdapter(list[DeliveryEvidence]).validate_python(self.state["timeline"])
 
-        judgment = agents.judge(StageContext(scenario=self.plan, stage=step,
+        judgment = agents.judge(StageContext(run_id=self.root.name, scenario=self.plan, stage=step,
             companion_name=profile.companion_name,
             conversation=deliveries, delivered_fact_ids=list(facts)))
         transition = stage_transition(self.root.name, step, deliveries, delivered_facts, judgment)
@@ -799,7 +814,11 @@ class RunEngine:
             facts[fact_id] = {"delivery_id": evidence[0], "delivery_ids": list[JsonValue](evidence), "reason": judgment.reason}
         if transition.advance:
             history.complete_scene(self.root.name, step.id)
-            self.state.update(history.model_dump(mode="json"))  # pm-lint: allow PM007 -- director accepted the stage
+        elif transition.incomplete:
+            history.incomplete_scenes.append(transition.incomplete)
+            print(f"Scene {step.id} incomplete after {transition.scene_turns} turns: {transition.incomplete.reason}", flush=True)
+        if transition.advance or transition.incomplete:
+            self.state.update(history.model_dump(mode="json"))  # pm-lint: allow PM007 -- retain actual scene outcome
             self.state["step_index"] = position.step_index + 1
         self.state["turn"] = turn + 1
         self.state["pending_input"] = None
@@ -854,6 +873,8 @@ class RunEngine:
                             raise
                         break
                 outcome = self.requested_status if self.request.is_set() else "completed"
+                if outcome == "completed" and self.state["incomplete_scenes"]:
+                    outcome = "incomplete"
                 if outcome == "completed" and set(self.state["facts"]) != {item.id for item in self.plan.facts}:
                     raise RuntimeError("The scenario ended without every mandatory fact.")
                 self._checkpoint(attempt)

@@ -117,6 +117,9 @@ class CompanionApplication(OperatorApplication):
     shutdown_main_cycle: AdmittedCycle | None = None
     shutdown_interaction_cycle: AdmittedCycle | None = None
 
+    def resume_checkpoint_work(self) -> None:
+        self.supervisor.resume_checkpoint_answers()
+
     def capture_shutdown_admissions(self) -> None:
         self.shutdown_main_cycle = self.main_cog.active_cycle
         if self.shutdown_main_cycle is not None:
@@ -569,6 +572,7 @@ def build_app(
         ghost,
         profiler=app.profiler,
         admission_closed=app.draining,
+        checkpoint=app.frozen,
         runtime_root=runtime_root,
         workflows=specs,
         clock=app.clock.monotonic,

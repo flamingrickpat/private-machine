@@ -21,7 +21,7 @@ class ControllerBoundaryTests(unittest.TestCase):
         now = datetime(2026, 12, 11, tzinfo=timezone.utc)
         stage = Step(id="visit", at=now, instruction="Share a location.", actor_intent="Arrange a visit.",
                      completion="Both times offered.", fact_ids=["today", "tomorrow"], minimum_turns=2)
-        first = DeliveryEvidence(kind="actor", speaker="Blue", timestamp=now, content="Today?",
+        first = DeliveryEvidence(kind="actor", speaker=stage.speaker, target=stage.target, timestamp=now, content="Today?",
                                  delivery_id="run:stage:visit:turn:1")
         prior = first.model_copy(update={"delivery_id": "run:stage:previous:turn:1"})  # pm-lint: allow PM005 -- change one typed test condition
         reply = first.model_copy(update={"kind": "speech"})  # pm-lint: allow PM005 -- change one typed test condition

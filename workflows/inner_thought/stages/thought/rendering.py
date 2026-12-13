@@ -20,7 +20,7 @@ from pm.context_render.correction import CorrectionHistory
 from pm_workflows.python_role import RoleContext
 
 from workflows.inner_thought.operations import validate_operation
-from workflows.inner_thought.pipeline import ModelProposalError
+from workflows.inner_thought.pipeline import InquiryCorrectionRejected, ModelProposalError
 from workflows.inner_thought.schemas import PrivateRoleResult
 from workflows.inner_thought.schemas import InnerRequest, ThoughtResult, TriggerChoice
 from pm.runs.role_io import load_yaml, read_request, write_report
@@ -28,7 +28,10 @@ from pm.llm.role_model import role_model
 from pm.llm.structured import parse_response, JsonOutputError
 from pydantic import BaseModel, ConfigDict, RootModel, ValidationError, Field
 from pm.context_render.prompt import RenderSettings, RenderedPrompt
-from workflows.inner_thought.prompt_selection import PrivatePromptInput, PrivateEvidenceBlock, private_frame, private_source_blocks, select_private_evidence
+from workflows.inner_thought.prompt_selection import (
+    InquiryCitations, PrivatePromptInput, PrivateEvidenceBlock, private_frame, private_source_blocks,
+    select_private_evidence,
+)
 from workflows.inner_thought.request_views import OperationSuggestion
 
 WORKFLOW_DIR = Path(__file__).resolve().parent
@@ -77,23 +80,7 @@ def render_thought(request: ThoughtEnvelope, prompts: ThoughtPrompts, settings: 
 def render_graph_thought(request: GraphThoughtRequest, settings: RenderSettings,
                          correction: str = "") -> RenderedPrompt:
     from workflows.inner_thought.graph_execution import graph_thought_instruction
-    instruction_input = GraphThoughtRequest(
-        stage_kind=request.stage_kind,
-        request=request.request,
-        state=request.state,
-        grant=request.grant,
-        origin=request.origin,
-        nodes=request.nodes,
-        earlier_artifacts=request.earlier_artifacts,
-        recall=request.recall,
-        reflection_evidence=None,
-        inspection_evidence=None,
-        deliberate_budget=request.deliberate_budget,
-        perspective_evidence=request.perspective_evidence,
-        activity_evidence=request.activity_evidence,
-        original_source_ids=request.original_source_ids,
-    )
-    system = graph_thought_instruction(instruction_input)
+    system = graph_thought_instruction(request)
     state = request.state
     origin = request.origin
     required = (private_frame(request.request, settings) + f"\n\nQuestion: {origin.question}\nOrigin: {origin.text}\n"
@@ -119,11 +106,23 @@ def render_graph_thought(request: GraphThoughtRequest, settings: RenderSettings,
             blocks.append(PrivateEvidenceBlock(f"Recalled evidence {match.knoxel_id}", match.text,
                 10 + match.score, (match.knoxel_id,)))
     if request.reflection_evidence is not None:
-        blocks.append(PrivateEvidenceBlock("Selected reflection evidence", request.reflection_evidence, 9))
+        reflection = request.reflection_evidence
+        blocks.append(PrivateEvidenceBlock("Selected reflection evidence", reflection.summary, 9))
+        # Reflection records arrive in ascending ID order. Keep the current
+        # action and recent dialogue ahead of older supporting history when
+        # only part of the reflection fits. Never infer authority from a title.
+        originals = set(request.original_source_ids)
+        for source in reversed(reflection.sources):
+            title = ("Reflection record" if source.record_id in originals
+                     else "Supporting record (evidence_ids only, never inspected_source_ids)")
+            blocks.append(PrivateEvidenceBlock(title, source.text, 9, (source.record_id,),
+                                               source.record_id in pinned))
     if request.inspection_evidence is not None:
         blocks.append(PrivateEvidenceBlock("Implementation inspection", request.inspection_evidence, 9))
+    citations = InquiryCitations(granted=frozenset(source.record_id for source in request.grant.sources),
+        original=frozenset(request.original_source_ids), nodes=frozenset(state.node_ids))
     return select_private_evidence(PrivatePromptInput("private inquiry operation", system, required,
-        tuple(blocks), correction), settings)
+        tuple(blocks), correction, frame_id=request.request.main_frame.frame_id, inquiry=citations), settings)
 
 
 from workflows.inner_thought.graph_execution import GraphThoughtRequest, validate_graph_step
@@ -146,7 +145,7 @@ def inquiry_correction(kernel_data: Path, repairs: CorrectionHistory, raw: str, 
     receipt = kernel_data / f"inquiry-rejected-{repairs.rejected_answers:03}.txt"
     receipt.write_text(raw + "\n" + str(problem), encoding="utf-8")
     if repairs.rejected_answers >= 2:
-        raise ModelProposalError(f"Private inquiry correction rejected. See {receipt}.") from problem
+        raise InquiryCorrectionRejected(f"Private inquiry correction rejected. See {receipt}.", correction) from problem
     return correction
 
 
@@ -159,23 +158,15 @@ def run(context: RoleContext) -> PrivateRoleResult:
     attempt = 0
     if isinstance(request, GraphThoughtRequest):
         parsed_graph = request
+        correction = parsed_graph.previous_rejection
         repairs = CorrectionHistory()
         while True:
             rendered = render_graph_thought(parsed_graph, settings, correction)
             generation = GenerationSettings(temperature=Sampler.TempReasoning, fresh_sample=bool(correction))
             raw = session.complete(rendered.turns, settings=generation)
             try:
-                graph_result = validate_graph_step(parsed_graph, parse_response(raw, InquiryStep))
-                known = {item.record_id for item in rendered.evidence if item.included}
-                if parsed_graph.request.main_frame.frame_id is not None:
-                    known.add(parsed_graph.request.main_frame.frame_id)
-                cited = set(graph_result.evidence_ids)
-                for alternative in graph_result.alternatives:
-                    cited.update(alternative.evidence_ids)
-                cited.update(relation.target_record_id for relation in graph_result.relations)
-                cited.update(graph_result.progress.compared_node_ids)
-                if cited - known:
-                    raise ModelProposalError("Inquiry citations must name evidence selected for this prompt.")
+                graph_result = validate_graph_step(parsed_graph, parse_response(raw, InquiryStep),
+                                                   displayed=frozenset(rendered.visible_source_ids))
             except (ModelProposalError, ValidationError, JsonOutputError) as error:
                 correction = inquiry_correction(context.kernel_data, repairs, raw, error)
                 continue

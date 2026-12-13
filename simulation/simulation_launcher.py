@@ -7,7 +7,6 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
-import yaml
 from pydantic import Field
 
 from pm.host.durable_files import ProcessLock
@@ -70,7 +69,7 @@ def prepare_seed(checkpoint: Path | None, destination: Path) -> Path:
     return destination
 
 
-def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_services: bool, resume: bool) -> None:
+def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_services: bool, resume: bool) -> bool:
     config = config.resolve()
     if not config.is_file():
         raise SetupError(f"Missing {config}. Copy config_simulation.yaml.example to {config}. "
@@ -102,6 +101,9 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
     with ProcessLock(root / "launcher.lock"):
         if run.root.exists() and not preflight and not check_services and not resume:
             raise SetupError(f"Run {run.root.name} already exists. Choose a new -RunId to start another simulation.")
+        if resume and run.root.exists() and run.progress().status == "incomplete":
+            print(f"{run.root.name} ended incomplete. Review Required facts in the simulation browser.")
+            return False
         source = (config.parent / installation.model_config_path.expanduser()).resolve()
         campaign.config = root / "model-config.yaml"
         model_settings(source, campaign.config)
@@ -125,7 +127,7 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
         print(f"{run.root.name}\nScenario: {sim_config}\nLocal settings and service logs: {root}\nPM evidence: {run.root}", flush=True)
         if preflight:
             print("Local preflight passed. Start without -Preflight to launch. Paid endpoints were not contacted.")
-            return
+            return True
         if (world is not None or not check_services) and not OperatingSystem.install_child_cleanup():
             raise SetupError("Windows could not attach the child processes to a cleanup job. Run the launcher in PowerShell.")
         try:
@@ -142,7 +144,7 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
             if check_services:
                 campaign.check_bodies([run], layout)
                 print("Service check passed. Closing the check world. No simulation started.")
-                return
+                return True
             seed = root / "seed"
             if not resume or not run.root.exists():
                 seed = prepare_seed(checkpoint, seed)
@@ -150,8 +152,9 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
                 member.home = str(seed)
             from simulation.current import append_current
             append_current(f"{run.root.name} · starting scenario · evidence in {run.root}")
-            campaign.launch(resume=resume, layout=layout, services=world)
+            confirmed = campaign.launch(resume=resume, layout=layout, services=world)
             append_current(f"{run.root.name} · {run.progress().status}")
+            return confirmed
         finally:
             if world is not None:
                 world.close()
@@ -168,11 +171,12 @@ def main() -> int:
     mode.add_argument("--resume", action="store_true")
     arguments = parser.parse_args()
     try:
-        launch(arguments.config, arguments.sim_config, arguments.run_id, arguments.preflight, arguments.check_services, arguments.resume)
+        confirmed = launch(arguments.config, arguments.sim_config, arguments.run_id,
+                           arguments.preflight, arguments.check_services, arguments.resume)
     except SetupError as error:
         print(error, file=sys.stderr)
         return 2
-    return 0
+    return 0 if confirmed else 1
 
 
 if __name__ == "__main__":

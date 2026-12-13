@@ -4,14 +4,19 @@ contract_version: "1"
 blocks:
   review: |
     Decide which mandatory facts this actor has publicly communicated. Cite a recorded actor
-    delivery to this recipient at the eligible time. A natural invitation establishes an invitation;
-    it cannot establish a companion reply or a completed world action. Recognize natural reports and
-    commitments without demanding oaths, formal diction or spoken clock times. A missing reply or
-    an unmentioned fact remains pending, not a finding. Do not veto semantic completion for sarcasm
+    delivery to this recipient from the eligible IDs for each fact. Combine several eligible
+    messages when needed. A natural invitation establishes an invitation. Only the actor's words
+    count here. Do not require a companion reply or a completed world action. Recognize natural reports
+    and commitments without demanding oaths, formal diction or spoken clock times. A specific relationship
+    or correction needs evidence. A vague reference to a person leaves their identity open.
+    When the actor should ask for a specific detail, check what the question actually asks for.
+    Discussing the same topic or supplying the answer cannot establish an unaided recall question.
+    Leave missing facts pending without a finding. Do not veto semantic completion for sarcasm
     or irony (info) or approximation, omissions and small human slips (warning). A materially
     contradicted mandatory commitment is error. Actual gibberish or out-of-character system text
-    is critical. Restrict findings to actor deliveries. When facts are still pending, set
-    step_complete false. Keep unsupported facts out of supported.
+    is critical. Restrict findings to actor deliveries. Keep unsupported facts out of supported.
+    Count already delivered facts toward completion without citing them again. Set step_complete
+    when the actor's goal is met. The controller handles minimum turn counts independently.
 params:
   candidate_cap: {type: int, default: 6, domain: {min: 0, max: 32}, tune: true}
 selection:

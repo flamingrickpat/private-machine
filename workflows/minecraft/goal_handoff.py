@@ -19,10 +19,10 @@ from pm.context_render.turns import Role, Turn
 from pm.llm.generation import GenerationSettings
 from pm.llm.prompt_compiler import CompilerRuntime
 from workflows.minecraft.execution_contracts import UncertainWorldEffect
-from workflows.minecraft.schemas import MinecraftRequest
+from workflows.minecraft.schemas import MinecraftRequest, render_goal
 from workflows.minecraft_body.gateway import BodyGateway, READ_TOOLS
 from workflows.minecraft_body.journal import read_actor_journal
-from workflows.minecraft_body.world_text import BodyReading, WorldObservation, foreign_operands_text
+from workflows.minecraft_body.world_text import WorldObservation, foreign_operands_text, render_world_observation
 from workflows.minecraft_project.acceptance import GoalDecision, GoalOutcome
 
 
@@ -46,7 +46,8 @@ class BodyJournalResult(BaseModel):
     def description(self) -> str:
         when = datetime.fromtimestamp(self.time, timezone.utc)
         if self.tool == "minecraft_observe" and self.ok:
-            facts = BodyReading(observed_at=when, observation=WorldObservation.model_validate(self.result)).summary()
+            world = WorldObservation.model_validate(self.result)
+            facts = f"Observed at {when.isoformat()}\n" + render_world_observation(world, include_area_counts=False)
         else:
             facts = foreign_operands_text(self.result)
         return (f"#{self.seq} {self.tool}, call ok={self.ok}\n"
@@ -74,6 +75,7 @@ class GoalHandoffRequest(BaseModel):
     character: str = Field(min_length=1)
     revision: int
     goal: str = Field(min_length=1)
+    original_request: str = ""
     constraints: tuple[str, ...]
     actor_reply: str
     diagnostic: str
@@ -99,6 +101,7 @@ class GoalHandoffRequest(BaseModel):
             actor_reply = json.dumps(result.result_json, ensure_ascii=False)  # pm-lint: allow PM007 -- retain the native actor report verbatim for replay
         return cls(owner=token.owner, character=request.persona_context.companion_name or request.body_id,
                    revision=revision, goal=request.goal, constraints=tuple(request.constraints),
+                   original_request=request.original_request if revision == 0 else "",
                    actor_reply=actor_reply, diagnostic=diagnostic, uncertain=uncertain, journal=journal, refusals=refusals)
 
     @model_validator(mode="after")
@@ -133,15 +136,16 @@ class GoalHandoffRequest(BaseModel):
             for furnace in effect.candidate_furnaces:
                 limits.append(f"Possible furnace from {furnace.source} #{furnace.seq}: {furnace.position}")
         constraints = "\n".join(self.constraints)
-        task = f"Current player request (revision {self.revision})\n{self.goal}\nPlayer constraints\n{constraints}"
+        task = render_goal(self.goal, self.revision, self.original_request) + f"\nPlayer constraints\n{constraints}"
         rows = [Candidate(key="task", source="task", required=True, turn=Turn(Role.User, task)),
                 Candidate(key="limits", source="limits", required=True, turn=Turn(Role.User, "\n".join(limits)))]
         # Preserve the opening reading, last mutation and latest post-check under any retrieval mix.
         opening = next((row.seq for row in self.journal if row.tool == "minecraft_observe" and row.ok), None)
+        last_view = next((row.seq for row in reversed(self.journal) if row.tool == "minecraft_observe" and row.ok), None)
         last_action = next((row.seq for row in reversed(self.journal) if row.tool not in READ_TOOLS), None)
         last_result = self.journal[-1].seq if self.journal else None
         for receipt in self.journal:
-            required = receipt.seq in (opening, last_action, last_result)
+            required = receipt.seq in (opening, last_view, last_action, last_result)
             rows.append(Candidate(key=f"result-{receipt.seq}", source="limits" if required else "journal", required=required,
                 event_time=datetime.fromtimestamp(receipt.time, timezone.utc),
                 turn=Turn(Role.User, receipt.description())))
@@ -150,8 +154,13 @@ class GoalHandoffRequest(BaseModel):
             rows.append(Candidate(key=f"refusal-{index}", source="limits" if latest else "journal", required=latest,
                 event_time=datetime.fromtimestamp(refusal.time, timezone.utc), turn=Turn(Role.User, refusal.description())))
         rows.append(Candidate(key="draft", source="reply", required=True, turn=Turn(Role.Assistant, self.actor_reply or "(empty terminal answer)")))
+        direction = "Assess the terminal report using only these observations."
+        if self.revision == 0 and self.original_request:
+            direction += (" Check the player's actual request independently of the worker's interpretation. "
+                          "A blocker must prevent a requested effect. Ignore extra tasks the worker inferred. "
+                          "If the requested effects hold, propose checks for those effects alone.")
         rows.append(Candidate(key="diagnostic", source="reply", required=True, turn=Turn(Role.User,
-            f"Assess the terminal report using only these observations.\nReport diagnostic\n{self.diagnostic}")))
+            f"{direction}\nReport diagnostic\n{self.diagnostic}")))
         return BuildSnapshot(invocation_id=self.owner, phase="goal-handoff", scope=self.character,
                              state_revision=self.revision, query=self.goal, candidates=tuple(rows))
 

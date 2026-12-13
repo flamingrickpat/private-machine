@@ -566,6 +566,8 @@ class MainCogLoop(CognitiveWorkflow):
         args = dispatch.arguments
         if {"parent_correlation", "request_id"}.intersection(args.model_extra or {}):
             return False
+        if catalogue.dispatch_refusal(dispatch, []) is not None:
+            return False
         if dispatch.workflow_name == "self_management":
             if args.operation not in {"status", "update", "terminate"} or not args.run_id:
                 return False
@@ -1090,6 +1092,13 @@ class MainCogLoop(CognitiveWorkflow):
         kind = "user.input"
         if envelope.topic == "minecraft.world":
             kind = "minecraft.world"
+            catalogue = self.workflow_catalogue_owner
+            later = catalogue.subsequent_body_run(knoxel_id) if catalogue is not None else None
+            if later is not None:
+                text = (f"Earlier observation, before body run {later.run_id} ({later.state}). "
+                        "A failed task may still have changed the world. Check the outcome or a fresh view "
+                        f"before acting again.\n{knoxel.content}")
+                return knoxel_id, text, kind
         elif knoxel.feature_type in {FeatureType.Thought, FeatureType.InnerMonologue}:
             kind = "thought.created"
         elif knoxel.feature_type == FeatureType.SystemMessage:
@@ -1279,7 +1288,7 @@ class MainCogLoop(CognitiveWorkflow):
         apply_expectation_outcomes(changes, view, work)
         stimuli = {item.knoxel_id: item for item in request.stimuli}
         published: list[tuple[ActionDispatch, int, ActionRequest]] = []
-        rejected = []
+        rejected: list[ActionDispatch] = []
         queued = []
         duplicates = []
         reserved_sources = request.reserved_selection_sources()
@@ -1298,11 +1307,23 @@ class MainCogLoop(CognitiveWorkflow):
             if terminal_context.rejection_reason is not None:
                 rejected.append(dispatch.model_copy(update={"status": "rejected", "rejection_reason": terminal_context.rejection_reason}))
                 continue
-            if terminal_context.request is not None and terminal_context.only_terminal_cause and dispatch.action_type != "Reply":
+            action_stimuli = [stimuli[key] for key in dispatch.stimulus_ids]
+            terminal_reply = terminal_context.request
+            if terminal_reply is not None and not terminal_context.only_terminal_cause:
+                action_stimuli = [item for item in action_stimuli if item.kind != "entity.action_reconsider"]
+                terminal_reply = None
+            if terminal_reply is not None and dispatch.action_type != "Reply":
                 rejected.append(dispatch.model_copy(update={"status": "rejected", "rejection_reason":
                     "Terminal task reply reconsideration can revise speech or remain quiet; it cannot restart the task."}))
                 continue
-            terminal_reply = terminal_context.request if dispatch.action_type == "Reply" else None
+            if self.workflow_catalogue_owner is not None:
+                refusal = self.workflow_catalogue_owner.dispatch_refusal(dispatch, action_stimuli)
+                if refusal is not None:
+                    refused = dispatch.model_copy()
+                    refused.status = "rejected"
+                    refused.rejection_reason = refusal
+                    rejected.append(refused)
+                    continue
             active_run = self._active_managed_request(dispatch, dispatch.correlation_id, batch)
             if active_run is not None:
                 rejected.append(dispatch.model_copy(update={"status": "rejected", "rejection_reason":
@@ -1324,7 +1345,7 @@ class MainCogLoop(CognitiveWorkflow):
                 content=dispatch.content, arguments=dispatch.arguments, group=dispatch.group,
                 partner_entity_id=int(partner.ref) if partner is not None else None,
                 partner_name=shard_label(partner, request) if partner is not None else request.user_name,
-                stimuli=[stimuli[key] for key in dispatch.stimulus_ids],
+                stimuli=action_stimuli,
                 shards=request_shards(work.state.workspace, dispatch.group, partner,
                                       {key: shard_label(key, request) for key in (SELF_SHARD, dispatch.group, partner) if key is not None},
                                       hidden=experience.hidden_for(dispatch.group)),
@@ -1530,13 +1551,13 @@ class MainCogLoop(CognitiveWorkflow):
     def _terminal_reconsideration_request(self, dispatch: ActionDispatch) -> TerminalReconsideration:
         """Retain terminal outcome authority when this cause only asks to revise its reply."""
         terminal: dict[int, ActionRequest] = {}
-        fresh_input = False
+        dialogue_ids: set[int] = set()
         for source_id in dispatch.stimulus_ids:
             source = stimulus_record(self._memory_view, self.ghost, source_id)
             if "entity_action_reconsideration" not in source.metadata:
                 if (isinstance(source, Feature) and source.feature_type == FeatureType.Dialogue
                         and source.provenance is not None and source.provenance.source_kind in {SourceKind.User, SourceKind.Agent}):
-                    fresh_input = True
+                    dialogue_ids.add(source_id)
                 continue
             original = EntityActionMetadata.model_validate(source.metadata).entity_action_reconsideration.request
             if original.action_origin == "task_reply":
@@ -1547,7 +1568,9 @@ class MainCogLoop(CognitiveWorkflow):
             return TerminalReconsideration(rejection_reason="Distinct terminal task replies require separate public actions; no receipt was discarded.")
         if not terminal:
             return TerminalReconsideration()
-        return TerminalReconsideration(request=next(iter(terminal.values())), only_terminal_cause=not fresh_input)
+        original = next(iter(terminal.values()))
+        return TerminalReconsideration(request=original,
+            only_terminal_cause=dialogue_ids.issubset(item.knoxel_id for item in original.stimuli))
 
     def _stage_entity_reconsideration(self, changes: WriteBatch, request: ActionRequest, reason: str) -> Feature:
         """Retain selected intent and terminal task evidence as a new causal event."""

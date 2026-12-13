@@ -83,6 +83,7 @@ class ClaimRequest(BaseModel):
     post_death: bool = False
     history_coverage: str = ""
     attributed_dialogue: bool = False
+    body_report: bool = False
 
     @property
     def question_label(self) -> str:
@@ -117,11 +118,35 @@ class ClaimRequest(BaseModel):
                 "a speaker switch. If the person stays the same, omit wrong_speaker. "
                 "An attribution conflict within this draft uses wrong_speaker with D0 and the earlier words "
                 "in observation. A contradicted_event instead requires a displayed E observation. "
-                "D labels establish attribution only. Never cite dialogue to prove an action or world state. "
+                "Earlier dialogue establishes what people said. Never cite it to prove a tool action or game state. "
                 "Compare times only within the same clock. A past task return cannot certify a new action, "
                 "current inventory or a fresh inspection. A later empty inventory does not erase earlier work. "
                 "Distinguish an unsupported present claim from an uncertain report or a joke."
             )
+        if self.body_report:
+            rules += (
+                "\nThe Minecraft report has separate rows for earlier returns and current readings. "
+                "For a contradiction, cite the ONE most relevant E label and copy a single continuous "
+                "excerpt from that row exactly. Never join separate details or add punctuation. "
+                "If two facts conflict with the draft, a single decisive example is enough. "
+                "A refused attempt is evidence of trying. It cannot establish physical contact, so it cannot "
+                "disprove which item was last handled. Pass jokes and self-deprecation. Small slips in the order "
+                "of attempts or what was in hand are warnings when the answer gets the outcome right. "
+                "Block material errors such as claiming a failed action succeeded, a false current location, "
+                "or a false inventory. Omit supported_by unless needed. Return only the JSON object."
+            )
+        if self.attributed_dialogue and self.conversation:
+            rules += (
+                "\nFor ordinary personal conversation, accept a natural recap of details the partner shared "
+                "in the displayed chat, including everyday activities. Small slips in the number or timing of "
+                "those details are imprecision. An incomplete transcript alone does not establish invention. "
+                "Block a fabricated consequential event, a false claim of work or a material speaker swap. "
+                "The draft itself cannot establish what happened. Completed tasks and current game facts "
+                "still require independent evidence."
+            )
+        if self.attributed_dialogue and self.conversation and not self.facts:
+            rules += ("\nThere are no E rows. Return supported_by as []. Omit supported personal details from "
+                      "findings. Only wrong_speaker may name a D source.")
         if self.history_coverage:
             rules += "\n" + self.history_coverage
         rows = [Candidate(key="rules", source="contract", required=True, turn=Turn(Role.User, rules)),
@@ -274,8 +299,16 @@ def capture_claim_request(candidate: str, context: PublicContext, conversation: 
     for line in body.progress_lines():
         stamp = body.observed_at.isoformat() if body.observed_at is not None else "time unknown"
         facts.append(ClaimFact(text=f"Body snapshot at {stamp}. {line}"))
+    task = context.task_receipt
+    body_report = (task is not None and task.report_source_id is not None
+                   and task.workflow_name in {"minecraft", "minecraft_project"})
     for line in task_lines(context, receipts, include_history=False):
-        facts.append(ClaimFact(text=line))
+        # Keep the header and its measurements in order. Separate citation
+        # labels let the reviewer quote one measurement without splicing rows.
+        if body_report:
+            facts.extend(ClaimFact(text=part) for part in line.splitlines() if part.strip())
+        else:
+            facts.append(ClaimFact(text=line))
     for row in history_records:
         facts.append(ClaimFact(record_id=row.record_id, text=row.render()))
     if death_record is not None:
@@ -286,7 +319,7 @@ def capture_claim_request(candidate: str, context: PublicContext, conversation: 
                             "matching-period reports. A receipt describes conditions at its own time.")
     return ClaimRequest(invocation_id=uuid4().hex, character=context.companion_name, question=question,
         draft=candidate, conversation=tuple(history_turns), facts=tuple(facts), post_death=death_record is not None,
-        history_coverage=history_coverage, attributed_dialogue=True)
+        history_coverage=history_coverage, attributed_dialogue=True, body_report=body_report)
 
 
 @dataclass(frozen=True, slots=True)

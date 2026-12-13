@@ -46,7 +46,7 @@ from pm.records.lineage import RecordLineage
 from pm.records.memory_records import ActionSchemaRecord, Feature
 from pm.runs.workflow_module import CognitiveWorkflow
 from workflows.input_triage.host import build_input_request
-from workflows.input_triage.workflow_requests import is_public_player_dialogue
+from workflows.public_speech.dependencies import is_public_player_dialogue
 from workflows.input_triage.schemas import InputSourcePayload
 from workflows.interaction.records import interaction_owned_sources, interaction_receipts
 from workflows.interaction.schemas import InteractionMetadata, InteractionOutcome, InteractionReceipt, InteractionRequest

@@ -149,7 +149,8 @@ def run(context: RoleContext) -> PrivateRoleResult:
         while True:
             render_input = AttentionRenderInput(selection, prompts, correction)
             rendered = render_private_attention(selection, prompts, settings, correction)
-            raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
+            raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct,
+                enable_thinking=False, fresh_sample=bool(correction)))
             try:
                 decision = validate_private_attention(selection.attention, parse_response(raw, ThoughtAttentionDecision))
             except (ValidationError, JsonOutputError, ValueError) as error:

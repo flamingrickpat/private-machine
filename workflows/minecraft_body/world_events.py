@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from pydantic import BaseModel, ConfigDict, JsonValue
 from dataclasses import dataclass, field
 from workflows.minecraft_body.world_text import WorldObservation, WorldItem, NearbyBlock, render_world_observation
-from workflows.minecraft_project.schemas import Point
+from workflows.minecraft_body.spatial import Point
 from pm.bus.envelopes import Envelope, new_envelope, new_id
 from pm.host.application import Application, BusModule
 from pm.memory.snapshot import GhostCancelled

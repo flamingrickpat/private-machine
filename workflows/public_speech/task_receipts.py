@@ -1,15 +1,33 @@
 from __future__ import annotations
 
-from datetime import datetime
 from collections import deque
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    ValidationError,
+    field_validator,
+)
+
 from pm.context_render.budget import evidence_excerpt
-from pydantic import BaseModel, ConfigDict, Field, field_validator, JsonValue, ValidationError
-from workflows.minecraft_body.world_text import BodyAttemptDelta, MinecraftToolResult, WorldItem
 from workflows.minecraft.execution_contracts import ActorAcceptance
-from workflows.tool_call.schemas import ToolCallReport
+from workflows.minecraft_body.journal import read_actor_journal
+from workflows.minecraft_body.spatial import WorldPosition
+from workflows.minecraft_body.world_text import (
+    BodyAttemptDelta,
+    MinecraftToolResult,
+    StopObservation,
+    WorldItem,
+    WorldObservation,
+    coordinates,
+)
 from workflows.tool_call.report import FileCheck
+from workflows.tool_call.schemas import ToolCallReport
 
 
 class TaskNoteEvidence(BaseModel):
@@ -74,6 +92,20 @@ class BodyJournalReturn(BaseModel):
     seq: int
     tool: str
     result: JsonValue
+    time: float | None = None
+
+    def sighting(self, world: WorldObservation) -> str:
+        """Render a dated sample without treating the worker's interpretation as a server return."""
+        stamp = datetime.fromtimestamp(self.time, UTC).isoformat() if self.time is not None else "time unknown"
+        parts = [f"Server observation #{self.seq} at {stamp}, feet {coordinates(world.camera.feet_position)}."]
+        if "nearby_entities" in world.model_fields_set:
+            entities = sorted({entity.entity_type for entity in world.nearby_entities})
+            parts.append(f"Entities in this sample: {', '.join(entities) or 'none'}.")
+        if world.nearby_blocks:
+            blocks = [f"{block.block_name} {coordinates(block.nearest)} ({block.distance:g} blocks)"
+                      for block in world.nearby_blocks]
+            parts.append("Nearest sampled positions, including underground blocks: " + ", ".join(blocks) + ".")
+        return " ".join(parts)
 
 
 class AttackResult(MinecraftToolResult):
@@ -112,9 +144,39 @@ class ItemUseResult(MinecraftToolResult):
         return ", ".join(fields)
 
 
+class DiscardResult(MinecraftToolResult):
+    discarded_count: int | None = None
+
+    def facts(self) -> str:
+        """Retain the server's removal count and any measured inventory changes."""
+        details = super().facts()
+        if self.discarded_count is not None:
+            details += f", discarded {self.discarded_count}"
+        return details
+
+
+class StaircaseResult(MinecraftToolResult):
+    depth_achieved: int | None = None
+    blocks_dug: int | None = None
+    end_position: WorldPosition | None = None
+
+    def facts(self) -> str:
+        """Keep measured progress even when the staircase stopped early."""
+        fields = [super().facts()]
+        if self.depth_achieved is not None:
+            fields.append(f"depth achieved {self.depth_achieved}")
+        if self.blocks_dug is not None:
+            fields.append(f"blocks dug {self.blocks_dug}")
+        if self.end_position is not None:
+            fields.append(f"ended at {coordinates(self.end_position)}")
+        return ", ".join(fields)
+
+
 def recent_body_effects(root: Path) -> tuple[str, ...]:
-    """Recover individual server returns even when the project stopped before writing its final report."""
+    """Read completed server returns, including during an unfinished journal append."""
     effects: deque[str] = deque(maxlen=8)
+    last_sighting = ""
+    last_populated = ""
     count = 0
     journals = sorted(root.glob("attempts/actor-*/scratch/actor-journal.jsonl"))
     goal_journal = root / "scratch" / "actor-journal.jsonl"
@@ -123,37 +185,49 @@ def recent_body_effects(root: Path) -> tuple[str, ...]:
     for journal in journals:
         if not journal.resolve().is_relative_to(root):
             raise ValueError(f"Actor journal escapes its task folder: {journal}")
-        with journal.open(encoding="utf-8") as stream:
-            for line in stream:
-                if BodyJournalEntry.model_validate_json(line).event != "result":
-                    continue
-                entry = BodyJournalReturn.model_validate_json(line)
-                try:
-                    match entry.tool:
-                        case "minecraft_attack_entity":
-                            facts = AttackResult.model_validate(entry.result).facts()
-                        case "minecraft_eat_best" | "minecraft_use_item":
-                            facts = ItemUseResult.model_validate(entry.result).facts()
-                        case ("minecraft_mine_block" | "minecraft_mine_vein" | "minecraft_drop_item"
-                              | "minecraft_build" | "minecraft_craft_item"):
-                            facts = MinecraftToolResult.model_validate(entry.result).facts()
-                        case _:
-                            continue
-                except ValidationError:
-                    facts = "Unsupported server response shape. Effect unverified."
-                count += 1
-                effects.append(f"Server return {journal.parent.parent.name} #{entry.seq} {entry.tool}: {facts}")
+        for row in read_actor_journal(journal):
+            if BodyJournalEntry.model_validate(row).event != "result":
+                continue
+            entry = BodyJournalReturn.model_validate(row)
+            try:
+                match entry.tool:
+                    case "minecraft_observe":
+                        observation = WorldObservation.model_validate(entry.result)
+                        last_sighting = entry.sighting(observation)
+                        if observation.nearby_entities:
+                            last_populated = last_sighting
+                        continue
+                    case "minecraft_attack_entity":
+                        facts = AttackResult.model_validate(entry.result).facts()
+                    case "minecraft_eat_best" | "minecraft_use_item":
+                        facts = ItemUseResult.model_validate(entry.result).facts()
+                    case "minecraft_discard_items":
+                        facts = DiscardResult.model_validate(entry.result).facts()
+                    case "minecraft_staircase_down":
+                        facts = StaircaseResult.model_validate(entry.result).facts()
+                    case ("minecraft_mine_block" | "minecraft_mine_vein" | "minecraft_drop_item"
+                          | "minecraft_build" | "minecraft_craft_item"):
+                        facts = MinecraftToolResult.model_validate(entry.result).facts()
+                    case _:
+                        continue
+            except ValidationError:
+                facts = "Unsupported server response shape. Effect unverified."
+            count += 1
+            effects.append(f"Server return {journal.parent.parent.name} #{entry.seq} {entry.tool}: {facts}")
+    observations: list[str] = []
+    if last_populated and last_populated != last_sighting:
+        observations.append(last_populated)
+    if last_sighting:
+        observations.append(last_sighting)
     if count > len(effects):
         effects_summary = f"Showing the latest {len(effects)} of {count} action results. Earlier results remain in the actor journals."
-        return (effects_summary, *effects)
-    return tuple(effects)
-
-
-from workflows.minecraft_body.world_text import StopObservation
+        return (effects_summary, *effects, *observations)
+    return (*effects, *observations)
 
 
 class TaskReceipt(BaseModel):
     stop_source_id: int | None = None
+    status_source_id: int | None = None
     stop_observation: StopObservation | None = None
     awaiting_stop_observation: bool = False
     model_config = ConfigDict(extra="ignore")
@@ -176,10 +250,18 @@ class TaskReceipt(BaseModel):
     verification_error: str = ""
     minecraft_verification: TaskVerificationEvidence | None = None
 
+    @property
+    def report_source_id(self) -> int | None:
+        """Identify the exchange requesting this stop or read-only report."""
+        return self.stop_source_id if self.stop_source_id is not None else self.status_source_id
 
     def prompt_excerpt(self, characters: int) -> TaskReceipt:
         """Keep the worker and verifier verdicts when detailed evidence has to shrink."""
-        evidence = [evidence_excerpt(render_task_receipt(self), characters)]
+        if self.report_source_id is not None or self.stop_observation is not None:
+            # The settled reading and status summary are retained separately.
+            evidence = [evidence_excerpt("\n".join(self.evidence), characters)] if self.evidence else []
+        else:
+            evidence = [evidence_excerpt(render_task_receipt(self), characters)]
         verification = self.minecraft_verification
         if verification is not None:
             evidence.insert(0, f"Independent world verification: {verification.verified}. "
@@ -189,7 +271,8 @@ class TaskReceipt(BaseModel):
             latest_event=evidence_excerpt(self.latest_event, characters), blocked_by_run_id=self.blocked_by_run_id,
             instructions=evidence_excerpt(self.instructions, characters), task_verified=self.task_verified,
             admission_only=self.admission_only, evidence=tuple(evidence), stop_observation=self.stop_observation,
-            stop_source_id=self.stop_source_id, awaiting_stop_observation=self.awaiting_stop_observation,
+            stop_source_id=self.stop_source_id, status_source_id=self.status_source_id,
+            awaiting_stop_observation=self.awaiting_stop_observation,
             summary=evidence_excerpt(self.summary, characters),
             admission_observation=observed.model_copy(update={"text": evidence_excerpt(observed.text, characters)})
                 if observed else None)
@@ -217,6 +300,26 @@ def read_optional_task_receipt(value: object) -> TaskReceipt | None:
 
 def render_task_receipt(receipt: TaskReceipt, *, include_admission_observation: bool = True) -> str:
     identity = f" (run {receipt.run_id})" if receipt.run_id else ""
+    if receipt.awaiting_stop_observation:
+        return "Stop requested. The worker has not confirmed the stop or its position yet."
+    body_report = ""
+    if receipt.stop_observation is not None:
+        body_report = receipt.stop_observation.description()
+    elif receipt.workflow_name in {"minecraft", "minecraft_project"}:
+        if receipt.stop_source_id is not None:
+            body_report = f"Stop unconfirmed. {receipt.summary} Earlier positions cannot confirm where the body stopped."
+        elif receipt.status_source_id is not None and not receipt.blocked_by_run_id:
+            if receipt.state == "idle":
+                body_report = receipt.summary or "Read-only body report. A current observation is still required."
+            else:
+                body_report = f"Minecraft worker state {receipt.state}. {receipt.summary}"
+    if body_report:
+        if receipt.evidence:
+            body_report += (f"\nEarlier Minecraft results{identity}, oldest to newest. Use these for past actions only. "
+                            "For recent actions, include the latest attempts even when they failed. A refused attempt "
+                            "alone proves neither contact nor a broken block. Distinguish it from items you actually "
+                            "handled.\n" + "\n".join(receipt.evidence))
+        return body_report
     if receipt.blocked_by_run_id:
         return (f"Task {receipt.workflow_name}{identity} did not start. Resource owner: {receipt.blocked_by_run_id}. "
                 f"Admission detail: {receipt.latest_event}. Requested work: {receipt.instructions}")
