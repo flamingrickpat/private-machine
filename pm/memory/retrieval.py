@@ -302,6 +302,12 @@ class RetrievalQueryRewrite(BaseModel):
     evidence_use: Literal["event", "utterance", "general"] = "general"
     status: str = "rewritten"
 
+    def for_input(self, original: str) -> RetrievalQueryRewrite:
+        """Use the original text if the rewriter found no search terms."""
+        if self.query.strip():
+            return self
+        return RetrievalQueryRewrite(query=original, evidence_use=self.evidence_use, status="original")
+
 
 class RetrievalTrace(BaseModel):
     requested_method: str
@@ -469,7 +475,12 @@ async def retrieve(view: Snapshot, query: str, embeddings: EmbeddingService | No
     if method != "lexical" and embeddings is None and not reserve_context:
         semantic_status = RetrievalSemantic(status="unavailable", reason="embedding_service_not_configured", fallback="lexical")
     coverage = RetrievalCoverage(indexed=0, total=len(texts), missing=len(texts))
-    if method != "lexical" and embeddings is not None and texts:
+    if method != "lexical" and not query.strip():
+        # A nonverbal event can have no search text even before rewriting.
+        # Keep the ordinary recent-context selection without an empty POST.
+        semantic_status = RetrievalSemantic(status="disabled", reason="empty_query",
+                                            fallback="lexical_and_recent" if reserve_context else "lexical")
+    elif method != "lexical" and embeddings is not None and texts:
         typed = records
         try:
             ranked = await embeddings.search(excerpt(query, terms, limit=2000), typed,

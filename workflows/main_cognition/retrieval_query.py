@@ -44,8 +44,9 @@ class QueryRewriter:
         settings = session.render_settings()
         prompt = render_retrieval_query(input, settings)
         try:
-            return complete_json(session, prompt.turns, QueryRewrite,
-                                 settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
+            rewrite = complete_json(session, prompt.turns, QueryRewrite,
+                                    settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
+            return rewrite.for_input(input.text)
         except AnswerAttemptsExhausted as error:
             logging.getLogger(__name__).warning("Using the original retrieval query after validation: %s", format_error(error))
             return QueryRewrite(query=input.text, status="original")
