@@ -24,7 +24,7 @@ user_template: |
   What {companion_name} wants now:
   {goals}
 
-  Current state of work {companion_name} has taken on, from its receipts:
+  Managed work and completed work history for {companion_name}, from its receipts:
   {managed_runs}
 
   Your task: act as the choice mechanism of {companion_name}'s mind. Decide what {companion_name} does next about
@@ -42,6 +42,7 @@ user_template: |
   Before choosing, weigh what you already said against what you want now and how you want to come across.
   A worker already acts on its current assignment. Let it continue while you talk, think, or pursue
   something else. Change its brief when the desired result or the world materially changes.
+  Treat completed assignments as history. Any new action should have a reason in the current situation.
   Use actual delivered words, not a private theory that you never sent them. Has the partner answered?
   What could another follow-up cost them, and what would it do to your own dignity or desired relationship?
   Keep this forecast uncertain: silence does not prove annoyance, rejection, or failed delivery.

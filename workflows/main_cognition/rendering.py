@@ -91,12 +91,22 @@ def render_cognition_guidance(situations: list[SituationalGuidance], settings: R
 
 def render_managed_runs(runs: list[ManagedRunView]) -> str:
     lines: list[str] = []
+    completed: list[str] = []
     for run in runs:
+        if run.state == "completed":
+            completed.append(f"[{run.run_id}; {run.workflow_name}; completed]")
+            if run.original_instructions:
+                completed.append("  Historical assignment for this completed run:")
+                for instruction_line in run.original_instructions.splitlines():
+                    completed.append(f"    {instruction_line}")
+            continue
         lines.append(f"[{run.run_id}; {run.workflow_name}; {run.state}] {run.instructions or ''}")
         if run.revision:
             lines.append(f"Instruction revision {run.revision}, worker has consumed {run.applied_revision}.")
             if run.original_instructions and run.original_instructions != run.instructions:
                 lines.append("Original assignment and site: " + run.original_instructions)
+    if completed:
+        lines.extend(["Completed work (history only):", *completed])
     return "\n".join(lines) or "(none)"
 
 
