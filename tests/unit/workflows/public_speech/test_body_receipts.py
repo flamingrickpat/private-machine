@@ -1,4 +1,4 @@
-"""Replay selected result fields from run 40b1b057 and exercise append boundaries."""
+"""Replay selected fields from run 40b1b057 and the December 13 actor journals."""
 
 import json
 import unittest
@@ -28,6 +28,7 @@ from workflows.minecraft_body.world_text import (
 )
 from workflows.minecraft_project.schemas import Point
 from workflows.public_speech.body_status import idle_body_receipt
+from workflows.public_speech.minecraft_history import historical_report
 from workflows.public_speech.reply_recovery import ReplyRecovery
 from workflows.public_speech.task_receipts import (
     recent_body_effects,
@@ -58,6 +59,66 @@ class BodyReceiptTests(unittest.TestCase):
         self.journal = self.root / "scratch" / "actor-journal.jsonl"
         self.journal.parent.mkdir()
 
+    def test_sighting_precedes_later_inspection_and_inventory_change(self) -> None:
+        # Journal 559356af, before the next observation. The two placed blocks consumed one door.
+        self.journal.write_bytes(
+            b'{"event":"result","seq":3,"time":1797199579.4208143,"tool":"minecraft_observe",'
+            b'"result":{"ok":true,"camera":{"feet_position":{"x":23.32,"y":64,"z":200.43},'
+            b'"block_position":{"x":23,"y":64,"z":200},"cardinal":"east","yaw":300.6,"pitch":0},'
+            b'"player":{"health":15.33,"max_health":20,"food":20,"oxygen":20,"dimension":"overworld",'
+            b'"on_ground":true},"held_item":null,"nearby_entities":[]}}\n'
+            b'{"event":"result","seq":4,"time":1797199580.4577048,"tool":"minecraft_inspect_block",'
+            b'"result":{"ok":true,"position":{"x":25,"y":64,"z":185},"block_name":"acacia_planks"}}\n'
+            b'{"event":"result","seq":10,"time":1797199618.5432627,"tool":"minecraft_build",'
+            b'"result":{"ok":true,"placed_count":2,"inventory_delta":{"changes":['
+            b'{"item":"acacia_door","before":3,"after":2}]}}}\n'
+        )
+        lines = recent_body_effects(self.root)
+        observation, inspection, building = lines
+        self.assertIn("Server observation #3 logged at 2026-12-13T22:06:19.420814+00:00", observation)
+        self.assertIn("#4 minecraft_inspect_block: ok=True, acacia_planks at (25.0, 64.0, 185.0)", inspection)
+        self.assertIn("2026-12-13T22:06:20.457705+00:00", inspection)
+        self.assertIn("#10 minecraft_build: ok=True, placed 2, inventory acacia_door 3 -> 2", building)
+        self.assertIn("2026-12-13T22:06:58.543263+00:00", building)
+        metadata: JsonObject = {
+            "action_id": "task-reply:door", "dispatch_payload": {"task_receipt": {
+                "workflow_name": "minecraft", "state": "running", "run_id": "door", "evidence": list(lines)
+            }}
+        }
+        record = ActionSchemaRecord(action_type=ActionType.ToolCallAndReply, content="Report",
+                                    metadata=metadata)  # pm-lint: allow PM005 -- persisted task reply metadata
+        history = historical_report(record)
+        assert history is not None
+        checked, placed = history.returns
+        self.assertEqual(checked.call_id, f"{self.root.name} #4")
+        self.assertEqual(checked.tool, "minecraft_inspect_block")
+        self.assertTrue(placed.facts.startswith("ok=True, placed 2"))
+
+    def test_bounded_inspections_keep_latest_cells_without_displacing_actions(self) -> None:
+        # Journal b3f020e3. The actor mined the roof and later measured air in that exact cell.
+        with self.journal.open("w", encoding="utf-8") as stream:
+            stream.write('{"event":"result","seq":15,"tool":"minecraft_mine_block","result":{"ok":true,'
+                         '"block":{"position":{"x":26,"y":66,"z":185},"block_name":"acacia_planks"}}}\n')
+            for seq, x, y, z in ((27, 26, 65, 184), (28, 26, 65, 186), (29, 27, 64, 185), (30, 27, 65, 185),
+                                 (31, 27, 65, 184), (32, 27, 65, 186), (33, 26, 66, 184), (34, 26, 66, 185)):
+                found = seq != 34
+                entry: JsonObject = {
+                    "event": "result", "seq": seq, "tool": "minecraft_inspect_block",
+                    "result": {"ok": found, "reason": None if found else "not_found",
+                               "position": {"x": x, "y": y, "z": z}, "block_name": "acacia_planks" if found else "air"}
+                }
+                json.dump(  # pm-lint: allow PM007 -- write a selected journal row on disk
+                    entry, stream  # pm-lint: allow PM005 -- actor journal wire data
+                )
+                stream.write("\n")
+        lines = recent_body_effects(self.root)
+        self.assertEqual(len(lines), 9)
+        self.assertIn("1 of 1 action results and 7 of 8 block inspections", lines[0])
+        self.assertIn("#15 minecraft_mine_block", lines[1])
+        self.assertIn("#28 minecraft_inspect_block", lines[2])
+        self.assertIn("#34 minecraft_inspect_block: ok=False, not_found, air at (26.0, 66.0, 185.0)", lines[-1])
+        self.assertIn("time unknown", lines[-1])
+
     def test_partial_append_preserves_earlier_effects_until_discard_is_complete(self) -> None:
         self.journal.write_bytes(STAIRCASE + PICKUP + DISCARD[:45])
         steps, mined = recent_body_effects(self.root)
@@ -69,6 +130,16 @@ class BodyReceiptTests(unittest.TestCase):
         earlier, collected, discarded = recent_body_effects(self.root)
         self.assertEqual((steps, mined), (earlier, collected))
         self.assertIn("#9 minecraft_discard_items: ok=True, inventory sand 1 -> 0, discarded 1", discarded)
+
+    def test_attempt_order_survives_restarted_sequence_numbers_without_timestamps(self) -> None:
+        for attempt, data in (("actor-0001", PICKUP + DISCARD), ("actor-0002", STAIRCASE)):
+            folder = self.root / "attempts" / attempt / "scratch"
+            folder.mkdir(parents=True)
+            (folder / "actor-journal.jsonl").write_bytes(data)
+        mined, discarded, steps = recent_body_effects(self.root)
+        self.assertIn("actor-0001 #6", mined)
+        self.assertIn("actor-0001 #9", discarded)
+        self.assertIn("actor-0002 #2", steps)
 
     def test_mid_character_append_does_not_invalidate_previous_rows(self) -> None:
         row = '{"event":"diagnosis","text":"–"}\n'.encode()

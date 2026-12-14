@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -94,10 +95,14 @@ class BodyJournalReturn(BaseModel):
     result: JsonValue
     time: float | None = None
 
-    def sighting(self, world: WorldObservation) -> str:
+    @property
+    def timestamp(self) -> str:
+        return datetime.fromtimestamp(self.time, UTC).isoformat() if self.time is not None else "time unknown"
+
+    def sighting(self, world: WorldObservation, journal_id: str) -> str:
         """Render a dated sample without treating the worker's interpretation as a server return."""
-        stamp = datetime.fromtimestamp(self.time, UTC).isoformat() if self.time is not None else "time unknown"
-        parts = [f"Server observation #{self.seq} at {stamp}, feet {coordinates(world.camera.feet_position)}."]
+        feet = coordinates(world.camera.feet_position)
+        parts = [f"Server observation #{self.seq} logged at {self.timestamp}, feet {feet} (journal {journal_id})."]
         if "nearby_entities" in world.model_fields_set:
             entities = sorted({entity.entity_type for entity in world.nearby_entities})
             parts.append(f"Entities in this sample: {', '.join(entities) or 'none'}.")
@@ -106,6 +111,14 @@ class BodyJournalReturn(BaseModel):
                       for block in world.nearby_blocks]
             parts.append("Nearest sampled positions, including underground blocks: " + ", ".join(blocks) + ".")
         return " ".join(parts)
+
+
+@dataclass(frozen=True, order=True, slots=True)
+class BodyJournalLine:
+    """Keep append order across attempts even when sequence numbers restart or timestamps are absent."""
+
+    order: int
+    text: str
 
 
 class AttackResult(MinecraftToolResult):
@@ -173,11 +186,15 @@ class StaircaseResult(MinecraftToolResult):
 
 
 def recent_body_effects(root: Path) -> tuple[str, ...]:
-    """Read completed server returns, including during an unfinished journal append."""
-    effects: deque[str] = deque(maxlen=8)
-    last_sighting = ""
-    last_populated = ""
-    count = 0
+    """Keep actions, fill spare result slots with exact block checks and interleave dated sightings."""
+    result_limit = 8
+    effects: deque[BodyJournalLine] = deque(maxlen=result_limit)
+    inspections: deque[BodyJournalLine] = deque(maxlen=result_limit)
+    last_sighting: BodyJournalLine | None = None
+    last_populated: BodyJournalLine | None = None
+    action_count = 0
+    inspection_count = 0
+    order = 0
     journals = sorted(root.glob("attempts/actor-*/scratch/actor-journal.jsonl"))
     goal_journal = root / "scratch" / "actor-journal.jsonl"
     if goal_journal.is_file():
@@ -185,15 +202,17 @@ def recent_body_effects(root: Path) -> tuple[str, ...]:
     for journal in journals:
         if not journal.resolve().is_relative_to(root):
             raise ValueError(f"Actor journal escapes its task folder: {journal}")
+        journal_id = journal.parent.parent.name
         for row in read_actor_journal(journal):
             if BodyJournalEntry.model_validate(row).event != "result":
                 continue
+            order += 1
             entry = BodyJournalReturn.model_validate(row)
             try:
                 match entry.tool:
                     case "minecraft_observe":
                         observation = WorldObservation.model_validate(entry.result)
-                        last_sighting = entry.sighting(observation)
+                        last_sighting = BodyJournalLine(order, entry.sighting(observation, journal_id))
                         if observation.nearby_entities:
                             last_populated = last_sighting
                         continue
@@ -206,23 +225,35 @@ def recent_body_effects(root: Path) -> tuple[str, ...]:
                     case "minecraft_staircase_down":
                         facts = StaircaseResult.model_validate(entry.result).facts()
                     case ("minecraft_mine_block" | "minecraft_mine_vein" | "minecraft_drop_item"
-                          | "minecraft_build" | "minecraft_craft_item"):
+                          | "minecraft_build" | "minecraft_craft_item" | "minecraft_inspect_block"):
                         facts = MinecraftToolResult.model_validate(entry.result).facts()
                     case _:
                         continue
             except ValidationError:
                 facts = "Unsupported server response shape. Effect unverified."
-            count += 1
-            effects.append(f"Server return {journal.parent.parent.name} #{entry.seq} {entry.tool}: {facts}")
-    observations: list[str] = []
-    if last_populated and last_populated != last_sighting:
-        observations.append(last_populated)
-    if last_sighting:
-        observations.append(last_sighting)
-    if count > len(effects):
-        effects_summary = f"Showing the latest {len(effects)} of {count} action results. Earlier results remain in the actor journals."
-        return (effects_summary, *effects, *observations)
-    return (*effects, *observations)
+            # History parses the call identity and the leading ok= field of each persisted return.
+            text = f"Server return {journal_id} #{entry.seq} {entry.tool}: {facts} (logged at {entry.timestamp})"
+            line = BodyJournalLine(order, text)
+            if entry.tool == "minecraft_inspect_block":
+                inspection_count += 1
+                inspections.append(line)
+            else:
+                action_count += 1
+                effects.append(line)
+
+    while len(effects) + len(inspections) > result_limit:
+        inspections.popleft()
+    retained = [*effects, *inspections]
+    if last_populated is not None and last_populated != last_sighting:
+        retained.append(last_populated)
+    if last_sighting is not None:
+        retained.append(last_sighting)
+    lines: list[str] = []
+    if action_count > len(effects) or inspection_count > len(inspections):
+        lines.append(f"Showing the latest {len(effects)} of {action_count} action results and "
+                     f"{len(inspections)} of {inspection_count} block inspections. Other results remain in the actor journals.")
+    lines.extend(line.text for line in sorted(retained))
+    return tuple(lines)
 
 
 class TaskReceipt(BaseModel):

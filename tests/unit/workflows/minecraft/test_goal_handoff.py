@@ -4,20 +4,40 @@ import unittest
 
 from pydantic import ValidationError
 
-from workflows.minecraft.goal_handoff import BodyGateRefusal, BodyJournalResult, GoalHandoffRequest
+from pm.memory.store import MemoryStore
+from pm.records.cycle_state import PersonaConfig
+from workflows.minecraft.goal_handoff import (
+    BodyGateRefusal,
+    BodyJournalResult,
+    GoalHandoffRequest,
+)
+from workflows.minecraft.host import MinecraftContextOwner
 from workflows.minecraft_body.spatial import WorldPosition
-from workflows.minecraft_body.world_text import BodyAttemptDelta, WorldCamera, WorldItem, WorldObservation, WorldPlayer
+from workflows.minecraft_body.world_text import (
+    BodyAttemptDelta,
+    WorldCamera,
+    WorldItem,
+    WorldObservation,
+    WorldPlayer,
+)
 from workflows.minecraft_project.schemas import Point
-from workflows.public_speech.task_receipts import TaskReceipt, TaskReportEvidence, render_task_receipt
+from workflows.public_speech.task_receipts import (
+    TaskReceipt,
+    TaskReportEvidence,
+    render_task_receipt,
+)
 
 
 class GoalHandoffEvidenceTests(unittest.TestCase):
     def test_body_and_report_retain_requested_meaning_only_for_the_original_revision(self) -> None:
         from workflows.minecraft.schemas import MinecraftRequest, render_goal
 
-        request = MinecraftRequest.model_validate_json(
-            '{"_public_original_request":"Walk back and plant yourself where we started.","goal":"Plant on that block."}')
         wording = "Walk back and plant yourself where we started."
+        ghost = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"))
+        persona = MinecraftContextOwner("minecraft").capture(ghost, {}).persona_context  # pm-lint: allow PM005 -- empty launch arguments
+        request = MinecraftRequest.model_validate({  # pm-lint: allow PM005 -- exercise the managed request's public wording alias
+            "_public_original_request": wording, "goal": "Plant on that block.", "persona_context": persona
+        })
         actor_task = render_goal(request.goal, 0, request.original_request)
         self.assertIn(wording, actor_task)
         self.assertIn(request.goal, actor_task)
