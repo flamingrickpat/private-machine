@@ -94,8 +94,26 @@ rating among zeroes won all 160 cycles and the replacement won the next
   942 the legacy checkpoint had no usage history, 61 eligible candidates,
   and one slot. HumorousRemarkPlanner ran. In each case the saved rank
   inputs reproduced every chosen name, score, pathway boost and final
-  registry entry. The three phases had 21 completed model calls in total.
+  registry entry. These three phases had 21 completed model calls in total.
   They did not select a pm-coder memory agent or run a complete simulation.
+- We revisited the original repetition incident at tick 882. The latest
+  50-cycle archive had no positive selector rating for ReturningInterest
+  or ExperimentSketcher. In 14 of the 20 forward replays, ReturningInterest
+  nevertheless won a slot at 882. To check the actual handoff, we restored
+  tick 874's long-term learning and rolled support, use and precursor lists
+  over the preceding 15 recorded main cycles. We then let Qwen choose
+  fresh ratings, generate percepts, bind structures and rate attention.
+  This separate probe completed 13 calls with matching stored responses.
+- Qwen gave BoredomThresholdCross 0.7 and ReturningInterest zero. The first
+  fired in wave one and boosted the second into wave two. Of four supplied
+  precursor IDs, the latter's bounded view showed the suggestion to move
+  or change the subject. It still returned to the four logs. Two fresh
+  boredom percepts about the repeating exchange and alternatives to it
+  entered the self shard. The pool fell from 141 to 128 after attention.
+  This draw shows a working route to attention. No subsequent speech was
+  generated, and the original question about Jesse's feelings was not
+  reproduced. See `slot_detail.log`, `case882.log` and the saved outputs in
+  `ema-integration/live-882-233352/`.
 - The parallel replay at 935 encountered SQLite contention on a completion
   write. The local retry from 9b162c3c succeeded. Nine distinct model
   receipts matched nine stored completions. A cancellation during a
