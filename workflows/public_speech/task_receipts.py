@@ -89,6 +89,12 @@ class BodyJournalEntry(BaseModel):
     event: str
 
 
+class JournalObservation(WorldObservation):
+    """Some journals omit the status. An explicit failure never establishes a new sighting."""
+
+    ok: Literal[True] = True
+
+
 class BodyJournalReturn(BaseModel):
     seq: int
     tool: str
@@ -192,6 +198,7 @@ def recent_body_effects(root: Path) -> tuple[str, ...]:
     inspections: deque[BodyJournalLine] = deque(maxlen=result_limit)
     last_sighting: BodyJournalLine | None = None
     last_populated: BodyJournalLine | None = None
+    missed_reading: BodyJournalLine | None = None
     action_count = 0
     inspection_count = 0
     order = 0
@@ -211,7 +218,8 @@ def recent_body_effects(root: Path) -> tuple[str, ...]:
             try:
                 match entry.tool:
                     case "minecraft_observe":
-                        observation = WorldObservation.model_validate(entry.result)
+                        observation = JournalObservation.model_validate(entry.result)
+                        missed_reading = None
                         last_sighting = BodyJournalLine(order, entry.sighting(observation, journal_id))
                         if observation.nearby_entities:
                             last_populated = last_sighting
@@ -230,6 +238,12 @@ def recent_body_effects(root: Path) -> tuple[str, ...]:
                     case _:
                         continue
             except ValidationError:
+                if entry.tool == "minecraft_observe":
+                    missed_reading = BodyJournalLine(order, (
+                        f"Observation #{entry.seq} logged at {entry.timestamp} (journal {journal_id}) "
+                        "returned no usable reading."
+                    ))
+                    continue
                 facts = "Unsupported server response shape. Effect unverified."
             # History parses the call identity and the leading ok= field of each persisted return.
             text = f"Server return {journal_id} #{entry.seq} {entry.tool}: {facts} (logged at {entry.timestamp})"
@@ -248,6 +262,8 @@ def recent_body_effects(root: Path) -> tuple[str, ...]:
         retained.append(last_populated)
     if last_sighting is not None:
         retained.append(last_sighting)
+    if missed_reading is not None:
+        retained.append(missed_reading)
     lines: list[str] = []
     if action_count > len(effects) or inspection_count > len(inspections):
         lines.append(f"Showing the latest {len(effects)} of {action_count} action results and "

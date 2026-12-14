@@ -93,6 +93,24 @@ class BodyReceiptTests(unittest.TestCase):
         self.assertEqual(checked.call_id, f"{self.root.name} #4")
         self.assertEqual(checked.tool, "minecraft_inspect_block")
         self.assertTrue(placed.facts.startswith("ok=True, placed 2"))
+        with self.journal.open("ab") as stream:
+            stream.write(b'{"event":"result","seq":11,"tool":"minecraft_observe",'
+                         b'"result":{"ok":false,"reason":"not_connected"}}\n')
+        after = recent_body_effects(self.root)
+        self.assertEqual(lines, after[:-1])
+        self.assertIn("Observation #11", after[-1])
+
+    def test_unavailable_observation_does_not_displace_an_action(self) -> None:
+        self.journal.write_bytes(b"".join(
+            PICKUP.replace(b'"seq":6', f'"seq":{seq}'.encode()) for seq in range(1, 9)
+        ) + b'{"event":"result","seq":9,"tool":"minecraft_observe","result":{"ok":false}}\n'
+            b'{"event":"result","seq":10,"tool":"minecraft_observe","result":{"ok":false}}\n')
+        lines = recent_body_effects(self.root)
+        self.assertEqual(len(lines), 9)
+        self.assertIn("#1 minecraft_mine_block", lines[0])
+        self.assertIn("#8 minecraft_mine_block", lines[7])
+        self.assertIn("Observation #10", lines[8])
+        self.assertIn("no usable reading", lines[8])
 
     def test_bounded_inspections_keep_latest_cells_without_displacing_actions(self) -> None:
         # Journal b3f020e3. The actor mined the roof and later measured air in that exact cell.
