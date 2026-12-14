@@ -91,11 +91,14 @@ Accepted waits and fresh input cancel the active private run cooperatively.
 A generation check at private commit rejects a late result even if cancellation arrives too late.
 Main intake discards queued private output from an older generation.
 
-Two tiers of evidence exist. The first tier ends a wait at once:
-`user.input`, `workflow.question`, and the `workflow.event` states `failed`,
-`cancelled`, `interrupted`, and `waiting_for_input`.
-The second tier is held for the next cycle instead: `minecraft.world` and the
-`workflow.event` states `completed` and `gameplay_progress`.
+User input, workflow questions, entity action reconsideration and a new
+[body warning](world-events.md) end a wait at once. The same applies to
+the `workflow.event` states `failed`, `cancelled`, `interrupted` and
+`waiting_for_input`. Only a `minecraft.world` envelope with
+`vitals_alert=true` signals new danger or death.
+
+Routine world observations, recovery updates and the `workflow.event`
+states `completed` and `gameplay_progress` wait for the next cycle.
 Held evidence stays in the store. The controller parks its envelope and
 publishes it again when the wait ends, so the body poller still sees its
 observation as unclaimed and clears it later.

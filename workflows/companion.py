@@ -477,7 +477,8 @@ def build_app(
     Real cognition shares its activation owner with lazy workflow classification.
     A custom stage model can supply ``workflow_models`` explicitly. The caller
     owns application execution, shutdown, and its separate checkpoint path.
-    Real cognition polls structured world facts after 120 seconds of silence.
+    Real cognition samples body vitals during conversation as well as silence.
+    Ordinary world changes use the separate poll and silence intervals.
     ``world_poll_seconds=None`` disables that source. Polling never chooses work.
     ``codelet_definitions`` names a codelet definitions file for real
     cognition; ``None`` uses ``workflows/main_cognition/codelets.yaml``.
@@ -768,23 +769,10 @@ def build_app(
         app.cognitive_control = control
         if world_poll_seconds is not None and minecraft_endpoint is not None:
             from workflows.minecraft_body.world_events import WorldEvents
-            endpoint = minecraft_endpoint
             assert body_transport is not None
-            transport = body_transport
-
-            def observe_world() -> dict[str, Any]:
-                # Reads share the command lock with actor calls. They never
-                # claim the mutation lease or bypass an in-flight action.
-                from pm_workflows.runtime import WorkflowTerminated
-                try:
-                    with transport.leases.command(endpoint, cancel=world_events.stop_event):
-                        return transport.call("minecraft_observe", {"include_image": False})
-                except WorkflowTerminated:
-                    return {"ok": False, "cancelled": True}
-
             world_events = WorldEvents(
                 "world_events", app, world_poll_seconds,
-                ghost=ghost, observe=observe_world,
+                ghost=ghost, transport=body_transport,
                 journal=runtime_root / "world-events.jsonl", quiet_seconds=world_quiet_seconds,
             )
             modules.append(world_events)

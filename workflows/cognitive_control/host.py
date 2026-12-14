@@ -427,21 +427,23 @@ class CognitiveControl(BusModule):
         """Identify evidence that ends a deliberate wait at once."""
         if envelope.topic in {"user.input", "workflow.question", "entity.action_reconsider"}:
             return True
+        if envelope.topic == "minecraft.world":
+            return envelope.payload.get("vitals_alert") is True
         return envelope.topic == "workflow.event" and envelope.payload.get("event") in CognitiveControl.WAKING_EVENTS
 
     @staticmethod
     def is_deferred(envelope: Envelope) -> bool:
         """Identify evidence that a wait holds instead of answering inside it.
 
-        A Minecraft poller observation and a finished managed run are new
-        facts, but none of them needs an answer during the quiet window after
-        a reply. Left in the waking tier, the 120 second world poll cut a
+        Routine observations, recoveries and a finished run can wait. Only
+        new or escalating body danger or death needs immediate attention.
+        Left in the waking tier, the 120 second world poll cut a
         600 second window down to two minutes. :meth:`admit` parks these
         envelopes and the wake path replays them, so the record still reaches
         a cycle and the body poller can clear its pending observation.
         """
         if envelope.topic == "minecraft.world":
-            return True
+            return envelope.payload.get("vitals_alert") is not True
         return envelope.topic == "workflow.event" and envelope.payload.get("event") in CognitiveControl.DEFERRED_EVENTS
 
     def _record(self) -> Feature | None:
