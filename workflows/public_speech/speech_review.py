@@ -351,7 +351,7 @@ def render_speech_review(input: SpeechReviewRenderInput, settings: RenderSetting
 
 
 def publication_review(decision: ClaimDecision) -> SpeechReview:
-    """Only agreement about the same draft span authorizes a rewrite."""
+    """Keep distinct body findings separate and send only host-owned direction to the writer."""
     first = decision.primary
     second = decision.confirmation
     result = SpeechReview(claim_build_id=first.build_id, confirmation_build_id=second.build_id if second else None,
@@ -361,23 +361,23 @@ def publication_review(decision: ClaimDecision) -> SpeechReview:
         result.reason = "Review produced no usable judgment. Original draft accepted."
         result.review_diagnostic = first.diagnostic or (second.diagnostic if second else "Missing confirmation.")
         return result
-    if not decision.confirmed:
+    if not decision.confirmed or second is None or second.answer is None:
         result.reason = "No agreement on a material error." if answer.material else "Draft accepted."
         return result
 
     # Keep private intent, generated rationales and quoted text away from the next writer.
     name = decision.request.character
     if answer.kind == FindingKind.Attribution:
-        direction = f"{name} keeps each choice and statement with its original speaker."
+        direction = f"{name} keeps each choice and statement with its original speaker and respects later corrections."
         result.claim_verdict = ClaimVerdict.Contradicted
     elif answer.kind == FindingKind.Voice:
         direction = f"{name} answers in their own voice, without reviewer instructions or model commentary."
         result.claim_verdict = ClaimVerdict.NoClaim
-    elif answer.kind == FindingKind.Contradiction:
+    elif answer.kind == FindingKind.Contradiction and second.answer.kind == FindingKind.Contradiction:
         direction = f"{name} distinguishes current readings from earlier results and reports only what happened."
         # A single, short, agreed server return can ground a new answer.
         # Never pass along a worker summary, a draft excerpt or generated advice.
-        if second and second.answer and answer.source == second.answer.source:
+        if answer.line == second.answer.line and answer.source == second.answer.source:
             receipt = decision.request.facts[int(answer.source[1:]) - 1]
             for result_row in decision.request.server_returns:
                 if result_row.record_id == receipt.record_id and result_row.text in receipt.text.splitlines():
@@ -389,7 +389,10 @@ def publication_review(decision: ClaimDecision) -> SpeechReview:
         direction = f"{name} leaves unverified work or inspections open. Report only known results or uncertainty."
         result.claim_verdict = ClaimVerdict.Unsupported
         result.false_task_result = True
-    if result.false_task_result and decision.request.body_snapshot:
+    cited_body = decision.request.body_snapshot and any(
+        reading.kind == FindingKind.Contradiction and reading.source == "E1" for reading in (answer, second.answer)
+    )
+    if result.false_task_result and (decision.request.measured_reply or cited_body):
         direction = (
             "Answer only the newest question as a friend in ONE short spoken sentence. Your answer must still "
             "be true if nothing else happened and no further inspection was possible. Do not narrate a new "
@@ -397,9 +400,17 @@ def publication_review(decision: ClaimDecision) -> SpeechReview:
             "Where the requested detail is unverified, admit exactly what you cannot tell yet, in character."
         )
     quote = decision.request.spans[answer.line - 1]
-    result.findings = [ReviewFinding(kind=answer.kind.value, quote=quote, severity=FindingSeverity.Critical)]
+    kind = answer.kind
+    if answer.line == second.answer.line and answer.kind != second.answer.kind:
+        # Both found a factual problem. Only one thought there was direct counterevidence.
+        kind = FindingKind.Unsupported
+    result.findings = [ReviewFinding(kind=kind.value, quote=quote, severity=FindingSeverity.Critical)]
     result.judgment = "block"
     result.reason = "Two reviewers flagged the same passage."
+    if second.answer.line != answer.line:
+        other = decision.request.spans[second.answer.line - 1]
+        result.findings.append(ReviewFinding(kind=second.answer.kind.value, quote=other, severity=FindingSeverity.Critical))
+        result.reason = "Both readings requested a factual rewrite of the body report, citing different passages."
     result.director_notes = (direction,)
     return result
 

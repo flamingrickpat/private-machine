@@ -90,8 +90,11 @@ The [focused local checks](context-planning.md#empty-history-records) cover norm
 ## Agentic review
 
 Story and Assistant share a [publication decision][workflows.public_speech.speech_review.publication_review]. A greeting can pass immediately. For other drafts the host numbers the speaker's words, labels the observations and receipts with E, and labels public speech with D.
-Review v4 requires the current question and offers the writer's fitted spoken history with source IDs. Recent lines have priority when the review budget is tight. Private thoughts stay out of that conversation. Older captures retain their original contract for verification.
-The reviewer checks present state and completed events separately. A job starting does not establish a result. An empty inventory today does not erase yesterday's work.
+Review v5 requires the current question and offers the writer's fitted spoken history with source IDs. Recent lines have priority when the review budget is tight. Private thoughts stay out of that conversation. [ClaimRequest][workflows.public_speech.claim_review.ClaimRequest] verifies older captures with their original renderer before replay.
+
+The reviewer checks present state and completed events separately. A job starting does not establish a result. An empty inventory today does not erase yesterday's work. A conversation can establish who made a choice and whether they changed their mind. For example, when a partner switches from walking to taking the train, the later statement supports the new plan. Neither statement establishes that they arrived.
+
+Minecraft body samples, worker assignments and dated steps have distinct meanings. A cached sample can be older than a worker result. A fresh observation takes precedence for what it actually measured. The [recent journal results][workflows.public_speech.task_receipts.recent_body_effects] keep actions in order and fill spare slots with exact block checks. The time on a journal entry is when the return was logged. A missing inspection leaves that cell unverified.
 
 | First reading | Next step |
 | --- | --- |
@@ -99,7 +102,11 @@ The reviewer checks present state and completed events separately. A job startin
 | `contradiction`, `unsupported`, `attribution` or `voice` | A second instruction checks the original draft and evidence without seeing the first answer. |
 | Unusable answer after a repair | Preserve the draft and record a diagnostic. The study treats the review as invalid. |
 
-Both readings use the serving model with reasoning disabled. They can share mistakes. A rewrite requires two material judgments on the same numbered passage. They can disagree about the category or cause. The host checks that cited labels were displayed, then resolves the quote from the draft. The receipt records the primary build and, when needed, the confirmation build. Each reading gets up to two attempts by default. Offline Story grading retains its own multi-finding format.
+Both readings use the serving model with reasoning disabled. They can share mistakes. Each gets up to two attempts by default. The host checks that cited labels were displayed and resolves quotes directly from the draft. The receipt records the primary build and any confirmation build. Offline Story grading retains its own multi-finding format.
+
+The [decision][workflows.public_speech.claim_review.ClaimDecision] requires agreement on the kind of intervention. A speaker switch and a break in character cannot confirm each other. Two factual findings can agree that a correction is needed even if only one found direct counterevidence. In that case the shared finding records an unsupported claim.
+
+Normally both readers must flag the same numbered passage. A reply about a Minecraft task with a body reading, or a reply with a successful fresh observation, can spread an invented result over several sentences. One reader might flag “I placed the roof” and another “Now the whole room is covered.” If both independently find a material factual error, the host requests one rewrite and records both passages separately. A cached observation in ordinary conversation grants no such exception. A private deception always retains the same-passage requirement.
 
 Only a stored action with a validated deception purpose and retained facts can give the reviewer a private exception. The reviewer checks other assertions separately. A chosen bluff does not change the underlying world record. A request to bluff in public chat does not create that private action.
 

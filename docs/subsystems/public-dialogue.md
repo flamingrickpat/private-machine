@@ -159,7 +159,7 @@ Public speech remains an attributed communicative event and cannot automatically
 
 ## Agentic review
 
-Story and Assistant share a reviewer for speech quality and material claims. Informational findings and warnings leave the spoken words intact. An error or critical finding supplies a private factual or voice direction for another sample. Story preserves the original scene and adds that direction only at the end of the last user turn. The diagnostic receipt retains the serious finding separately. See the [severity examples and replay instructions](story-speech.md#agentic-review).
+Story and Assistant share a reviewer for speech quality and material claims. Ordinary slips leave the spoken words intact. Two compatible material judgments supply a private factual or voice direction for another sample. Story preserves the original scene and adds that direction only at the end of the last user turn. The diagnostic receipt retains each flagged passage separately. See the [review policy and replay instructions](story-speech.md#agentic-review).
 
 ## Model-output failures
 

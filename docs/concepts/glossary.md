@@ -293,7 +293,7 @@ A rename changes Python identifiers only.
 
 ### finding
 
-- The publication gate records a finding when both readers flag the same passage. The host resolves its words from the draft and supplies private direction for a new attempt.
+- The [publication gate](../subsystems/story-speech.md#agentic-review) records the exact passage behind a confirmed intervention. Two distinct factual concerns in a measured Minecraft reply retain separate quotes. The host supplies private direction for a new attempt.
 - Owner: `workflows/public_speech/speech_review.py`.
 - Old names: violation, weighted hallucination.
 
