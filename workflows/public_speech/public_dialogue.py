@@ -18,6 +18,7 @@ from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.concurrency import InferenceRole, inference_role
 from pm.utils.llm_validation import format_error
 from pm.records.memory_records import Feature
+from pm.records.world_records import BodyEpisodeRecord
 
 from pm.bus.envelopes import Envelope, new_id
 from workflows.main_cognition.schemas import ActionMetadata, ActionRequest, Stimulus
@@ -448,6 +449,7 @@ class PublicDialogue(CognitiveWorkflow):
         raise RuntimeError(f"Public reply {status} in {self.module_id}: {reason}")
 
     def accept_reply(self, text: str, batch: list[Envelope], *,
+                     observation: BodyEpisodeRecord | None = None,
                      tool_receipts: list[dict[str, JsonValue]] | None = None, recovery_outcome: str = "",
                      review_reason: str = "", review_judgment: str = "") -> None:
         """Commit an evidence-guarded reply, or raise with its rejection evidence.
@@ -492,6 +494,7 @@ class PublicDialogue(CognitiveWorkflow):
                     recovery=recovery_outcome, review_reason=review_reason, review_judgment=review_judgment,
                     cognitive_control=self.cognitive_control,
                     action_guidance_tick=request.gwt_tick,
+                    observation=observation,
                     cancel=self.run_stop,
                 )
                 # A committed utterance remains an event if Critical arrives

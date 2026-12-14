@@ -110,6 +110,37 @@ class CapabilitySnapshot(BaseModel):
     emotion_state: StateEmotions | None = None
     evidence_limit: CapabilityEvidenceLimit = Field(default_factory=CapabilityEvidenceLimit)
 
+    def body_abilities(self, name: str) -> list[str]:
+        """Only describe an assigned body. Image evidence has its own record channel."""
+        body = self.minecraft
+        if not body.endpoint and body.status == "unknown" and not body.username:
+            return []
+        lines: list[str] = []
+        if body.username is not None and not self.runtime_orientation:
+            lines.append(f"- Your Minecraft username is {body.username}.")
+        lines.append(f"- Minecraft connection right now: {body.status}.")
+        if body.status == "connected":
+            lines.append(f"- {name} can act inside Minecraft through connected game tools.")
+            lines.append("- A connection alone does not establish an observation or completed action.")
+        return lines
+
+    def body_status(self, *, life_changed: bool) -> list[str]:
+        """Keep game-specific advice with the provider that understands its measurements."""
+        body = self.minecraft
+        lines: list[str] = []
+        if body.active_work:
+            lines.extend(["Minecraft at the time of this reply", *body.progress_lines(),
+                          ("Report only observed progress. Private thoughts can imagine a finished build "
+                           "while the avatar is still scouting.")])
+        elif body.status == "connected" and body.observation_summary:
+            lines.extend(["Latest Minecraft observation", body.observation_summary,
+                          "No Minecraft job is active. Use this dated reading for the current situation."])
+        if life_changed:
+            lines.append("Your character in Minecraft died after the scene in your earlier thoughts. "
+                         "Give a brief update from the latest reading. The cause of death and the fate "
+                         "of structures, creatures and dropped gear require separate observations.")
+        return lines
+
 
 class BodyConnection(BaseModel):
     username: str | None = None
@@ -178,11 +209,13 @@ class CapabilitySnapshotOwner:
 
     def orientation(self, snapshot: CapabilitySnapshot, active: tuple[str, ...]) -> str:
         from pm.introspection.runtime_state import RuntimeSelfState, machine_identity
-        body = snapshot.minecraft.status if self.endpoint else "no assigned body"
-        if snapshot.minecraft.username is not None:
-            body += f". Your Minecraft username is {snapshot.minecraft.username}"
-        if snapshot.minecraft.observation_summary:
-            body += ". " + snapshot.minecraft.observation_summary
+        body = None
+        if self.endpoint:
+            body = f"Minecraft avatar: {snapshot.minecraft.status}"
+            if snapshot.minecraft.username is not None:
+                body += f". Your Minecraft username is {snapshot.minecraft.username}"
+            if snapshot.minecraft.observation_summary:
+                body += ". " + snapshot.minecraft.observation_summary
         return RuntimeSelfState(machine_identity(), snapshot.configured,
             ("dialogue_story", "self_management", "focus_management", "theory_of_mind", *snapshot.managed_workflows),
             tuple(self.suite_status(name) for name in self.suites), body, active).render()
@@ -194,6 +227,9 @@ class CapabilitySnapshotOwner:
         body_work: list[ActiveMinecraftWork] = []
         for row in self.store.read_run_receipts().values():
             if row["state"] in ACTIVE_STATES:
+                # A checkpoint can retain work from a previously assigned body.
+                if not self.endpoint and row["workflow_name"] in {"minecraft", "minecraft_project"}:
+                    continue
                 active.append(f"{row['workflow_name']} {row['run_id']} ({row['state']})")
                 if self.endpoint and row["workflow_name"] in {"minecraft", "minecraft_project"}:
                     body_work.append(ActiveMinecraftWork.from_receipt(ManagedRunReceipt.from_dict(row)))

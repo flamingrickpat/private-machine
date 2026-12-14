@@ -24,6 +24,7 @@ from pm.memory.dependencies import SourceDependency, source_fingerprint
 from pm.records.base import RecordScope, RecordBase
 from pm.memory.evidence import EvidenceItem as EvidenceItem, EvidenceScoreComponents as EvidenceScoreComponents
 from pm.memory.temporal_context import TemporalHistoryInput
+from pm.memory.observations import recall_observations, task_observation
 from pm.records.enums import FeatureType, InterlocusType, SourceKind
 from pm.records.memory_records import Feature
 from pm.records.qualia_records import QualeRecord
@@ -226,6 +227,7 @@ class PublicContext(BaseModel):
     goals: list[str] = Field(default_factory=list)
     memories: list[str] = Field(default_factory=list)
     evidence: list[EvidenceItem] = Field(default_factory=list[EvidenceItem])
+    observations: tuple[EvidenceItem, ...] = ()
     shard_story: str = ""
     shard_story_ids: tuple[int, ...] = ()
     shard_lines: tuple[ShardStoryLine, ...] = ()
@@ -517,6 +519,18 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
             if entity_context not in entity_contexts:
                 entity_contexts.append(entity_context)
     history = select_minecraft_history(view, max(partner_inputs)) if partner_inputs else None
+    observations: tuple[EvidenceItem, ...] = ()
+    if request.task_receipt is not None:
+        task = request.task_receipt
+        if task.observation_ids:
+            if action is None and not partner_inputs:
+                raise ValueError("A task observation needs a reply action or its original request.")
+            scope = action.scope if action is not None else view.get(max(partner_inputs)).scope
+            observations = tuple(task_observation(view, key, scope, task.run_id, task.observation_revision)
+                                 for key in task.observation_ids)
+    elif partner_inputs:
+        observations = recall_observations(view, max(partner_inputs), selected_ids, window.request if window else None)
+    ids.update(item.knoxel_id for item in observations)
     if history is not None:
         ids.update(record.record_id for record in history.records)
     interaction_dependencies: WorkDependencies | None = None
@@ -536,7 +550,7 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         regulation=regulation,
         goals=active_goal_texts(ghost)[:12],
         memories=[item.text for item in originals],
-        evidence=originals, shard_story=planned.story if planned is not None else "",
+        evidence=originals, observations=observations, shard_story=planned.story if planned is not None else "",
         shard_story_ids=planned.story_ids if planned is not None else (), shard_window=window,
         shard_lines=planned.shard_lines if planned is not None else (),
         workspace=request.workspace,
@@ -733,18 +747,10 @@ def ability_lines(context: PublicContext) -> list[str]:
     lines += [f"- Cannot: {item}" for item in capabilities.unavailable]
     lines += [f"- Note: {item}" for item in capabilities.notes]
     if not capabilities.human_body:
-        lines.append(f"- {context.companion_name} has no human body and no human senses.")
+        lines.append(f"- {context.companion_name} has no human body.")
     if capabilities.runtime_orientation:
         lines.append(capabilities.runtime_orientation)
-    minecraft = capabilities.minecraft
-    if minecraft.username is not None and not capabilities.runtime_orientation:
-        lines.append(f"- Your Minecraft username is {minecraft.username}.")
-    lines.append(f"- Minecraft connection right now: {minecraft.status}.")
-    if minecraft.status == "connected":
-        lines.append(f"- {context.companion_name} can act inside Minecraft through connected game tools.")
-        lines.append("- The tools are reachable now. Connection alone does not establish an observation or completed action.")
-    if not minecraft.visual_interpretation:
-        lines.append("- The Minecraft tools supply structured observations. They do not interpret game screenshots.")
+    lines.extend(capabilities.body_abilities(context.companion_name))
     return lines
 
 
@@ -782,6 +788,9 @@ def task_lines(context: PublicContext, receipts: Sequence[ToolEvidence] = (), *,
             lines.append(reading)
         else:
             lines.append(render_task_receipt(task, include_instructions=instructions))
+    if include_history and context.observations:
+        lines.append("Each observation describes its own time.")
+        lines.extend(item.text for item in context.observations)
     lines.extend(tool_lines(receipts))
     return lines
 

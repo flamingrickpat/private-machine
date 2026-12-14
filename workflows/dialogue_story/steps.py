@@ -29,6 +29,7 @@ from pydantic import TypeAdapter
 
 from pm_workflows.python_role import RoleContext
 from pm.utils.llm_validation import format_error
+from pm.context_render.images import rendered_image_ids, rendered_image_sizes
 from pm.context_render.turns import Turn
 from pm import vclock
 from pm.llm.session import ModelSession
@@ -57,7 +58,7 @@ from workflows.public_speech.speech_text import (
     CLASSIFIER_OUTPUT_ERROR, contains_tool_protocol, strip_classifier_report, strip_narrator_setup,
 )
 from workflows.public_speech.speech_review import (
-    block_reason, finding_summary, is_blocked, review_public_draft,
+    block_reason, finding_summary, is_blocked, review_public_draft, writer_images, writer_captions,
     select_spoken_text,
 )
 
@@ -207,22 +208,7 @@ def build_directive_text(request: StoryRequest, prompts: StoryPrompts) -> str:
         directive.append(_section(prompts["tasks_title"], task_lines(context)))
     directive.append(_section(prompts["abilities_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), abilities))
     if context is not None:
-        body = context.capabilities.minecraft
-        if body.active_work:
-            # A mental move can describe an imagined result in the past tense.
-            # Put the frozen server reading and work status after that move.
-            directive.append(_section("Minecraft at the time of this reply", body.progress_lines()))
-            directive.append("Speak from the recorded game results above. If the job is running, "
-                         "describe only its observed progress. If a private thought imagines "
-                         "more, leave that part open until the worker confirms it.")
-        elif body.status == "connected" and body.observation_summary:
-            directive.append(_section("Latest Minecraft observation", [body.observation_summary]))
-            directive.append("No Minecraft job is active. If you mention the game, use this dated reading for your current situation.")
-        if request.minecraft_death_record_id is not None:
-            directive.append("Your character in Minecraft died after the scene in your earlier thoughts. "
-                             "Give the player a brief update in your own voice from the latest reading. "
-                             "Report what you can see and do now. The cause of death and the fate of structures, "
-                             "creatures, and dropped gear at the old location require separate observations.")
+        directive.extend(context.capabilities.body_status(life_changed=request.minecraft_death_record_id is not None))
     if request.guidance is not None:
         # The historical frame predates the interaction that chose this reply.
         if request.selected_action.strip() and request.selected_action != request.guidance.selected_action:
@@ -579,6 +565,7 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
                     selected_prompt_tokens=rendered.estimated_tokens, available_history_tokens=measurement.available_history_tokens)
             attempt = StoryAttempt(raw_completion=raw, candidate=candidate, history_observation=observation,
                 message_roles=[message.role.value for message in messages],
+                rendered_image_ids=rendered_image_ids(messages), rendered_image_sizes=rendered_image_sizes(messages),
                 context_selection=selection,
                 generation_error=error or ("" if candidate else "The completion contains no new public speech."))
             attempts.append(attempt)
@@ -592,6 +579,8 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
             if not director_notes:
                 director_notes = (f"The next line belongs to {request.companion_name}. Write only their spoken words.",)
         review = review_public_draft(review_complete, candidate, context, conversation=conversation,
+                                     images=writer_images(messages, request.images),
+                                     captions=writer_captions(messages, request.images),
                                      minecraft_death_record_id=request.minecraft_death_record_id)
         candidate = select_spoken_text(candidate, review)
         attempt.candidate = candidate

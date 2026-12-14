@@ -1115,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "pm-next-v2"
-version = "1.2.1"
+version = "1.2.2"
 source = { virtual = "." }
 dependencies = [
     { name = "fastmcp" },
@@ -1172,8 +1172,8 @@ compiler-study = [
 
 [[package]]
 name = "pm-workflows"
-version = "0.7.4"
-source = { git = "https://github.com/flamingrickpat/pm-workflows.git?branch=main#657ff909ef4e1139652d04178444c19f4ce8e8f6" }
+version = "0.7.5"
+source = { git = "https://github.com/flamingrickpat/pm-workflows.git?branch=main#d9fab7fbdd6da5da3cec75e72032f877de52d551" }
 dependencies = [
     { name = "httpx" },
     { name = "pm-coder" },

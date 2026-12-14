@@ -56,6 +56,7 @@ def finish(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
         raise ValueError("The completed project failed retained-evidence recomputation.")
     if not req.plan_only:
         from workflows.minecraft.steps import build_world
+        from workflows.minecraft_body.episode_artifact import write_episode_world
         body_runtime = require_minecraft_runtime(context.runtime)
         transport = body_runtime.minecraft_transport
         with transport.leases.command(transport.settings.endpoint, body_runtime.stop_event):
@@ -68,7 +69,7 @@ def finish(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
         world["verification"] = evidence
         world["episodes"][0]["source_attempts"] = [row["id"] for row in store.state["attempts"]]
         world["episodes"][0]["gameplay"] = gameplay_history(store)
-        context.runtime.environment.write_text("outbox/world.yaml", yaml_util.safe_dump(world, allow_unicode=True, sort_keys=False))
+        write_episode_world(context.runtime.environment, world, revision=final["revision"])
     report = {"schema": "pm.minecraft-project-report.v1", "accepted": True, "verified": evidence["verified"],
               "summary": "Reviewed plan retained without execution." if req.plan_only else "The project passed independent world verification.",
               "goal": store.state["goal"], "tree_revision": store.state["revision"], "verification": evidence,

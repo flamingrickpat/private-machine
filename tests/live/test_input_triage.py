@@ -26,6 +26,7 @@ from pm.memory.store import MemoryStore
 from tests.live.configuration import live_model_config
 from workflows.cognitive_control.host import CognitiveControl
 from workflows.companion import build_app
+from workflows.input_triage.schemas import EarlyTriageAssessment
 from workflows.main_cognition.schemas import TriageResult
 from workflows.public_speech.publication_control import ReplySuperseded
 
@@ -103,18 +104,26 @@ class LiveInputTriageTests(unittest.TestCase):
             app.join()
 
     def test_direct_work_body_status_and_quoted_request(self) -> None:
-        """Exercise actual dispatch staging; the worker does not execute this test's actions."""
+        """Stage dispatch with a real, explicitly assigned body. The worker stays idle."""
         from pm.runs.run_receipt import ManagedRunReceipt
+        from pm.utils.operating_system import OperatingSystem
         from simulation.source import SimulationConfigOverrides, copy_simulation_config
-        from workflows.input_triage.schemas import EarlyTriageAssessment
         from workflows.main_cognition.schemas import PendingDispatch
+        from workflows.public_speech.body_status import idle_body_receipt
 
         out = ROOT / ".runtime" / "compiler-controls" / uuid4().hex
         out.mkdir(parents=True)
         print(f"Early-triage control evidence at {out}", flush=True)
         config_path = out / "model-config.yaml"
-        copy_simulation_config(ROOT / "config.yaml", config_path,
-                               SimulationConfigOverrides(overnight=True, prompt_directory=out / "prompts"))
+        source = Path(OperatingSystem.environment.get("PM_MODEL_CONFIG", str(ROOT / "config.yaml")))
+        body_url = OperatingSystem.environment.get("MINECRAFT_MCP_URL")
+        if not body_url:
+            body = load_config(source).minecraft
+            if body is None:
+                self.fail("NOT RUN — set MINECRAFT_MCP_URL for the live body dispatch test.")
+            body_url = body.mcp_url
+        copy_simulation_config(source, config_path,
+                               SimulationConfigOverrides(overnight=True, body_url=body_url, prompt_directory=out / "prompts"))
         config = load_config(config_path)
         with ZipFile(ROOT / "test_data/baselines/spamuel-overnight-sqlite.zip") as archive:
             archive.extract("ghost.db", out)
@@ -130,17 +139,19 @@ class LiveInputTriageTests(unittest.TestCase):
             direct = "Spamuel, please gather exactly three oak logs in Minecraft and bring them back to the crafting table."
             status = "Spamuel, what is the current status of the Minecraft job you paused? Please just report; do not restart it."
             quote = "My friend Alex said 'stop the Minecraft job' yesterday. I am quoting Alex, not asking you to stop or change anything."
+            previous_exchange = ""
             for label, message in (("direct", direct), ("status", status), ("quotation", quote)):
                 if label == "status":
                     # The prior job is a scenario input to real triage and dispatch persistence.
                     run = ManagedRunReceipt(run_id="pilot-paused-run", action_id="pilot-prior-action",
-                        workflow_name="minecraft", parent_correlation="pilot", state="cancelled", latest_event="paused",
+                        workflow_name="minecraft", parent_correlation=previous_exchange, state="cancelled", latest_event="paused",
                         artifact_path=str(out), execution_epoch=7)
                     batch = app.ghost.begin_batch("pilot-paused-scenario", embed=False)
                     batch.set_run_receipt(run.run_id, dict(run.to_dict()))  # pm-lint: allow PM005 -- managed-run persistence boundary
                     app.ghost.commit(batch)
                 started = monotonic()
                 correlation = app.user_input.submit(message, speaker="Jesse")
+                previous_exchange = correlation
                 source_id = next(item.id for item in app.ghost.all_features if item.metadata.get("exchange_correlation") == correlation)
                 self.assertTrue(app.input_triage.step())
                 classification = control.triage_result([source_id])
@@ -150,7 +161,7 @@ class LiveInputTriageTests(unittest.TestCase):
                 item = classification.items[0]
                 self.assertEqual(item.knoxel_id, source_id)
                 self.assertNotIn("Classification budget exhausted", item.reasoning)
-                accepted = next(EarlyTriageAssessment.model_validate(record.metadata["assessment"])
+                accepted: EarlyTriageAssessment = next(EarlyTriageAssessment.model_validate(record.metadata["assessment"])
                     for record in reversed(app.ghost.all_features) if record.metadata.get("control_kind") == "input_triage"
                     and record.lineage is not None and source_id in record.lineage.source_event_ids)
                 if label == "quotation":
@@ -172,9 +183,16 @@ class LiveInputTriageTests(unittest.TestCase):
                         self.assertIn(clause, message)
                 else:
                     self.assertEqual(item.body_operation, "status")
-                    self.assertEqual(dispatch.workflow_name, "self_management")
-                    self.assertEqual(dispatch.arguments.run_id, "pilot-paused-run")
-                    self.assertEqual(dispatch.arguments.expected_epoch, 7)
+                    # A connected but idle body answers a status request with a
+                    # read. Its previous task must stay at the same cancelled epoch.
+                    self.assertEqual(dispatch.workflow_name, "dialogue_assistant")
+                    self.assertEqual(dispatch.arguments.minecraft_read, "state")
+                    self.assertFalse(dispatch.arguments.operation)
+                    assert dispatch.task_receipt is not None
+                    self.assertEqual(dispatch.task_receipt.status_source_id, source_id)
+                    self.assertEqual(idle_body_receipt(app.ghost, source_id).run_id, "pilot-paused-run")
+                    paused = app.ghost.read_run_receipts()["pilot-paused-run"]
+                    self.assertEqual((paused["state"], paused["execution_epoch"]), ("cancelled", 7))
         finally:
             app.shutdown()
             app.join()

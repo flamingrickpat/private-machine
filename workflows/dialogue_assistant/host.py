@@ -7,14 +7,12 @@ the role can call them over MCP or directly with one implementation.
 """
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from fastmcp import FastMCP
 from pm_workflows.working_target import WorkingEnvironment
-from pydantic import JsonValue
 
 from pm import vclock
 from pm.bus.envelopes import Envelope
@@ -30,21 +28,16 @@ from workflows.dialogue_assistant.schemas import (
     AssistantMessage,
     AssistantReport,
     AssistantRequest,
+    AssistantToolCall,
     McpEndpoint,
+    ToolDescriptor,
 )
 from workflows.dialogue_assistant.steps import (
-    ToolExecutionError,
     load_prompts,
     unsupported_management_claims,
 )
 from workflows.dialogue_assistant.tools import reply_tools
 from workflows.main_cognition.schemas import ActionRequest
-from workflows.minecraft_body.mcp_client import MinecraftTransport
-from workflows.minecraft_body.world_text import (
-    WorldObservation,
-    render_world_observation,
-)
-from workflows.public_speech.body_status import idle_body_receipt
 from workflows.public_speech.public_context import (
     DialogueTurn,
     PromptNames,
@@ -57,6 +50,7 @@ from workflows.public_speech.public_dialogue import PublicDialogue
 from workflows.public_speech.publication import retire_obsolete_minecraft_reply
 
 if TYPE_CHECKING:
+    from pm.memory.store import MemoryStore
     from pm.runs.supervisor import ManagedRunSupervisor
 
 
@@ -68,37 +62,28 @@ def task_reply_history(context: PublicContext) -> list[DialogueTurn]:
                          timestamp=line.timestamp.isoformat()) for line in context.shard_window.dialogue]
 
 
+class ObservationProvider(Protocol):
+    """Optional read-only service. Every successful read produces one uncommitted body episode."""
+
+    def descriptor(self) -> ToolDescriptor: ...
+
+    def server(self) -> FastMCP: ...
+
+    def initial_read(self, request: ActionRequest, ghost: MemoryStore) -> AssistantToolCall | None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class AssistantMcpServices:
     supervisor: ManagedRunSupervisor
-    transport: MinecraftTransport | None
-
-    async def observe_minecraft(self, include_image: bool = False, include_ground: bool = False) -> JsonValue:
-        if self.transport is None:
-            raise ToolExecutionError("No Minecraft body is configured for this character.")
-        with self.transport.leases.command(self.transport.settings.endpoint, wait=not include_ground):
-            try:
-                async with asyncio.timeout(5 if include_ground else None):
-                    result = await self.transport.call_async("minecraft_observe", {"include_image": False})  # pm-lint: allow PM005 -- MCP observation arguments
-            except TimeoutError as error:
-                raise ToolExecutionError("The live body read timed out. Current state is unconfirmed.") from error
-            if not result["ok"]:
-                raise ToolExecutionError(f"Minecraft observation failed: {result['result']}")
-            if include_ground:
-                world = WorldObservation.model_validate(result["result"])
-                ground = await self.transport.inspect_ground(world)
-                return (f"Fresh Minecraft observation at {result['observed_at']}\n"
-                        + render_world_observation(world, include_area_counts=False) + "\n"
-                        + world.ground_description(ground))
-            return result["result"]
+    observation: ObservationProvider | None = None
 
     def services(self, environment: WorkingEnvironment) -> dict[str, FastMCP]:
         if not isinstance(environment, MemoryBashEnvironment):
             raise TypeError("Assistant tools require the invocation's frozen memory environment.")
-        body = FastMCP("assistant_body")
-        body.tool(name="minecraft_observe")(self.observe_minecraft)
-        return {"workflow_management": management_mcp(self.supervisor),
-                "ghost": build_mcp(environment), "body": body}
+        servers = {"workflow_management": management_mcp(self.supervisor), "ghost": build_mcp(environment)}
+        if self.observation is not None:
+            servers["observation"] = self.observation.server()
+        return servers
 
 
 class AssistantDialogue(PublicDialogue):
@@ -116,8 +101,8 @@ class AssistantDialogue(PublicDialogue):
     def create_runtime(self, environment: WorkingEnvironment, proposal_batch: WriteBatch | None,
                        descriptors: dict[str, McpServerDescriptor] | None) -> AssistantRuntime:
         base = super().create_runtime(environment, proposal_batch, None)
-        endpoints = tuple(McpEndpoint(url=descriptor["url"], type=descriptor["type"])
-                          for descriptor in descriptors.values()) if descriptors is not None else ()
+        endpoints = tuple(McpEndpoint(url=descriptor["url"], type=descriptor["type"], provides_observations=name == "observation")
+                          for name, descriptor in descriptors.items()) if descriptors is not None else ()
         return AssistantRuntime(environment=base.environment, stop_event=base.stop_event, tools=base.tools,
             propagate_python_errors=base.propagate_python_errors, agent_model=base.agent_model,
             child_factory=base.child_factory, classification_models=base.classification_models,
@@ -162,12 +147,8 @@ class AssistantDialogue(PublicDialogue):
         action = (self.ghost.get_knoxel_by_id(action_request.knoxel_id)
                   if action_request.knoxel_id is not None else None)
         intent = str(action.content) if action is not None else action_request.content
-        if action_request.arguments.minecraft_read and action_request.action_origin == "task_reply":
-            receipt = action_request.task_receipt
-            if (receipt is None or receipt.status_source_id is None or len(action_request.stimuli) != 1
-                    or action_request.stimuli[0].knoxel_id != receipt.status_source_id):
-                raise ValueError("A direct body observation requires its own status exchange.")
-            action_request.task_receipt = idle_body_receipt(self.ghost, receipt.status_source_id)
+        provider = self.mcp_services.observation if isinstance(self.mcp_services, AssistantMcpServices) else None
+        initial = provider.initial_read(action_request, self.ghost) if provider is not None else None
         current_lines, planned, public = self.prepare_reply(action_request)
         if public.shard_window is None:
             raise ValueError(f"Assistant reply at main tick {action_request.gwt_tick} requires a live window.")
@@ -191,12 +172,11 @@ class AssistantDialogue(PublicDialogue):
         task_receipt = action_request.task_receipt
         # Receipt replies render the accepted evidence. Re-reading a run can
         # return its entire event history and does not prove any further work.
-        if action_request.arguments.minecraft_read:
-            tools = [tool for tool in reply_tools(terminal_receipt=True) if tool.name == "minecraft_observe"]
-        elif action_request.action_origin == "task_reply":
-            tools = []
-        else:
+        tools: list[ToolDescriptor] = []
+        if initial is None and action_request.action_origin != "task_reply":
             tools = reply_tools(terminal_receipt=task_receipt is not None)
+        if provider is not None and (initial is not None or action_request.action_origin != "task_reply"):
+            tools.insert(0, provider.descriptor())
         names = PromptNames(self.ghost.get_companion_name(), public.partner_name)
         request = AssistantRequest(
             task_result_supplied=task_receipt is not None,
@@ -215,7 +195,7 @@ class AssistantDialogue(PublicDialogue):
             tool_grant=[tool.name for tool in tools],
             selected_action=intent,
             public_context=public,
-            minecraft_read=action_request.arguments.minecraft_read,
+            initial_observation=initial,
         )
         from pm.records.media import IMAGE_TAG, RecordImage
         texts = [request.current_user_message, request.workspace, request.selected_action,
@@ -227,8 +207,9 @@ class AssistantDialogue(PublicDialogue):
         texts.extend(public.goals)
         texts.extend(item.text for item in history)
         images: list[RecordImage] = []
-        image_ids = sorted({match.group(1) for text in texts for match in IMAGE_TAG.finditer(text)})
-        for image_id in image_ids:
+        image_ids = {match.group(1) for text in texts for match in IMAGE_TAG.finditer(text)}
+        image_ids.update(match.group(1) for item in public.observations for match in IMAGE_TAG.finditer(item.text))
+        for image_id in sorted(image_ids):
             image = self.ghost.find_image(image_id)
             if image is None:
                 raise ValueError(f"Prompt references missing image {image_id}.")
@@ -267,7 +248,10 @@ class AssistantDialogue(PublicDialogue):
             self.reject_reply(batch, reason)
             return
         review = parsed.speech_review
+        episode = next((item.observation for item in reversed(parsed.tool_receipts)
+                        if item.succeeded and item.observation is not None), None)
         self.accept_reply(parsed.final_text, batch,
-                          tool_receipts=[item.model_dump(mode="json") for item in parsed.tool_receipts],
+                          observation=episode,
+                          tool_receipts=[item.model_dump(mode="json", exclude={"observation"}) for item in parsed.tool_receipts],
                           review_reason=parsed.review_reason,
                           review_judgment=review.judgment if review is not None else "")

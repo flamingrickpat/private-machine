@@ -36,6 +36,7 @@ from pm import vclock
 
 from pm.bus.envelopes import Envelope, new_id
 from pm.records.base import RecordBase
+from pm.memory.observations import task_observation_ids
 from pm.runs.run_receipt import ManagedRunData
 from pm.records.memory_records import ActionSchemaRecord, Feature
 from pm.records.enums import ActionType
@@ -409,6 +410,11 @@ class ReplyRecovery(BusModule):
             if prior is None:
                 changes = self.ghost.begin_batch(identity)
                 changes.depend_on([source.id, exchange.id], authority=source.id)
+                if not admission and routing.operation_result is None and evidence.state in TERMINAL:
+                    evidence.observation_ids = task_observation_ids(changes.view(), source.scope, evidence.run_id, routing.revision)
+                    if evidence.observation_ids:
+                        evidence.observation_revision = routing.revision
+                        changes.depend_on(evidence.observation_ids)
                 if admission and evidence.workflow_name in {"minecraft", "minecraft_project"}:
                     observed = next((item for item in reversed(self.ghost.all_features)
                                      if item.scope == source.scope and item.metadata.get("origin") == "minecraft.world"), None)

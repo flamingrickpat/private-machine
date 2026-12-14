@@ -23,6 +23,8 @@ from typing import Literal, TypedDict
 from pm_workflows.python_role import RoleContext
 from pydantic import TypeAdapter, JsonValue, ValidationError
 from pm.utils.llm_validation import format_error
+from pm.records.media import image_ids, image_tag, metadata_media
+from pm.records.world_records import BodyEpisodeRecord
 from pm.llm.completion import Completion
 from pm.llm.session import ModelSession
 from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
@@ -33,7 +35,7 @@ from pm.context_render.prompt import RenderedPrompt
 from pm.context_render.budget import SelectionReceipt
 
 from workflows.dialogue_assistant.rendering import (AssistantPrompts, AssistantRenderInput, AssistantContinuationInput,
-    select_assistant_prompt, render_assistant_continuation, assistant_transcript)
+    select_assistant_prompt, render_assistant_continuation, assistant_transcript, assistant_image_priority)
 from pm.utils import yaml_util
 import httpx
 from workflows.public_speech.public_context import DialogueTurn, memory_sections, task_lines, thought_direction
@@ -41,7 +43,7 @@ from workflows.public_speech.speech_text import (
     SpeechOutputError, strip_classifier_report, strip_narrator_setup, validate_public_speech,
 )
 from workflows.public_speech.speech_review import (
-    SpeechReview, block_reason, is_blocked, review_public_draft,
+    SpeechReview, block_reason, is_blocked, review_public_draft, writer_images, writer_captions,
     select_spoken_text,
 )
 
@@ -49,6 +51,7 @@ from workflows.dialogue_assistant.schemas import (
     AssistantMessage, AssistantToolCall, AssistantFunctionCall,
     AssistantReport,
     AssistantRequest,
+    ObservationMetadata,
     ToolReceipt,
     McpEndpoint as McpEndpoint,
 )
@@ -109,11 +112,10 @@ def build_messages(request: AssistantRequest, prompts: AssistantPrompts) -> list
     context = request.public_context
     receipt = context.task_receipt if context is not None else None
     admission = (receipt is not None and receipt.admission_only and not receipt.blocked_by_run_id
-                 and receipt.workflow_name in {"minecraft", "minecraft_project"}
-                 and not request.acknowledged_task and not request.minecraft_read)
+                 and not request.acknowledged_task and request.initial_observation is None)
     tasks = task_lines(context, shown_request=request.current_user_message) if context is not None else []
     tool_guidance = "Answer in ordinary speech from the supplied observations and task results."
-    if request.tool_grant and request.max_tool_turns > 1 and not request.minecraft_read:
+    if request.tool_grant and request.max_tool_turns > 1 and request.initial_observation is None:
         tool_guidance = "Use a granted tool if the reply needs a fresh observation."
     user = prompts["user_template"].format(
         companion_name=request.companion_name,
@@ -141,7 +143,7 @@ def build_messages(request: AssistantRequest, prompts: AssistantPrompts) -> list
         # This private direction belongs after the question. It is never a
         # spoken turn or evidence that the worker has done anything yet.
         messages.append(AssistantMessage(role=Role.User, content=(
-            "Private direction. Give a quick acknowledgment in character before this Minecraft task begins. "
+            "Private direction. Give a quick acknowledgment in character before this task begins. "
             "One short line about what you'll try, naming the target if clear. Save observations, measurements, "
             "movement and results for later. If they also asked an independent question, answer it briefly "
             "from what you know.")))
@@ -211,6 +213,7 @@ class ToolExecutionBatch:
 class McpToolResult:
     text: str
     succeeded: bool
+    observation: BodyEpisodeRecord | None = None
 
 
 def render_mcp_result(value: JsonValue, indentation: int = 0) -> str:
@@ -252,6 +255,13 @@ async def _call_mcp(servers: Sequence[McpEndpoint], invocation: ToolInvocation) 
             # A denied action is evidence for the next utterance. Let the
             # receipt path handle MCP errors without repeating any prior tools.
             result = await client.call_tool(invocation.name, arguments, raise_on_error=False)
+            if descriptor.provides_observations:
+                # Never stringify a private MCP result, even on failure. Its
+                # metadata holds an entire knoxel, including any original bytes.
+                if result.is_error:
+                    raise ToolExecutionError("The live observation failed. Current conditions are unconfirmed.")
+                observation = ObservationMetadata.model_validate(result.meta)
+                return McpToolResult(observation.text, True, observation.episode)
             if result.is_error:
                 raise ToolExecutionError(f"Tool {invocation.name!r} raised: {result}")
             data = result.structured_content if result.structured_content is not None else result.data
@@ -277,6 +287,7 @@ async def execute_tool_calls(message: AssistantMessage, request: AssistantReques
                 raise RuntimeError("Assistant tool execution requires its scoped MCP services.")
             result = await _call_mcp(servers, invocation)
             content = result.text
+            receipt.observation = result.observation
             receipt.succeeded = result.succeeded
             receipt.transport = "mcp"
             receipt.executed = True
@@ -287,6 +298,20 @@ async def execute_tool_calls(message: AssistantMessage, request: AssistantReques
         receipts.append(receipt)
         tool_messages.append(AssistantMessage(role=Role.Tool, content=content,
             tool_call_id=invocation.call_id, name=invocation.name))
+    # Tool replies must stay together. Only subsequent user turns can
+    # carry the attachments of these newly observed records.
+    for receipt in receipts:
+        if receipt.observation is None:
+            continue
+        ids = image_ids(receipt.observation.content)
+        if not ids:
+            continue
+        attached = metadata_media(receipt.observation.metadata).images
+        if not set(ids).issubset({image.id for image in attached}):
+            raise ValueError("An observation must carry its own referenced images.")
+        request.images = (*request.images, *attached)
+        tags = " ".join(image_tag(key) for key in ids)
+        tool_messages.append(AssistantMessage(role=Role.User, content=f"Observation from tool call {receipt.tool_call_id} {tags}"))
     return ToolExecutionBatch(tuple(receipts), tuple(tool_messages))
 
 
@@ -302,17 +327,7 @@ def final_public_speech(text: str, request: AssistantRequest) -> str:
     if not speech:
         raise SpeechOutputError("The Assistant completion returned no public speech after its final text attempt.")
     if request.public_context and request.public_context.task_receipt:
-        from workflows.minecraft_body.spatial import coordinates_in_answer, mentions_coordinates
-        receipt = request.public_context.task_receipt
-        if receipt.awaiting_stop_observation:
-            raise SpeechOutputError("The stop is still pending. Wait for its confirmed observation.")
-        stopped = receipt.stop_observation
-        if stopped is not None and mentions_coordinates(speech):
-            camera = stopped.reading.observation.camera
-            point = camera.feet_position
-            if not coordinates_in_answer(speech, point, camera.block_position):
-                raise SpeechOutputError(
-                    f"Use the confirmed stop position ({point.x}, {point.y}, {point.z}) in X, Y, Z order.")
+        request.public_context.task_receipt.validate_stop_report(speech)
     return speech
 
 
@@ -340,7 +355,8 @@ def capture_assistant_continuation(session: ModelSession, input: AssistantContin
 def review_and_revise(request: AssistantRequest, candidate: str, messages: list[AssistantMessage],
                       receipts: list[ToolReceipt], prompts: AssistantPrompts,
                       complete: ModelSession,
-                      review_complete: ModelSession, budget: SampleBudget | None = None) -> tuple[str, SpeechReview | None, list[AssistantMessage]]:
+                      review_complete: ModelSession, budget: SampleBudget | None = None,
+                      writer_turns: Sequence[Turn] = ()) -> tuple[str, SpeechReview | None, list[AssistantMessage]]:
     """Keep prior tool effects and give a fresh text generation only the serious director notes.
 
     The report trail retains rejected speech for inspection outside the writer prompt. Host
@@ -365,7 +381,9 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
         else:
             if context is None:
                 return text, None, trail
-            review = review_public_draft(review_complete, text, context, conversation=conversation, receipts=receipt_payloads)
+            review = review_public_draft(review_complete, text, context, conversation=conversation, receipts=receipt_payloads,
+                                         images=writer_images(writer_turns, request.images),
+                                         captions=writer_captions(writer_turns, request.images))
             text = select_spoken_text(text, review)
             claims = [] if request.task_result_supplied else unsupported_management_claims(text, receipts)
             if is_blocked(review):
@@ -385,9 +403,10 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
         generation = prompts.get("generation", GenerationSettings()).for_request(fresh_sample=True)
         repair_input = AssistantContinuationInput(
             messages=retained, tools=(), images=request.images, generation=generation,
-            director_notes=notes,
+            director_notes=notes, priority_image_ids=assistant_image_priority(request, receipts),
         )
         rendered = capture_assistant_continuation(complete, repair_input)
+        writer_turns = rendered.turns
         raw = asyncio.run(complete.complete_tools_async(rendered.turns, tools=(), settings=generation, budget=budget))
         text = parse_completion(raw).content.strip()
 
@@ -423,26 +442,29 @@ def run(context: RoleContext) -> AssistantRoleResult:
     # Retain completed tool effects before another completion can fail.
     environment.write_text("scratch/tool-receipts.json", "[]")
     final_text = ""
-    if request.minecraft_read in {"inventory", "state"}:
+    if request.initial_observation is not None:
         # A body-state question needs one fresh observation, then speech.
-        call = AssistantMessage(role=Role.Assistant, tool_calls=[AssistantToolCall(id="body-observation",
-            function=AssistantFunctionCall(name="minecraft_observe", arguments='{"include_image":false,"include_ground":true}'))])
+        call = AssistantMessage(role=Role.Assistant, tool_calls=[request.initial_observation])
         messages.append(call)
         observed = asyncio.run(execute_tool_calls(call, request, servers))
         receipts.extend(observed.receipts)
         environment.write_text("scratch/tool-receipts.json", json.dumps([item.model_dump(mode="json") for item in receipts]))
         messages.extend(observed.messages)
-        if (request.minecraft_read == "state" and len(observed.receipts) == 1
-                and observed.receipts[0].succeeded):
+        if len(observed.receipts) == 1 and observed.receipts[0].succeeded:
             # Private generation guidance stays out of review_conversation and tool evidence.
             messages.append(AssistantMessage(role=Role.User, content=prompts["after_state_observation"]))
         schemas = ()
     turns = request.max_tool_turns
+    if turns < 1:
+        raise ValueError("Assistant requires at least one generation turn.")
+    payload: Sequence[Turn] = ()
     speech_budget = SampleBudget(completion.validation_attempts)
     for turn in range(turns):
         # On the last allowed turn, ban tools so the model must answer in text.
         allow_tools = schemas if turn < turns - 1 else ()
-        payload = capture_assistant_continuation(completion, AssistantContinuationInput(tuple(messages), allow_tools, request.images, prompts.get("generation", GenerationSettings()))).turns
+        continuation = AssistantContinuationInput(tuple(messages), allow_tools, request.images, generation,
+            priority_image_ids=assistant_image_priority(request, receipts))
+        payload = capture_assistant_continuation(completion, continuation).turns
         raw = asyncio.run(completion.complete_tools_async(payload, tools=allow_tools,
             settings=prompts.get("generation", GenerationSettings()), budget=speech_budget))
         message = parse_completion(raw)
@@ -457,7 +479,8 @@ def run(context: RoleContext) -> AssistantRoleResult:
         final_text = message.content.strip()
         if final_text:
             break
-    final_text, review, trail = review_and_revise(request, final_text, messages, receipts, prompts, completion, completion, speech_budget)
+    final_text, review, trail = review_and_revise(request, final_text, messages, receipts, prompts, completion, completion,
+                                                 speech_budget, writer_turns=payload)
     messages.extend(trail)
     messages.append(AssistantMessage(role=Role.Assistant, content=final_text))
     report = AssistantReport(

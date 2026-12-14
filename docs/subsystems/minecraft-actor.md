@@ -5,7 +5,7 @@
 The companion gives an accepted gameplay goal to one pm-coder session. The worker can gather, craft, travel, and build under the same instruction.
 A scoped gateway holds the avatar lease and records every dispatched call.
 Instruction updates invalidate the next planned call.
-The configured text model uses numeric observations and retains screenshots as separate evidence.
+The worker can combine numeric readings and pictures when its model accepts images.
 
 Parent: [managed work](managed-work.md).
 Operation: [actor controls](minecraft-actor-controls.md).
@@ -93,10 +93,11 @@ The `actor_instructions` tool reports the latest instructions and lease owner wi
 
 [`workflows.minecraft_body.gateway.BodyGateway`][] stores original results and screenshot paths in its journal.
 Image bytes never enter text observations or embeddings.
-The active actor sets visual interpretation to false.
-The gateway can return MCP image blocks through its explicit `visual` capability.
-That transport branch has no live multimodal acceptance in A10.
-Changing a request cannot establish that its model supports images.
+`minecraft.worker_images` defaults to true. The gateway then sends the worker actual MCP image blocks.
+Set it to false for a text-only worker. The original files remain available for consolidation.
+The producer labels up to three recent captures from the latest instruction with server time and viewing direction.
+A redirect with no new pictures cannot inherit a picture from the previous instruction.
+For the speaker's separate image allowance, see [visual observations](multimodal-records.md#visual-observations).
 
 ## Completion evidence
 

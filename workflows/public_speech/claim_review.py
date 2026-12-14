@@ -22,11 +22,13 @@ from pm.context_render.compiler import (
     ResolvedSpec,
     TaskContract,
 )
-from pm.context_render.turns import Role, Turn
+from pm.context_render.turns import Content, Media, MediaKind, Role, Turn
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.generation import GenerationSettings, ResponseFormat, ResponseSchema
+from pm.llm.multimodal import image_bytes_for_prompt
 from pm.llm.prompt_compiler import CompilerRuntime
 from pm.llm.session import ModelSession
+from pm.records.media import IMAGE_TAG, RecordImage
 from workflows.public_speech.claim_grading import ClaimFact
 from workflows.public_speech.claim_grading import ClaimRequest as GradingRequest
 from workflows.public_speech.public_context import (
@@ -71,6 +73,13 @@ class ClaimVerdict(StrEnum):
     Unsupported = "unsupported"
 
 
+class ClaimImage(BaseModel, frozen=True):
+    """The image the writer received and its numbered evidence row."""
+
+    number: int = Field(ge=1)
+    image: RecordImage
+
+
 class ClaimRequest(GradingRequest):
     """The host can carry a prior decision to deceive. Public text cannot grant permission."""
 
@@ -79,6 +88,7 @@ class ClaimRequest(GradingRequest):
     observation_row: int | None = Field(default=None, ge=0)
     question_id: int | None = None
     minecraft_task: bool | None = None
+    images: tuple[ClaimImage, ...] = ()
 
     def captured_snapshot(self, version: str) -> BuildSnapshot:
         """Verify the original evidence before rendering it with the current labels."""
@@ -180,11 +190,17 @@ class ClaimRequest(GradingRequest):
         if not self.facts:
             rows.append(Candidate(key="no-evidence", source="facts", required=True,
                 turn=Turn(Role.User, "No action, tool or world observation is available for this claim.")))
+        attachments = {item.number: item.image for item in self.images}
         for number, fact in enumerate(self.facts, 1):
             label = f"E{number}"
             text = fact.text if archived else self.evidence_text(number)
+            content = Content(f"[{label}] {text}")
+            if number in attachments:
+                image = attachments[number]
+                raw, mime_type = image_bytes_for_prompt(image.data())
+                content += Content(Media(MediaKind.Image, mime_type, data=raw, name=image.id))
             rows.append(Candidate(key=label, source="facts", required=True, record_id=fact.record_id,
-                turn=Turn(Role.User, f"[{label}] {text}")))
+                turn=Turn(Role.User, content)))
         for number, turn in enumerate(self.conversation, 1):
             if turn.kind == "speech" and (not legacy or number > len(self.conversation) - 5):
                 rows.append(Candidate(key=f"prior-{number}", source="dialogue",
@@ -330,7 +346,8 @@ def review_generation() -> GenerationSettings:
 
 
 def capture_claim_request(candidate: str, context: PublicContext, conversation: Sequence[DialogueTurn],
-                          receipts: Sequence[ToolEvidence], death_record: int | None) -> ClaimRequest | None:
+                          receipts: Sequence[ToolEvidence], death_record: int | None,
+                          images: Sequence[RecordImage] = (), captions: Sequence[str] = ()) -> ClaimRequest | None:
     """Skip ordinary greetings. Other drafts can contain a factual or voice failure even outside a game."""
     greeting = candidate.strip().rstrip("!?.~")
     if context.partner_name and greeting.casefold().endswith(context.partner_name.casefold()):
@@ -380,7 +397,7 @@ def capture_claim_request(candidate: str, context: PublicContext, conversation: 
             facts.append(ClaimFact(text=line))
     observation_row = 0
     for receipt in receipts:
-        if (receipt.name == "minecraft_observe" and receipt.executed and not receipt.error
+        if ((receipt.source == "observation" or receipt.name == "minecraft_observe") and receipt.executed and not receipt.error
                 and receipt.result_text.strip()):
             observation_row = len(facts) + 1
         for line in tool_lines((receipt,)):
@@ -388,6 +405,19 @@ def capture_claim_request(candidate: str, context: PublicContext, conversation: 
                 facts.extend(ClaimFact(text=part) for part in line.splitlines() if part.strip())
             else:
                 facts.append(ClaimFact(text=line))
+    attached: list[ClaimImage] = []
+    for image in images:
+        tag = f"[image:{image.provenance.original_image_id or image.id}]"
+        source = next((item for item in context.observations if tag in item.text), None)
+        provenance = "Image shown to the speaker."
+        if source is not None:
+            label = next(line for line in source.text.splitlines() if tag in line)
+            provenance = f"Observation recorded at {source.timestamp} (world time). {IMAGE_TAG.sub('', label).strip()}"
+        facts.append(ClaimFact(record_id=source.knoxel_id if source is not None else None, text=f"{provenance} "
+            "Check only visible details. A still cannot prove motion or the absence of off-screen events."))
+        attached.append(ClaimImage(number=len(facts), image=image))
+    for caption in captions:
+        facts.append(ClaimFact(text=f"Only this written description was shown for one picture: {caption}"))
     server_returns: list[ClaimFact] = []
     for row in history_records:
         facts.append(ClaimFact(record_id=row.record_id, text=row.render()))
@@ -409,11 +439,17 @@ def capture_claim_request(candidate: str, context: PublicContext, conversation: 
     if (context.action_schema_id is not None and presentation.mode == "deceive"
             and presentation.purpose.strip() and presentation.known_fact_ids):
         selected_action = f"{context.selected_action} (purpose: {presentation.purpose})"
+    # The numbered image rows are the only pixel grants. Chat and tool transcripts may still contain raw tags.
+    question = IMAGE_TAG.sub("[picture reference]", question)
+    history_turns = [turn.model_copy(update={"text": IMAGE_TAG.sub("[picture reference]", turn.text)})
+                     for turn in history_turns]
+    for fact in (*facts, *server_returns):
+        fact.text = IMAGE_TAG.sub("[picture reference]", fact.text)
     return ClaimRequest(invocation_id=uuid4().hex, character=context.companion_name, question=question, question_id=question_id,
         draft=candidate, conversation=tuple(history_turns), facts=tuple(facts), post_death=death_record is not None,
         history_coverage=history_coverage, attributed_dialogue=True, body_report=body_report,
         selected_action=selected_action, server_returns=tuple(server_returns), observation_row=observation_row,
-        minecraft_task=minecraft_task)
+        minecraft_task=minecraft_task, images=tuple(attached))
 
 
 @dataclass(frozen=True, slots=True)

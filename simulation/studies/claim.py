@@ -10,6 +10,7 @@ from hashlib import sha256
 from pm.context_render.compiler import ResolvedSpec
 from pm.context_render.compiler.overlay import SparseOverlay
 from pm.context_render.compiler_trace import TraceStore
+from pm.context_render.turns import Text
 from simulation.studies.contracts import Product, Recipe, StudyCase, StudySource, Trial
 from workflows.public_speech.claim_review import (
     CLAIM_SPEC,
@@ -94,7 +95,10 @@ class ClaimStudy:
         if request.selected_action:
             evidence.append("Private pre-draft direction: " + request.selected_action)
         for source in ("dialogue", "request", "facts", "draft"):
-            evidence.extend(row.turn.content.text for row in snapshot.candidates if row.source == source)
+            for row in snapshot.candidates:
+                if row.source == source:
+                    evidence.append("".join(part.text if isinstance(part, Text) else "[Image omitted from text audit]"
+                                            for part in row.turn.content.parts))
 
         decision = review_claim_request(trial.runtime(), request, trial.recipe.spec(), seed=trial.seed)
         review = publication_review(decision)

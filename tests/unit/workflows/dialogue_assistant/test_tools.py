@@ -13,7 +13,7 @@ class ReplyToolTests(unittest.TestCase):
         offered = reply_tools(terminal_receipt=True)
         names = {tool.name for tool in offered}
         self.assertIn("managed_status", names)
-        self.assertIn("minecraft_observe", names)
+        self.assertNotIn("minecraft_observe", names)
         self.assertTrue(all(tool.read_only for tool in offered))
         self.assertTrue({"managed_start", "managed_update", "managed_terminate", "managed_answer"}.isdisjoint(names))
 

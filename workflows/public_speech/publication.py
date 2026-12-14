@@ -16,6 +16,7 @@ from pm.bus.bus import BusSystem
 from pm.bus.envelopes import Envelope, new_id
 from pm.memory.causal import public_acknowledgement_id
 from pm.records.memory_records import ActionSchemaRecord, Feature
+from pm.records.world_records import BodyEpisodeRecord
 from pm.records.base import Provenance, RecordBase, RecordScope
 from pm.records.enums import ActionType, FeatureType, InterlocusType, SourceKind
 from workflows.entity_context.projection import EntityContextChanged, expect_entity_context, validate_entity_context
@@ -123,6 +124,7 @@ def retire_obsolete_minecraft_reply(ghost: MemoryStore, receipt: TaskReceipt | N
 
 
 def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, commit_id: str,
+                        observation: BodyEpisodeRecord | None = None,
                         action_id: int | None = None, context: PublicContext | None = None,
                         recovery: str = "", review_reason: str = "", review_judgment: str = "",
                         addressee_entity_id: int | None = None,
@@ -230,6 +232,9 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
             if len(scopes) != 1:
                 raise ValueError("An ordinary utterance requires exactly one interaction scope.")
             utterance_scope = scopes[0]
+        if observation is not None:
+            observation.scope = utterance_scope
+            batch.create(observation)
         reply = batch.create(Feature(
             content=text, feature_type=FeatureType.Dialogue, interlocus=InterlocusType.Public,
             scope=utterance_scope,
@@ -253,8 +258,8 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
                 batch.set_lifecycle(key, exchange_status="resolved", public_reply_id=reply.id, recovery_outcome=recovery)
         if action_id is not None and action_id in ghost.revisions:
             batch.set_lifecycle(action_id, dispatch_status="admitted", execution_status="completed", public_reply_id=reply.id)
-        receipt = ghost.commit(batch)
-        return receipt.added_ids[0]
+        ghost.commit(batch)
+        return reply.id
 
 
 def validate_public_context(ghost: MemoryStore, context: PublicContext) -> None:

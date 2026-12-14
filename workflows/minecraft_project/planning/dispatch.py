@@ -76,6 +76,8 @@ def act(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
     if runtime.managed_boundary is None:
         raise TypeError("Minecraft actor dispatch requires a managed PMWorkflowRuntime.")
     parent_revision = store.state["instruction_revision"]
+    if not isinstance(parent_revision, int):
+        raise TypeError("Project instruction_revision must be an integer.")
     child_boundary = runtime.managed_boundary.for_leaf(LeafBoundarySettings(node.instruction, parent_revision))
     endpoint = require_minecraft_runtime(runtime).minecraft_transport.settings.endpoint
     lease = runtime.body_lease if runtime.body_lease.ownership is not None else MinecraftBodyLease(endpoint, child_id, leases=runtime.minecraft_transport.leases)
@@ -158,12 +160,13 @@ def act(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
     attempt["progress_digest"] = digest(progress_facts(final))
     store.save()
     from workflows.minecraft.steps import build_world
+    from workflows.minecraft_body.episode_artifact import write_episode_world
     req.goal = store.state["goal"]
     world = build_world(req, {"result": report["final_observation"]}, None, [])
     world["outcome"] = "progress"
     world["episodes"][0].update(goal=node.instruction, outcome="unverified", source_attempt=attempt_id)
     world["episodes"][0]["gameplay"] = report.get("gameplay", {})
-    context.runtime.environment.write_text("outbox/world.yaml", yaml_util.safe_dump(world, allow_unicode=True, sort_keys=False))
+    write_episode_world(context.runtime.environment, world, revision=parent_revision)
     runtime.managed_boundary.milestone(attempt_id, report["summary"], attempt["journal"])
     if not boundary(context, store):
         return ProjectPhaseResult(status="replan", summary="The project changed before actor completion was accepted.")

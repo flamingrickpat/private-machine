@@ -56,6 +56,7 @@ class MediaProvenance(BaseModel):
     source: Literal["user_upload", "tool", "import", ""] = ""
     run_id: str = ""
     artifact_path: str = ""
+    original_image_id: str = ""  # A rendered preview keeps the identity of its source record image.
     server: str = ""
     tool: str = ""
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())

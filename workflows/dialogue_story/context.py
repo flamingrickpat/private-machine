@@ -29,6 +29,9 @@ from pm.memory.temporal_context import TemporalCoverageSelection
 
 from pm.context_render.turns import Role
 from pm.context_render.budget import evidence_excerpt, PromptSelection, StoryTokenEstimator, RequiredContextTooLarge
+from pm.context_render.images import ImageBudget
+from workflows.public_speech.visual_guidance import SPEECH_VISION
+from pm.records.media import image_ids
 from pm.context_render.turns import Turn
 from pm.context_render.prompt import RenderSettings, RenderedPrompt, EvidenceDecision, TemporalHistoryMeasurement, require_rendered_prompt
 
@@ -117,6 +120,11 @@ def select_story_prompt(
         raise ValueError("Story rendering requires an explicit input ceiling.")
     estimator = StoryTokenEstimator(estimate_factor=settings.estimate_factor if settings is not None else 1.5)
     context = request.public_context
+    priority = image_ids(request.current_user_message)
+    if context is not None:
+        for item in context.observations:
+            priority.extend(reversed(image_ids(item.text)))
+    images = ImageBudget(request.images, estimator, request.input_budget_tokens, tuple(priority), guidance=SPEECH_VISION)
     evidence = list(context.evidence) if context is not None else []
     requested_pins = set(request.required_evidence_ids)
     required_ids = set(requested_pins)
@@ -172,7 +180,7 @@ def select_story_prompt(
     missing = required_ids - available_ids
     if missing:
         raise ValueError(f"Story prompt is missing required record IDs {sorted(missing)}.")
-    turns = history_turns(selected, prompts)
+    turns = history_turns(selected, prompts, images)
     mandatory_tokens = estimator.estimate(turns)
     included: list[str] = []
     omitted: list[str] = []
@@ -188,7 +196,7 @@ def select_story_prompt(
                 selected.public_context = selected.public_context.model_copy()
                 selected.public_context.shard_story = ""
                 selected.public_context.shard_story_ids = ()
-            turns = history_turns(selected, prompts)
+            turns = history_turns(selected, prompts, images)
             mandatory_tokens = estimator.estimate(turns)
             room = request.input_budget_tokens - mandatory_tokens
             while room > 0:
@@ -202,7 +210,7 @@ def select_story_prompt(
                     fitted.public_context = selected.public_context.model_copy()
                     fitted.public_context.shard_story = "\n".join(line.text for line in lines)
                     fitted.public_context.shard_story_ids = tuple(line.record_id for line in lines)
-                fitted_turns = history_turns(fitted, prompts)
+                fitted_turns = history_turns(fitted, prompts, images)
                 tokens = estimator.estimate(fitted_turns)
                 if tokens <= request.input_budget_tokens:
                     selected, turns, mandatory_tokens = fitted, fitted_turns, tokens
@@ -212,7 +220,7 @@ def select_story_prompt(
     compact_background = mandatory_tokens > request.input_budget_tokens
     if compact_background:
         selected = without_story_background(selected)
-        turns = history_turns(selected, prompts)
+        turns = history_turns(selected, prompts, images)
         mandatory_tokens = estimator.estimate(turns)
     if window is not None:
         # Keep a contiguous suffix. The current question, newest history
@@ -224,7 +232,7 @@ def select_story_prompt(
             selected_dialogue = selected_dialogue[1:]
             selected.prior_dialogue = selected_dialogue
             omitted.append(f"dialogue:{oldest.knoxel_id}")
-            turns = history_turns(selected, prompts)
+            turns = history_turns(selected, prompts, images, fit_required=True)
             mandatory_tokens = estimator.estimate(turns)
     relax_pins = mandatory_tokens > request.input_budget_tokens
     if relax_pins:
@@ -245,7 +253,7 @@ def select_story_prompt(
             selected.public_context.memories = []
         included.append("story evidence pins relaxed")
         selected = without_story_background(selected)
-        turns = history_turns(selected, prompts)
+        turns = history_turns(selected, prompts, images, fit_required=True)
         mandatory_tokens = estimator.estimate(turns)
         retained_characters = request.input_budget_tokens
         while mandatory_tokens > request.input_budget_tokens and retained_characters:
@@ -282,7 +290,7 @@ def select_story_prompt(
                 selected.public_context.presentation = presentation
                 if context.task_receipt is not None:
                     selected.public_context.task_receipt = context.task_receipt.prompt_excerpt(retained_characters)
-            turns = history_turns(selected, prompts)
+            turns = history_turns(selected, prompts, images, fit_required=True)
             mandatory_tokens = estimator.estimate(turns)
         if mandatory_tokens > request.input_budget_tokens:
             raise RequiredContextTooLarge(
@@ -310,7 +318,7 @@ def select_story_prompt(
         trial_dialogue = order_dialogue([*selected_dialogue, turn])
         trial = selected.model_copy()
         trial.prior_dialogue = trial_dialogue
-        trial_turns = history_turns(trial, prompts)
+        trial_turns = history_turns(trial, prompts, images)
         trial_tokens = estimator.estimate(trial_turns)
         cost = trial_tokens - accepted_tokens
         if (dialogue_cost + cost > dialogue_budget and not pinned_turn) or trial_tokens > request.input_budget_tokens:
@@ -352,7 +360,7 @@ def select_story_prompt(
         trial_context.evidence = trial_evidence
         trial = selected.model_copy()
         trial.public_context = trial_context
-        trial_turns = history_turns(trial, prompts)
+        trial_turns = history_turns(trial, prompts, images)
         trial_tokens = estimator.estimate(trial_turns)
         cost = trial_tokens - accepted_tokens
         lane_full = lane_used[lane] + cost > int(remaining * shares[lane])
@@ -368,7 +376,7 @@ def select_story_prompt(
         for memory in rank_memory_texts(request.memories, request.current_user_message):
             trial = selected.model_copy()
             trial.memories = [*selected.memories, memory.text]
-            trial_turns = history_turns(trial, prompts)
+            trial_turns = history_turns(trial, prompts, images)
             if estimator.estimate(trial_turns) <= request.input_budget_tokens:
                 selected, turns = trial, trial_turns
                 included.append(f"plain-memory:{memory.position}")
@@ -386,13 +394,13 @@ def select_story_prompt(
             trial.public_context.shard_story_ids = context.shard_story_ids
             trial.public_context.situational_guidance = context.situational_guidance
             trial.public_context.ontology = context.ontology
-        trial_turns = history_turns(trial, prompts)
+        trial_turns = history_turns(trial, prompts, images)
         if estimator.estimate(trial_turns) <= request.input_budget_tokens:
             selected, turns = trial, trial_turns
         else:
             omitted.append("expanded Story guidance")
     if selected.public_context is not None and selected.public_context.temporal_history is not None:
-        lifetime = select_story_history(selected, prompts, estimator)
+        lifetime = select_story_history(selected, prompts, estimator, images)
         history = lifetime.coverage
         history_measurement = TemporalHistoryMeasurement(mandatory_tokens, lifetime.minimum_rendered_tokens,
             lifetime.rendered_tokens, request.input_budget_tokens - lifetime.baseline_tokens, lifetime.refinement_attempts)
@@ -495,11 +503,13 @@ async def plan_story_request(
 
     from pm.records.media import IMAGE_TAG, RecordImage
     image_texts = [current, public.workspace, public.selected_action, *public.memories]
+    image_texts.extend(item.text for item in public.observations)
     image_texts.extend(turn.text for turn in prior)
     if public.temporal_history is not None:
         image_texts.extend(item.content for item in public.temporal_history.items)
     images: list[RecordImage] = []
-    for image_id in sorted({match.group(1) for text in image_texts for match in IMAGE_TAG.finditer(text)}):
+    image_ids = {match.group(1) for text in image_texts for match in IMAGE_TAG.finditer(text)}
+    for image_id in sorted(image_ids):
         image = ghost.find_image(image_id)
         if image is None:
             raise ValueError(f"Story lifetime history references missing image {image_id}.")

@@ -279,7 +279,9 @@ TOOL_DISCOVERY_RETRY_SECONDS = 60.0  # A server that did not answer is asked aga
 # Images in records (pm.records.media, pm.llm.multimodal, pm.memory.media_alt).
 MEDIA_MAX_IMAGE_BYTES = 8 * 1024 * 1024  # Largest decoded image that a record accepts, in bytes.
 PROMPT_MAX_IMAGES = 8  # Only the last this-many image tags of one prompt become real image parts; earlier tags become alt text.
-PROMPT_IMAGE_TOKENS = 100  # Token estimate for one image part in context measurement. The vision model encodes each image tile as roughly 100 tokens.
+PROMPT_IMAGE_TOKENS = 100  # Minimum local estimate per image. Larger inputs are charged by dimensions in pm.context_render.budget.
+PROMPT_IMAGE_MAX_EDGE = 768  # Long edge in pixels. Preserve the aspect ratio and original record.
+PROMPT_IMAGE_SMALLER_EDGES = (512, 384, 256)  # Try progressively smaller previews under dialogue context pressure.
 ALT_TEXT_MAX_CHARS = 400  # Longest accepted alt text. A longer answer counts as invalid output and is retried.
 DEFAULT_VALIDATION_ATTEMPTS = 10  # Total samples for one model-output validation, including the first.
 ALT_TEXT_TEMPERATURE = 0.2  # Sampling temperature of the alt-text call.

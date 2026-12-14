@@ -10,18 +10,32 @@ from pathlib import Path
 from typing import Literal, Self
 from uuid import uuid4
 
-from pydantic import BaseModel, ValidationInfo, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, model_validator
 
 from pm.constants import Sampler
-from pm.context_render.compiler import BuildSnapshot, Candidate, ResolvedSpec, TaskContract
-from pm.context_render.images import ImageCatalog, resolve_media
+from pm.context_render.compiler import (
+    BuildSnapshot,
+    Candidate,
+    ResolvedSpec,
+    TaskContract,
+)
+from pm.context_render.images import ImageCatalog, preview_image, resolve_media
 from pm.context_render.turns import Role, Turn
 from pm.llm.generation import GenerationSettings
 from pm.llm.prompt_compiler import CompilerRuntime
-from pm.records.media import RecordImage
+from pm.records.media import IMAGE_TAG, MISSING_IMAGE, RecordImage
 from pm.runs.review import FindingSeverity
-from workflows.dialogue_story.schemas import StoryQualityScore, StoryRequest
-from workflows.public_speech.claim_grading import ClaimAnswer, ClaimFact, ClaimRequest, FindingKind
+from workflows.dialogue_story.schemas import (
+    StoryQualityScore,
+    StoryReport,
+    StoryRequest,
+)
+from workflows.public_speech.claim_grading import (
+    ClaimAnswer,
+    ClaimFact,
+    ClaimRequest,
+    FindingKind,
+)
 from workflows.public_speech.public_context import task_lines
 
 QUALITY_SPEC = Path(__file__).with_name("evaluator.yaml")
@@ -36,6 +50,27 @@ class StoryGradeRequest(ClaimRequest):
     latest_speaker: str
     draft: str  # A saved trial can contain no publishable words after exhaustion.
     images: tuple[RecordImage, ...] = ()
+    rendered_image_sizes: dict[str, int] = Field(default_factory=dict[str, int])  # pm-lint: allow PM004 -- writer's displayed edge by original ID
+
+    @classmethod
+    def from_report(cls, story: StoryRequest, report: StoryReport) -> Self:
+        """Only the final writer call can authorize pixels for this reply."""
+        if report.companion_name != story.companion_name:
+            raise ValueError("The saved request and report belong to different characters.")
+        frozen = cls.capture(story, report.candidate)
+        if not report.attempts or not report.attempts[-1].rendered_image_ids:
+            return frozen
+        final = report.attempts[-1]
+        if final.candidate != report.candidate:
+            raise ValueError("The report does not match the final Story attempt.")
+        visible = dict.fromkeys(final.rendered_image_ids)
+        originals = {image.id: image for image in story.images}
+        for key in visible:
+            if key not in originals or key not in final.rendered_image_sizes:
+                raise ValueError(f"The final Story image {key} lacks its source or display size.")
+        frozen.images = tuple(originals[key] for key in visible)
+        frozen.rendered_image_sizes = {key: final.rendered_image_sizes[key] for key in visible}
+        return frozen
 
     @classmethod
     def capture(cls, story: StoryRequest, candidate: str) -> Self:
@@ -61,23 +96,39 @@ class StoryGradeRequest(ClaimRequest):
         history = tuple(row for row in story.prior_dialogue if row.kind == "speech")
         return cls(invocation_id=uuid4().hex, character=story.companion_name, card=story.character_card_story,
             latest_speaker=story.current_message_speaker or story.partner_name,
-            question=story.current_user_message, draft=candidate, facts=tuple(facts), conversation=history,
-            images=story.images)
+            question=story.current_user_message, draft=candidate, facts=tuple(facts), conversation=history)
 
     def snapshot(self) -> BuildSnapshot:
         # Keep the historical grading labels and evidence checks for standalone trials.
         base = super().snapshot()
-        catalog = ImageCatalog(self.images)
+        # Older saved grade inputs stored every original but no display sizes.
+        # Keep those replays text-only. New grades recreate the writer's previews.
+        previews = {image.id: preview_image(image, self.rendered_image_sizes[image.id])
+                    for image in self.images if image.id in self.rendered_image_sizes}
+        catalog = ImageCatalog(self.images, pixel_ids=frozenset(previews), previews=previews)  # pm-lint: allow PM005 -- previews by original ID
+        labels = {key: f"[scene image {number}]" for number, key in enumerate(previews.keys(), 1)}
+
         rows = [Candidate(key="card", source="card", required=True, turn=Turn(Role.User,
             f"Character being graded: {self.character}\nCharacter card:\n{self.card or '(no card supplied)'}"))]
+        if labels:
+            # Keep each attachment once in a required row. Optional memories
+            # can be removed or reordered without losing or doubling a photo.
+            scene = "Images in the speaker's scene, in display order.\n" + "\n".join(
+                f"{label} [image:{key}]" for key, label in labels.items())
+            pictures, = resolve_media((Turn(Role.User, scene),), catalog)
+            rows.append(Candidate(key="scene-images", source="contract", required=True, turn=pictures))
         for row in base.candidates:
             if row.key == "no-evidence":
                 continue
             turn = row.turn
             if row.source == "request":
                 turn = Turn(Role.User, f"Latest utterance from {self.latest_speaker}\n{self.question}")
-            rendered = turn if row.source == "draft" else resolve_media([turn], catalog)[0]
-            rows.append(row.model_copy(update={"turn": rendered, "required": row.required and row.source != "facts"}))  # pm-lint: allow PM005 -- compiler projection with optional graded evidence
+            if row.source != "draft" and IMAGE_TAG.search(turn.content.text):
+                references = turn.content.text
+                for tag in IMAGE_TAG.finditer(turn.content.text):
+                    references = references.replace(tag[0], labels.get(tag[1], f"[image: {MISSING_IMAGE}]"))
+                turn = Turn(turn.role, references)
+            rows.append(row.model_copy(update={"turn": turn, "required": row.required and row.source != "facts"}))  # pm-lint: allow PM005 -- compiler projection with optional graded evidence
         return BuildSnapshot(invocation_id=self.invocation_id, phase="story_trial_quality", state_revision=0,
             scope=f"standalone trial for {self.character}", query=f"{self.question}\n{self.draft}", candidates=tuple(rows))
 

@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pm.records.media import RecordImage
+from pm.records.media import IMAGE_TAG, RecordImage
+from pm.records.world_records import BodyEpisodeRecord
 from pm.context_render.turns import Role, ProviderState
 from pm.context_render.budget import SelectionReceipt
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -57,6 +58,16 @@ class ToolDescriptor(BaseModel):
     read_only: bool = False
 
 
+class ObservationMetadata(BaseModel):
+    """Private MCP metadata. Only this record's words may enter a tool message."""
+
+    episode: BodyEpisodeRecord
+
+    @property
+    def text(self) -> str:
+        return IMAGE_TAG.sub("", self.episode.content).strip()
+
+
 class ToolReceipt(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -68,15 +79,20 @@ class ToolReceipt(BaseModel):
     succeeded: bool = False
     error: str = ""
     transport: str = "python"
+    observation: BodyEpisodeRecord | None = None
 
     def evidence(self) -> ToolEvidence:
-        return ToolEvidence(self.name, self.executed and self.succeeded, self.result_text, self.error)
+        episode = self.observation
+        return ToolEvidence(self.name, self.executed and self.succeeded, self.result_text, self.error,
+                            observed_at=episode.timestamp_world_end.isoformat() if episode is not None else "",
+                            source="observation" if episode is not None else "")
 
 
 class McpEndpoint(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     url: str
     type: Literal["http"] = "http"
+    provides_observations: bool = False
 
 
 class AssistantRequest(BaseModel):
@@ -105,7 +121,7 @@ class AssistantRequest(BaseModel):
     max_tool_turns: int = 8
     selected_action: str = ""
     public_context: PublicContext | None = None
-    minecraft_read: Literal["", "inventory", "state"] = ""
+    initial_observation: AssistantToolCall | None = None
 
 
 class AssistantReport(BaseModel):

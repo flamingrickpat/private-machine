@@ -25,9 +25,9 @@ from pm.context_render.prompt import (
     RenderSettings,
     require_rendered_prompt,
 )
-from pm.context_render.turns import Role, Turn
+from pm.context_render.turns import Media, MediaKind, Role, Text, Turn
 from pm.llm.session import ModelSession
-from pm.records.media import RecordImage
+from pm.records.media import RecordImage, image_from_bytes
 from pm.runs.review import FindingSeverity
 from pm.utils import yaml_util
 from workflows.public_speech.claim_review import (
@@ -415,10 +415,38 @@ def publication_review(decision: ClaimDecision) -> SpeechReview:
     return result
 
 
+def writer_images(turns: Sequence[Turn], images: Sequence[RecordImage]) -> tuple[RecordImage, ...]:
+    """Use the exact displayed bytes, even if a preview replaced the original."""
+    records = {image.id: image for image in images}
+    displayed: dict[str, RecordImage] = {}
+    for turn in turns:
+        for part in turn.content.parts:
+            if not isinstance(part, Media) or part.kind is not MediaKind.Image or part.name in displayed:
+                continue
+            image = records[part.name]
+            if part.data is None:
+                raise ValueError("A dialogue image must carry its own pixels.")
+            if part.data != image.data():
+                source = image.provenance.model_copy()
+                source.original_image_id = image.id
+                image = image_from_bytes(part.data, part.mime_type, provenance=source,
+                                         alt_text=image.alt_text, alt_text_source=image.alt_text_source)
+            displayed[part.name] = image
+    return tuple(displayed.values())
+
+
+def writer_captions(turns: Sequence[Turn], images: Sequence[RecordImage]) -> tuple[str, ...]:
+    """Preserve written fallback evidence without letting the reviewer see extra pixels."""
+    from pm.context_render.images import omitted_picture
+    text = "\n".join(part.text for turn in turns for part in turn.content.parts if isinstance(part, Text))
+    return tuple(dict.fromkeys(image.alt_text for image in images if image.alt_text and omitted_picture(image) in text))
+
+
 def review_public_draft(complete: ModelSession, candidate: str, context: PublicContext, *,
                         conversation: Sequence[DialogueTurn] = (), receipts: Sequence[ToolEvidence] = (),
-                        minecraft_death_record_id: int | None = None) -> SpeechReview:
-    request = capture_claim_request(candidate, context, conversation, receipts, minecraft_death_record_id)
+                        minecraft_death_record_id: int | None = None,
+                        images: Sequence[RecordImage] = (), captions: Sequence[str] = ()) -> SpeechReview:
+    request = capture_claim_request(candidate, context, conversation, receipts, minecraft_death_record_id, images, captions)
     if request is None:
         return SpeechReview(reason="Ordinary greeting accepted.")
     database = complete.model.owner.database
@@ -433,7 +461,8 @@ async def review_speech(complete: ModelSession, candidate: str, context: PublicC
                         images: tuple[RecordImage, ...] = (), minecraft_death_record_id: int | None = None) -> SpeechReview:
     """Async entry for existing external callers. The workflow workers call the synchronous checker directly."""
     return await asyncio.to_thread(review_public_draft, complete, candidate, context,
-        conversation=conversation, receipts=receipts, minecraft_death_record_id=minecraft_death_record_id)
+        conversation=conversation, receipts=receipts, minecraft_death_record_id=minecraft_death_record_id,
+        images=writer_images(prepared_messages or (), images), captions=writer_captions(prepared_messages or (), images))
 
 
 __all__ = [

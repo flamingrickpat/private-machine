@@ -1,6 +1,12 @@
 {
-  "next_id": 29,
+  "next_id": 30,
   "cards": [
+    {
+      "id": 29,
+      "title": "Carry visual observations into speech and review through shared record media",
+      "description": "Optional bodies publish image-bearing knoxels. Writers and reviewers share bounded previews. Jesse stays in phone chat. Verified on the archived water incident, a real body, an unrelated camera and a browser paste. See dev/work_items/visual-observations.md.",
+      "status": "done"
+    },
     {
       "id": 28,
       "title": "Restore natural healing and disable Babymode survival meters in simulations",

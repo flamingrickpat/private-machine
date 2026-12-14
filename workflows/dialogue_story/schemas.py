@@ -178,6 +178,10 @@ class StoryAttempt(BaseModel):
     avoid: str = ""
     blocked: bool = False
     message_roles: list[str] = Field(default_factory=list)
+    rendered_image_ids: tuple[str, ...] = Field(default=(),
+        description="Original image IDs in the fitted writer call, in provider order.")
+    rendered_image_sizes: dict[str, int] = Field(default_factory=dict[str, int],  # pm-lint: allow PM004 -- original ID to displayed size
+        description="Longest displayed edge in pixels per original image ID, including any downsampling.")
     generation_error: str = ""
     history_observation: StoryHistoryObservation | None = Field(default=None,
         description="Temporal coverage measured on this generation attempt, before speech review.")

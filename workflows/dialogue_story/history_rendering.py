@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from pm.context_render.budget import TokenEstimator
-from pm.context_render.images import ImageCatalog, resolve_media
+from pm.context_render.images import ImageBudget
 from pm.context_render.turns import Role, Turn
 from pm.memory.temporal_context import (TemporalCoverageProblem, TemporalHistoryInput, TemporalHistoryItem,
     TemporalCoverageSelection, TemporalSelectionSettings)
@@ -131,21 +131,21 @@ def history_request(request: StoryRequest, items: tuple[TemporalHistoryItem, ...
     return selected
 
 
-def history_turns(request: StoryRequest, prompts: StoryPrompts) -> tuple[Turn, ...]:
+def history_turns(request: StoryRequest, prompts: StoryPrompts, images: ImageBudget,
+                  *, fit_required: bool = False) -> tuple[Turn, ...]:
     from workflows.dialogue_story.steps import build_story_messages
-    return resolve_media(tuple(build_story_messages(request, prompts)), ImageCatalog(request.images))
+    return images.resolve(tuple(build_story_messages(request, prompts)), fit_required=fit_required)
 
 
 def select_story_history(request: StoryRequest, prompts: StoryPrompts,
-                         estimator: TokenEstimator) -> StoryHistorySelection:
+                         estimator: TokenEstimator, images: ImageBudget) -> StoryHistorySelection:
     context = request.public_context
     if context is None or context.temporal_history is None or request.input_budget_tokens is None:
         raise ValueError("Story temporal selection requires its frozen lifetime catalog and actual input ceiling.")
-    baseline_turns = history_turns(request, prompts)
+    baseline_turns = history_turns(request, prompts, images, fit_required=True)
     baseline_tokens = estimator.estimate(baseline_turns)
     represented = visible_history_ids(request, prompts)
     priced: list[TemporalHistoryItem] = []
-    images = ImageCatalog(request.images)
     speakers = historical_speakers(request)
     for item in context.temporal_history.items:
         if item.record_id in represented:
@@ -155,14 +155,15 @@ def select_story_history(request: StoryRequest, prompts: StoryPrompts,
                 knoxel_id=item.record_id, timestamp=item.started_at.isoformat())])
             lines = [Turn(Role.Assistant, f'{row.speaker} says: "{row.text}"') for row in dialogue_lines(split.speech)]
             lines.extend(Turn(Role.User, row.text) for row in split.artifacts)
-            cost = estimator.estimate(resolve_media(lines, images)) - estimator.estimate(())
+            cost = estimator.estimate(images.resolve(lines)) - estimator.estimate(())
         else:
-            cost = estimator.estimate(resolve_media((Turn(Role.User, "- " + plain_memory_text(history_evidence(item).text)),), images)) - estimator.estimate(())
+            entry = Turn(Role.User, "- " + plain_memory_text(history_evidence(item).text))
+            cost = estimator.estimate(images.resolve((entry,))) - estimator.estimate(())
         priced.append(item.model_copy(update={"token_cost": cost}))  # pm-lint: allow PM005 -- preserve the frozen source when pricing
     problem = TemporalCoverageProblem(TemporalHistoryInput(items=tuple(priced)))
     minimum = problem.minimum_cover()
     minimum_request = history_request(request, minimum.items, represented)
-    minimum_turns = history_turns(minimum_request, prompts)
+    minimum_turns = history_turns(minimum_request, prompts, images)
     minimum_tokens = estimator.estimate(minimum_turns)
     # Preserve as much chronological coverage as the remaining prompt permits.
     # Spend the smaller raw-detail allowance only after the coarsest cover fits.
@@ -180,7 +181,7 @@ def select_story_history(request: StoryRequest, prompts: StoryPrompts,
             coverage = problem.select(TemporalSelectionSettings(max_tokens=token_budget,
                 allow_coverage_omissions=not whole_life_fits))
             selected = history_request(request, coverage.items, represented)
-            turns = history_turns(selected, prompts)
+            turns = history_turns(selected, prompts, images)
             tokens = estimator.estimate(turns)
         if tokens <= history_ceiling:
             break
@@ -206,7 +207,7 @@ def select_story_history(request: StoryRequest, prompts: StoryPrompts,
             ordered = sorted(ChronologicalHistoryUnit(item.started_at, item.record_id, item) for item in trial_items)
             trial_items = tuple(unit.item for unit in ordered)
             trial_request = history_request(request, trial_items, represented)
-            trial_turns = history_turns(trial_request, prompts)
+            trial_turns = history_turns(trial_request, prompts, images)
             trial_tokens = estimator.estimate(trial_turns)
             attempts += 1
             if trial_tokens <= history_ceiling:

@@ -168,7 +168,7 @@ def command_trials(args: argparse.Namespace) -> int:
 
     evaluations: list[TrialEvaluation] = []
     for trial, report in enumerate(reports):
-        grade_input = StoryGradeRequest.capture(request, report.candidate)
+        grade_input = StoryGradeRequest.from_report(request, report)
         runtime = CompilerRuntime(evaluator, run_root / "ghost.db", embedding=config.embedding)
         graded = evaluate_candidate(runtime, grade_input)
         entry = TrialEvaluation(trial=trial, accepted=report.accepted, score=graded.score, build_id=graded.build_id)
@@ -203,9 +203,7 @@ def command_grade(args: argparse.Namespace) -> int:
             raise ValueError("--story-request requires its saved --report.")
         story = StoryRequest.model_validate_json(args.story_request.read_bytes())
         report = StoryReport.model_validate_json(args.report.read_bytes())
-        if report.companion_name != story.companion_name:
-            raise ValueError("The saved request and report belong to different characters.")
-        frozen = StoryGradeRequest.capture(story, report.candidate)
+        frozen = StoryGradeRequest.from_report(story, report)
     if args.max_attempts is not None and args.max_attempts < 1:
         raise ValueError("--max-attempts must permit at least one generation.")
     config = load_config(args.config)

@@ -1,6 +1,8 @@
 """Expose live schemas through a leased, journaled Minecraft MCP gateway."""
 from __future__ import annotations
 
+from collections import deque
+
 from pm.utils.operating_system import OperatingSystem
 import asyncio
 import base64
@@ -9,10 +11,10 @@ import math
 import threading
 import time
 
-from pm_workflows.runtime import WorkflowRuntime
 from pm.runs.role_runtime import PMWorkflowRuntime
 from pm.host.cognition_profiler import SpanEvidence, SpanKind
-from workflows.minecraft.runtime import MinecraftWorkflowRuntime, require_minecraft_runtime
+from pm.host.folder_target import FolderEnvironment
+from workflows.minecraft.runtime import MinecraftWorkflowRuntime
 from pm.runs.managed_boundary import BoundaryInstructions, BoundaryReadSettings
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +23,8 @@ from pm_workflows.working_target import WorkingEnvironment
 from fastmcp import FastMCP
 from fastmcp.tools import Tool, ToolResult
 from jsonschema.validators import validator_for
-from pydantic import ConfigDict, Field, JsonValue
+from mcp.types import ImageContent
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from workflows.minecraft_body.lease import BodyEpoch, StaleEpoch
 from workflows.minecraft_body.call_outcomes import GameplayEvidence
@@ -105,6 +108,45 @@ class ActorBoundary(BoundaryInstructions):
     body_owner: str | None
 
 
+class WorkerFrame(BaseModel):
+    """A frame returned as an MCP image block in the worker's own tool loop."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", ser_json_bytes="base64", val_json_bytes="base64")
+    sequence: int = Field(gt=0)
+    revision: int = Field(ge=0)
+    media_type: str
+    data: bytes = Field(min_length=1, repr=False)
+
+    def image_block(self) -> ImageContent:
+        return ImageContent(type="image", mimeType=self.media_type, data=base64.b64encode(self.data).decode("ascii"))
+
+
+class SavedScreenshot(BaseModel):
+    """Local reference in one actor tool receipt."""
+
+    path: str
+    media_type: str
+
+
+class CameraDelivery(BaseModel):
+    """Read only the screenshots named by this completed dispatch."""
+
+    journal_sequence: int
+    instruction_revision: int
+    images: tuple[SavedScreenshot, ...]
+
+    def read_frames(self, environment: WorkingEnvironment) -> tuple[WorkerFrame, ...]:
+        if not isinstance(environment, FolderEnvironment):
+            raise TypeError("The Minecraft worker requires its task folder to read screenshots.")
+        frames: list[WorkerFrame] = []
+        for image in self.images:
+            environment.check_file_boundary(image.path, "screenshots")
+            path = environment.root / environment.canonical_relative_path(image.path)
+            frames.append(WorkerFrame(sequence=self.journal_sequence, revision=self.instruction_revision,
+                                      media_type=image.media_type, data=path.read_bytes()))
+        return tuple(frames)
+
+
 class BodyGateway:
     """Serialize actions, retain receipts, and apply instructions before dispatch.
 
@@ -125,6 +167,9 @@ class BodyGateway:
         self.environment, self.runtime = environment, runtime
         self.transport = runtime.minecraft_transport
         self.visual = visual
+        # Direct host observations and saved screenshots never enter this queue.
+        # A report repair can inspect the most recent pair from this worker.
+        self.worker_frames: deque[WorkerFrame] = deque(maxlen=2)
         self.tool_schemas = self.transport.tool_schema_wire()
         self._argument_schemas = {row["name"]: row["parameters"] for row in self.tool_schemas}
         self._tool_names = frozenset(row["name"] for row in self.tool_schemas) - {"minecraft_execute_typescript", "minecraft_suicide"}
@@ -146,6 +191,18 @@ class BodyGateway:
         current = runtime.instructions()
         self.instruction: str = current["instruction"]
         self.revision: int = current["revision"]
+
+    def camera_guidance(self) -> str:
+        """Describe only the image channel offered to this worker."""
+        if not self.visual:
+            return ("This worker has text tools only. Use numeric observations and report their scope. "
+                    "Leave visual details unknown. Do not request or open image files.")
+        return ("Use minecraft_screenshot or minecraft_observe with include_image=true for visual questions. "
+                "Inspect the attached picture. Frame IDs, nearby scans and successful tool calls alone cannot "
+                "show appearance. Keep the requested viewpoint and distinguish what is visible from what is "
+                "inferred or hidden. Compare motion only across separate images from the same angle. "
+                "If the image is missing or unclear, say which detail you could not see. "
+                "Use include_image=false for routine numeric checks. Do not search the filesystem for screenshots.")
 
     def boundary(self) -> ActorBoundary:
         """Return the current instruction and revision without a world call."""
@@ -495,7 +552,7 @@ class GatewayTool(Tool):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     gateway: BodyGateway = Field(exclude=True)
 
-    async def run(self, arguments: dict) -> ToolResult:
+    async def run(self, arguments: dict[str, JsonValue]) -> ToolResult:  # pm-lint: allow PM004 -- external MCP arguments by tool parameter
         """Await external cleanup even if the MCP caller disconnects."""
         task = asyncio.create_task(asyncio.to_thread(self.gateway.call, self.name, arguments))
         try:
@@ -504,14 +561,14 @@ class GatewayTool(Tool):
             await task
             raise
         content = {key: value for key, value in result.items() if key != "images"}
-        # A text actor gets metadata and paths. Pixels stay in separate files.
+        # Only the MCP response can supply pixels to the worker. A saved path
+        # or a direct host read is insufficient evidence of image delivery.
         blocks = [self.convert_result(content).content[0]]
-        if self.gateway.visual:
-            from mcp.types import ImageContent
-            for frame in result.get("images", []):
-                data = self.gateway.environment._path(frame["path"]).read_bytes()
-                blocks.append(ImageContent(type="image", mimeType=frame["media_type"],
-                                           data=base64.b64encode(data).decode("ascii")))
+        if self.gateway.visual and result.get("images"):
+            delivery = CameraDelivery.model_validate(result)
+            for image in delivery.read_frames(self.gateway.environment):
+                blocks.append(image.image_block())
+                self.gateway.worker_frames.append(image)
         if isinstance(self.gateway, SessionBodyGateway):
             wire = result.get("result", content)
             blocks[0] = self.convert_result(wire).content[0]

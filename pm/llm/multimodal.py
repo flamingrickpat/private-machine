@@ -1,13 +1,12 @@
 """The one place where image tags in prompt text become OpenAI image parts.
 
 Workflows render records to text and keep each ``[image:<id>]`` tag in that
-text. :func:`encode_messages` runs at the provider boundary (``ChatClient``
-and context measurement) and resolves the tags:
+text. :func:`resolve_turns` resolves the tags before context measurement
+and provider encoding:
 
-- Only the last :data:`pm.constants.PROMPT_MAX_IMAGES` distinct images of
-  the whole prompt become real ``image_url`` parts. The count runs from the
-  end of the last message backwards, across all messages, so the newest
-  images are the ones the model sees.
+- At most :data:`pm.constants.PROMPT_MAX_IMAGES` distinct images become real
+  ``image_url`` parts. Count backwards from the last message, skipping
+  images the workflow's pixel budget has excluded.
 - A chosen image is sent once, at its first tag. A later tag of the same
   image becomes ``[image: the same image as shown earlier]``. The story
   prefix comes first, so it keeps the same bytes in every call of a cycle.
@@ -17,9 +16,8 @@ and context measurement) and resolves the tags:
   string, so text-only prompts keep their bytes and their provider cache.
 
 The OpenAI chat API accepts image input only on user turns. A selected tag in
-a system, assistant, or tool turn therefore keeps its tag text as a
-reference, and its image part goes to the end of the nearest earlier user
-turn, after the line ``[image:<id>] (shown later in this conversation):``.
+a system, assistant, or tool turn therefore keeps a readable reference,
+and its image part goes to the end of the nearest earlier user turn.
 Without an earlier user turn, the tag becomes alt text. Example: the dialogue
 workflow puts the transcript in an assistant prefill, so the user's photo
 appears at the end of the context turn just before it.
@@ -34,18 +32,32 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from pm.constants import PROMPT_MAX_IMAGES
-from pm.context_render.turns import Content, ContentPart, Media, MediaKind, Role, Text, Turn
-from pm.llm.prompt_encoding import OpenAIChatEncoder, OpenAIRequest, TurnInput, normalize_turns
+from pm.constants import PROMPT_IMAGE_MAX_EDGE, PROMPT_MAX_IMAGES
+from pm.context_render.images import ImageCatalog, omitted_picture, preview_bytes
+from pm.context_render.turns import (
+    Content,
+    ContentPart,
+    Media,
+    MediaKind,
+    Role,
+    Text,
+    Turn,
+)
+from pm.llm.prompt_encoding import (
+    OpenAIChatEncoder,
+    OpenAIRequest,
+    TurnInput,
+    normalize_turns,
+)
 from pm.records.media import IMAGE_TAG, MISSING_IMAGE, RecordImage
 
-from pm.context_render.images import ImageCatalog
 #: Text of a later tag of an image that the prompt already shows.
 SAME_IMAGE = "the same image as shown earlier"
+EMPTY_CATALOG = ImageCatalog()
 
 
 def image_bytes_for_prompt(raw: bytes) -> tuple[bytes, str]:
-    """Convert a WebP image to PNG; return unchanged data for native formats.
+    """Bound the long edge for every record consumer and convert non-native formats.
 
     llama.cpp's stb_image loader cannot decode WebP or BMP. JPEG and PNG are
     decoded natively. GIF also works natively but we convert to avoid the
@@ -54,35 +66,8 @@ def image_bytes_for_prompt(raw: bytes) -> tuple[bytes, str]:
     Returns ``(bytes, mime_type)`` — always ``PNG`` when a conversion was
     needed so the caller knows what format is actually in the payload.
     """
-    from io import BytesIO as _BI  # noqa: N813
-    from PIL import Image as _PILImage  # noqa: N813
-
-    # WebP — not supported by stb_image. Decode with Pillow and encode PNG.
-    if raw[:4] == b"RIFF" and len(raw) >= 12 and raw[8:12] == b"WEBP":
-        img = _PILImage.open(_BI(raw))
-        if img.mode not in ("RGB", "RGBA"):
-            img = img.convert("RGB")
-        buf = _BI()
-        img.save(buf, format="PNG")
-        return buf.getvalue(), "image/png"
-    # BMP — also unsupported by stb_image.
-    if raw[:2] == b"BM":
-        img = _PILImage.open(_BI(raw))
-        if img.mode not in ("RGB", "RGBA"):
-            img = img.convert("RGB")
-        buf = _BI()
-        img.save(buf, format="PNG")
-        return buf.getvalue(), "image/png"
-    # GIF — supported natively but convert to avoid palette issues.
-    if raw[:6] in (b"GIF87a", b"GIF89a"):
-        img = _PILImage.open(_BI(raw))
-        if img.mode not in ("RGB", "RGBA"):
-            img = img.convert("RGB")
-        buf = _BI()
-        img.save(buf, format="PNG")
-        return buf.getvalue(), "image/png"
-    # PNG and JPEG are natively supported — return unchanged.
-    return raw, "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+    raw = preview_bytes(raw, PROMPT_IMAGE_MAX_EDGE)
+    return raw, "image/png" if raw.startswith(b"\x89PNG") else "image/jpeg"
 
 
 @dataclass(frozen=True)
@@ -103,9 +88,9 @@ def _tags(turns: list[Turn]) -> list[_Tag]:
             for match in IMAGE_TAG.finditer(part.text)]
 
 
-def _media(image: RecordImage) -> Media:
+def _media(image: RecordImage, catalog: ImageCatalog) -> Media:
     """Return one image record as image media of a format the endpoint decodes."""
-    raw = image.data()
+    raw = catalog.previews.get(image.id, image).data()
     converted, mime_type = image_bytes_for_prompt(raw)
     return Media(MediaKind.Image, mime_type, data=converted, name=image.id)
 
@@ -122,12 +107,11 @@ class ImageAttachment(NamedTuple):
     media_type: str
 
 
-def resolve_turns(messages: Sequence[TurnInput], catalog: ImageCatalog = ImageCatalog(),
+def resolve_turns(messages: Sequence[TurnInput], catalog: ImageCatalog = EMPTY_CATALOG,
                   limit: int = PROMPT_MAX_IMAGES) -> list[Turn]:
     """Return the turns with every image tag resolved to an image part or alt text.
 
-    ``resolve`` maps an image id to its image; the default uses the
-    application's installed media lookup. A tag that no record holds becomes
+    The catalog maps an image id to its record. A tag that no record holds becomes
     ``[image: unavailable]`` and does not count toward ``limit``. Turns
     without tags are returned unchanged (the same objects).
     """
@@ -140,6 +124,8 @@ def resolve_turns(messages: Sequence[TurnInput], catalog: ImageCatalog = ImageCa
     # The last ``limit`` distinct images, counted from the end of the prompt.
     chosen: list[str] = []
     for tag in reversed(resolvable):
+        if catalog.pixel_ids is not None and tag.image_id not in catalog.pixel_ids:
+            continue
         if len(chosen) < limit and tag.image_id not in chosen:
             chosen.append(tag.image_id)
     user_turns = [index for index, turn in enumerate(turns) if turn.role is Role.User]
@@ -189,16 +175,19 @@ def resolve_turns(messages: Sequence[TurnInput], catalog: ImageCatalog = ImageCa
                 elif tag in repeats:
                     parts.append(Text(f"[image: {SAME_IMAGE}]"))
                 elif tag not in selected:
-                    parts.append(Text(image.alt_label()))
+                    if catalog.pixel_ids is not None:
+                        parts.append(Text(omitted_picture(image)))
+                    else:
+                        parts.append(Text(image.alt_label()))
                 elif turn.role is Role.User:
-                    parts.append(_media(image))
+                    parts.append(_media(image, catalog))
                 else:
                     parts.append(Text(image.alt_label()))
                 cursor = tag.end
             parts.append(Text(part.text[cursor:]))
         for image in moved.get(turn_index, []):
             parts.append(Text(f"\n{image.alt_label()} (shown later in this conversation):\n"))
-            parts.append(_media(image))
+            parts.append(_media(image, catalog))
         merged = Content((), notes=turn.content.notes)
         for part in parts:
             if not isinstance(part, Text) or part.text:
@@ -207,7 +196,7 @@ def resolve_turns(messages: Sequence[TurnInput], catalog: ImageCatalog = ImageCa
     return result
 
 
-def encode_messages(messages: Sequence[TurnInput], catalog: ImageCatalog = ImageCatalog(),
+def encode_messages(messages: Sequence[TurnInput], catalog: ImageCatalog = EMPTY_CATALOG,
                     limit: int = PROMPT_MAX_IMAGES) -> OpenAIRequest:
     """Return the OpenAI-compatible ``{"messages": [...]}`` body for these turns.
 
@@ -222,14 +211,14 @@ def encode_messages(messages: Sequence[TurnInput], catalog: ImageCatalog = Image
     return OpenAIChatEncoder().encode(turns)
 
 
-def prompt_image_count(messages: Sequence[TurnInput], catalog: ImageCatalog = ImageCatalog(),
+def prompt_image_count(messages: Sequence[TurnInput], catalog: ImageCatalog = EMPTY_CATALOG,
                        limit: int = PROMPT_MAX_IMAGES) -> int:
     """Return how many image parts the encoded prompt holds, including direct Media parts."""
     return sum(isinstance(part, Media) for turn in resolve_turns(messages, catalog, limit)
                for part in turn.content.parts)
 
 
-def agent_images(text: str, catalog: ImageCatalog = ImageCatalog(),
+def agent_images(text: str, catalog: ImageCatalog = EMPTY_CATALOG,
                  limit: int = PROMPT_MAX_IMAGES) -> list[ImageAttachment]:
     """Return the image attachments of one plain-text prompt, in text order.
 

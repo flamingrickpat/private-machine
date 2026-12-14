@@ -147,14 +147,15 @@ class StoryDialogue(PublicDialogue):
         if self._story_guidance is not None:
             texts.append(self._story_guidance.shard_story)
         texts.extend(item.text for item in public.evidence)
+        texts.extend(item.text for item in public.observations)
         texts.extend(public.memories)
         if public.temporal_history is not None:
             texts.extend(item.content for item in public.temporal_history.items)
         texts.extend(public.goals)
         texts.extend(item.text for item in prior_dialogue)
         images: list[RecordImage] = []
-        image_ids = sorted({match.group(1) for text in texts for match in IMAGE_TAG.finditer(text)})
-        for image_id in image_ids:
+        image_ids = {match.group(1) for text in texts for match in IMAGE_TAG.finditer(text)}
+        for image_id in sorted(image_ids):
             image = self.ghost.find_image(image_id)
             if image is None:
                 raise ValueError(f"Prompt references missing image {image_id}.")

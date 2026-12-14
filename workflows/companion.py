@@ -32,61 +32,66 @@ Invariants:
   supervisor, so configuration alone can add or remove steerable work.
 - A module receives its collaborators before it subscribes to the bus.
 
-Reading map: ``_managed_workflows`` (managed run specifications),
-``_cognition_workflow_options`` (the main-cognition action catalogue),
-``_cognition_modules`` (the cognitive module set per cognition mode),
-``_minecraft_endpoint`` (body endpoint resolution), then ``build_app``.
+Reading map: ``_managed_workflows`` (managed run specifications and body assignment),
+``WorkflowCatalogue`` (the main-cognition action catalogue),
+``_cognition_modules`` (the cognitive module set per cognition mode), then ``build_app``.
 """
 from __future__ import annotations
 
-from pm import vclock
-
-from datetime import datetime
 import logging
 import time
-from pathlib import Path
 from collections.abc import Callable, Mapping
+from datetime import datetime
+from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
-from pm.constants import Sampler
-from pm.memory.store import MemoryStore
+from pm import vclock
 from pm.app.control import OperatorApplication
-from pm.memory.reconsolidation.coordination import ReconsolidationCoordinator
-from workflows.dialogue_assistant.host import AssistantDialogue
-from workflows.demo.host import CheckSubprocess, DummyDialogue, DummyMainCogLoop, ScheduleSubprocesses, TaskTable, ToolPlusDialogue
-from workflows.main_cognition.host import InnerThoughtLoop, KnoxelPayload, MainCogLoop
-from workflows.self_management.host import SelfManagement
-from workflows.steward.host import StewardModule
-from workflows.dialogue_story.host import StoryDialogue
-from workflows.public_speech.user_input import UserInputProxy
+from pm.app.operator_config import default_config_path
 from pm.bus.bus import BusSystem
 from pm.bus.envelopes import Envelope, new_id
-from workflows.memory_consolidation.artifact_consolidation import Consolidator
-from pm.runs.supervisor import ManagedRunSupervisor
-from pm.runs.workflow_spec import WorkflowSpec
+from pm.constants import Sampler
 from pm.host.application import AdmittedCycle, Application, BusModule
-from workflows.steward.gate import Steward
+from pm.llm.mcp_config import MinecraftConfig, ToolCallConfig
 from pm.llm.workflow_sessions import WorkflowModels
 from pm.memory.bash_view import MemoryBashTarget
-from workflows.main_cognition.catalogue import WorkflowCatalogue
-from pm.runs.workflow_module import PROJECT_ROOT, CognitiveWorkflow, WorkflowModule
-from pm.app.operator_config import default_config_path
+from pm.memory.reconsolidation.coordination import ReconsolidationCoordinator
+from pm.memory.store import MemoryStore
 from pm.paths import REPO_ROOT
+from pm.runs.supervisor import ManagedRunSupervisor
+from pm.runs.workflow_module import PROJECT_ROOT, CognitiveWorkflow, WorkflowModule
+from pm.runs.workflow_spec import WorkflowSpec
 from workflows.cognitive_control.schemas import ControlConfig
-from pm.llm.mcp_config import MinecraftConfig, ToolCallConfig
+from workflows.demo.host import (
+    CheckSubprocess,
+    DummyDialogue,
+    DummyMainCogLoop,
+    ScheduleSubprocesses,
+    TaskTable,
+    ToolPlusDialogue,
+)
+from workflows.dialogue_assistant.host import AssistantDialogue
+from workflows.dialogue_story.host import StoryDialogue
+from workflows.main_cognition.catalogue import WorkflowCatalogue
+from workflows.main_cognition.host import InnerThoughtLoop, KnoxelPayload, MainCogLoop
+from workflows.memory_consolidation.artifact_consolidation import Consolidator
+from workflows.public_speech.user_input import UserInputProxy
+from workflows.self_management.host import SelfManagement
+from workflows.steward.gate import Steward
+from workflows.steward.host import StewardModule
 
 if TYPE_CHECKING:
-    from workflows.cognitive_control.host import CognitiveControl
-    from workflows.minecraft_body.mcp_client import MinecraftTransport
+    from pm.app.lifecycle_records import StartupEvidence
     from pm.introspection.capabilities import CapabilityOverlay
     from pm.llm.config import ModelConfig
     from pm.llm.stage_model import LazyStageModel
     from pm.memory.embeddings import EmbeddingService
-    from pm.app.lifecycle_records import StartupEvidence
+    from workflows.cognitive_control.host import CognitiveControl
+    from workflows.focus_management.host import FocusManagement
     from workflows.input_triage.host import InputTriage
     from workflows.interaction.host import Interaction
-    from workflows.focus_management.host import FocusManagement
+    from workflows.minecraft_body.mcp_client import MinecraftTransport
     from workflows.tool_call.catalogue import ToolCatalogue
 
 
@@ -193,57 +198,42 @@ def _managed_workflows(
     catalogue, and the prompt descriptions all use; membership is dynamic, so
     it stays a real dict rather than a fixed record.
 
-    ``tool_call`` is registered only when its configuration names at least
-    one MCP server. Without tools, routing never offers it, so the companion
-    cannot claim tools it lacks. A missing header variable raises
-    McpConfigError here, at application start.
+    ``tool_call`` and the private ``assistant`` workflow require at least one
+    available general MCP server. Routing sees only the registered workflows.
 
-    ``minecraft_endpoint`` is the body endpoint that the assembly resolved from
-    the ``minecraft`` section of the model configuration. The body workflows
-    take it as an argument, so a real run needs no environment variable.
+    A body requires an explicit endpoint, a Minecraft configuration, or the
+    named Minecraft suite. Keep that endpoint out of general tool sessions
+    even when the caller disabled the body for this run.
 
     ``stage_model`` and ``embeddings`` are None in dummy cognition; the tool
     factories then report the missing model when a run actually needs one.
     """
-    from dataclasses import replace
-    from workflows.minecraft.host import build_minecraft_module_tools, MinecraftContextOwner, ProjectMemoryOwner
-    from workflows.minecraft_body.ownership import BodyOwnership
-    from workflows.minecraft_body.lease import body_key
-    body_runtime = build_minecraft_module_tools(stage_model, mcp_url=minecraft_endpoint, configuration=minecraft_config)
-    body_suite = next((server for server in tool_call.mcp_servers if server.name == "minecraft"
-                       or minecraft_endpoint and body_key(server.url) == body_key(minecraft_endpoint)), None) if tool_call else None
-    if body_suite is not None and minecraft_endpoint and body_key(body_suite.url) != body_key(minecraft_endpoint):
-        raise ValueError("tool_call.minecraft and minecraft.mcp_url must name the same body.")
-    if body_suite is not None and minecraft_endpoint is None:
-        body_runtime = build_minecraft_module_tools(stage_model, mcp_url=body_suite.url)
-    ownership = BodyOwnership(body_runtime.transport, shutdown)
-    body_runtime = replace(body_runtime, ownership=ownership)
-    if body_suite is not None:
-        body_runtime.transport.headers = body_suite.resolved_headers()
-        logging.getLogger(__name__).info("Minecraft MCP suite %s shares its body lease with minecraft and minecraft_project", body_suite.name)
     from workflows.memory_reconsolidation.host import ReconsolidationRuntimeOwner
+    from workflows.minecraft_body.lease import body_key
+
+    servers = tool_call.mcp_servers if tool_call is not None else ()
+    named_bodies = [server for server in servers if server.name.casefold() == "minecraft"]
+    endpoints: list[str] = []
+    if minecraft_endpoint:
+        endpoints.append(minecraft_endpoint)
+    if minecraft_config is not None:
+        endpoints.append(minecraft_config.mcp_url)
+    endpoints.extend(server.url for server in named_bodies)
+    body_keys = {body_key(endpoint) for endpoint in endpoints}
+    if enable_minecraft and len(body_keys) > 1:
+        raise ValueError("tool_call.minecraft and minecraft.mcp_url must name the same body.")
 
     memory_runtime = (ReconsolidationRuntimeOwner(memory_work, embeddings)
                       if memory_work is not None and embeddings is not None else None)
 
     base = PROJECT_ROOT / "workflows" / "local_task"
     optional: dict[str, WorkflowSpec] = {}
-    if tool_call is not None and tool_call.mcp_servers:
+    general_servers = [server for server in servers if body_key(server.url) not in body_keys]
+    if tool_call is not None and general_servers:
         from workflows.tool_call.host import WORKFLOW_NAME, build_workflow_spec
-        available = tool_call
-        if enable_minecraft:
-            general_servers = [server for server in tool_call.mcp_servers
-                               if body_key(server.url) != body_key(ownership.endpoint)]
-            available = tool_call.model_copy(update={"mcp_servers": general_servers})
-        if available.mcp_servers:
-            optional[WORKFLOW_NAME] = build_workflow_spec(available)
-            optional["assistant"] = build_workflow_spec(available, private=True)
-            if not enable_minecraft and body_suite is not None:
-                suites = frozenset(server.name for server in available.mcp_servers
-                                   if body_key(server.url) == body_key(ownership.endpoint))
-                for name, spec in optional.items():
-                    optional[name] = replace(spec, runtime_owner=body_runtime, dispatch_reservation=ownership,
-                                             reserved_suites=suites)
+        available = tool_call.model_copy(update={"mcp_servers": general_servers})
+        optional[WORKFLOW_NAME] = build_workflow_spec(available)
+        optional["assistant"] = build_workflow_spec(available, private=True)
     result = {**optional,
         "local_task": WorkflowSpec(base / "local_task.workflow.md", namespace="local_task"),
         "local_task_question": WorkflowSpec(
@@ -261,30 +251,46 @@ def _managed_workflows(
             runtime_owner=memory_runtime,
             singleton=True,
         ),
-        "minecraft": WorkflowSpec(
-            PROJECT_ROOT / "workflows" / "minecraft" / "minecraft.workflow.md",
-            namespace="minecraft",
-            direct_request="Carry out the accepted goal in Minecraft, including gathering, exploring, or building.",
-            resumable=True,
-            singleton=True, singleton_key="minecraft_body", routine_start=True,
-            dispatch_context_owner=MinecraftContextOwner("minecraft"),
-            runtime_owner=body_runtime, reservation=ownership,
-        ),
-        "minecraft_project": WorkflowSpec(
-            PROJECT_ROOT / "workflows" / "minecraft_project" / "minecraft_project.workflow.md",
-            namespace="minecraft_project",
-            resumable=True,
-            singleton=True, singleton_key="minecraft_body", routine_start=True,
-            dispatch_context_owner=MinecraftContextOwner("minecraft_project"),
-            runtime_owner=body_runtime, reservation=ownership,
-            memory_config_owner=ProjectMemoryOwner(embeddings) if stage_model is not None else None,
-        ),
     }
-    if not enable_minecraft:
-        result.pop("minecraft")
-        result.pop("minecraft_project")
     if memory_runtime is None:
         result.pop("memory_reconsolidation")
+    if not enable_minecraft or not endpoints:
+        return result
+
+    from dataclasses import replace
+
+    from workflows.minecraft.host import (
+        MinecraftContextOwner,
+        ProjectMemoryOwner,
+        build_minecraft_module_tools,
+    )
+    from workflows.minecraft_body.ownership import BodyOwnership
+
+    body_runtime = build_minecraft_module_tools(stage_model, mcp_url=endpoints[0], configuration=minecraft_config)
+    ownership = BodyOwnership(body_runtime.transport, shutdown)
+    body_runtime = replace(body_runtime, ownership=ownership)
+    body_suite = named_bodies[0] if named_bodies else next(
+        (server for server in servers if body_key(server.url) in body_keys), None)
+    if body_suite is not None:
+        body_runtime.transport.headers = body_suite.resolved_headers()
+    result["minecraft"] = WorkflowSpec(
+        PROJECT_ROOT / "workflows" / "minecraft" / "minecraft.workflow.md",
+        namespace="minecraft",
+        direct_request="Carry out the accepted goal in Minecraft, including gathering, exploring, or building.",
+        resumable=True,
+        singleton=True, singleton_key="minecraft_body", routine_start=True,
+        dispatch_context_owner=MinecraftContextOwner("minecraft"),
+        runtime_owner=body_runtime, reservation=ownership,
+    )
+    result["minecraft_project"] = WorkflowSpec(
+        PROJECT_ROOT / "workflows" / "minecraft_project" / "minecraft_project.workflow.md",
+        namespace="minecraft_project",
+        resumable=True,
+        singleton=True, singleton_key="minecraft_body", routine_start=True,
+        dispatch_context_owner=MinecraftContextOwner("minecraft_project"),
+        runtime_owner=body_runtime, reservation=ownership,
+        memory_config_owner=ProjectMemoryOwner(embeddings) if stage_model is not None else None,
+    )
     return result
 
 
@@ -346,14 +352,14 @@ def _cognition_modules(
     if cognition == "real":
         from pm.llm.config import load_config
         from workflows.dialogue_assistant.host import AssistantMcpServices
+        from workflows.inner_thought.host import PrivateThoughtLoop
         from workflows.main_cognition.host import MainCognitionOptions
         from workflows.self_management.host import build_self_management_tools
-        from workflows.inner_thought.host import PrivateThoughtLoop
 
         if stage_model is None:
-            from pm.llm.stage_model import LazyStageModel
             from pm.llm.activation import ModelActivation
             from pm.llm.config import load_config, resolve_connection
+            from pm.llm.stage_model import LazyStageModel
 
             config = load_config(config_path)
             stage_model = LazyStageModel(resolve_connection(config), ModelActivation(ghost.checkpoint), capture_options=config.renderer_capture)
@@ -382,12 +388,16 @@ def _cognition_modules(
             ghost=ghost,
         )
         story.memory_work_reader = main_cog.memory_work_reader
+        observer = None
+        if minecraft_transport is not None:
+            from workflows.minecraft_body.observation import MinecraftObservation
+            observer = MinecraftObservation(minecraft_transport)
         assistant = AssistantDialogue(
             "speech_recovery", application, None,
             working_target=target,
             workflow=PROJECT_ROOT / "workflows" / "dialogue_assistant" / "dialogue_assistant.workflow.md",
             tools_factory=None,
-            mcp_services=AssistantMcpServices(supervisor, minecraft_transport),
+            mcp_services=AssistantMcpServices(supervisor, observation=observer),
             runtime_root=runtime_root,
             stage_model=stage_model,
             ghost=ghost,
@@ -492,9 +502,9 @@ def build_app(
         raise ValueError("Supply a Ghost or a checkpoint path, not both.")
     resolved_config = config_path or default_config_path()
     if cognition == "real" and stage_model is None:
-        from pm.llm.stage_model import LazyStageModel
         from pm.llm.activation import ModelActivation
         from pm.llm.config import load_config, resolve_connection
+        from pm.llm.stage_model import LazyStageModel
 
         model_config = load_config(resolved_config)
         model_owner = ModelActivation(ghost.checkpoint if ghost is not None else checkpoint_path)
@@ -536,7 +546,6 @@ def build_app(
 
     consolidator = Consolidator(ghost, clock=app.clock)
     context_embeddings = None
-    minecraft_endpoint: str | None = None
     minecraft_config: MinecraftConfig | None = None
     probe_timeout_seconds: float | None = None
     if cognition == "real":
@@ -553,18 +562,20 @@ def build_app(
         if cognitive_control_config is None:
             cognitive_control_config = loaded.cognitive_control
         probe_timeout_seconds = loaded.minecraft.probe_timeout_seconds if loaded.minecraft is not None else None
-        if enable_minecraft and loaded.minecraft is not None:
-            minecraft_config = loaded.minecraft
-            minecraft_endpoint = minecraft_config.mcp_url
-        if enable_minecraft and minecraft_endpoint is None and tool_call is not None:
-            minecraft_endpoint = next((server.url for server in tool_call.mcp_servers if server.name == "minecraft"), None)
-    specs = _managed_workflows(stage_model, context_embeddings, tool_call, minecraft_endpoint,
+        minecraft_config = loaded.minecraft
+    specs = _managed_workflows(stage_model, context_embeddings, tool_call,
                                enable_minecraft=enable_minecraft, shutdown=app.shutdown_event, minecraft_config=minecraft_config,
                                memory_work=app.memory_work)
-    from workflows.minecraft.host import MinecraftRuntimeOwner
-    body_runtime = next((spec.runtime_owner for spec in specs.values()
-                         if isinstance(spec.runtime_owner, MinecraftRuntimeOwner)), None)
-    body_transport = body_runtime.transport if body_runtime is not None else None
+    body_transport = None
+    if "minecraft" in specs:
+        from workflows.minecraft.host import MinecraftRuntimeOwner
+        body_runtime = specs["minecraft"].runtime_owner
+        if not isinstance(body_runtime, MinecraftRuntimeOwner):
+            raise TypeError("The Minecraft workflow requires a configured body owner.")
+        body_transport = body_runtime.transport
+    else:
+        body_runtime = None
+    minecraft_endpoint = body_transport.settings.endpoint if body_transport is not None and cognition == "real" else None
     if minecraft_endpoint and body_transport is not None:
         body_transport.probe(probe_timeout_seconds or body_transport.settings.request_timeout_seconds)
         body_transport.call("minecraft_observe", {"include_image": False})
@@ -779,18 +790,20 @@ def build_app(
             modules.append(world_events)
             app.world_events = world_events
         from workflows.minecraft_body.capabilities import CapabilitySnapshotOwner
-        from workflows.public_speech.reply_recovery import ReplyRecovery, ReplyRecoverySelection
-        capability_owner = CapabilitySnapshotOwner(ghost, supervisor, app, minecraft_endpoint,
-            tuple(server.name for server in tool_call.mcp_servers) if tool_call else (), body_transport)
+        from workflows.public_speech.reply_recovery import (
+            ReplyRecovery,
+            ReplyRecoverySelection,
+        )
+        general_tools = supervisor.workflows["tool_call"].tool_call_config if "tool_call" in supervisor.workflows else None
+        suites = tuple(server.name for server in general_tools.mcp_servers) if general_tools is not None else ()
+        capability_owner = CapabilitySnapshotOwner(ghost, supervisor, app, minecraft_endpoint, suites, body_transport)
         input_triage.capability_owner = capability_owner
         inner_thought.capability_owner = capability_owner
         main_cog.capability_owner = capability_owner
-        if "tool_call" in supervisor.workflows:
+        if general_tools is not None:
             # The tool list is discovered at route time and cached, so a
             # server that starts later becomes visible without a restart.
             from workflows.tool_call.catalogue import ToolCatalogue
-            general_tools = supervisor.workflows["tool_call"].tool_call_config
-            assert general_tools is not None
             catalogue = ToolCatalogue(general_tools)
             main_cog.workflow_catalogue_owner = WorkflowCatalogue(supervisor, catalogue)
         else:
@@ -807,6 +820,7 @@ def build_app(
         if stage_model is not None:
             import asyncio as _aio
             from threading import Event as _Evt
+
             from pm.llm.workflow_sessions import serving_context as _serving
             _ctx, _ = _aio.run(_serving(stage_model.connection, app.shutdown_event))
             _budget = min(int(_ctx * stage_model.connection.context_input_fraction),

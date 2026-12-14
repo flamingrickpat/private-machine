@@ -8,8 +8,29 @@ from math import ceil
 import tiktoken
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
-from pm.context_render.turns import Content, Text, Turn
 from pm.constants import PROMPT_IMAGE_TOKENS
+from pm.context_render.turns import Content, Media, MediaKind, Text, Turn, VideoFrames
+from pm.records.media import image_size
+
+
+def image_token_allowance(width: int, height: int) -> int:
+    """Reserve one token per started 28×28 patch, with a floor for small images.
+
+    This local planning estimate uses the original dimensions. It does not
+    assume that the endpoint will downsample the image. TokenEstimator applies
+    the same additional safety margin to text and visual tokens.
+    """
+    return max(PROMPT_IMAGE_TOKENS, ceil(width / 28) * ceil(height / 28))
+
+
+def media_token_allowance(image: Media) -> int:
+    """Price the encoded bytes when available, including each sampled video frame."""
+    if image.data is not None:
+        width, height = image_size(image.data, image.mime_type)
+        if width and height:
+            return image_token_allowance(width, height)
+    # Remote references and headers without a known size cannot be measured locally.
+    return 4096
 
 
 def evidence_excerpt(text: str, retained_characters: int) -> str:
@@ -61,11 +82,10 @@ class TokenEstimator(BaseModel):
             total += 16 + self.text_tokens(text)
             for part in turn.content.parts:
                 if not isinstance(part, Text):
-                    from pm.context_render.turns import Media, MediaKind, VideoFrames
                     if isinstance(part, Media) and part.kind is MediaKind.Image:
-                        total += PROMPT_IMAGE_TOKENS
+                        total += media_token_allowance(part)
                     elif isinstance(part, VideoFrames):
-                        total += len(part.frames) * PROMPT_IMAGE_TOKENS
+                        total += sum(media_token_allowance(frame.image) for frame in part.frames)
                     else:
                         raise TypeError("This media type needs an explicit token planning estimate.")
         return ceil(total * self.estimate_factor)
@@ -76,10 +96,16 @@ class TokenEstimator(BaseModel):
 
     def measurement_label(self, turns: Sequence[Turn]) -> str:
         """Name the estimator and explicit media allowance in execution receipts."""
-        from pm.context_render.turns import Media, MediaKind, VideoFrames
-        images = any(isinstance(part, VideoFrames) or isinstance(part, Media) and part.kind is MediaKind.Image
-                     for turn in turns for part in turn.content.parts)
+        images = [part for turn in turns for part in turn.content.parts
+                  if isinstance(part, VideoFrames) or isinstance(part, Media) and part.kind is MediaKind.Image]
         label = f"estimated.tiktoken.conservative.max_o200k_cl100k.x{self.estimate_factor:g}"
+        for image in images:
+            if isinstance(image, VideoFrames):
+                return label + ".images_by_patch"
+            if image.data is not None:
+                width, height = image_size(image.data, image.mime_type)
+                if width and height and image_token_allowance(width, height) > PROMPT_IMAGE_TOKENS:
+                    return label + ".images_by_patch"
         return label + ".images_by_constant" if images else label
 
 

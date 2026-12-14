@@ -18,7 +18,7 @@ from pm.host.durable_files import atomic_json
 from pm.host.mcp_listeners import serve_services
 from pm.llm.concurrency import InferenceRole, inference_role
 from pm.llm.prompt_compiler import CompilerRuntime
-from pm.llm.structured import agent_report_session
+from pm.llm.structured import JsonOutputError, agent_report_session
 from pm.llm.prompt_log import log_directory
 from pm.runs.managed_boundary import BoundaryReadSettings
 from pm.utils import yaml_util
@@ -26,9 +26,10 @@ from workflows.minecraft.runtime import require_minecraft_runtime
 from workflows.minecraft.host import MinecraftContextOwner
 from workflows.minecraft.schemas import BodyRoleResult, MinecraftRequest, render_goal
 from workflows.minecraft.execution_contracts import UncertainWorldEffect
-from workflows.minecraft.goal_handoff import GoalHandoffRequest
+from workflows.minecraft.goal_handoff import GoalHandoffRequest, parse_goal_report
 from workflows.minecraft.steps import build_world
 from workflows.minecraft_body.gateway import BodyGateway, READ_TOOLS
+from workflows.minecraft_body.episode_artifact import write_episode_world
 from workflows.minecraft_body.world_text import BodyAttemptDelta, InventoryDelta, MinedBlock, MinecraftToolResult, WorldObservation, coordinates, render_world_observation
 from workflows.minecraft_project.acceptance import GoalEvidence, GoalOutcome, observe_conditions
 from workflows.minecraft_project.planning.context_contracts import RecordedRead
@@ -161,7 +162,8 @@ class GoalReport(BaseModel):
 def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult:
     runtime = require_minecraft_runtime(context.runtime)
     environment = runtime.environment
-    gateway = BodyGateway(runtime.minecraft_transport.settings.endpoint, runtime.body_lease.owner, environment, runtime)
+    transport = runtime.minecraft_transport.settings
+    gateway = BodyGateway(transport.endpoint, runtime.body_lease.owner, environment, runtime, visual=transport.worker_images)
     native = runtime.agent_model
     if native is not None:
         session = nullcontext(native)
@@ -208,6 +210,10 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                 "A partial tool result can satisfy the goal if its world or inventory change meets the request. "
                 "Leave bonus harvesting, extra exploration and journal writing for a later goal. "
                 "The host checks the world and sends the result to the companion for the player. "
+                f"{gateway.camera_guidance()} "
+                "For a visual inspection, give the findings in your summary and identify the journal sequences "
+                "for the views you actually used. Include checks for the requested physical constraints, "
+                "such as remaining at the viewing position. These checks cover position or other world state only. "
                 "Choose checks covering every promised world outcome. "
                 "A block inspection locates material. To claim you dug down to it, verify the open descent "
                 "or the body's position at the landing. "
@@ -243,6 +249,7 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                     environment.write_text(f"scratch/goal-persona-{attempt}.json", persona.model_dump_json())  # pm-lint: allow PM007 -- archived request on disk
                     prompt = instructions + "\n" + persona.orientation()
                     turn_revision = gateway.revision
+                    gateway.worker_frames.clear()
                     result = driver.run_session(run_id=context.task_id + "-body", attempt=attempt,
                         skill="", prompt=prompt, work_dir=context.workspace, runtime=actor_runtime,
                         mcp_config=config, trace_file=context.kernel_data / "body-agent-trace.jsonl")
@@ -253,12 +260,11 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                     outcome: GoalOutcome | None
                     diagnostic = "The native report parsed successfully."
                     try:
-                        outcome = (GoalOutcome.model_validate(result.result_json) if result.result_json is not None
-                                   else GoalOutcome.model_validate_json(result.stdout))
+                        outcome = parse_goal_report(result)
                         if outcome.revision != ending["revision"]:
                             diagnostic = f"Report revision {outcome.revision} differs from the current revision."
                             outcome = None
-                    except ValidationError as error:
+                    except (JsonOutputError, ValidationError) as error:
                         diagnostic = format_error(error)
                         outcome = None
                     if outcome is None and turn_revision != ending["revision"]:
@@ -269,7 +275,8 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                             f"Reconcile the requested effect before acting. Return the report if it already holds.\n{worker_guidance}")
                         attempt += 1
                         continue
-                    handoff = GoalHandoffRequest.from_terminal(gateway, request, ending["revision"], result, diagnostic, uncertainty)
+                    handoff = GoalHandoffRequest.from_terminal(gateway, request, ending["revision"], result, diagnostic,
+                                                               uncertainty, include_frames=outcome is None)
                     environment.write_text(f"scratch/goal-handoff-{attempt}.json", handoff.model_dump_json())
                     if outcome is None:
                         runtime.check_cancelled()
@@ -308,7 +315,7 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
             world = build_world(request, final, None, image_paths)
             world["outcome"] = world["episodes"][0]["outcome"] = "success" if accepted else "incomplete"
             world["episodes"][0]["action_count"] = sum(row["tool"] not in READ_TOOLS for row in gateway.receipts)
-            environment.write_text("outbox/world.yaml", yaml_util.safe_dump(world, allow_unicode=True))
+            write_episode_world(environment, world, revision=ending["revision"])
             environment.write_text("outbox/goal-evidence.json", evidence.model_dump_json())
             opening = handoff.opening_observation()
             closing = WorldObservation.model_validate(final["result"])

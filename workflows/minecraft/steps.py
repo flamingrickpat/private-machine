@@ -5,11 +5,12 @@ actor. The explicit boundary-check mode retains the earlier one-action path.
 Both paths hold the body lease and write observations, screenshots, world
 evidence, and a final report.
 
-Screenshot pixels are written as files, never into a prompt. The tool result
-base64 is the source of that file.
+Screenshots are retained as image files. Worker prompts can receive image
+blocks and the episode document selects observations for later readers.
 """
 from __future__ import annotations
 from workflows.minecraft.runtime import require_minecraft_runtime
+from workflows.minecraft_body.episode_artifact import write_episode_world
 from workflows.minecraft_body.world_text import observation_text
 from pm.runs.managed_boundary import BoundaryReadSettings
 from pm.runs.errors import TaskServiceError
@@ -185,9 +186,7 @@ def _run_boundary_check(context: RoleContext) -> BodyRoleResult:
     # Publish the observation before the optional instruction wait. Cancellation
     # retains this evidence even when no action has started.
     image_paths = write_images(environment, images)
-    environment.write_text("outbox/world.yaml", yaml_util.safe_dump(
-        build_world(request, observation, None, image_paths), sort_keys=False,
-    ))
+    write_episode_world(environment, build_world(request, observation, None, image_paths), revision=gateway.revision)
     environment.write_text("scratch/observations.md", observations[0] + "\n")
     revision = runtime.instructions(BoundaryReadSettings(wait=request.wait_for_update, close=True))
     gateway.revision = revision["revision"]
@@ -234,7 +233,7 @@ def _run_boundary_check(context: RoleContext) -> BodyRoleResult:
         f"Goal: {request.goal}\nRevision: {revision['revision']}\n\n"
         + "\n".join(f"- {line}" for line in observations) + "\n",
     )
-    environment.write_text("outbox/world.yaml", yaml_util.safe_dump(world, sort_keys=False, allow_unicode=True))
+    write_episode_world(environment, world, revision=gateway.revision)
     # Image bytes belong only in image files and evidence metadata.
     report_action = {key: value for key, value in action.items() if key != "images"} if action else None
     report = MinecraftReport(

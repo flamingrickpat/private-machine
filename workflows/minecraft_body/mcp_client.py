@@ -100,6 +100,7 @@ class MinecraftTransportSettings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     endpoint: str = DEFAULT_MCP_URL
     request_timeout_seconds: int = MCP_REQUEST_TIMEOUT_SECONDS
+    worker_images: bool = True
 
 
 class BodyCallSettings(BaseModel):

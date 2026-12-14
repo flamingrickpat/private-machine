@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from pm.context_render.compiler import ResolvedSpec
 from pm.context_render.compiler_trace import TraceStore
+from pm.context_render.images import preview_image
 from pm.context_render.prompt import require_rendered_prompt
 from pm.context_render.turns import Role, Turn
 from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
@@ -43,7 +44,8 @@ from workflows.dialogue_story.context import (
     render_story,
     with_director_notes,
 )
-from workflows.dialogue_story.schemas import StoryRequest
+from workflows.dialogue_story.quality import StoryGradeRequest
+from workflows.dialogue_story.schemas import StoryReport, StoryRequest
 from workflows.public_speech.claim_review import (
     CLAIM_SPEC,
     CLAIM_TASK,
@@ -238,8 +240,16 @@ def story_review(trial: Trial, raw: str) -> Observation:
         raise ValueError("Story scene changed since selection.")
     scene = StoryRequest.model_validate_json(body)
     context = scene.public_context or story.review_context(scene)
+    # A mutated draft still gets exactly the original writer's visual evidence.
+    # Prior trials with no recorded display grant remain text-only.
+    report_path = trial.output / "report.json"
+    images = ()
+    if report_path.is_file():
+        report = StoryReport.model_validate_json(report_path.read_bytes())
+        grant = StoryGradeRequest.from_report(scene, report)
+        images = tuple(preview_image(image, grant.rendered_image_sizes[image.id]) for image in grant.images)
     request = capture_claim_request(
-        raw, context, story.review_conversation(scene), (), scene.minecraft_death_record_id
+        raw, context, story.review_conversation(scene), (), scene.minecraft_death_record_id, images
     )
     if request is None:
         return Observation(

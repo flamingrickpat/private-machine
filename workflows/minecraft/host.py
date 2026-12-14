@@ -64,6 +64,7 @@ def build_minecraft_module_tools(plan_model: LazyStageModel | None = None,
         settings = MinecraftTransportSettings(endpoint=mcp_url or DEFAULT_MCP_URL)
     else:
         settings = MinecraftTransportSettings(endpoint=configuration.mcp_url,
+                                              worker_images=configuration.worker_images,
                                               request_timeout_seconds=configuration.request_timeout_seconds)
     return MinecraftRuntimeOwner(MinecraftTransport(settings, plan_model))
 

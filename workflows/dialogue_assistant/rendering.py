@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from workflows.public_speech.public_context import fit_workspace_lines, rank_public_evidence, rank_memory_texts
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TypedDict, NotRequired
 
@@ -9,12 +10,13 @@ from pm.context_render.budget import StoryTokenEstimator, TokenEstimator, eviden
 from pm.context_render.correction import render_regeneration_feedback
 from pm.llm.generation import GenerationSettings, ToolSchema
 from pm.llm.protocol_context import reserve_protocol
-from pm.context_render.images import ImageCatalog, resolve_media
+from pm.context_render.images import ImageBudget
 from pm.context_render.prompt import RenderSettings, RenderedPrompt, EvidenceDecision, require_rendered_prompt
 from pm.context_render.turns import Text, Media, MediaKind, Role, Turn
-from pm.records.media import RecordImage
-from workflows.dialogue_assistant.schemas import AssistantRequest, AssistantMessage, AssistantToolCall, AssistantFunctionCall
+from pm.records.media import RecordImage, image_ids
+from workflows.dialogue_assistant.schemas import AssistantRequest, AssistantMessage, AssistantToolCall, AssistantFunctionCall, ToolReceipt
 from workflows.public_speech.public_context import MemoryLaneTemplate
+from workflows.public_speech.visual_guidance import SPEECH_VISION
 
 
 class AssistantPrompts(TypedDict):
@@ -46,6 +48,7 @@ class AssistantContinuationInput:
     problem: str = ""
     rejected_answer: str = ""
     director_notes: tuple[str, ...] = ()
+    priority_image_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +57,18 @@ class AssistantPrompt:
 
     request: AssistantRequest
     rendered: RenderedPrompt
+
+
+def assistant_image_priority(request: AssistantRequest, receipts: Sequence[ToolReceipt] = ()) -> tuple[str, ...]:
+    """Keep incoming attachments, then live observations, then stored evidence."""
+    priority = image_ids(request.current_user_message)
+    for receipt in reversed(receipts):
+        if receipt.observation is not None:
+            priority.extend(reversed(image_ids(receipt.observation.content)))
+    if request.public_context is not None:
+        for item in reversed(request.public_context.observations):
+            priority.extend(reversed(image_ids(item.text)))
+    return tuple(priority)
 
 
 def render_assistant_prompt(input: AssistantRenderInput, settings: RenderSettings) -> RenderedPrompt:
@@ -68,7 +83,8 @@ def select_assistant_prompt(input: AssistantRenderInput, settings: RenderSetting
     from workflows.dialogue_assistant.steps import build_messages, completion_turns
     estimator = StoryTokenEstimator(estimate_factor=settings.estimate_factor)
     context = request.public_context
-    images = ImageCatalog(request.images)
+    images = ImageBudget(request.images, estimator, settings.input_ceiling, assistant_image_priority(request),
+                         guidance=SPEECH_VISION)
     selected_context = context.model_copy() if context is not None else None
     if selected_context is not None:
         selected_context.evidence = []
@@ -78,7 +94,7 @@ def select_assistant_prompt(input: AssistantRenderInput, settings: RenderSetting
     selected.memories = []
     selected.prior_dialogue = list(request.prior_dialogue)
     groups: list[str] = []
-    turns = resolve_media(tuple(completion_turns(build_messages(selected, prompts))), images)
+    turns = images.resolve(completion_turns(build_messages(selected, prompts)))
     window = context.shard_window if context is not None else None
     if estimator.estimate(turns) > settings.input_ceiling:
         if window is not None:
@@ -87,13 +103,13 @@ def select_assistant_prompt(input: AssistantRenderInput, settings: RenderSetting
                 native_ids.update(context.stimulus_user_ids)
             selected.prior_dialogue = [message for message in request.prior_dialogue
                                        if message.knoxel_id is None or message.knoxel_id in native_ids]
-        turns = resolve_media(tuple(completion_turns(build_messages(selected, prompts))), images)
+        turns = images.resolve(completion_turns(build_messages(selected, prompts)))
     if estimator.estimate(turns) > settings.input_ceiling and selected_context is not None and context is not None:
         # Keep the character card, current work and feelings independent of
         # the much larger workspace. Fit whole attributed records by ID.
         selected_context.shard_story = ""
         selected_context.shard_story_ids = ()
-        turns = resolve_media(tuple(completion_turns(build_messages(selected, prompts))), images)
+        turns = images.resolve(completion_turns(build_messages(selected, prompts)))
         room = settings.input_ceiling - estimator.estimate(turns)
         while room > 0 and context.shard_lines:
             lines = fit_workspace_lines(context.shard_lines, room, estimator)
@@ -101,7 +117,7 @@ def select_assistant_prompt(input: AssistantRenderInput, settings: RenderSetting
                 break
             selected_context.shard_story = "\n".join(line.text for line in lines)
             selected_context.shard_story_ids = tuple(line.record_id for line in lines)
-            trial = resolve_media(tuple(completion_turns(build_messages(selected, prompts))), images)
+            trial = images.resolve(completion_turns(build_messages(selected, prompts)))
             excess = estimator.estimate(trial) - settings.input_ceiling
             if excess <= 0:
                 turns = trial
@@ -116,7 +132,7 @@ def select_assistant_prompt(input: AssistantRenderInput, settings: RenderSetting
         if body.play_observation and body.observation_summary:
             body.play_observation = ""
             groups.append("compact Minecraft observation")
-        turns = resolve_media(tuple(completion_turns(build_messages(selected, prompts))), images)
+        turns = images.resolve(completion_turns(build_messages(selected, prompts)), fit_required=True)
     # Keep both the original question and the already sent acknowledgment
     # for a delayed report. A captured tool call/result is indivisible.
     minimum = 2 if request.acknowledged_task else 1
@@ -125,7 +141,7 @@ def select_assistant_prompt(input: AssistantRenderInput, settings: RenderSetting
         if removed.tool_calls:
             while selected.prior_dialogue and selected.prior_dialogue[0].role == Role.Tool:
                 selected.prior_dialogue.pop(0)
-        turns = resolve_media(tuple(completion_turns(build_messages(selected, prompts))), images)
+        turns = images.resolve(completion_turns(build_messages(selected, prompts)), fit_required=True)
     retained = settings.input_ceiling
     pinned = tuple(selected.prior_dialogue)
     while estimator.estimate(turns) > settings.input_ceiling and retained:
@@ -144,7 +160,7 @@ def select_assistant_prompt(input: AssistantRenderInput, settings: RenderSetting
                 selected_context.task_receipt = context.task_receipt.prompt_excerpt(retained)
             if window is not None and window.thoughts:
                 selected_context.shard_window = window.fitted(window.dialogue_budget, max(1, retained))
-        turns = resolve_media(tuple(completion_turns(build_messages(selected, prompts))), images)
+        turns = images.resolve(completion_turns(build_messages(selected, prompts)), fit_required=True)
     if retained != settings.input_ceiling:
         groups.append("marked Assistant excerpts")
     require_rendered_prompt("assistant dialogue", turns, settings)
@@ -183,7 +199,7 @@ def select_assistant_prompt(input: AssistantRenderInput, settings: RenderSetting
             trial_context.evidence = [*selected_context.evidence, item]
             trial = selected.model_copy()
             trial.public_context = trial_context
-            trial_turns = resolve_media(tuple(completion_turns(build_messages(trial, prompts))), images)
+            trial_turns = images.resolve(completion_turns(build_messages(trial, prompts)))
             included = trial_turns != turns and estimator.estimate(trial_turns) <= settings.input_ceiling
             decisions.append(EvidenceDecision(item.knoxel_id, item.score, included,
                 "memory lane" if included else "duplicate or memory budget"))
@@ -194,7 +210,7 @@ def select_assistant_prompt(input: AssistantRenderInput, settings: RenderSetting
         for memory in rank_memory_texts(request.memories, request.current_user_message):
             trial = selected.model_copy()
             trial.memories = [*selected.memories, memory.text]
-            trial_turns = resolve_media(tuple(completion_turns(build_messages(trial, prompts))), images)
+            trial_turns = images.resolve(completion_turns(build_messages(trial, prompts)))
             if estimator.estimate(trial_turns) <= settings.input_ceiling:
                 selected, turns = trial, trial_turns
                 groups.append(f"plain-memory:{memory.position}")
@@ -214,8 +230,6 @@ def assistant_protocol_settings(settings: RenderSettings, tools: tuple[ToolSchem
 def render_assistant_continuation(input: AssistantContinuationInput, settings: RenderSettings) -> RenderedPrompt:
     from workflows.dialogue_assistant.steps import completion_turns
     effective_settings = assistant_protocol_settings(settings, input.tools, input.generation)
-    images = ImageCatalog(input.images)
-    turns = resolve_media(tuple(completion_turns(input.messages)), images)
     correction: tuple[Turn, ...] = ()
     if input.director_notes:
         correction = (Turn(Role.User, "Director's notes:\n" + "\n".join(input.director_notes)),)
@@ -225,8 +239,11 @@ def render_assistant_continuation(input: AssistantContinuationInput, settings: R
     if correction:
         effective_settings = effective_settings.without_correction_reserve()
     estimator = TokenEstimator(estimate_factor=settings.estimate_factor)
-    if estimator.estimate((*turns, *correction)) <= effective_settings.input_ceiling:
-        return require_rendered_prompt("assistant tool continuation", (*turns, *correction), effective_settings)
+    images = ImageBudget(input.images, estimator, effective_settings.input_ceiling, input.priority_image_ids,
+                         guidance=SPEECH_VISION)
+    turns = images.resolve((*completion_turns(input.messages), *correction), fit_required=True)
+    if estimator.estimate(turns) <= effective_settings.input_ceiling:
+        return require_rendered_prompt("assistant tool continuation", turns, effective_settings)
     # Fold completed call/result pairs into attributed observations. Signed provider
     # reasoning and tool arguments remain intact in the durable transcript.
     retained = effective_settings.input_ceiling
@@ -243,7 +260,7 @@ def render_assistant_continuation(input: AssistantContinuationInput, settings: R
             else:
                 # A cut through a private block can detach a withholding label.
                 compact.append(Turn(message.role, message.content))
-        turns = (*resolve_media(tuple(compact), images), *correction)
+        turns = images.resolve((*compact, *correction), fit_required=True)
         if estimator.estimate(turns) <= effective_settings.input_ceiling or retained == 0:
             return require_rendered_prompt("assistant tool continuation", turns, effective_settings,
                 selected_groups=("completed tool transcript with bounded excerpts",))
@@ -263,6 +280,9 @@ def assistant_transcript(prompt: RenderedPrompt) -> list[AssistantMessage]:
                 raise TypeError("Assistant transcript requires text or captured images.")
         calls = [AssistantToolCall(id=call.id, function=AssistantFunctionCall(name=call.name, arguments=call.arguments))
                  for call in turn.tool_calls]
-        messages.append(AssistantMessage(role=turn.role, content="".join(segments), tool_calls=calls,
+        content = "".join(segments)
+        if turn.role == Role.System:
+            content = SPEECH_VISION.remove(content)
+        messages.append(AssistantMessage(role=turn.role, content=content, tool_calls=calls,
             tool_call_id=turn.tool_call_id, name=turn.name, provider_state=turn.provider_state))
     return messages

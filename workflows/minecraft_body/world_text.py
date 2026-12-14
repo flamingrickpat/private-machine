@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 from datetime import datetime
+
 from pydantic import BaseModel, ConfigDict, JsonValue
+
 from workflows.minecraft_body.spatial import Point, WorldPosition
 
 
@@ -23,6 +25,22 @@ class WorldCamera(BaseModel):
     cardinal: str
     yaw: float
     pitch: float
+
+
+class CapturedImage(BaseModel):
+    frame_id: str
+    captured_at: datetime
+
+
+class ImageObservation(BaseModel):
+    """The camera clock belongs to the server. Keep it alongside the image bytes."""
+
+    image: CapturedImage | None = None
+    camera: WorldCamera | None = None
+
+    @property
+    def direction(self) -> str:
+        return f"{self.camera.cardinal}, pitch {self.camera.pitch:g}°" if self.camera else ""
 
 
 class WorldPlayer(BaseModel):
@@ -327,6 +345,18 @@ class StopObservation(BaseModel):
     uncertain_effects: tuple[str, ...] = ()
     reading: BodyReading
     ground: InspectedBlock | None = None
+
+    def position_correction(self, speech: str) -> str:
+        """Check reported coordinates against the settled view of this body."""
+        from workflows.minecraft_body.spatial import (
+            coordinates_in_answer,
+            mentions_coordinates,
+        )
+        camera = self.reading.observation.camera
+        point = camera.feet_position
+        if mentions_coordinates(speech) and not coordinates_in_answer(speech, point, camera.block_position):
+            return f"Use the confirmed stop position ({point.x}, {point.y}, {point.z}) in X, Y, Z order."
+        return ""
 
     def description(self) -> str:
         """Ground speech in the settled reading, keeping sampled blocks distinct from the view."""

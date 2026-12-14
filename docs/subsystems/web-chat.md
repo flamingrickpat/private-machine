@@ -26,6 +26,9 @@ You need a character home folder with a `ghost.db` checkpoint.
 3. Type your name and select **Start chatting**.
 4. Type a message. Push Enter to send it. Push Shift+Enter for a new line.
    To send images, select **+**, paste an image, or drop image files on the chat.
+   The browser keeps files up to 5 MiB unchanged. For larger files it prepares a PNG preview with a long edge of at most 1,024 pixels before upload.
+   The companion receives that preview. The original stays on your device.
+   You can press Enter while a paste is being prepared. The message waits for its pictures.
    Each image shows a preview chip. Select its **×** to remove it.
 5. To finish a conversation, wait for the reply. Select **Shut down** and confirm.
 

@@ -19,7 +19,7 @@ def measured_turns(messages: Sequence[TurnInput]) -> list[Turn]:
     """Return the turns exactly as the provider will receive them.
 
     An image tag is text until it resolves to an image part, and an image part
-    costs :data:`pm.constants.PROMPT_IMAGE_TOKENS` rather than its tag's few
+    costs a size-dependent token allowance rather than its tag's few
     words. Measuring the unresolved text therefore under-counts every prompt
     that carries pictures, while still claiming an image allowance in its
     receipt. Resolving first keeps the estimate and the request the same shape.

@@ -19,6 +19,7 @@ from pm_workflows.python_role import RoleContext
 from pm_workflows.drivers import PmCoderDriver
 
 from workflows.minecraft_body.gateway import BodyGateway, READ_TOOLS
+from workflows.minecraft_body.episode_artifact import write_episode_world
 from pm.host.mcp_listeners import serve_services
 from workflows.minecraft.schemas import BodyRoleResult, MinecraftRequest
 from workflows.minecraft.execution_contracts import ActorAcceptance, LeafSpecification
@@ -96,7 +97,8 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
     request = MinecraftRequest.model_validate({key: value for key, value in payload.items()
                                              if not key.startswith("_public_")})
     endpoint = require_minecraft_runtime(runtime).minecraft_transport.settings.endpoint
-    gateway = BodyGateway(endpoint, runtime.body_lease.owner, environment, runtime)
+    gateway = BodyGateway(endpoint, runtime.body_lease.owner, environment, runtime,
+                          visual=runtime.minecraft_transport.settings.worker_images)
     request.goal = require_minecraft_runtime(runtime).instructions()["instruction"] or request.goal or request.instruction
     current_leaf = leaf_execution_context(request)
     session_model = role_model(runtime)
@@ -248,8 +250,7 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
                       "Nearby-block summaries can include buried cells and do not identify exposed ore. "
                       "Locate ore through exposed-cell find_block results, then inspect its actual exposed_faces before mining. "
                       "Do not probe buried ore coordinates from the nearby-block summary. "
-                      "This configured actor uses text evidence. It cannot interpret screenshot pixels. "
-                      "Images are retained as separate artifacts. After an instruction_changed result, "
+                      f"{gateway.camera_guidance()} After an instruction_changed result, "
                       "discard the pending plan and obey the new instruction. Call actor_instructions at milestones. "
                       "Write a concise task card to scratch/task-card.md and a durable handoff to outbox/handoff.md. "
                       "Continue until the requested leaf succeeds, yields, needs replanning, or meets a real blocker. "
@@ -325,6 +326,8 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
                       "agent_session": result.session_ref, "agent_log_root": str(driver.log_root),
                       "instruction_revision": gateway.revision,
                       "call_count": len(gateway.receipts), "visual_interpretation": False,
+                      "recent_worker_image_sequences": [frame.sequence for frame in gateway.worker_frames
+                                                         if frame.revision == gateway.revision],
                       "initial_observation": baseline, "final_observation": final["result"],
                       "execution_epoch": gateway.token.epoch, "reconciliation": reconciliation,
                       "gameplay": gameplay,
@@ -336,8 +339,8 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
             handoff_path = environment._path("outbox/handoff.md")
             if not handoff_path.is_file() or not handoff_path.read_text(encoding="utf-8").strip():
                 environment.write_text("outbox/handoff.md", outcome.summary + "\n\n" + outcome.handoff + "\n")
-            environment.write_text("outbox/world.yaml", yaml_util.safe_dump(world, allow_unicode=True, sort_keys=False))
+            write_episode_world(environment, world, revision=gateway.revision)
             environment.write_text("outbox/report.yaml", yaml_util.safe_dump(report, allow_unicode=True, sort_keys=False))
-            return {"status": "done", "summary": report["summary"]}
+            return {"status": "done", "summary": outcome.summary}
         finally:
             gateway.wait_idle()

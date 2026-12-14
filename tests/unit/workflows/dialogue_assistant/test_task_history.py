@@ -6,10 +6,13 @@ or asking a model to judge the result.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import unittest
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 from pm.bus.bus import BusSystem
 from pm.bus.envelopes import new_envelope
@@ -22,12 +25,13 @@ from pm.records.base import Provenance, RecordScope
 from pm.records.enums import FeatureType, InterlocusType, SourceKind
 from pm.records.memory_records import Feature, RealityRecord
 from pm.records.workspace import SELF_SHARD, ShardKey, WorkspaceItem, WorkspaceShard
+from pm.runs.supervisor import ManagedRunSupervisor
 from tests.unit.workflows.public_speech.test_situational_guidance import (
     NOW,
     make_store,
     say,
 )
-from workflows.dialogue_assistant.host import AssistantDialogue
+from workflows.dialogue_assistant.host import AssistantDialogue, AssistantMcpServices
 from workflows.dialogue_assistant.rendering import (
     AssistantRenderInput,
     render_assistant_prompt, select_assistant_prompt,
@@ -39,6 +43,8 @@ from workflows.dialogue_assistant.steps import (
     tool_schemas,
 )
 from workflows.main_cognition.schemas import ActionRequest, RequestShard, Stimulus
+from workflows.minecraft_body.mcp_client import MinecraftTransport, MinecraftTransportSettings
+from workflows.minecraft_body.observation import MinecraftObservation
 from workflows.public_speech.public_context import build_public_context
 from workflows.public_speech.claim_review import capture_claim_request
 from workflows.public_speech.publication import validate_public_context
@@ -117,7 +123,7 @@ class TaskHistoryTests(unittest.TestCase):
         )
         self.assertEqual(wire[-2], "Go look at that thing.")
         self.assertEqual("\n".join(wire).count("Go look at that thing."), 1)
-        self.assertIn("before this Minecraft task begins", wire[-1])
+        self.assertIn("before this task begins", wire[-1])
         self.assertEqual(review_conversation(request)[-1].knoxel_id, current)
         self.assertNotIn("first conversation", request.time)
         self.assertNotIn("(nothing yet)", wire[-3])
@@ -137,6 +143,9 @@ class TaskHistoryTests(unittest.TestCase):
             validate_public_context(self.store, public)
 
     def test_direct_status_keeps_distinct_repeated_words_in_world_order(self) -> None:
+        supervisor = ManagedRunSupervisor(self.store, runtime_root=self.host.runtime_root, workflows={}, clock=monotonic)
+        observer = MinecraftObservation(MinecraftTransport(MinecraftTransportSettings(), None))
+        self.host.mcp_services = AssistantMcpServices(supervisor, observation=observer)
         say(self.store, "Jesse", "Where are you?")
         say(self.store, "Spamuel", "By the hill.", timestamp=NOW - timedelta(minutes=1))
         current = say(self.store, "Jesse", "Where are you?")
@@ -150,6 +159,39 @@ class TaskHistoryTests(unittest.TestCase):
             ["By the hill.", "Where are you?", "Where are you?"],
         )
         self.assertEqual(request.tool_grant, ["minecraft_observe"])
+        read = request.initial_observation
+        assert read is not None
+        self.assertEqual(read.function.name, "minecraft_observe")
+        self.assertEqual(json.loads(read.function.arguments), {"include_image": True, "include_ground": True})
+
+    def test_idle_status_has_no_tool_or_forced_read_without_a_body(self) -> None:
+        current = say(self.store, "Jesse", "What do you see?")
+        self.action.arguments.minecraft_read = "state"
+        self.action.task_receipt = TaskReceipt(workflow_name="minecraft", state="idle", status_source_id=current)
+        request = self.prepare(current)
+        self.assertFalse(request.tools)
+        self.assertFalse(request.tool_grant)
+        self.assertIsNone(request.initial_observation)
+
+    def test_scoped_service_and_automatic_read_share_the_offer(self) -> None:
+        supervisor = ManagedRunSupervisor(self.store, runtime_root=self.host.runtime_root, workflows={}, clock=monotonic)
+        environment = MemoryBashTarget(self.store).open("test-observation")
+        self.assertNotIn("observation", AssistantMcpServices(supervisor).services(environment))
+        provider = MinecraftObservation(MinecraftTransport(MinecraftTransportSettings(), None))
+        services = AssistantMcpServices(supervisor, observation=provider)
+        self.host.mcp_services = services
+        server = services.services(environment)["observation"]
+        offered = asyncio.run(server.list_tools())
+        self.assertEqual([tool.name for tool in offered], [provider.descriptor().name])
+        self.assertEqual(offered[0].parameters["properties"], provider.descriptor().parameters["properties"])
+        current = say(self.store, "Jesse", "How many logs are you carrying?")
+        self.action.arguments.minecraft_read = "inventory"
+        self.action.task_receipt = TaskReceipt(workflow_name="minecraft", state="idle", status_source_id=current)
+        request = self.prepare(current)
+        read = request.initial_observation
+        assert read is not None
+        self.assertEqual(request.tool_grant, [read.function.name])
+        self.assertFalse(json.loads(read.function.arguments)["include_image"])
 
     def test_terminal_history_ends_before_request_and_excludes_other_speakers_and_realities(
         self,
@@ -299,7 +341,7 @@ class TaskHistoryTests(unittest.TestCase):
         self.assertTrue(set(selected).issubset(fitted.rendered.visible_source_ids))
         self.assertNotIn(prior[0], fitted.rendered.visible_source_ids)
         wire = [turn.content.text for turn in fitted.rendered.turns]
-        self.assertIn("before this Minecraft task begins", wire[-1])
+        self.assertIn("before this task begins", wire[-1])
         self.assertEqual([turn.text for turn in review_conversation(fitted.request)], [*wire[1:-3], wire[-2]])
 
     def test_large_shards_keep_the_character_card_and_whole_dated_records(self) -> None:

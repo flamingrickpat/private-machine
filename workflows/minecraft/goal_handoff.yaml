@@ -8,6 +8,11 @@ blocks:
     If the actor says the goal holds, propose the exact world checks that would prove it.
     Treat the actor’s prose as an account. Read tool outcomes, including refusals and any later
     changes, before deciding. Leave unavailable observations explicit.
+    For a visual request, preserve what the worker reported seeing and what it could not see.
+    Distinguish an attached camera view from a sensor reading. A frame ID alone says nothing
+    about the scene. The absence of pixels in this repair request cannot establish what the
+    worker received. Compare motion only across matching views. Keep visual uncertainty
+    separate from the position, inventory or block checks the host can run.
 params:
   candidate_cap: {type: int, default: 10, domain: {min: 1, max: 30}, tune: true}
   lexical_weight: {type: float, default: 0.6, domain: {min: 0, max: 1}, tune: true}

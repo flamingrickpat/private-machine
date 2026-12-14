@@ -124,8 +124,7 @@ Game movement differs from a human body.
 The current public contract declares no human smell, taste, hearing, touch, or sight.
 `persistent_memory=true` describes the actual retained Ghost store.
 Missing human senses do not imply missing memory.
-`visual_interpretation` remains false without interpreted pixel evidence.
-An image path alone cannot grant vision.
+The [visual instruction](multimodal-records.md#story-and-assistant-allowances) follows the pictures actually present in each fitted call. An image path or a connection alone gives the speaker no visual evidence.
 
 Implemented emotion names come from `StateEmotions`.
 [The private ontology](private-ontology.md) writes durable terms and bindings for those implemented states.

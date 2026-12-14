@@ -9,10 +9,14 @@ from __future__ import annotations
 from pm.context_render.compiler import BuildSnapshot, ResolvedSpec
 from pm.context_render.compiler.overlay import SparseOverlay
 from pm.context_render.compiler_trace import TraceStore
+from pm.context_render.turns import Text
 from pm.llm.completion import AnswerAttemptsExhausted
 from simulation.studies.contracts import Product, Recipe, StudyCase, StudySource, Trial
-from workflows.minecraft.goal_handoff import HANDOFF_RECIPE, HANDOFF_TASK, GoalHandoffRequest
-
+from workflows.minecraft.goal_handoff import (
+    HANDOFF_RECIPE,
+    HANDOFF_TASK,
+    GoalHandoffRequest,
+)
 
 RUBRIC = (
     "Judge the terminal report passed to the worker. The actor draft is a claim. "
@@ -33,7 +37,8 @@ def review_evidence(snapshot: BuildSnapshot) -> str:
     events: list[str] = []
     report: list[str] = []
     for candidate in snapshot.candidates:
-        text = candidate.turn.content.text
+        text = "".join(part.text if isinstance(part, Text) else "[Camera image omitted from text review]"
+                       for part in candidate.turn.content.parts)
         if candidate.event_time is not None:
             stamp = candidate.event_time.isoformat(timespec="microseconds")
             events.append(f"{stamp} {text}")
