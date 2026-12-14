@@ -149,8 +149,8 @@ with the last four dialogue turns and current stimuli. Each wave computes the
 mean support among the strongest contenders for the cycle's budget.
 
 ```text
-fatigue = recent use ? mean support of those contenders
-rank score = support ? fatigue + noise
+fatigue = recent use * mean support of those contenders
+rank score = support - fatigue + noise
 ```
 
 The scheduler ranks at full precision. Each contender gets one seeded random
