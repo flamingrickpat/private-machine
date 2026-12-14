@@ -46,7 +46,6 @@ from pm.records.lineage import RecordLineage
 from pm.records.memory_records import ActionSchemaRecord, Feature
 from pm.runs.workflow_module import CognitiveWorkflow
 from workflows.input_triage.host import build_input_request
-from workflows.public_speech.dependencies import is_public_player_dialogue
 from workflows.input_triage.schemas import InputSourcePayload
 from workflows.interaction.records import interaction_owned_sources, interaction_receipts
 from workflows.interaction.schemas import InteractionMetadata, InteractionOutcome, InteractionReceipt, InteractionRequest
@@ -56,7 +55,10 @@ from workflows.main_cognition.cycle_commits import active_intentions
 from workflows.main_cognition.schemas import ActionDispatch, ActionMetadata, ActionRequest
 from workflows.main_cognition.story_prefix import shard_label
 from workflows.public_speech.minecraft_history import select_minecraft_history
-from workflows.public_speech.dependencies import InteractionContextChanged, capture_dependencies, validate_dependencies
+from workflows.public_speech.dependencies import (
+    InteractionContextChanged, PartnerFrontierChanged, capture_dependencies, is_public_player_dialogue,
+    validate_dependencies,
+)
 from workflows.public_speech.publication_control import ReplySuperseded
 
 if TYPE_CHECKING:
@@ -248,10 +250,15 @@ class Interaction(CognitiveWorkflow):
                 self.bus.put(new_envelope(self.module_id, "telemetry", "interaction.superseded", "",
                     {"reason": str(error), "source_ids": [InputSourcePayload.model_validate(item.payload).knoxel_id
                                                          for item in batch]}))
-                if self._prepared_selection_id is None:
-                    raise
-                self._rejected_selection_id = self._prepared_selection_id
-                logging.getLogger(__name__).warning("Refreshing selection %s: %s", self._prepared_selection_id, error)
+                # Intake can reopen triage while the frozen memory view is loading.
+                # If it already finished, the newer partner input still invalidates
+                # the view. Regroup in the next batch without repeating intake.
+                interrupted = self._prepared_selection_id is None and isinstance(error, ReplySuperseded)
+                if interrupted or isinstance(error, PartnerFrontierChanged):
+                    for envelope in batch:
+                        self.deliver(envelope)
+                    return
+                self.reject_selection(error)
                 continue
             except (ModelError, ModelFormatError) as error:
                 if isinstance(error, ModelFormatError):
@@ -265,6 +272,13 @@ class Interaction(CognitiveWorkflow):
                 if self.stop_event.wait(delay):
                     return
                 delay = min(delay * 2, CYCLE_RETRY_MAX_DELAY_SECONDS)
+
+    def reject_selection(self, error: GhostConflict | ReplySuperseded) -> None:
+        """Require changed evidence before repeating a prepared selection in this batch."""
+        if self._prepared_selection_id is None:
+            raise error
+        self._rejected_selection_id = self._prepared_selection_id
+        logging.getLogger(__name__).warning("Refreshing selection %s: %s", self._prepared_selection_id, error)
 
     def prepare_input(self, batch: list[Envelope]) -> dict[str, JsonValue]:
         """Freeze recovery-safe evidence and accepted guidance for the real kernel."""

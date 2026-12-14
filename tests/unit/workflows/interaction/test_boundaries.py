@@ -6,36 +6,42 @@ choices. The live gate exercises the actual selection and speech kernels.
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
-import time
+from types import FrameType
 import unittest
 
+from pm.bus.bus import BusSystem
 from pm.bus.envelopes import Envelope, new_envelope
-from pm.memory.bash_view import MemoryBashTarget
-from pm.memory.snapshot import GhostConflict
-from pm.memory.store import MemoryStore
-from pm.llm.mcp_config import ToolCallConfig
-from pm.records.media import RecordImage, image_from_bytes, install_media_lookup
 from pm.context_render.images import ImageCatalog
 from pm.context_render.turns import Role, Turn
+from pm.host.application import Application
+from pm.llm.activation import ModelActivation
+from pm.llm.config import load_config, resolve_connection
 from pm.llm.multimodal import resolve_turns
-from tests.unit.pm.records.test_media import png
-from workflows.companion import build_app
+from pm.llm.stage_model import LazyStageModel
+from pm.memory.bash_view import MemoryBashTarget
+from pm.memory.dependencies import source_fingerprint
+from pm.memory.snapshot import GhostConflict
+from pm.memory.store import MemoryStore
 from pm.records.cycle_records import StimulusGroup
 from pm.records.cycle_state import CycleState, PersonaConfig
 from pm.records.enums import EntityClass, FeatureType
 from pm.records.global_workspace import GwtTurnRecord
+from pm.records.media import RecordImage, image_from_bytes
 from pm.records.memory_records import Entity, Feature
+from tests.unit.pm.records.test_media import png
 from workflows.cognitive_control.host import CognitiveControl
 from workflows.input_triage.schemas import EarlyTriageAssessment, InputSourcePayload, TriageEvidence
 from workflows.interaction.host import Interaction
 from workflows.interaction.records import interaction_owned_sources, interaction_receipts
 from workflows.interaction.schemas import InteractionDecision, InteractionOutcome, InteractionReceipt, InteractionRequest
 from workflows.interaction.steps import prepare_work
+from workflows.main_cognition.host import MainCogLoop, MainCognitionOptions
 from workflows.main_cognition.schemas import ActionDispatch, RouteChoice, TriageItem, TriageResult
+from workflows.memory_consolidation.artifact_consolidation import Consolidator
 from workflows.public_speech.publication_control import ReplySuperseded
 from workflows.public_speech.user_input import UserInputProxy
-from pm.memory.dependencies import source_fingerprint
 
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -54,14 +60,24 @@ class InteractionBoundaryTests(unittest.TestCase):
             identities.create(Entity(content=name, aliases=[], entity_class=kind))
         self.store.commit(identities)
         self.accept_main([], [])
-        app = build_app(None, self.directory.name, ghost=self.store, cognition="real",
-            config_path=str(ROOT / "config.example.yaml"), enable_minecraft=False,
-            tool_call=ToolCallConfig(), world_poll_seconds=None)
-        self.addCleanup(install_media_lookup, None)
-        self.control = next(module for module in app.modules if isinstance(module, CognitiveControl))
-        self.input = next(module for module in app.modules if isinstance(module, UserInputProxy))
-        self.module = next(module for module in app.modules if isinstance(module, Interaction))
+        # Exercise the actual hosts without starting the app's embedding backfill.
+        app = Application(BusSystem(), [])
+        runtime = Path(self.directory.name)
+        stage = LazyStageModel(resolve_connection(load_config(ROOT / "config.example.yaml")), ModelActivation())
+        self.control = CognitiveControl("control", app, None, ghost=self.store)
+        self.control.enable_input_triage()
+        self.output: list[str] = []
+        self.input = UserInputProxy("user_input", app, self.store, self.output.append)
+        self.input.cognitive_control = self.control
         self.target = MemoryBashTarget(self.store, recovery_only=True)
+        self.module = Interaction("interaction", app, None, working_target=self.target,
+            workflow=ROOT / "workflows/interaction/interaction.workflow.md",
+            runtime_root=runtime, ghost=self.store, stage_model=stage, tools_factory=None)
+        self.module.cognitive_control = self.control
+        self.module.main_cognition = MainCogLoop("main_cog", app, None, ghost=self.store,
+            working_target=MemoryBashTarget(self.store), runtime_root=runtime, stage_model=stage,
+            workflow=ROOT / "workflows/main_cognition/main_cognition.workflow.md",
+            options=MainCognitionOptions(), consolidator=Consolidator(self.store))
 
     def accept_main(self, source_ids: list[int], interaction_ids: list[int]) -> None:
         """Commit a deterministic boundary state without claiming cognitive generation."""
@@ -77,6 +93,10 @@ class InteractionBoundaryTests(unittest.TestCase):
     def submit(self, text: str, category: str = "Moderate", *, images: tuple[RecordImage, ...] = ()) -> Envelope:
         """Use actual durable intake and supply classification as a named boundary input."""
         correlation = self.input.submit(text, images=images)
+        return self.classify(correlation, category)
+
+    def classify(self, correlation: str, category: str) -> Envelope:
+        """Complete triage for an input that has already reached the store."""
         source = next(record for record in self.store.all_features
                       if record.metadata.get("exchange_correlation") == correlation)
         view = self.store.recovery_snapshot(capture=False)
@@ -134,6 +154,52 @@ class InteractionBoundaryTests(unittest.TestCase):
             self.module.accept_selection(self.quiet_receipt(request))
         self.assertEqual(interaction_receipts(self.store.recovery_snapshot(capture=False)), {})
 
+    def test_input_during_preparation_returns_both_messages_to_interaction(self) -> None:
+        """Pause at the real preparation boundary after the view has frozen, before selection."""
+        self.check_overlapping_messages(classified=False)
+
+    def test_followup_already_classified_before_epoch_check_also_regroups(self) -> None:
+        """A newer partner input invalidates the frozen view even after fast triage."""
+        self.check_overlapping_messages(classified=True)
+
+    def check_overlapping_messages(self, *, classified: bool) -> None:
+        """Submit through the real intake path at a deterministic point in the selection."""
+        self.module.bus.subscribe("interaction", self.module.accepts, self.module.deliver)
+        self.module.bus.subscribe("user_input", self.input.accepts, self.input.deliver)
+        first = self.submit("The oak tree is beside the lake.")
+        arrivals: list[str] = []
+
+        def submit_followup(frame: FrameType, event: str, arg: object) -> None:
+            if event != "call":
+                return
+            if arrivals and frame.f_code is CognitiveControl.wait_for_reconsideration.__code__:
+                self.fail("Interaction retried the stale batch before regrouping with the follow-up.")
+            if frame.f_code is Interaction.prepare_input.__code__ and not arrivals:
+                arrivals.append(self.input.submit("Wait, I meant the birch."))
+                if classified:
+                    self.classify(arrivals[0], "Moderate")
+
+        previous = sys.getprofile()
+        try:
+            sys.setprofile(submit_followup)
+            self.assertTrue(self.module.step())
+        finally:
+            sys.setprofile(previous)
+        self.assertEqual(len(arrivals), 1)
+        self.assertEqual(self.control.reconsideration_required(), not classified)
+        self.assertFalse(self.module.stop_event.is_set())
+        self.assertFalse(interaction_receipts(self.store.snapshot()))
+        self.assertEqual(self.input.mailbox.pending(), 0)
+        if not classified:
+            self.classify(arrivals[0], "Moderate")
+        pending = self.module.mailbox.take_batch(self.module.stop_event, 0)
+        self.assertCountEqual([item.correlation_id for item in pending], [first.correlation_id, arrivals[0]])
+        request = self.request(self.module.coalesce_pending(self.module.remaining_inputs(pending)))
+        self.assertEqual([item.text for item in request.cycle.stimuli],
+                         ["The oak tree is beside the lake.", "Wait, I meant the birch."])
+        self.module.accept_selection(self.quiet_receipt(request))
+        self.assertFalse(self.module.remaining_inputs(pending))
+
     def test_image_exchange_carries_pixels_and_text_description_into_selection(self) -> None:
         image = image_from_bytes(png(8, 8), alt_text="A gray square.")
         request = self.request([self.submit("What color?", images=(image,))])
@@ -145,11 +211,20 @@ class InteractionBoundaryTests(unittest.TestCase):
     def test_refresh_with_identical_evidence_stops_before_selection(self) -> None:
         from workflows.interaction.host import UnchangedSelectionConflict
         envelope = self.submit("Keep this request current.")
-        self.module._rejected_selection_id = self.request([envelope]).selection_id
+        self.request([envelope])
+        self.module.reject_selection(GhostConflict("Governing intentions changed."))
         with self.assertRaises(UnchangedSelectionConflict):
             self.request([envelope])
         second = self.submit("More evidence.")
         self.assertEqual(len(self.request([envelope, second]).cycle.stimuli), 2)
+
+    def test_unrelated_conflict_before_preparation_still_fails(self) -> None:
+        """Only expected invalidation of the reply can defer an unprepared selection."""
+        conflict = GhostConflict("Unexpected source conflict before selection.")
+        with self.assertRaises(GhostConflict) as failure:
+            self.module.reject_selection(conflict)
+        self.assertIs(failure.exception, conflict)
+        self.assertEqual(self.module.mailbox.pending(), 0)
 
     def test_critical_epoch_rejects_old_ordinary_choice(self) -> None:
         envelope = self.submit("An ordinary input.")
@@ -181,6 +256,7 @@ class InteractionBoundaryTests(unittest.TestCase):
         self.assertEqual(len(first.added_ids), 2)
         accepted = interaction_receipts(self.store.snapshot())[receipt.source_ids[0]]
         self.assertTrue(accepted.reconsider_after_reply)
+        assert accepted.route is not None and accepted.action_request is not None
         self.assertEqual(accepted.route.workflow_name, "minecraft_project")
         self.assertEqual(accepted.action_request.workflow_name, "dialogue_story")
         self.assertTrue(accepted.action_request.workflow_deferred)
