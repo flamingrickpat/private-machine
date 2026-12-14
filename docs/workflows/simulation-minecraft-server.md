@@ -4,6 +4,16 @@ PM starts Fabric and the Minecraft MCP when you launch a Minecraft scenario.
 Each launch gets its own world, game port, and player. The launcher connects
 Spamuel to the MCP automatically.
 
+Both Minecraft scenarios start new worlds on Java seed
+`8860404904505513277`, selected from [SeedMapView's 1.19 village seeds](https://seedmapview.com/best-seeds/1-19-village-seeds/).
+The spawn area is beside village houses, hay bales, oak trees and water.
+The launcher sets a one-block spawn radius around `(-5, 68, 9)` before
+the first player joins. A wider radius can start a player in the treetops.
+To try a different seed, edit the corresponding world in
+`test_data/simulation/baseline-v1/minecraft.json`. Remove its `spawn`
+field for the normal Minecraft start or choose coordinates for that seed.
+Saved worlds retain their own spawn.
+
 ## Put the mods in your Fabric server folder
 
 Start with your installed Fabric 1.19.4 server and Java 17 or newer. Keep

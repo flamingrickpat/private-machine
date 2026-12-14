@@ -20,7 +20,7 @@ import yaml
 
 from pm.paths import REPO_ROOT
 from pm.utils.operating_system import OperatingSystem
-from simulation.baseline_minecraft import WorldSetup
+from simulation.baseline_minecraft import WorldSetup, WorldSpawn
 
 
 EXAMPLES = REPO_ROOT / "simulation/setup"
@@ -91,6 +91,7 @@ class ServiceReceipt(BaseModel):
 
     world: Path
     seed: int
+    spawn: WorldSpawn | None = None
     game_port: int
     rcon_port: int
     server_pid: int
@@ -239,16 +240,38 @@ class LocalWorld:
             if child.poll() is not None:
                 raise SetupError(f"Service exited with code {child.returncode}. Open {log}. Edit settings in {self.root}.")
 
+    def set_world_spawn(self, spawn: WorldSpawn, log: Path, deadline: float) -> None:
+        """Set a small starting patch on the new server before any player joins."""
+        console = self.children[0].stdin
+        if console is None:
+            raise SetupError(f"Fabric console unavailable while setting spawn. Open {log}.")
+        console.write(f"setworldspawn {spawn.x} {spawn.y} {spawn.z}\ngamerule spawnRadius 1\n")
+        console.flush()
+        confirmation = f"Set the world spawn point to {spawn.x}, {spawn.y}, {spawn.z} "
+        while True:
+            self.check_processes()
+            output = log.read_text(encoding="utf-8", errors="replace")
+            if confirmation in output and "Gamerule spawnRadius is now set to: 1" in output:
+                return
+            if time.monotonic() >= deadline:
+                raise SetupError(f"Fabric did not confirm spawn {spawn} and radius 1. Open {log}.")
+            time.sleep(0.1)
+
     def start(self) -> None:
         """Boot the copied server before starting each local MCP with its own body and viewer."""
         server = self.stage_server()
         server_path = self.root / "config_minecraft_server.yaml"
         settings = ServerSettings.read(server_path)
         receipt_path = self.work_root / "services.json"
+        existing_world = (server / "simulation-world" / "level.dat").is_file()
         previous_players: dict[str, PlayerService] = {}
         if receipt_path.is_file():
             previous = ServiceReceipt.model_validate_json(receipt_path.read_bytes())
             previous_players = {player.participant: player for player in previous.players}
+            if existing_world:
+                # The saved level owns its seed and spawn even if the defaults changed.
+                self.layout.seed = previous.seed
+                self.layout.spawn = previous.spawn
         game, rcon = self.reserve(), self.reserve()
         password = secrets.token_hex(24)
         (server / "server.properties").write_text(self.properties(game.port, rcon.port, password), encoding="ascii")
@@ -263,7 +286,8 @@ class LocalWorld:
                 hashes[jar.name] = hashlib.file_digest(stream, "sha256").hexdigest()
         revision = subprocess.run(["git", "-C", str(self.checkout), "rev-parse", "HEAD"],
                                   capture_output=True, text=True)
-        receipt = ServiceReceipt(world=server / "simulation-world", seed=self.layout.seed, game_port=game.port,
+        receipt = ServiceReceipt(world=server / "simulation-world", seed=self.layout.seed, spawn=self.layout.spawn,
+                                 game_port=game.port,
                                  mcp_revision=revision.stdout.strip() if revision.returncode == 0 else None,
                                  rcon_port=rcon.port, server_pid=self.children[0].pid, mod_hashes=hashes)  # pm-lint: allow PM005 -- map of mod filenames to SHA-256
         if not previous_players:
@@ -275,6 +299,8 @@ class LocalWorld:
             if time.monotonic() >= deadline:
                 raise SetupError(f"Server startup timed out. Open {log}. Settings: {server_path}")
             time.sleep(0.5)
+        if not existing_world and self.layout.spawn is not None:
+            self.set_world_spawn(self.layout.spawn, log, deadline)
         body_path = self.root / "config_pm_minecraft.yaml"
         settings_body = BodySettings.read(body_path)
         for body in self.layout.bodies:

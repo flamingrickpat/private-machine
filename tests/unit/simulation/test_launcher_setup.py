@@ -10,9 +10,34 @@ from simulation.baseline_minecraft import MinecraftSetup
 from simulation.local_world import LocalWorld, SetupError, seed_file
 from simulation.simulation_launcher import launch
 from simulation.source import SimulationConfigOverrides, copy_simulation_config
+from simulation.templates import SimulationTemplate
 
 
 class LauncherSetupTests(unittest.TestCase):
+    def test_week_keeps_the_solo_cast_and_opening_scenes(self) -> None:
+        suite = REPO_ROOT / "test_data/simulation"
+        name = "jesse-spamuel-minecraft.json"
+        short = SimulationTemplate.model_validate_json((suite / "baseline-v1" / name).read_bytes())
+        week = SimulationTemplate.model_validate_json((suite / "week-v1" / name).read_bytes())
+        assert short.plan is not None and week.plan is not None
+        self.assertEqual(week.participants, short.participants)
+        self.assertEqual(week.director.actor_guidance, short.director.actor_guidance)
+        self.assertEqual(week.plan.director, week.director)
+        self.assertEqual(week.plan.brief, week.brief)
+        self.assertEqual(week.plan.steps[:6], short.plan.steps)
+        self.assertEqual(week.plan.facts[:6], short.plan.facts)
+        self.assertEqual((7, 14, 5), (week.director.duration_days, len(week.plan.steps), week.time_multiplier))
+        self.assertFalse(week.analysis.automatic)
+
+    def test_fresh_minecraft_worlds_use_the_same_village_patch(self) -> None:
+        suite = REPO_ROOT / "test_data/simulation/baseline-v1"
+        worlds = MinecraftSetup.load(suite / "minecraft.json").worlds
+        self.assertEqual([1, 2], sorted(len(world.bodies) for world in worlds))
+        for world in worlds:
+            self.assertEqual(8860404904505513277, world.seed)
+            assert world.spawn is not None
+            self.assertEqual((-5, 68, 9), (world.spawn.x, world.spawn.y, world.spawn.z))
+
     def test_frozen_config_keeps_model_and_participants_own_their_slots(self) -> None:
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -78,6 +103,7 @@ class LauncherSetupTests(unittest.TestCase):
             self.assertIn("server-port=31001\n", rendered)
             self.assertIn("rcon.port=31002\n", rendered)
             self.assertIn("level-name=simulation-world\n", rendered)
+            self.assertIn(f"level-seed={layout.seed}\n", rendered)
             template.write_text(template.read_text().replace("simulation-world", "../existing-world"), encoding="utf-8")
             seed_file("server.properties.example", template)
             with self.assertRaisesRegex(SetupError, "Restore the level-name setting"):

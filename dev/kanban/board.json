@@ -1,6 +1,12 @@
 {
-  "next_id": 30,
+  "next_id": 31,
   "cards": [
+    {
+      "id": 30,
+      "title": "Prepare the next survival simulation using the December 14 incidents",
+      "description": "Deliver urgent vitals during pending observations, preserve action evidence, refresh overlapping replies and check disputed reviews. Verify a starter world and the weekly launch inputs. See dev/work_items/survival-readiness.md.",
+      "status": "done"
+    },
     {
       "id": 29,
       "title": "Carry visual observations into speech and review through shared record media",

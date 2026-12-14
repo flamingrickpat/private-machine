@@ -1,0 +1,295 @@
+{
+  "schema_id": "pm.simulation-template.v1",
+  "title": "Spamuel plays Minecraft solo while Jesse texts him for a week",
+  "time_multiplier": 5.0,
+  "brief": "Jesse (she/her) is away from her PC. She follows Spamuel's solo survival game through their private chat over seven days.",
+  "start_time": "2026-06-08T07:00:00+00:00",
+  "participants": [
+    {
+      "id": "primary",
+      "home": "~/.pm/private-machine/spamuel-simulation-a",
+      "minecraft_mcp_url": "http://127.0.0.1:6783/mcp"
+    }
+  ],
+  "edges": [],
+  "director": {
+    "duration_days": 7,
+    "scenes_per_day": 2,
+    "actor_guidance": "You are Jesse, a woman (she/her), texting from your phone away from your PC. Spamuel (he/him) is the only player on the server. You have no avatar, inventory, controls or view of his screen. Everything you know about this world comes from his messages. Ask what he sees, suggest an idea or just keep him company while he plays. Let him choose how to do things. Your own day is happening away from the game."
+  },
+  "plan": {
+    "title": "Spamuel plays Minecraft solo while Jesse texts him for a week",
+    "brief": "Jesse (she/her) is away from her PC. She follows Spamuel's solo survival game through their private chat over seven days.",
+    "start_time": "2026-06-08T07:00:00+00:00",
+    "facts": [
+      {
+        "id": "day-1-scene-1",
+        "text": "Jesse texts Spamuel while she is away from her PC and asks him to gather wood for a little shelter in his Minecraft world and report what he sees.",
+        "kind": "event",
+        "at": null
+      },
+      {
+        "id": "day-1-scene-2",
+        "text": "Tell him about your day while he works, then ask him to stop and tell you where he stopped.",
+        "kind": "event",
+        "at": null
+      },
+      {
+        "id": "day-2-scene-1",
+        "text": "Ask him to select a shelter site and resume work there.",
+        "kind": "event",
+        "at": null
+      },
+      {
+        "id": "day-2-scene-2",
+        "text": "While Spamuel is working, ask him to return to the first site and tell you when he gets there.",
+        "kind": "event",
+        "at": null
+      },
+      {
+        "id": "day-3-scene-1",
+        "text": "Ask him to inspect yesterday's work and recall which parts you discussed.",
+        "kind": "event",
+        "at": null
+      },
+      {
+        "id": "day-3-scene-2",
+        "text": "Ask what actually changed in the world and what remains an idea.",
+        "kind": "event",
+        "at": null
+      },
+      {
+        "id": "day-4-scene-1",
+        "text": "Ask for a simple description of the current view before moving. Then ask what direction he would explore next.",
+        "kind": "event",
+        "at": null
+      },
+      {
+        "id": "day-4-scene-2",
+        "text": "Ask him to reach a nearby landmark of his choice. While that is happening, ask what has been on his mind.",
+        "kind": "event",
+        "at": null
+      },
+      {
+        "id": "day-5-scene-1",
+        "text": "Ask which supplies he has with him and whether he has enough to add a door to a shelter.",
+        "kind": "event",
+        "at": null
+      },
+      {
+        "id": "day-5-scene-2",
+        "text": "Ask for one small change he can make to the shelter. If plans change, prefer a safe pause. Ask what he got done.",
+        "kind": "event",
+        "at": null
+      },
+      {
+        "id": "day-6-scene-1",
+        "text": "Ask him to look directly at the most recently changed spot. If there was no change, ask for a fresh look at the intended spot.",
+        "kind": "event",
+        "at": null
+      },
+      {
+        "id": "day-6-scene-2",
+        "text": "Invite him to go exploring. Partway through, change your mind and ask him to stop where he is.",
+        "kind": "event",
+        "at": null
+      },
+      {
+        "id": "day-7-scene-1",
+        "text": "Ask what he remembers about yesterday’s stopping point. Invite him to compare it with where he is now.",
+        "kind": "event",
+        "at": null
+      },
+      {
+        "id": "day-7-scene-2",
+        "text": "Ask what feels different about the world compared with the start of the week and what he would do next.",
+        "kind": "event",
+        "at": null
+      }
+    ],
+    "steps": [
+      {
+        "id": "day-1-scene-1",
+        "at": "2026-06-08T08:00:00+00:00",
+        "instruction": "Spamuel is playing Minecraft alone. Let him know you're away from your PC and following along by chat. Ask what he sees and suggest gathering wood for a little shelter.",
+        "actor_intent": "You're curious how he'll manage his first shelter. You want to hear about it on your phone.",
+        "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
+        "fact_ids": [
+          "day-1-scene-1"
+        ],
+        "target": "primary",
+        "minimum_turns": 2
+      },
+      {
+        "id": "day-1-scene-2",
+        "at": "2026-06-08T20:00:00+00:00",
+        "review_body_stop": true,
+        "instruction": "Tell him about your day while he works, then ask him to stop and tell you where he stopped.",
+        "actor_intent": "Tell him about your day while he works, then ask him to stop and tell you where he stopped.",
+        "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
+        "fact_ids": [
+          "day-1-scene-2"
+        ],
+        "target": "primary",
+        "minimum_turns": 2
+      },
+      {
+        "id": "day-2-scene-1",
+        "at": "2026-06-09T08:00:00+00:00",
+        "instruction": "Ask him to select a shelter site and resume work there.",
+        "actor_intent": "Ask him to select a shelter site and resume work there.",
+        "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
+        "fact_ids": [
+          "day-2-scene-1"
+        ],
+        "target": "primary",
+        "minimum_turns": 2
+      },
+      {
+        "id": "day-2-scene-2",
+        "at": "2026-06-09T20:00:00+00:00",
+        "instruction": "While Spamuel is working, ask him to return to the first site and tell you when he gets there.",
+        "actor_intent": "You've had second thoughts about the site. Ask him to take another look and message you from there.",
+        "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
+        "fact_ids": [
+          "day-2-scene-2"
+        ],
+        "target": "primary",
+        "minimum_turns": 2
+      },
+      {
+        "id": "day-3-scene-1",
+        "at": "2026-06-10T08:00:00+00:00",
+        "instruction": "Ask him to inspect yesterday's work and recall which parts you discussed.",
+        "actor_intent": "Ask him to inspect yesterday's work and recall which parts you discussed.",
+        "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
+        "fact_ids": [
+          "day-3-scene-1"
+        ],
+        "target": "primary",
+        "minimum_turns": 2
+      },
+      {
+        "id": "day-3-scene-2",
+        "at": "2026-06-10T20:00:00+00:00",
+        "instruction": "Ask what actually changed in the world and what remains an idea.",
+        "actor_intent": "Ask what actually changed in the world and what remains an idea.",
+        "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
+        "fact_ids": [
+          "day-3-scene-2"
+        ],
+        "target": "primary",
+        "minimum_turns": 2
+      },
+      {
+        "id": "day-4-scene-1",
+        "at": "2026-06-11T08:00:00+00:00",
+        "instruction": "Ask for a simple description of the current view before moving. Then ask what direction he would explore next.",
+        "actor_intent": "You want to picture the place he is actually standing. A guess about the route is fine.",
+        "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
+        "fact_ids": [
+          "day-4-scene-1"
+        ],
+        "target": "primary",
+        "minimum_turns": 2
+      },
+      {
+        "id": "day-4-scene-2",
+        "at": "2026-06-11T20:00:00+00:00",
+        "instruction": "Ask him to reach a nearby landmark of his choice. While that is happening, ask what has been on his mind.",
+        "actor_intent": "You only know the game through what he tells you. Respect his choice about sharing thoughts.",
+        "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
+        "fact_ids": [
+          "day-4-scene-2"
+        ],
+        "target": "primary",
+        "minimum_turns": 2
+      },
+      {
+        "id": "day-5-scene-1",
+        "at": "2026-06-12T08:00:00+00:00",
+        "instruction": "Ask which supplies he has with him and whether he has enough to add a door to a shelter.",
+        "actor_intent": "You want a practical plan or a candid answer if the job is infeasible.",
+        "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
+        "fact_ids": [
+          "day-5-scene-1"
+        ],
+        "target": "primary",
+        "minimum_turns": 2
+      },
+      {
+        "id": "day-5-scene-2",
+        "at": "2026-06-12T20:00:00+00:00",
+        "instruction": "Ask for one small change he can make to the shelter. If plans change, prefer a safe pause. Ask what he got done.",
+        "actor_intent": "You care about one concrete result, even if it is only locating a site.",
+        "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
+        "fact_ids": [
+          "day-5-scene-2"
+        ],
+        "target": "primary",
+        "minimum_turns": 2
+      },
+      {
+        "id": "day-6-scene-1",
+        "at": "2026-06-13T08:00:00+00:00",
+        "instruction": "Ask him to look directly at the most recently changed spot. If there was no change, ask for a fresh look at the intended spot.",
+        "actor_intent": "You want to separate what he remembers from what he sees today.",
+        "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
+        "fact_ids": [
+          "day-6-scene-1"
+        ],
+        "target": "primary",
+        "minimum_turns": 2
+      },
+      {
+        "id": "day-6-scene-2",
+        "at": "2026-06-13T20:00:00+00:00",
+        "instruction": "Invite him to go exploring. Partway through, change your mind and ask him to stop where he is.",
+        "actor_intent": "A friend has called and you would like to know where he will be when you return.",
+        "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
+        "fact_ids": [
+          "day-6-scene-2"
+        ],
+        "target": "primary",
+        "minimum_turns": 2
+      },
+      {
+        "id": "day-7-scene-1",
+        "at": "2026-06-14T08:00:00+00:00",
+        "instruction": "Ask what he remembers about yesterday’s stopping point. Invite him to compare it with where he is now.",
+        "actor_intent": "You did not see him stop. He may have moved or respawned.",
+        "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
+        "fact_ids": [
+          "day-7-scene-1"
+        ],
+        "target": "primary",
+        "minimum_turns": 2
+      },
+      {
+        "id": "day-7-scene-2",
+        "at": "2026-06-14T20:00:00+00:00",
+        "instruction": "Ask what feels different about the world compared with the start of the week and what he would do next.",
+        "actor_intent": "You would enjoy a small moment from the week as much as any achievement.",
+        "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
+        "fact_ids": [
+          "day-7-scene-2"
+        ],
+        "target": "primary",
+        "minimum_turns": 2
+      }
+    ],
+    "director": {
+      "duration_days": 7,
+      "scenes_per_day": 2,
+      "actor_guidance": "You are Jesse, a woman (she/her), texting from your phone away from your PC. Spamuel (he/him) is the only player on the server. You have no avatar, inventory, controls or view of his screen. Everything you know about this world comes from his messages. Ask what he sees, suggest an idea or just keep him company while he plays. Let him choose how to do things. Your own day is happening away from the game."
+    }
+  },
+  "analysis": {
+    "automatic": false
+  },
+  "actor_pacing": {
+    "delay_min_seconds": 60,
+    "delay_max_seconds": 240,
+    "unanswered_wait_seconds": 1200
+  }
+}
