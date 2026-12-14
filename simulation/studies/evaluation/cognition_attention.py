@@ -1,7 +1,8 @@
 """Replay a binding through real attention ratings and workspace selection.
 
-Only a no-focus cycle can reuse the committed CSM. Its ratings and workspace
-are never reused. First reproduce every original shard prompt byte for byte
+Only a no-focus cycle can recover the CSM used by attention. Rebuild the
+codelet sequence when a structure contains members pruned at carryover.
+Never reuse the ratings or workspace. First reproduce every original shard prompt byte for byte
 at the message boundary. Then replace only the bound drafts, retaining the
 independently built topical coalitions, and obtain fresh advisory ratings.
 """
@@ -27,6 +28,7 @@ from workflows.main_cognition.response_checks import CheckedStructureRatings, St
 from workflows.main_cognition.schemas import ShardRatings, StructureDraft
 from workflows.main_cognition.story_prefix import StoryPrefix, shard_label, shown_shards
 
+from .cognition_percept import replay_sequence
 from .cognition_state import CycleAnchor, MissingBoundary, message_digest, recorded_messages
 from .contracts import Observation
 
@@ -45,9 +47,14 @@ def archived_drafts(anchor: CycleAnchor, request: BinderInput) -> list[Structure
     work = anchor.work
     if work.request.focus_proposals or work.request.active_focus is not None:
         raise MissingBoundary("An active focus could have altered the committed CSM.")
-    anchor.restore_pending_ids()
     if [row.id for row in anchor.structures] != anchor.committed.structure_ids:
         raise MissingBoundary("The archived structure order is incomplete.")
+    members = {key for row in anchor.structures for key in row.internal_knoxel_ids}
+    if members - anchor.committed.csm.items.keys():
+        sequence = replay_sequence(anchor)
+        anchor.rekey_structures(sequence.pending)
+    else:
+        anchor.restore_pending_ids()
     if work.state.csm.items.keys() - work.records.keys():
         raise MissingBoundary("The committed CSM includes record views missing from the frozen cycle.")
     view_ids = [member.record_id for member in request.members]
@@ -56,7 +63,7 @@ def archived_drafts(anchor: CycleAnchor, request: BinderInput) -> list[Structure
     drafts: list[StructureDraft] = []
     for row in anchor.structures:
         meta = row.primitive_metadata
-        if meta.builder not in (COALITION, BINDER) or set(row.internal_knoxel_ids) - work.records.keys():
+        if meta.builder not in (COALITION, BINDER) or set(row.internal_knoxel_ids) - work.state.csm.items.keys():
             raise MissingBoundary("An archived coalition or its members are unavailable.")
         drafts.append(
             StructureDraft(

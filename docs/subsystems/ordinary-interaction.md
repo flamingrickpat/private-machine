@@ -34,6 +34,10 @@ The input stays pending while its owner works.
 
 The route sees the available action space.
 A reply uses the existing speech owner.
+The writer receives the selected conversational purpose and constraints.
+An earlier detail can matter again when a partner asks about it, corrects it or shares a joke.
+For silence, the selector can return an empty list of variants. Writing a direction to stay
+quiet would instead send text on for routing.
 A quiet choice records a local outcome for its input.
 Each managed workflow can opt into routine admission.
 When a partner directly requests an opted-in task, main cognition can check and accept the selected route at the ordinary interaction commit.

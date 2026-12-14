@@ -109,15 +109,21 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
         "Choose whether to continue this conversation, stay quiet, or seek reconsideration. "
         "Earlier immediate purposes may already be fulfilled by delivered speech. "
         "Follow the newest partner turn instead of repeating those purposes. "
-        "An ordinary reply is a natural story continuation; your wording is retained for review, "
-        "but it will not be injected as a fresh instruction to its story writer. "
         "guidance_disposition is follow, decline, or suspend for this exchange. "
         "If the current situation makes prior guidance unsuitable, explain that mismatch in guidance_reason. "
         "This local choice does not rewrite durable intentions or establish a permanent wait. "
         "Set explicit_workflow_request=true only when the latest partner message directly asks you to perform "
         "the proposed task or requests status, an update, or cancellation of their existing run. "
         "Ideas, hypotheticals, questions about capability and your own initiatives do not qualify. "
-        "Keep consequential task choices available for main cognition.")
+        "Keep consequential task choices available for main cognition.\n"
+        "The story writer receives your chosen variant verbatim. Give only the move you want performed. "
+        "For an ordinary reply write a single short imperative sentence, usually under 20 words. "
+        "Keep the purpose, any requested facts and essential constraints. Omit your reasoning, "
+        "recaps and incidental details, even as examples of what to avoid. "
+        "Repeated background details carry no obligation to mention them again. "
+        "Example after a concert: \"variants\": [\"Admit you loved the encore, a little sheepishly.\"]. "
+        "Example when choosing silence: \"variants\": []. Never write an instruction to stay quiet as a variant. "
+        "Return the JSON object alone.")
     messages = decide.build_messages(work, phase_prompts("decide"), prefix, group,
                                      exchange_instruction=exchange_instruction)
     check = DecisionCheck(workflow_names=[item.name for item in decide.available_workflows(work)])

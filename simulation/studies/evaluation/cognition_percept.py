@@ -1,4 +1,4 @@
-"""Verify the original codelet sequence before changing one conversion in isolation.
+"""Recover the CSM seen by structures and verify what persisted after attention.
 
 The host persisted the exact order, text and appraisal axes of every active
 variant. Its storage index has reduced-precision vectors. A replay may use
@@ -7,13 +7,15 @@ them only when the complete original post-prune CSM reproduces exactly.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from pm.records.situational_model import SituationalModel
 from simulation.studies.contracts import Trial
-from workflows.main_cognition.codelet_registry import add_rating, load_definitions
+from workflows.main_cognition.codelet_registry import LoadedDefinitions, add_rating, load_definitions
 from workflows.main_cognition.csm_view import StoredVectors, csm_protected, enter_retrieval
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.expectations import csm_expectation_ids
-from workflows.main_cognition.phases.codelets import CodeletJob, JobResult, integrate
+from workflows.main_cognition.phases.codelets import CodeletJob, JobResult, apply_wave_boosts, integrate
 from workflows.main_cognition.schemas import CodeletVariant, VariantPercept
 
 from .cognition_state import CycleAnchor, MissingBoundary, PendingIds, SavedPercept
@@ -59,10 +61,10 @@ def verify_csm(anchor: CycleAnchor, pending: PendingIds, actual: SituationalMode
         raise MissingBoundary("The original CSM after integration and pruning did not reproduce.")
 
 
-def report(work: CycleWork, variant: CodeletVariant | None, last: bool) -> str:
+def report(work: CycleWork, variant: CodeletVariant | None) -> str:
     lines = [
-        "Original post-prune CSM verified. Candidate measured "
-        + ("after pruning." if last else "immediately after its codelet, before later runs or pruning.")
+        ("Original post-prune CSM verified. Candidate measured immediately after its codelet, "
+         "before structures, workspace selection or pruning.")
     ]
     if variant is None:
         lines.append("The codelet fired quietly. It created no records and added no endorsements.")
@@ -73,21 +75,30 @@ def report(work: CycleWork, variant: CodeletVariant | None, last: bool) -> str:
     for key, name in entries:
         item = next((row for row in work.state.csm.items.values() if row.represents({key})), None)
         if item is None:
-            lines.append(f"{name} was pruned.")
-            continue
-        status = "retained" if key == item.record_id else f"merged into {item.record_id}"
+            raise MissingBoundary(f"{name} is missing immediately after codelet integration.")
+        status = "present" if key == item.record_id else f"merged into {item.record_id}"
         lines.append(f"{name} {status}, activation {item.activation:.4f}, {len(item.endorsers)} endorsers.")
     return "\n".join(lines)
 
 
-def integrate_candidate(
-    trial: Trial,
+@dataclass(slots=True)
+class RebuiltSequence:
+    """Verified provisional IDs and the optional point for replacing one conversion."""
+
+    pending: PendingIds
+    registry: LoadedDefinitions
+    vectors: ExcerptVectors
+    before: CycleWork | None
+    target: CodeletJob | None
+    target_ends_wave: bool
+
+
+def replay_sequence(
     anchor: CycleAnchor,
-    mechanism: str,
-    original: CodeletVariant | None,
-    proposed: CodeletVariant | None,
-) -> str:
-    """Rebuild the prefix, check the unchanged run and apply just the selected replacement."""
+    mechanism: str | None = None,
+    original: CodeletVariant | None = None,
+) -> RebuiltSequence:
+    """Leave the full CSM on the isolated work object and check a pruned copy against the commit."""
     trace = anchor.trace
     if trace is None or anchor.selected_ids is None:
         raise MissingBoundary("Missing original codelet schedule or retrieval choices.")
@@ -98,8 +109,9 @@ def integrate_candidate(
     if trace.definitions_digest != registry.digest:
         raise MissingBoundary("The codelet definitions changed since capture.")
     definitions = registry.by_name()
+    registered = set(definitions)
     names = [run.codelet for run in trace.codelet_runs]
-    if names.count(mechanism) != 1 or len(names) != len(set(names)):
+    if len(names) != len(set(names)) or (mechanism is not None and mechanism not in names):
         raise MissingBoundary("Ambiguous codelet order.")
     if {row.id for row in anchor.percepts} != set(trace.percept_ids):
         raise MissingBoundary("Missing original percept records.")
@@ -117,15 +129,18 @@ def integrate_candidate(
         add_rating(work.state.codelets.runtime(name), rating)
     before: CycleWork | None = None
     target: CodeletJob | None = None
+    target_ends_wave = False
     pending: PendingIds = {}
     stored = StoredVectors(work.records, vectors)  # pm-lint: allow PM005 -- CSM comparison vectors keyed by exact excerpt
-    for run in trace.codelet_runs:
+    for position, run in enumerate(trace.codelet_runs, start=1):
+        ends_wave = position == len(trace.codelet_runs) or trace.codelet_runs[position].wave != run.wave
         job = CodeletJob(codelet=run.codelet, mode=run.mode, wave=run.wave, score=run.score)
         records = [row for row in anchor.percepts if row.codelet_name == run.codelet]
         variant = archived_variant(records, pending) if records else None  # pm-lint: allow PM005 -- prior pending IDs for endorsements
         if job.codelet == mechanism:
             before = work.model_copy(deep=True)
             target = job
+            target_ends_wave = ends_wave
             variant = original
         if run.status == "quiet" and variant is None:
             result = JobResult(quiet_variants=1)
@@ -133,15 +148,41 @@ def integrate_candidate(
             result = JobResult(variants=[variant])
         else:
             raise MissingBoundary("An unobserved, rejected or ambiguous conversion breaks the original sequence.")
-        integrate(work, stored, definitions[job.codelet], job, result, set(definitions), work.codelets)
+        integrate(work, stored, definitions[job.codelet], job, result, work.codelets)
+        if ends_wave:
+            apply_wave_boosts(work.state.codelets, work.codelets, run.wave, registered)
         if variant is not None:
             pending[records[0].id] = variant.recommendation_id
             for row, cue in zip(records[1:], variant.percepts, strict=True):
                 pending[row.id] = cue.record_id
-    work.state.csm.prune(csm_protected(work))
-    verify_csm(anchor, pending, work.state.csm)  # pm-lint: allow PM005 -- complete provisional ID map for parity
+    carryover = work.state.csm.model_copy(deep=True)
+    carryover.prune(csm_protected(work))
+    verify_csm(anchor, pending, carryover)  # pm-lint: allow PM005 -- complete provisional ID map for parity
+    return RebuiltSequence(
+        pending=pending,  # pm-lint: allow PM005 -- committed-to-pending record IDs
+        registry=registry,
+        vectors=vectors,  # pm-lint: allow PM005 -- exact excerpts index the original comparison vectors
+        before=before,
+        target=target,
+        target_ends_wave=target_ends_wave,
+    )
+
+
+def integrate_candidate(
+    trial: Trial,
+    anchor: CycleAnchor,
+    mechanism: str,
+    original: CodeletVariant | None,
+    proposed: CodeletVariant | None,
+) -> str:
+    """Replace one conversion at its original position, before structure and attention choices."""
+    sequence = replay_sequence(anchor, mechanism, original)
+    before = sequence.before
+    target = sequence.target
     if before is None or target is None:
         raise MissingBoundary("Missing codelet at this conversion.")
+    vectors = sequence.vectors
+    definitions = sequence.registry.by_name()
     if proposed is not None:
         texts = [proposed.recommendation, *(cue.text for cue in proposed.percepts)]
         if any(text not in vectors for text in texts):
@@ -157,10 +198,8 @@ def integrate_candidate(
         definitions[mechanism],
         target,
         replacement,
-        set(definitions),
         before.codelets,
     )
-    last = mechanism == names[-1]
-    if last:
-        before.state.csm.prune(csm_protected(before))
-    return report(before, proposed, last)
+    if sequence.target_ends_wave:
+        apply_wave_boosts(before.state.codelets, before.codelets, target.wave, set(definitions))
+    return report(before, proposed)

@@ -21,6 +21,9 @@ The character card supplies identity and character traits.
 Configured capabilities describe what the character can actually do.
 Partner narratives and beliefs remain interpretations.
 The persistent entity-context owner supplies accepted claims with their attribution, uncertainty, applicability, and compact projection.
+When a selected entity receipt already presents a claim in the cognitive story, the situation
+summary can omit its duplicate. The decision depends on which evidence fits the rendered
+prompt. Merely having a receipt in memory does not make its contents visible.
 Legacy narratives remain labeled context rather than a competing authority for current entity state.
 Actual public dialogue remains attributed interaction evidence.
 An action's selected purpose remains distinct from a committed utterance and its delivery.

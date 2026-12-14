@@ -120,7 +120,13 @@ The shipped sets:
 | Workflow | `world_memories` | Places, objects, and body episodes, at most 30 %. |
 
 The CSM requirements protect the current stimuli, the self narratives, and the narratives of the group entities.
-[`csm_protected`][workflows.main_cognition.csm_view.csm_protected] returns their CSM ids. Every prune in the retrieve and codelets phases keeps them.
+[`csm_protected`][workflows.main_cognition.csm_view.csm_protected] returns their CSM ids. Retrieval and attention keep those records when enforcing capacity.
+
+The current cycle can temporarily exceed the usual CSM capacity while codelets add percepts.
+This gives a fresh observation a chance to enter a structure before older, repeatedly reinforced
+items crowd it out. The binder still samples within its prompt budget. After shard selection,
+[`select`][workflows.main_cognition.phases.attention.select] prunes the CSM for the next cycle.
+A percept can therefore reach a workspace shard even if it leaves the CSM at that boundary.
 
 ## Structures
 

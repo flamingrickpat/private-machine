@@ -20,7 +20,14 @@ workflow_requests: |
 
 extraction: |
   In this same answer, also supply entity_extraction: {"claims": []}.
-  Propose at most four useful entity claims across the new inputs. An empty list is valid.
+  Dialogue history already remembers this exchange.
+  Add up to four person updates only if a later decision needs them. Each update must be
+  about a person and remain useful after this input has been answered.
+  A passing question, compliment, joke, or reaction to what the companion owns, sees, says
+  or does belongs in dialogue only. Repetition alone does not turn it into a pattern.
+  Always preserve a new personal fact such as someone's job or preference even in banter.
+  Keep corrections, commitments, boundaries and availability updates. Reserve open_question
+  for unresolved issues that matter after this turn.
   Every claim requires subject_entity_id (integer), source_ids (list of evidence integers), layer,
   claim_key, statement (short attributed assertion), epistemic_kind, and confidence (number from 0 to 1).
   Use source_ids, never source_id. Use epistemic_kind: observation, report, inference, or hypothetical.
@@ -38,6 +45,7 @@ extraction: |
   Receiving and responding differ. Use interaction.dimension receive or respond only when this estimate has evidence.
   Use interaction.ability can, cannot, or unknown. Recent sending does not establish future receiving or responding.
   When a claim describes an evidenced ability to receive or respond, include its structured interaction estimate.
+  If they can read but cannot answer, supply separate receive/can and respond/cannot claims.
   Prose alone does not maintain that estimate. Keep the dimension separate from activity or willingness.
   When replacing an existing interaction claim, include the replacement dimension and ability on the new claim.
   If the evidence withdraws the old estimate without supporting a replacement, use unknown rather than inventing an ability.
@@ -49,4 +57,8 @@ extraction: |
   A competing interpretation can use challenge_target_ids. Do not retract an unrelated claim or an entire topic by matching words.
   When no existing target is supplied, preserve the report as new evidence without inventing a correction ID.
   Never invent claim IDs, proposal IDs, fingerprints, commit IDs, or hashes. The host supplies these fields.
+  Before returning, remove every claim that merely says the person asked, noticed, agreed,
+  joked or commented on the current scene. "Still wearing the same hat? Very you!" yields
+  no claims. "Still wearing it? I'm off shift and can reply now" updates only the speaker's
+  ability to respond. An empty claims list is often the best answer.
   Add entity_extraction beside the existing items and codelet_budget fields. Return only the combined JSON object.

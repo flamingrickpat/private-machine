@@ -250,6 +250,11 @@ class CycleAnchor:
         if mapping.keys() != {percept.id for percept in self.percepts} or len(self.percepts) != len(mapping.keys()):
             raise MissingBoundary("The pending percept identities cannot be reconstructed.")
         work.state.csm = self.original_csm(mapping)  # pm-lint: allow PM005 -- exact committed-to-pending ID map
+        self.rekey_structures(mapping)  # pm-lint: allow PM005 -- committed-to-pending record IDs
+        return mapping  # pm-lint: allow PM005 -- subsequent structure and experience IDs extend this rekey map
+
+    def rekey_structures(self, mapping: PendingIds) -> None:
+        """Restore the provisional member IDs used by the binder and attention."""
         for structure in self.structures:
             structure.internal_knoxel_ids = [mapping.get(key, key) for key in structure.internal_knoxel_ids]
             structure.relations = [
@@ -258,4 +263,3 @@ class CycleAnchor:
                                   relation=edge.relation, metadata=edge.metadata)
                 for edge in structure.relations
             ]
-        return mapping  # pm-lint: allow PM005 -- subsequent structure and experience IDs extend this rekey map

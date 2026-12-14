@@ -34,7 +34,7 @@ class EntityContextChanged(RuntimeError):
 
 
 @render_field
-def _claim_line(item: EntityClaimView) -> str:
+def render_entity_claim(item: EntityClaimView) -> str:
     """Keep a complete assertion, its epistemic role, and its actual evidence sources."""
     claim = item.claim
     attribution = "; ".join(f"{source.speaker} ({source.source_kind.value if source.source_kind else 'unknown origin'}), "
@@ -122,7 +122,7 @@ def project_entity_context(view: Snapshot, *, query: EntityProjectionQuery,
     omission_notice = f"{len(relevant)} further relevant claims omitted by the context budget."
     used_tokens = _tokens(minimum) + (_tokens(omission_notice) + 1 if relevant else 0)
     for item in relevant:
-        cost = _tokens(_claim_line(item)) + 1
+        cost = _tokens(render_entity_claim(item)) + 1
         if used_tokens + cost <= query.token_budget:
             selected.append(item)
             used_tokens += cost
@@ -163,7 +163,7 @@ def render_entity_context(context: EntityContextView, claim_limit: int | None = 
     claims = context.claims if claim_limit is None else context.claims[:claim_limit]
     lines = [_header(context.query)]
     lines.extend(_interaction_lines(claims, include_interaction=context.query.include_interaction))
-    lines.extend(_claim_line(item) for item in claims)
+    lines.extend(render_entity_claim(item) for item in claims)
     omitted = context.omitted_claim_count + len(context.claims) - len(claims)
     if omitted:
         lines.append(f"{omitted} further relevant claims omitted by the context budget.")

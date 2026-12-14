@@ -85,6 +85,15 @@ class ShardTemplateValues:
 
 
 @dataclass(frozen=True, slots=True)
+class GuidanceLine:
+    """Keep the standalone wording unless this trial shows the same evidence in its receipt."""
+
+    text: str
+    receipt_id: int | None = None
+    receipt_line: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class ShardPromptInput:
     operation: str
     companion_name: str
@@ -95,7 +104,7 @@ class ShardPromptInput:
     shard_labels: ShardLabels
     character: str
     feeling: str
-    guidance: str
+    guidance: str | tuple[GuidanceLine, ...]
     new_events: str
     new_ids: frozenset[int]
     records: dict[int, RecordView]  # pm-lint: allow PM004 -- keyed by entity or knoxel identity
@@ -104,6 +113,19 @@ class ShardPromptInput:
     optional_ceiling: int = 0
     images: tuple[RecordImage, ...] = ()
     window: ShardContextWindow | None = None
+
+    def guidance_text(self, displayed: frozenset[int]) -> str:
+        """Check the fitted receipt, since a candidate can be omitted or excerpted."""
+        if isinstance(self.guidance, str):
+            return self.guidance
+        lines: list[str] = []
+        for line in self.guidance:
+            if line.receipt_id is not None and line.receipt_id in displayed:
+                receipt = self.records[line.receipt_id]
+                if line.receipt_line in receipt.prompt_content():
+                    continue
+            lines.append(line.text)
+        return "\n".join(lines)
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +168,8 @@ class RankedStoryRecord:
 
 def shard_prompt_turns(input: ShardPromptInput, selected: frozenset[int]) -> tuple[Turn, ...]:
     separate: frozenset[int] = frozenset(input.window.source_ids) if input.window is not None else frozenset()
-    shards = render_shards(input.shards, input.records, selected - separate - input.new_ids, input.companion_name,
+    displayed = selected - separate - input.new_ids
+    shards = render_shards(input.shards, input.records, displayed, input.companion_name,
                            input.shard_template, input.shard_labels, shown_elsewhere=separate | input.new_ids)
     if input.window is not None and separate:
         shards += "\n\n" + input.window.render()
@@ -154,7 +177,7 @@ def shard_prompt_turns(input: ShardPromptInput, selected: frozenset[int]) -> tup
         character_card=input.character,
         shards=shards,
         feeling=input.feeling,
-        situational_guidance=input.guidance,
+        situational_guidance=input.guidance_text(displayed),
         new=input.new_events)).text.strip()
     turns = (Turn(Role.System, input.system), Turn(Role.User, story), Turn(Role.Assistant, input.acknowledgement))
     if input.instruction:
@@ -165,7 +188,8 @@ def shard_prompt_turns(input: ShardPromptInput, selected: frozenset[int]) -> tup
 def fit_story_frame(input: ShardPromptInput, settings: RenderSettings) -> ShardPromptInput:
     """Fit the frame before admitting shard records. Keep phase instructions intact."""
     estimator = TokenEstimator(estimate_factor=settings.estimate_factor)
-    retained = max(len(input.character), len(input.feeling), len(input.guidance), len(input.new_events))
+    guidance = input.guidance_text(frozenset())
+    retained = max(len(input.character), len(input.feeling), len(guidance), len(input.new_events))
     frame = input
     # Keep the newest speech and thought with their labels. Reduce the recent
     # windows before cutting current events, and never split a disclosure tag.
@@ -179,9 +203,18 @@ def fit_story_frame(input: ShardPromptInput, settings: RenderSettings) -> ShardP
             frame = replace(input, window=recent.fitted(dialogue, thoughts))
     while retained and estimator.estimate(shard_prompt_turns(frame, frozenset())) > settings.input_ceiling:
         retained //= 2
+        if isinstance(input.guidance, str):
+            fitted_guidance = evidence_excerpt(input.guidance, retained)
+        else:
+            # Keep each statement with its speaker, scope and citations.
+            rows = list(input.guidance)
+            remaining = len(guidance)
+            while rows and remaining > retained:
+                remaining -= len(rows.pop().text) + 1
+            fitted_guidance = tuple(rows)
         frame = replace(frame, character=evidence_excerpt(input.character, retained),
                         feeling=evidence_excerpt(input.feeling, retained),
-                        guidance=evidence_excerpt(input.guidance, retained),
+                        guidance=fitted_guidance,
                         new_events=evidence_excerpt(input.new_events, retained))
     return frame
 

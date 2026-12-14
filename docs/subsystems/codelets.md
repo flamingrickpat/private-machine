@@ -156,7 +156,8 @@ The port fixes three old defects: the old score used the cosine distance, the ol
 3. Triage sets the codelet budget of the cycle, from 1 to 12 (`TriageResult.codelet_budget`, default 4).
 4. [`wave_sizes`][workflows.main_cognition.codelet_registry.wave_sizes] splits the budget into `CODELET_WAVES` waves. A budget of 4 gives two waves of two.
 5. Each wave scores the codelets that did not run yet and runs the best ones in parallel.
-6. After each run, the phase applies the percepts, the endorsements, and the pathway boosts. The next wave then sees the changed CSM and the boosted activation.
+6. Integrate the wave's percepts and endorsements, then publish its [pathway boosts](codelet-pathways.md) together. The next wave sees the changed CSM and activation.
+7. Leave fresh percepts available to the bounded [structure and attention stages](workspace.md#structures). Capacity pruning for the next cycle follows shard selection.
 
 Model calls run in worker threads (`CODELET_WORKERS`).
 Embeddings and every change of the CSM or the registry happen in the phase thread, in run order.

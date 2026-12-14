@@ -30,8 +30,10 @@ Port of the codelet part of ``GhostCodelets.cognitive_cycle`` in
    a workspace shard. Then it becomes causal.
 7. Each percept and each recommendation enters the CSM under a pending id.
    The records it is about get an endorsement from the codelet.
-8. Pathways boost the next registered codelet downstream.
-9. Prune the CSM. The CSM requirements protect their items.
+8. Once all jobs in a wave have integrated, apply that wave's pathway
+   boosts. A simultaneous recipient retains the boost for a future run.
+9. Keep this wave's new items available for structures. Attention prunes
+   the CSM after the workspace has used their activations and shard hints.
 
 Model calls run in worker threads. Embeddings and every change of the CSM or
 the codelet state happen in the phase thread, in run order, so results are
@@ -74,6 +76,7 @@ from pm.llm.concurrency import wait_model_futures
 from pm.llm.context_window import estimate_tokens
 from workflows.main_cognition.response_checks import CheckedCodeletRatings, CodeletRatingCheck
 from pm.llm.prompt_encoding import TurnInput
+from pm.records.codelet_records import CodeletRegistryState
 from pm.records.mental_state import compute_attention_bias
 from pm.records.situational_model import SituationalItem, SnapshotEvidence, SnapshotSelectionSettings, affect_term, cosine
 from pm.records.workspace import ShardKey
@@ -88,7 +91,7 @@ from workflows.main_cognition.codelet_registry import (
     CodeletDefinition, activation_score, add_rating, apply_pathway_boost, fill,
     load_definitions, mark_fired, pathway_boosts, ranked, wave_sizes,
 )
-from workflows.main_cognition.csm_view import Embedder, StoredVectors, csm_protected, render_story, story_line, story_tokens
+from workflows.main_cognition.csm_view import Embedder, StoredVectors, render_story, story_line, story_tokens
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.appraise import partner_entity
@@ -355,12 +358,13 @@ def appraise_variant(work: CycleWork, variant: CodeletVariant) -> float:
 
 
 def integrate(work: CycleWork, embedder: Embedder | StoredVectors, definition: CodeletDefinition, job: CodeletJob,
-              result: JobResult, registered: set[str], codelets: CodeletsResult) -> None:
+              result: JobResult, codelets: CodeletsResult) -> None:
     """Apply one codelet run to the cycle. Runs in the phase thread, in run order.
 
     For each variant: mini-appraise each percept, enter the percepts and the
     recommendation into the CSM, and endorse the records that the variant is
-    about. Then mark the codelet as fired and apply its pathway boosts.
+    about. Mark the codelet as fired. The wave's boosts follow in
+    :func:`apply_wave_boosts` after every recipient has spent its earlier activation.
     """
     if result.validation_failure:
         codelets.runs.append(CodeletRun(codelet=job.codelet, mode=job.mode, wave=job.wave, score=job.score,
@@ -390,10 +394,6 @@ def integrate(work: CycleWork, embedder: Embedder | StoredVectors, definition: C
                                    definition.name, embedder.comparison_vectors(state.csm, record_id))
     mark_fired(state.codelets.runtime(definition.name), tick, produced)
     if produced:
-        for boost in pathway_boosts(definition.name, registered):
-            boost.precursor_ids = list(produced)
-            apply_pathway_boost(state.codelets, boost)
-            codelets.pathway_boosts.append(boost)
         codelets.outputs.append(CodeletOutput(codelet=definition.name, mode=job.mode, wave=job.wave,
                                               variants=result.variants))
         status = "ran"
@@ -414,6 +414,23 @@ def integrate(work: CycleWork, embedder: Embedder | StoredVectors, definition: C
     codelets.cost.input_tokens_estimate += result.input_tokens
     codelets.cost.output_tokens_estimate += result.output_tokens
     codelets.cost.seconds = round(codelets.cost.seconds + result.seconds, 3)
+
+
+def apply_wave_boosts(registry: CodeletRegistryState, codelets: CodeletsResult, wave: int, registered: set[str]) -> None:
+    """Deliver boosts once at the end of the wave, before scoring the next one.
+
+    All jobs in the wave read their views before any of them fired. Applying
+    a boost earlier would let a simultaneous recipient clear unseen precursors
+    in ``mark_fired``. Only runs that produced percepts appear in ``outputs``.
+    """
+    for output in codelets.outputs:
+        if output.wave != wave:
+            continue
+        source = registry.runtime(output.codelet)
+        for boost in pathway_boosts(output.codelet, registered):
+            boost.precursor_ids = list(source.last_percept_ids)
+            apply_pathway_boost(registry, boost)
+            codelets.pathway_boosts.append(boost)
 
 
 def collect(context: RoleContext, work: CycleWork, prompts: PhasePrompts) -> CodeletsResult:
@@ -492,9 +509,9 @@ def collect(context: RoleContext, work: CycleWork, prompts: PhasePrompts) -> Cod
                 futures = [executor.submit(copy_context().run, execute, context, work, frame, definitions[job.codelet], job) for job in jobs]
                 results = wait_model_futures(futures, session.cancel)
         for job, result in zip(jobs, results, strict=True):
-            integrate(work, embedder, definitions[job.codelet], job, result, registered, codelets)
+            integrate(work, embedder, definitions[job.codelet], job, result, codelets)
             ran.append(job.codelet)
-    work.state.csm.prune(csm_protected(work))
+        apply_wave_boosts(registry, codelets, wave, registered)
     return codelets
 
 
@@ -515,6 +532,7 @@ __all__ = [
     "EMPTY_VIEW",
     "JobResult",
     "RECOMMENDATION",
+    "apply_wave_boosts",
     "collect",
     "echoes",
     "enter",

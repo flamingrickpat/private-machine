@@ -8,8 +8,11 @@ from pm.records.media import RecordImage
 from pm.context_render.prompt import RenderedPrompt, RenderSettings
 from pm.context_render.story import RecordView, ShardLabels
 from pm.context_render.window import ShardContextWindow
-from pm.context_render.shards import ShardRenderInput as CognitionShardInput, ShardPromptInput, shard_prompt_turns, render_shard_prompt
+from pm.context_render.shards import (
+    GuidanceLine, ShardRenderInput as CognitionShardInput, ShardPromptInput, shard_prompt_turns, render_shard_prompt,
+)
 from pm.context_render.turns import Role, Turn
+from workflows.entity_context.projection import render_entity_claim
 from workflows.main_cognition.schemas import AppraisalView, GoalsResult, ManagedRunView, ReflectionGuidance
 from workflows.public_speech.situational_guidance import SituationSource, SituationalGuidance
 
@@ -19,6 +22,8 @@ class SituationEvidence:
     negative_priority: float
     tie_break: int
     text: str = field(compare=False)
+    receipt_id: int | None = field(default=None, compare=False)
+    receipt_line: str = field(default="", compare=False)
 
 
 def situation_source_text(source: SituationSource) -> str:
@@ -27,9 +32,11 @@ def situation_source_text(source: SituationSource) -> str:
 
 
 def render_cognition_guidance(situations: list[SituationalGuidance], settings: RenderSettings, *,
-                              reserved_story_tokens: int = 0, represented_ids: frozenset[int] = frozenset()) -> str:
-    required = ["Partner statements are attributed evidence. Interpretations remain uncertain. "
-                "Silence does not establish a new state. Delivered speech remains delivered."]
+                              reserved_story_tokens: int = 0,
+                              represented_ids: frozenset[int] = frozenset()) -> str | tuple[GuidanceLine, ...]:
+    """Budget standalone evidence before workspace selection can supply a richer receipt."""
+    required = [("Partner statements are attributed evidence. Interpretations remain uncertain. "
+                 "Silence does not establish a new state. Delivered speech remains delivered.")]
     optional: list[SituationEvidence] = []
     pinned: list[SituationEvidence] = []
     shown_ids: set[int] = {*represented_ids}
@@ -49,16 +56,19 @@ def render_cognition_guidance(situations: list[SituationalGuidance], settings: R
                     continue
                 optional.append(SituationEvidence(-2, source.record_id, situation_source_text(source)))
             for context in partner.entity_contexts:
+                key = context.key
+                attribution = (f"[entity {key.subject_entity_id}; observer {key.observer_entity_id}; "
+                               f"reality {key.scope.reality_id}/{key.scope.frame.value}]")
                 for row in context.claims:
                     claim = row.claim
-                    status = f"{row.applicability}; {'contested' if row.contested else 'unchallenged'}"
-                    text = (f"[claim {claim.claim_id}; observer {context.key.observer_entity_id}; {claim.epistemic_kind}; "
-                            f"{status}; support {claim.confidence:.3f}; sources {[item.source.record_id for item in claim.evidence]}] {claim.statement}")
+                    receipt_line = render_entity_claim(row)
+                    text = f"{attribution} {receipt_line}"
                     priority = 5 if claim.interaction is not None else 3
                     if row.applicability in {"expired", "future"}:
                         priority = 1
                     source_id = claim.evidence[0].source.record_id
-                    optional.append(SituationEvidence(-priority - claim.confidence, source_id, text))
+                    optional.append(SituationEvidence(-priority - claim.confidence, source_id, text,
+                                                      context.head_receipt_id, receipt_line))
         for move in situation.recent_moves[-2:]:
             text = f"Recent purpose ({move.status}): {situation_source_text(move.action)}"
             required.append(text)
@@ -79,6 +89,7 @@ def render_cognition_guidance(situations: list[SituationalGuidance], settings: R
         selected = [text for text in required if text not in pinned_texts]
         optional.extend(pinned)
     selected_texts = set(selected)
+    lines = [GuidanceLine(text) for text in selected]
     for row in sorted(optional):
         if row.text in selected_texts:
             continue
@@ -86,6 +97,9 @@ def render_cognition_guidance(situations: list[SituationalGuidance], settings: R
         if estimator.estimate((Turn(Role.User, text),)) <= budget:
             selected.append(row.text)
             selected_texts.add(row.text)
+            lines.append(GuidanceLine(row.text, row.receipt_id, row.receipt_line))
+    if any(line.receipt_id is not None for line in lines):
+        return tuple(lines)
     return "\n".join(selected)
 
 
@@ -136,7 +150,7 @@ class CognitionStoryInput:
     shard_labels: ShardLabels
     character: str
     feeling: str
-    guidance: str
+    guidance: str | tuple[GuidanceLine, ...]
     new_events: str
     new_ids: frozenset[int]
     records: dict[int, RecordView]

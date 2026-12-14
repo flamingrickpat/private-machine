@@ -148,8 +148,8 @@
     {
       "id": 12,
       "title": "Expand codelets and wire missing mental-state behavior",
-      "description": "After K009, audit producers and consumers. Add evidence-bound updates only for uncovered needs. Test behavioral impact and existing persona continuation.",
-      "status": "todo"
+      "description": "After K009, audit producers and consumers. Add evidence-bound updates only for uncovered needs. Test behavioral impact and existing persona continuation. First pass covers pathway boosts, fresh percepts and dialogue evidence in dev/work_items/cognition-integration.md. Needs and activation policy under discussion.",
+      "status": "doing"
     },
     {
       "id": 14,

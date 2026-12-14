@@ -56,7 +56,8 @@ def average_linkage(vectors: list[list[float]], clusters: int) -> list[int]:
     linkage="average")`` in the old code. The Lance-Williams update keeps the
     cluster distances exact. Ties merge the pair with the lowest indexes, so
     the result is repeatable. The cost is cubic in the number of vectors.
-    The CSM holds at most ``CSM_CAPACITY`` items, so this stays fast.
+    Retrieval limits the starting CSM. This cycle's codelet outputs can
+    temporarily raise the count until attention finishes selection.
 
     Labels are numbered by the first vector of each cluster, from 0.
     """

@@ -3,18 +3,21 @@
 ## Summary
 
 A pathway is a chain of codelets with a step strength between each pair.
-When a codelet runs, it boosts the next registered codelet downstream in each chain that contains it.
+When a codelet produces percepts, it boosts the next registered codelet downstream in each chain that contains it.
 The boost raises the stored activation of that codelet, so it tends to run in the next wave or the next cycle.
 The boosted codelet's view of the CSM favors the percepts of the codelet that boosted it.
 
-A19F step 5 replaced the A16 pathway signals.
-The chains are the old-generation data, kept without change of content.
+Each eligible mechanism can compete directly. An incoming boost is optional.
+All members of a parallel wave read the same starting state. Once their results have been
+integrated, the wave publishes its boosts. If two linked mechanisms ran together, the
+recipient keeps the new cue for its next opportunity because it could not see that cue
+when it ran.
 
 Parent: [codelets and attention competition](codelets.md).
 
 ## Data
 
-`workflows/main_cognition/codelet_pathways.py` holds the chains of `private-machine-head/pm/codelets/pathways_detailed.py`.
+`workflows/main_cognition/codelet_pathways.py` combines the earlier chains with direct links between active mechanisms.
 [`get_codelet_pathways`][workflows.main_cognition.codelet_pathways.get_codelet_pathways] returns them by concept, for example `love`, `anxiety`, `curiosity`, or `wrath`.
 A chain alternates codelet names and [`CodeletActivation`][workflows.main_cognition.codelet_pathways.CodeletActivation] steps.
 The old file referenced codelet classes. The copy names each codelet as a string, because the registry holds codelets as data.
@@ -24,6 +27,8 @@ The active links depend on the names in the loaded catalog. Examples in the ship
 - `BlockedGoalFrustration` boosts `DisrespectAttribution` (wrath).
 - `AnalogousEpisodeRecall` boosts `ToMVignetteSimulator` (empathy).
 - `AffiliationDeficitSpike` boosts `VulnerabilityCostAppraisal`. Missing someone can bring up what it would cost to tell them.
+- `BoredomThresholdCross` can bring a `ReturningInterest` back into consideration. That interest can prompt `ExperimentSketcher`, which can cue `SkillBeliefUpdater`. A proposed experiment alone supplies no evidence of improved skill.
+- `PersonalPreference` gives `SharedWorkRhythm` a small boost. A preference can suggest how to contribute when there is already shared work.
 
 Other links cross unregistered names. `TrustCalibration` can reach `GratitudeFocusing` across one skipped codelet.
 The boost lets gratitude compete after trust has come to mind. The current scene still needs a reason for gratitude.
