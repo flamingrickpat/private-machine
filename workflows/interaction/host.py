@@ -309,7 +309,7 @@ class Interaction(CognitiveWorkflow):
                 source_dependencies.update(record.record_id for record in selection.records)
             dependencies = capture_dependencies(view, sorted(source_dependencies),
                 guidance_tick=previous.tick_id, critical_epoch=self.cognitive_control.publication_epoch(),
-                partner_entity_id=partner, scopes=[view.get(key).scope for key in source_ids],
+                partner_entity_id=partner, scopes=[view.get(key).scope for key in source_ids], selected_through_id=max(source_ids),
                 entity_contexts=[context for guidance in base.cycle.situational_guidance
                                  if guidance.partner is not None for context in guidance.partner.entity_contexts])
             identity_text = json.dumps(base.source_fingerprints, sort_keys=True)
@@ -317,11 +317,14 @@ class Interaction(CognitiveWorkflow):
             identity_text += "".join(context.projected_meaning_fingerprint for context in dependencies.entity_contexts)
             identity_text += "".join(source.fingerprint for source in dependencies.sources)
             intention_ids = [goal.id for goal in active_intentions(view) if goal.scope in dependencies.scopes][:8]
-            identity_text += json.dumps([previous.tick_id, intention_ids, dependencies.latest_partner_input_id])
+            identity_text += json.dumps([previous.tick_id, intention_ids, dependencies.latest_partner_input_id,
+                                         dependencies.later_reply_id])
             identity = identity_text.encode("utf-8")
             selection_id = "interaction-" + hashlib.sha256(identity).hexdigest()[:24]
+            reply_id = dependencies.later_reply_id
             request = InteractionRequest(selection_id=selection_id, cycle=base.cycle,
-                                         dependencies=dependencies, intention_ids=intention_ids)
+                                         dependencies=dependencies, intention_ids=intention_ids,
+                                         later_reply=view.get(reply_id).content if reply_id is not None else None)
             self._request: InteractionRequest = request
             self._prepared_selection_id = selection_id
             if self._rejected_selection_id == selection_id:

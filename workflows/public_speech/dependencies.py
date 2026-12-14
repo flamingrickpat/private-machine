@@ -27,7 +27,7 @@ class InteractionContextChanged(GhostConflict):
 
 
 class PartnerFrontierChanged(InteractionContextChanged):
-    """A partner added input after this exchange context was frozen."""
+    """New input or an answer to a later exchange changed the conversation."""
 
 
 class WorkDependencies(BaseModel):
@@ -44,6 +44,10 @@ class WorkDependencies(BaseModel):
     scopes: list[RecordScope] = Field(min_length=1)
     source_ids: list[int]
     latest_partner_input_id: int | None
+    selected_through_id: int | None = Field(default=None,
+        description="Newest actual stimulus of an ordinary choice, excluding background evidence.")
+    later_reply_id: int | None = Field(default=None,
+        description="Last answer committed to a newer exchange with this partner at selection time.")
     entity_contexts: list[EntityContextView] = Field(default_factory=list[EntityContextView],
         description="Original compact entity estimates governing this current-direction choice.")
 
@@ -83,9 +87,34 @@ def latest_partner_input(view: Snapshot, *, partner_entity_id: int | None,
     return latest
 
 
+def later_exchange_reply(view: Snapshot, *, selected_through_id: int | None,
+                         latest_partner_input_id: int | None, partner_entity_id: int | None,
+                         partner_name: str | None, scopes: Sequence[RecordScope]) -> int | None:
+    """Follow explicit exchange resolutions only when an ordinary choice trails its partner.
+
+    A reply to a later question changes what the character might still need to say.
+    It does not by itself resolve an older question. Unrelated public speech, a
+    global generation frontier and acknowledgements of delivery are insufficient.
+    """
+    if selected_through_id is None or latest_partner_input_id is None or latest_partner_input_id <= selected_through_id:
+        return None
+    latest: int | None = None
+    for record in view.all_knoxels.values():
+        if not selected_through_id < record.id <= latest_partner_input_id or not isinstance(record, Feature):
+            continue
+        reply_id = record.metadata.get("public_reply_id")
+        if (isinstance(reply_id, int) and record.metadata.get("exchange_status") == "resolved"
+                and (latest is None or reply_id > latest)
+                and _partner_input(record, partner_entity_id=partner_entity_id,
+                                   partner_name=partner_name, scopes=scopes)):
+            latest = reply_id
+    return latest
+
+
 def capture_dependencies(view: Snapshot, source_ids: Sequence[int], *, guidance_tick: int,
                          critical_epoch: int, partner_entity_id: int | None,
                          scopes: Sequence[RecordScope],
+                         selected_through_id: int | None = None,
                          entity_contexts: Sequence[EntityContextView] = ()) -> WorkDependencies:
     """Keep supplied source meanings and the observed partner frontier.
 
@@ -108,13 +137,19 @@ def capture_dependencies(view: Snapshot, source_ids: Sequence[int], *, guidance_
                     and record.provenance.source_kind in {SourceKind.User, SourceKind.Agent}):
                 partner_name = record.source
                 break
+    newest = latest_partner_input(view, partner_entity_id=partner_entity_id,
+                                  partner_name=partner_name, scopes=selected_scopes)
+    later_reply_id = later_exchange_reply(view, selected_through_id=selected_through_id,
+        latest_partner_input_id=newest, partner_entity_id=partner_entity_id,
+        partner_name=partner_name, scopes=selected_scopes)
+    if later_reply_id is not None and later_reply_id not in selected_ids:
+        selected_ids.append(later_reply_id)
     return WorkDependencies(
         sources=[capture_source(view, key, current_head=key in view.all_knoxels) for key in selected_ids],
         input_commit_ids=sorted(view.commit_ids), guidance_tick=guidance_tick,
         critical_epoch=critical_epoch, partner_entity_id=partner_entity_id, partner_name=partner_name,
         scopes=selected_scopes, source_ids=selected_ids, entity_contexts=list(entity_contexts),
-        latest_partner_input_id=latest_partner_input(view, partner_entity_id=partner_entity_id,
-            partner_name=partner_name, scopes=selected_scopes))
+        latest_partner_input_id=newest, selected_through_id=selected_through_id, later_reply_id=later_reply_id)
 
 
 def validate_dependencies(ghost: MemoryStore, dependencies: WorkDependencies, *,
@@ -146,3 +181,8 @@ def validate_dependencies(ghost: MemoryStore, dependencies: WorkDependencies, *,
             partner_name=dependencies.partner_name, scopes=dependencies.scopes)
         if newest != dependencies.latest_partner_input_id:
             raise PartnerFrontierChanged("New partner input requires a refreshed interaction context.")
+        later_reply_id = later_exchange_reply(current, selected_through_id=dependencies.selected_through_id,
+            latest_partner_input_id=newest, partner_entity_id=dependencies.partner_entity_id,
+            partner_name=dependencies.partner_name, scopes=dependencies.scopes)
+        if later_reply_id != dependencies.later_reply_id:
+            raise PartnerFrontierChanged("Speech answering a later partner input requires a fresh ordinary choice.")

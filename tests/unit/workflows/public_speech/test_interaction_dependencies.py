@@ -105,10 +105,52 @@ class InteractionDependencyTests(unittest.TestCase):
         self.proxy.submit("A separate peer conversation.", speaker="Mara", entity_ref="peer-mara")
         validate_dependencies(self.store, dependencies, current_partner_input=True)
 
+    def test_only_answers_to_later_inputs_from_this_partner_require_refresh(self) -> None:
+        original = self.proxy.submit("What do you think?")
+        source = exchange_record(self.store, original)
+        assert source is not None
+        other = self.proxy.submit("How are you?", speaker="Mara", entity_ref="peer-mara")
+        later = self.proxy.submit("And what did you see?")
+        self.proxy.submit("Tell me when you're ready.")
+        dependencies = capture_dependencies(self.store.snapshot(), [source.id], guidance_tick=1,
+            critical_epoch=0, partner_entity_id=self.partner_id, scopes=[RecordScope()], selected_through_id=source.id)
+        commit_public_reply(self.store, "Well, thanks.", other, commit_id="unrelated")
+        validate_dependencies(self.store, dependencies, current_partner_input=True)
+        commit_public_reply(self.store, "Just the sea.", later, commit_id="same-partner")
+        validate_dependencies(self.store, dependencies, current_partner_input=False)
+        with self.assertRaises(PartnerFrontierChanged):
+            validate_dependencies(self.store, dependencies, current_partner_input=True)
+
+    def test_later_answer_during_story_composition_requires_a_fresh_choice(self) -> None:
+        original = self.proxy.submit("What do you see? What do you do with a long day?")
+        source = exchange_record(self.store, original)
+        assert source is not None
+        later = self.proxy.submit("What did you hit?")
+        dependencies = capture_dependencies(self.store.snapshot(), [source.id], guidance_tick=1,
+            critical_epoch=0, partner_entity_id=self.partner_id, scopes=[RecordScope()], selected_through_id=source.id)
+        request = ActionRequest(partner_entity_id=self.partner_id, partner_name="Jesse", action_origin="interaction",
+            interaction_dependencies=dependencies, stimuli=[Stimulus(knoxel_id=source.id)])
+        draft = build_public_context(self.store, request)
+        reply_id = commit_public_reply(self.store, "Gravel.", later, commit_id="newer", action_origin="task_reply")
+        self.assertIsNotNone(reply_id)
+        with self.assertRaises(PartnerFrontierChanged):
+            build_public_context(self.store, request)
+        with self.assertRaises(PartnerFrontierChanged):
+            commit_public_reply(self.store, "Gravel again.", original, commit_id="duplicate", context=draft)
+        self.assertNotIn("duplicate", self.store.applied_commits)
+        self.assertEqual(self.store.snapshot().get(source.id).metadata["exchange_status"], "pending")
+        refreshed = capture_dependencies(self.store.snapshot(), [source.id], guidance_tick=1,
+            critical_epoch=0, partner_entity_id=self.partner_id, scopes=[RecordScope()], selected_through_id=source.id)
+        self.assertEqual(refreshed.later_reply_id, reply_id)
+        request.interaction_dependencies = refreshed
+        answer = build_public_context(self.store, request)
+        self.assertIsNotNone(commit_public_reply(self.store, "I sit and listen to the rain.", original,
+                                                commit_id="distinct-question", context=answer))
+
     def test_speech_freezes_new_frontier_and_resolves_peer_input(self) -> None:
         correlation = self.proxy.submit("The peer's first line.", speaker="Mara", entity_ref="peer-mara")
         source = exchange_record(self.store, correlation)
-        assert source is not None
+        assert isinstance(source, Feature)
         peer_id = source.entity_id
         dependencies = capture_dependencies(self.store.snapshot(), [source.id], guidance_tick=1,
             critical_epoch=0, partner_entity_id=peer_id, scopes=[RecordScope()])

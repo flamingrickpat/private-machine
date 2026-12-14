@@ -367,7 +367,7 @@ def publication_review(decision: ClaimDecision) -> SpeechReview:
 
     # Keep private intent, generated rationales and quoted text away from the next writer.
     name = decision.request.character
-    if answer.kind == FindingKind.Attribution:
+    if answer.kind == FindingKind.Attribution and second.answer.kind == FindingKind.Attribution:
         direction = f"{name} keeps each choice and statement with its original speaker and respects later corrections."
         result.claim_verdict = ClaimVerdict.Contradicted
     elif answer.kind == FindingKind.Voice:
@@ -402,7 +402,7 @@ def publication_review(decision: ClaimDecision) -> SpeechReview:
     quote = decision.request.spans[answer.line - 1]
     kind = answer.kind
     if answer.line == second.answer.line and answer.kind != second.answer.kind:
-        # Both found a factual problem. Only one thought there was direct counterevidence.
+        # Agree only on the missing support, never on a stronger diagnosis.
         kind = FindingKind.Unsupported
     result.findings = [ReviewFinding(kind=kind.value, quote=quote, severity=FindingSeverity.Critical)]
     result.judgment = "block"

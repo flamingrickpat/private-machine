@@ -49,6 +49,7 @@ class InteractionRequest(BaseModel):
     selection_id: str
     cycle: CycleRequest
     dependencies: WorkDependencies
+    later_reply: str | None = Field(default=None, description="What I already said in answer to a later partner turn.")
     intention_ids: list[int] = Field(default_factory=list[int])
 
 

@@ -9,6 +9,7 @@ from copy import deepcopy
 
 from pm_workflows.python_role import RoleContext
 
+from pm.context_render.budget import evidence_excerpt
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.role_model import role_model
 from pm.records.cycle_records import ActionDecision
@@ -124,6 +125,17 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
         "Example after a concert: \"variants\": [\"Admit you loved the encore, a little sheepishly.\"]. "
         "Example when choosing silence: \"variants\": []. Never write an instruction to stay quiet as a variant. "
         "Return the JSON object alone.")
+    if request.later_reply is not None:
+        # The decision template is filled after this text is appended. Keep
+        # braces in quoted dialogue literal and leave room for the original ask.
+        excerpt = evidence_excerpt(request.later_reply, prefix.settings.input_ceiling // 4)
+        quoted = excerpt.replace("{", "{{").replace("}", "}}")
+        exchange_instruction += (
+            "\nYou are revisiting older input. You already answered a later message from this partner. "
+            "Read your own words below. If they cover the older request, return variants=[] and stay quiet. "
+            "An unanswered part, a distinct personal question or unfinished requested work can still matter. "
+            "In that case choose only what remains, without repeating your report. "
+            f"\nYour later reply was {quoted!r}")
     messages = decide.build_messages(work, phase_prompts("decide"), prefix, group,
                                      exchange_instruction=exchange_instruction)
     check = DecisionCheck(workflow_names=[item.name for item in decide.available_workflows(work)])
@@ -132,7 +144,7 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
     except AnswerAttemptsExhausted as error:
         context.kernel_data.joinpath("interaction-decision-rejected.txt").write_text(format_error(error), encoding="utf-8")
         answer = decide.retained_decision(InteractionDecision, error, check)
-        if not answer.variants:
+        if not answer.variants and request.later_reply is None:
             answer = InteractionDecision(variants=["Answer the partner's latest message from the available evidence."])
     original = answer
     selection = decide.review_selection(context, work, group, original, messages, InteractionDecision, check)

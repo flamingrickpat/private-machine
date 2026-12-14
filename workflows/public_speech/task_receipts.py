@@ -17,6 +17,7 @@ from pydantic import (
 
 from pm.context_render.budget import evidence_excerpt
 from workflows.minecraft.execution_contracts import ActorAcceptance
+from workflows.minecraft_body.call_outcomes import WALK_TOOLS
 from workflows.minecraft_body.journal import read_actor_journal
 from workflows.minecraft_body.spatial import WorldPosition
 from workflows.minecraft_body.world_text import (
@@ -100,6 +101,7 @@ class BodyJournalReturn(BaseModel):
     tool: str
     result: JsonValue
     time: float | None = None
+    revision: int | None = None
 
     @property
     def timestamp(self) -> str:
@@ -191,6 +193,52 @@ class StaircaseResult(MinecraftToolResult):
         return ", ".join(fields)
 
 
+class WalkDiagnostics(BaseModel):
+    target_block: str | None = None
+
+
+class MovementResult(MinecraftToolResult):
+    """The target can differ from the final feet position even on a successful approach."""
+
+    requested: WorldPosition | None = None
+    status: str | None = None
+    diagnostics: WalkDiagnostics | None = None
+    pose_after: WorldPosition | None = None
+
+    def facts(self) -> str:
+        fields = [super().facts()]
+        if self.pose_after is not None and self.final_position is None:
+            fields.append("ended at " + coordinates(self.pose_after))
+        if self.status:
+            fields.append("status " + self.status)
+        if self.requested is not None:
+            block = self.diagnostics.target_block if self.diagnostics else None
+            fields.append(f"target {block or 'position'} at {coordinates(self.requested)}")
+        return ", ".join(fields)
+
+
+class SavedWaypoint(BaseModel):
+    position: WorldPosition
+    dimension: str
+    description: str = ""
+
+
+class WaypointResult(MinecraftToolResult):
+    waypoint: SavedWaypoint | None = None
+
+    def facts(self) -> str:
+        """A saved map label records the worker's words. It cannot verify the terrain."""
+        details = super().facts()
+        if self.ok and self.waypoint is not None:
+            point = self.waypoint
+            details += f", saved waypoint in {point.dimension} at {coordinates(point.position)}"
+            label = " ".join(point.description.split())
+            if label:
+                short = label if len(label) <= 56 else label[:55] + "…"
+                details += f", worker label only {short!r}"
+        return details
+
+
 def recent_body_effects(root: Path) -> tuple[str, ...]:
     """Keep actions, fill spare result slots with exact block checks and interleave dated sightings."""
     result_limit = 8
@@ -232,6 +280,10 @@ def recent_body_effects(root: Path) -> tuple[str, ...]:
                         facts = DiscardResult.model_validate(entry.result).facts()
                     case "minecraft_staircase_down":
                         facts = StaircaseResult.model_validate(entry.result).facts()
+                    case "minecraft_add_waypoint":
+                        facts = WaypointResult.model_validate(entry.result).facts()
+                    case tool if tool in WALK_TOOLS or tool == "minecraft_fine_control":
+                        facts = MovementResult.model_validate(entry.result).facts()
                     case ("minecraft_mine_block" | "minecraft_mine_vein" | "minecraft_drop_item"
                           | "minecraft_build" | "minecraft_craft_item" | "minecraft_inspect_block"):
                         facts = MinecraftToolResult.model_validate(entry.result).facts()
@@ -246,7 +298,8 @@ def recent_body_effects(root: Path) -> tuple[str, ...]:
                     continue
                 facts = "Unsupported server response shape. Effect unverified."
             # History parses the call identity and the leading ok= field of each persisted return.
-            text = f"Server return {journal_id} #{entry.seq} {entry.tool}: {facts} (logged at {entry.timestamp})"
+            instruction = f", instruction revision {entry.revision}" if entry.revision is not None else ""
+            text = f"Server return {journal_id} #{entry.seq} {entry.tool}: {facts}{instruction} (logged at {entry.timestamp})"
             line = BodyJournalLine(order, text)
             if entry.tool == "minecraft_inspect_block":
                 inspection_count += 1
@@ -376,10 +429,10 @@ def render_task_receipt(receipt: TaskReceipt, *, include_admission_observation: 
                 body_report = f"Minecraft worker state {receipt.state}. {receipt.summary}"
     if body_report:
         if receipt.evidence:
-            body_report += (f"\nEarlier Minecraft results{identity}, oldest to newest. Use these for past actions only. "
-                            "For recent actions, include the latest attempts even when they failed. A refused attempt "
-                            "alone proves neither contact nor a broken block. Distinguish it from items you actually "
-                            "handled.\n" + "\n".join(receipt.evidence))
+            body_report += (f"\nEarlier Minecraft results{identity}, oldest to newest. Keep jobs separate. "
+                            "Compare log times with the body snapshot. Later movement changes position without "
+                            "erasing earlier visits. Include recent failed attempts. A refusal alone proves "
+                            "neither contact nor a broken block.\n" + "\n".join(receipt.evidence))
         return body_report
     if receipt.blocked_by_run_id:
         return (f"Task {receipt.workflow_name}{identity} did not start. Resource owner: {receipt.blocked_by_run_id}. "

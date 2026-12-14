@@ -1,4 +1,4 @@
-"""Replay selected fields from run 40b1b057 and the December 13 actor journals."""
+"""Replay selected fields from run 40b1b057 and the December 13–14 actor journals."""
 
 import json
 import unittest
@@ -28,9 +28,19 @@ from workflows.minecraft_body.world_text import (
 )
 from workflows.minecraft_project.schemas import Point
 from workflows.public_speech.body_status import idle_body_receipt
-from workflows.public_speech.minecraft_history import historical_report
+from workflows.public_speech.claim_review import capture_claim_request
+from workflows.public_speech.minecraft_history import (
+    historical_report,
+    select_minecraft_history,
+)
+from workflows.public_speech.public_context import (
+    DialogueTurn,
+    PublicContext,
+    task_lines,
+)
 from workflows.public_speech.reply_recovery import ReplyRecovery
 from workflows.public_speech.task_receipts import (
+    TaskReceipt,
     recent_body_effects,
     render_task_receipt,
 )
@@ -48,6 +58,31 @@ PICKUP = (
 DISCARD = (
     b'{"event":"result","seq":9,"tool":"minecraft_discard_items","result":{"ok":true,'
     b'"discarded_count":1,"inventory_delta":{"changes":[{"item":"sand","before":1,"after":0}]}}}\n'
+)
+# 0a98142f. Before the walk, the server returned a negative status and a
+# positive inventory delta together. Both remain material to the challenge.
+RIDGE_JOURNAL = (
+    b'{"seq":35,"event":"result","tool":"minecraft_walk_to_visible","revision":0,"time":1797239666.3626812,'
+    b'"result":{"ok":true,"status":"reached","final_position":{"x":26.52,"y":61.23,"z":-131.41}}}\n'
+    b'{"seq":51,"event":"result","tool":"minecraft_mine_block","revision":2,"time":1797240028.2163446,'
+    b'"result":{"ok":false,"reason":"target_changed","tool_used":null,"block":{"position":{"x":27,"y":61,"z":-132},'
+    b'"block_name":"gravel"},"inventory_delta":{"changes":[{"item":"flint","before":1,"after":2}]}}}\n'
+    b'{"seq":61,"event":"result","tool":"minecraft_mine_block","revision":3,"time":1797240173.517201,'
+    b'"result":{"ok":true,"inventory_delta":{"changes":[{"item":"gravel","before":0,"after":1}]}}}\n'
+    b'{"seq":62,"event":"result","tool":"minecraft_mine_block","revision":3,"time":1797240175.2450001,'
+    b'"result":{"ok":false,"reason":"target_changed","tool_used":"gravel",'
+    b'"inventory_delta":{"changes":[{"item":"gravel","before":1,"after":2}]}}}\n'
+    b'{"seq":63,"event":"result","tool":"minecraft_mine_block","revision":3,"time":1797240190.136092,'
+    b'"result":{"ok":true,"tool_used":"gravel","inventory_delta":{"changes":[{"item":"gravel","before":2,"after":3}]}}}\n'
+    b'{"seq":67,"event":"result","tool":"minecraft_walk_to_visible","revision":3,"time":1797240219.2950735,'
+    b'"result":{"ok":true,"status":"reached","requested":{"x":20,"y":67,"z":-137},'
+    b'"final_position":{"x":21.65,"y":67,"z":-136.32},"diagnostics":{"target_block":"copper_ore"}}}\n'
+    b'{"seq":69,"event":"result","tool":"minecraft_walk_to_exact","revision":3,"time":1797240267.6471007,'
+    b'"result":{"ok":true,"status":"reached","requested":{"x":26,"y":61,"z":-132},'
+    b'"final_position":{"x":26.51,"y":61,"z":-131.45},"diagnostics":{"target_block":"air"}}}\n'
+    b'{"seq":70,"event":"result","tool":"minecraft_add_waypoint","revision":3,"time":1797240267.9086416,'
+    b'"result":{"ok":true,"waypoint":{"description":"Exposed copper face on ridge ~10 blocks NNW of pit: '
+    b'(20,67,-137) south/east/up faces open","position":{"x":20,"y":67,"z":-137},"dimension":"overworld"}}}\n'
 )
 
 
@@ -181,6 +216,21 @@ class BodyReceiptTests(unittest.TestCase):
         self.assertEqual(len(facts), 2)
         self.assertIn("inventory sand 1 -> 0", facts[-1])
 
+    def test_partial_walk_and_fine_movement_do_not_promote_a_target_or_failed_waypoint(self) -> None:
+        self.journal.write_bytes(
+            b'{"event":"result","seq":19,"tool":"minecraft_walk_to_surface","result":{"ok":false,'
+            b'"status":"no_path","reason":"no_standable_surface","requested":{"x":26,"y":69,"z":-131},'
+            b'"final_position":{"x":72.5,"y":69,"z":-5.5}}}\n'
+            b'{"event":"result","seq":21,"tool":"minecraft_fine_control","result":{"ok":true,'
+            b'"pose_after":{"x":28.3,"y":61.18,"z":-130.37}}}\n'
+            b'{"event":"result","seq":22,"tool":"minecraft_add_waypoint","result":{"ok":false,'
+            b'"reason":"not_connected"}}\n')
+        walk, adjustment, failed = recent_body_effects(self.root)
+        self.assertIn("ended at (72.5, 69.0, -5.5), status no_path, target position at (26.0, 69.0, -131.0)", walk)
+        self.assertIn("ended at (28.3, 61.18, -130.37)", adjustment)
+        self.assertIn("ok=False, not_connected", failed)
+        self.assertNotIn("saved waypoint", failed)
+
 
 class BodyReportTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -204,6 +254,95 @@ class BodyReportTests(unittest.TestCase):
         batch = self.ghost.begin_batch(name, embed=False)
         batch.set_run_receipt(name, dict(run.to_dict()))  # pm-lint: allow PM005 -- durable receipt payload
         self.ghost.commit(batch)
+
+    def historical_job(self, run_id: str, evidence: tuple[str, ...]) -> int:
+        metadata: JsonObject = {
+            "action_id": f"task-reply:{run_id}", "dispatch_payload": {"task_receipt": {
+                "workflow_name": "minecraft", "state": "failed", "run_id": run_id, "evidence": list(evidence)
+            }}
+        }
+        return self.ghost.store_knoxel(ActionSchemaRecord(action_type=ActionType.ToolCallAndReply,
+            content="Report", metadata=metadata)).id  # pm-lint: allow PM005 -- persisted task reply metadata
+
+    def test_challenged_trip_and_current_attempt_reach_speaker_and_reviewer(self) -> None:
+        journal = self.root / "scratch" / "actor-journal.jsonl"
+        journal.write_bytes(PICKUP * 1000 + RIDGE_JOURNAL)
+        prior = recent_body_effects(self.root)
+        self.assertIn("8 of 1008 action results", prior[0])
+        self.historical_job("unrelated", ("Server return unrelated #1 minecraft_inspect_block: ok=True, gravel",))
+        trip = self.historical_job(self.root.name, prior)
+        question = ("Two different reports. Ridge with the waypoint, or still walking? Which one right now? "
+                    "Flint out of gravel with bare hands? Show me the inventory.")
+        source = self.exchange(question)
+        self.historical_job("future", prior)
+        selection = select_minecraft_history(self.ghost.snapshot(), source)
+        assert selection is not None
+        self.assertEqual(selection.available_records, 2)
+        report, = selection.records
+        self.assertEqual(report.record_id, trip)
+        self.assertEqual([result.call_id for result in report.returns],
+                         [f"{self.root.name} #{seq}" for seq in (51, 63, 67, 69, 70)])
+        self.assertEqual(report.omitted_returns, 3)
+        current = self.root / "0103bf83"
+        (current / "scratch").mkdir(parents=True)
+        (current / "scratch" / "actor-journal.jsonl").write_bytes(
+            b'{"seq":6,"event":"result","tool":"minecraft_walk_to_visible","revision":0,"time":1797240518.5834699,'
+            b'"result":{"ok":true,"status":"reached","requested":{"x":20,"y":67,"z":-137},'
+            b'"final_position":{"x":21.65,"y":67,"z":-136.32},"diagnostics":{"target_block":"copper_ore"}}}\n'
+            b'{"seq":8,"event":"result","tool":"minecraft_mine_block","revision":0,"time":1797240533.256691,'
+            b'"result":{"ok":false,"reason":"unharvestable","tool_used":"gravel"}}\n')
+        task = TaskReceipt(workflow_name="minecraft", state="running", run_id=current.name,
+            evidence=recent_body_effects(current), status_source_id=source)
+        context = PublicContext(companion_name="Spamuel", partner_name="Jesse", user_name="Jesse",
+                                task_receipt=task, minecraft_history=selection)
+        writer = "\n".join(task_lines(context))
+        turn = DialogueTurn(speaker="Jesse", text=question, knoxel_id=source)
+        review = capture_claim_request("No ridge. No waypoint.", context, (turn,), (), None)
+        assert review is not None
+        for text in (writer, "\n".join(fact.text for fact in review.facts)):
+            self.assertIn("ok=False, target_changed", text)
+            self.assertIn("inventory flint 1 -> 2, instruction revision 2", text)
+            self.assertIn("ended at (21.65, 67.0, -136.32), status reached, target copper_ore at (20.0, 67.0, -137.0)", text)
+            self.assertIn("ended at (26.51, 61.0, -131.45)", text)
+            self.assertIn("saved waypoint in overworld at (20.0, 67.0, -137.0), worker label only", text)
+            self.assertIn("2026-12-14T09:24:27.908642+00:00", text)
+            self.assertIn("0103bf83 #6 minecraft_walk_to_visible", text)
+            self.assertIn("0103bf83 #8 minecraft_mine_block: ok=False, unharvestable", text)
+            self.assertNotIn("unrelated #", text)
+
+    def test_present_placement_does_not_import_an_old_build_but_recap_can(self) -> None:
+        build = self.historical_job("6e46a11e", (
+            "Server return 6e46a11e #19 minecraft_build: ok=True, placed 2, inventory gravel 4 -> 2",))
+        present = self.exchange("Still not placing? Which block are you putting down right now?")
+        self.assertIsNone(select_minecraft_history(self.ghost.snapshot(), present))
+        recap = self.exchange("What did you build with the gravel?")
+        selected = select_minecraft_history(self.ghost.snapshot(), recap)
+        assert selected is not None
+        self.assertEqual([row.record_id for row in selected.records], [build])
+
+    def test_marker_and_waypoint_share_the_same_evidence(self) -> None:
+        self.historical_job("survey", ("Server return survey #5 minecraft_add_waypoint: ok=True, saved waypoint",))
+        for question in ("Did you leave a marker?", "Where's the waypoint?", "Did you mark it?"):
+            source = self.exchange(question)
+            selected = select_minecraft_history(self.ghost.snapshot(), source)
+            assert selected is not None, question
+            self.assertEqual(selected.records[0].returns[0].call_id, "survey #5")
+
+    def test_multiple_prior_jobs_stay_bounded_and_keep_both_outcomes(self) -> None:
+        for index in range(80):
+            job = f"task-{index}"
+            evidence = tuple(f"Server return {job} #{n} minecraft_walk_to_visible: ok={n % 2 == 0}, "
+                             f"status {'reached' if n % 2 == 0 else 'partial'}" for n in range(80))
+            self.historical_job(job, evidence)
+        source = self.exchange("Recap the trip. Where did you walk?")
+        selected = select_minecraft_history(self.ghost.snapshot(), source)
+        assert selected is not None
+        self.assertEqual(len(selected.records), 6)
+        for record in selected.records:
+            self.assertEqual(len(record.returns), 5)
+            self.assertEqual(record.omitted_returns, 75)
+            self.assertTrue(all(call.call_id.startswith(record.run_id + " #") for call in record.returns))
+            self.assertEqual({call.facts.split(",")[0] for call in record.returns}, {"ok=True", "ok=False"})
 
     def test_idle_uses_latest_admitted_task_for_the_same_requester_and_scope(self) -> None:
         self.exchange("dig")

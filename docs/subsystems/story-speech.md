@@ -87,6 +87,15 @@ The generation instruction asks for a reply to the current message and only the 
 The original roles and required transcript remain intact.
 The [focused local checks](context-planning.md#empty-history-records) cover normal history, empty history, empty-prefill recovery, review repair, and committed replies.
 
+## Overlapping answers
+
+An ordinary reply can still be in preparation when another answer reaches
+the same partner. If that answer addresses a later input, the host rechecks
+the decision before staging and again before publication. The refreshed
+choice sees the answer and can stay silent or address a separate unanswered
+point. An answer to another partner does not cancel the exchange. A task
+receipt or deliberate follow-up has its own reason to speak.
+
 ## Agentic review
 
 Story and Assistant share a [publication decision][workflows.public_speech.speech_review.publication_review]. A greeting can pass immediately. For other drafts the host numbers the speaker's words, labels the observations and receipts with E, and labels public speech with D.
@@ -95,6 +104,12 @@ Review v5 requires the current question and offers the writer's fitted spoken hi
 The reviewer checks present state and completed events separately. A job starting does not establish a result. An empty inventory today does not erase yesterday's work. A conversation can establish who made a choice and whether they changed their mind. For example, when a partner switches from walking to taking the train, the later statement supports the new plan. Neither statement establishes that they arrived.
 
 Minecraft body samples, worker assignments and dated steps have distinct meanings. A cached sample can be older than a worker result. A fresh observation takes precedence for what it actually measured. The [recent journal results][workflows.public_speech.task_receipts.recent_body_effects] keep actions in order and fill spare slots with exact block checks. The time on a journal entry is when the return was logged. A missing inspection leaves that cell unverified.
+
+Movement records distinguish the requested block from the position reached.
+A saved waypoint establishes a marker. Its label comes from the worker.
+A later return trip can explain why a player is back in a pit after visiting
+a ridge. The writer and reviewer both receive the dated evidence, including
+failed attempts. Earlier jobs stay separate from the current assignment.
 
 | First reading | Next step |
 | --- | --- |
@@ -105,6 +120,12 @@ Minecraft body samples, worker assignments and dated steps have distinct meaning
 Both readings use the serving model with reasoning disabled. They can share mistakes. Each gets up to two attempts by default. The host checks that cited labels were displayed and resolves quotes directly from the draft. The receipt records the primary build and any confirmation build. Offline Story grading retains its own multi-finding format.
 
 The [decision][workflows.public_speech.claim_review.ClaimDecision] requires agreement on the kind of intervention. A speaker switch and a break in character cannot confirm each other. Two factual findings can agree that a correction is needed even if only one found direct counterevidence. In that case the shared finding records an unsupported claim.
+
+A measured job report can present an earlier job's result as new work.
+One reader may attribute the action to the earlier job and cite its record.
+If the other reader finds the same passage unsupported, the writer gets
+one request to clarify what happened. This rule excludes chat citations,
+image rows, authorized deception and disagreements about different passages.
 
 Normally both readers must flag the same numbered passage. A reply about a Minecraft task with a body reading, or a reply with a successful fresh observation, can spread an invented result over several sentences. One reader might flag “I placed the roof” and another “Now the whole room is covered.” If both independently find a material factual error, the host requests one rewrite and records both passages separately. A cached observation in ordinary conversation grants no such exception. A private deception always retains the same-passage requirement.
 

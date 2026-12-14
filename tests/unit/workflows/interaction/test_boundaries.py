@@ -40,6 +40,8 @@ from workflows.interaction.steps import prepare_work
 from workflows.main_cognition.host import MainCogLoop, MainCognitionOptions
 from workflows.main_cognition.schemas import ActionDispatch, RouteChoice, TriageItem, TriageResult
 from workflows.memory_consolidation.artifact_consolidation import Consolidator
+from workflows.public_speech.dependencies import PartnerFrontierChanged
+from workflows.public_speech.publication import acknowledge_reply, commit_public_reply
 from workflows.public_speech.publication_control import ReplySuperseded
 from workflows.public_speech.user_input import UserInputProxy
 
@@ -153,6 +155,29 @@ class InteractionBoundaryTests(unittest.TestCase):
         with self.assertRaises(GhostConflict):
             self.module.accept_selection(self.quiet_receipt(request))
         self.assertEqual(interaction_receipts(self.store.recovery_snapshot(capture=False)), {})
+
+    def test_answer_to_later_message_invalidates_deferred_reply_before_staging(self) -> None:
+        older = self.submit("What are you hitting? Is there wood?")
+        newer = self.submit("Any wood? What happened while you were quiet?")
+        request = self.request([older])
+        receipt = InteractionReceipt(selection_id=request.selection_id,
+            source_ids=[item.knoxel_id for item in request.cycle.stimuli], outcome=InteractionOutcome.Reconsider,
+            decision=InteractionDecision(variants=["Answer the question while considering the work."]),
+            dependencies=request.dependencies, route=RouteChoice(action_type="ToolCallAndReply", workflow_name="self_management"))
+        text = "I'm hitting stone. There's no wood in reach."
+        reply_id = commit_public_reply(self.store, text, newer.correlation_id, commit_id="newer-report", action_origin="task_reply")
+        assert reply_id is not None
+        acknowledge_reply(self.store, reply_id)
+        with self.assertRaisesRegex(PartnerFrontierChanged, "later partner input"):
+            self.module.accept_selection(receipt)
+        self.assertNotIn(request.selection_id, self.store.applied_commits)
+        self.assertEqual(self.module.remaining_inputs([older, newer]), [older])
+        refreshed = self.request([older])
+        self.assertNotEqual(refreshed.selection_id, request.selection_id)
+        self.assertEqual(refreshed.later_reply, text)
+        self.assertIn(reply_id, refreshed.dependencies.source_ids)
+        self.module.accept_selection(self.quiet_receipt(refreshed))
+        self.assertFalse(self.module.remaining_inputs([older, newer]))
 
     def test_input_during_preparation_returns_both_messages_to_interaction(self) -> None:
         """Pause at the real preparation boundary after the view has frozen, before selection."""

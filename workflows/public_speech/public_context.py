@@ -542,7 +542,7 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         interaction_dependencies = capture_dependencies(view, sorted(ids),
             guidance_tick=prior.guidance_tick, critical_epoch=prior.critical_epoch,
             partner_entity_id=request.partner_entity_id, scopes=prior.scopes,
-            entity_contexts=entity_contexts)
+            selected_through_id=prior.selected_through_id, entity_contexts=entity_contexts)
     return PublicContext(
         companion_name=ghost.get_companion_name(), user_name=ghost.get_user_name(),
         partner_name=request.partner_name or ghost.get_user_name(),

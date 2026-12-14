@@ -205,6 +205,33 @@ class GradedClaimReviewTests(unittest.TestCase):
         self.request.selected_action = "Bluff about the tower."
         self.assertFalse(ClaimDecision(self.request, first, second).confirmed)
 
+    def test_old_work_passed_off_as_current_needs_two_readers_on_the_same_claim(self) -> None:
+        self.request.draft = "The worker placed two gravel. I'm still there."
+        self.request.body_report = True
+        self.request.minecraft_task = True
+        self.request.history_coverage = "One prior job."
+        self.request.facts = (ClaimFact(text="Body snapshot at 09:00. Gravel in hand."),
+                              ClaimFact(text="Earlier job placed two gravel.", record_id=73))
+        self.grant = ClaimGrant(request=self.request, displayed=frozenset({"E1", "E2", "question"}))
+        earlier = self.reading("attribution", 1, "E2")
+        missing = self.reading("unsupported", 1, build_id="other")
+        for pair in ((earlier, missing), (missing, earlier)):
+            review = publication_review(ClaimDecision(self.request, pair[0], pair[1]))
+            self.assertEqual("block", review.judgment)
+            self.assertTrue(review.false_task_result)
+            self.assertEqual(["unsupported"], [finding.kind for finding in review.findings])
+            self.assertEqual((73,), review.reviewed_evidence_ids)
+            self.assertNotIn("original speaker", review.director_notes[0])
+        for other in (self.reading("unsupported", 2), self.reading("slip", 1), self.reading("voice", 1)):
+            self.assertFalse(ClaimDecision(self.request, earlier, other).confirmed)
+        for source in ("D1", "E1"):
+            self.assertFalse(ClaimDecision(self.request, self.reading("attribution", 1, source), missing).confirmed)
+        self.request.body_report = False
+        self.assertFalse(ClaimDecision(self.request, earlier, missing).confirmed)
+        self.request.body_report = True
+        self.request.selected_action = "Bluff about the shelter."
+        self.assertFalse(ClaimDecision(self.request, earlier, missing).confirmed)
+
     def test_assignment_and_milestone_are_separate_from_body_measurements(self) -> None:
         context = PublicContext(companion_name="Spamuel", partner_name="Jesse", user_name="Jesse")
         body = context.capabilities.minecraft

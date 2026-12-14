@@ -494,7 +494,24 @@ class ClaimDecision:
             if first.line == second.line:
                 return True
             return not self.request.selected_action and self.request.measured_reply
-        return first.line == second.line and first.kind == second.kind
+        if first.line != second.line:
+            return False
+        if first.kind == second.kind:
+            return True
+        # A previous job's receipt can establish who did the work without
+        # supporting a claim that the current job did it again. Keep this
+        # exception local to a measured report and a dated history citation.
+        if ({first.kind, second.kind} != {FindingKind.Attribution, FindingKind.Unsupported}
+                or not self.request.body_report or not self.request.measured_reply
+                or self.request.selected_action or not self.request.history_coverage):
+            return False
+        citation = first.source if first.kind == FindingKind.Attribution else second.source
+        if not citation.startswith("E"):
+            return False
+        number = int(citation[1:])
+        if any(image.number == number for image in self.request.images):
+            return False
+        return self.request.facts[number - 1].record_id is not None
 
     @property
     def reviewed_evidence_ids(self) -> tuple[int, ...]:

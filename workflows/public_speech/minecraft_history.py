@@ -33,6 +33,7 @@ RECIPE = Path(__file__).with_name("minecraft_history.yaml")
 class Effect(StrEnum):
     Build = "build"
     Movement = "movement"
+    Waypoint = "waypoint"
     Combat = "combat"
     Inventory = "inventory"
     Observation = "observation"
@@ -42,8 +43,10 @@ def tool_effect(tool: str) -> Effect:
     name = tool.removeprefix("minecraft_")
     if name.startswith(("build", "place", "break")):
         return Effect.Build
-    if name.startswith(("walk", "go_to", "navigate", "follow", "jump")):
+    if name.startswith(("walk", "go_to", "navigate", "follow", "jump", "fine_control")):
         return Effect.Movement
+    if name == "add_waypoint":
+        return Effect.Waypoint
     if name.startswith(("attack", "fight")):
         return Effect.Combat
     if name.startswith(("mine", "collect", "craft", "equip", "drop", "eat", "use_item", "harvest")):
@@ -68,7 +71,8 @@ class MinecraftHistoryRecord(BaseModel):
     omitted_returns: int = 0
 
     def render(self) -> str:
-        details = [f"[Record {self.record_id}, {self.observed_at.isoformat(' ')} UTC, run {self.run_id}]"]
+        details = [(f"[Record {self.record_id}, world time {self.observed_at.isoformat(' ')} UTC, "
+                    f"earlier run {self.run_id}] These results apply to this job only.")]
         if self.summary:
             details.append("Worker account (attributed): " + self.summary)
         if self.verification:
@@ -101,9 +105,9 @@ class MinecraftHistorySelection(BaseModel):
             return []
         omitted = self.available_records - len(self.records)
         evidence = [f"Minecraft history as recorded then ({omitted} other matching-period reports outside this selection). "
-                 "Report effects in the past tense. Attribute any worker-only detail as recollection. "
-                 "Matching objects, causes of death, and present conditions each need their own observation. "
-                 "These selected locations and times cover only part of the world."]
+                    "Report effects in the past tense. A later location does not disprove an earlier visit. "
+                    "Attribute worker-only detail as recollection. Matching objects, causes of death, and present "
+                    "conditions each need their own observation. These reports are partial."]
         evidence.extend(record.render() for record in self.records)
         return evidence
 
@@ -176,29 +180,41 @@ class HistoryQuestion(BaseModel):
     effects: frozenset[Effect]
     broad: bool
     latest_attempt: bool = False
+    compare_current: bool = False
     period_start: datetime | None
     period_end: datetime
 
     @classmethod
     def read(cls, text: str, as_of: datetime) -> HistoryQuestion | None:
         words = set(re.findall(r"[\w-]+", text.casefold()))
-        if not words.intersection({"what", "which", "did", "didn't", "was", "were", "got", "report", "check",
-                "remember", "recap", "ledger", "since", "yesterday", "still", "ever", "built", "actually", "changed"}):
+        # A question about a block being placed now needs the current job's receipts.
+        # Only bring in previous jobs when the question also asks about the past.
+        built = words & {"built", "placed", "constructed"}
+        moved = words & {"walked", "moved", "went", "reached", "traveled", "travelled", "visited"}
+        marked = words & {"marked", "waypoint", "waypoints"}
+        fought = words & {"attacked", "killed", "died", "respawned", "fought"}
+        handled = words & {"carried", "mined", "harvested", "picked", "pocketed", "dropped", "crafted", "collected"}
+        retrospective = words & {"did", "was", "were", "got", "reports", "remember", "recap", "ledger", "since",
+            "yesterday", "earlier", "ever", "changed", "last", "latest", "past", "previous", "today", "recently",
+            "said", "claimed", "reported", "saved", "happened"}
+        if not (retrospective or built or moved or marked or fought or handled):
             return None
         effects: set[Effect] = set()
-        if words & {"built", "build", "placed", "place", "shed", "windbreak", "block", "blocks", "constructed"}:
+        if built or words & {"build", "place", "shed", "windbreak", "block", "blocks"}:
             effects.add(Effect.Build)
-        if words & {"walked", "moved", "went", "walk", "reached", "traveled", "travelled"}:
+        if moved or words & {"walk", "walking", "visit"}:
             effects.add(Effect.Movement)
-        if words & {"attacked", "attack", "kill", "killed", "die", "died", "death", "respawned", "fought"}:
+        if marked or words & {"marker", "markers", "mark"}:
+            effects.add(Effect.Waypoint)
+        if fought or words & {"attack", "kill", "die", "death"}:
             effects.add(Effect.Combat)
-        if words & {"inventory", "carried", "mined", "harvested", "picked", "pocket", "pocketed", "dropped", "crafted", "collected"}:
+        if handled or words & {"inventory", "pocket"}:
             effects.add(Effect.Inventory)
         broad = bool(words & {"minecraft", "world", "ledger", "trip", "expedition", "blocks"})
-        if not broad and not effects and not words.intersection({"waypoint", "husk", "cobblestone", "respawn", "sand", "bush", "stick"}):
+        if not broad and not effects and not words.intersection({"husk", "cobblestone", "respawn", "sand", "bush", "stick"}):
             return None
         if broad and not effects:
-            effects.update((Effect.Build, Effect.Movement, Effect.Combat, Effect.Inventory))
+            effects.update((Effect.Build, Effect.Movement, Effect.Combat, Effect.Inventory, Effect.Waypoint))
         day_start = as_of.replace(hour=0, minute=0, second=0, microsecond=0)
         start = None
         end = as_of
@@ -215,10 +231,14 @@ class HistoryQuestion(BaseModel):
                 start = as_of - timedelta(hours=hours)
         terms = frozenset(distinctive_terms(text)) - {"world", "actually", "what", "still", "report", "built", "moved",
             "died", "ever", "minecraft", "changed", "things", "idea", "describing", "happened", "ledger", "last", "latest",
-            "most", "recent", "attempt", "build", "place", "yesterday", "today", "past", "days", "hours", "tried"}
+            "most", "recent", "attempt", "build", "place", "yesterday", "today", "past", "days", "hours", "tried",
+            "marker", "markers", "mark", "marked", "leave", "waypoints", "walked", "visited", "visit",
+            "earlier", "previous", "recently"}
         latest = bool(re.search(r"\b(?:latest|last|most recent) (?:attempt|build|run|try)\b", text.casefold()))
+        compare_current = (not broad and start is None and "ever" not in words
+                           and bool(words & {"now", "currently", "still"}))
         return cls(terms=terms, effects=frozenset(effects), broad=broad, latest_attempt=latest,
-            period_start=start, period_end=end)
+            compare_current=compare_current, period_start=start, period_end=end)
 
 
 @dataclass(order=True, frozen=True, slots=True)
@@ -235,6 +255,7 @@ class RankedReturn:
     score: float
     index: int
     facet: tuple[Effect, str] = field(compare=False)
+    matches: frozenset[str] = field(compare=False)
 
 
 def selection_facet(call: HistoricalReturn, worker_outcome: str) -> tuple[Effect, str]:
@@ -285,7 +306,8 @@ class MinecraftHistoryInput(BaseModel):
         frequencies: Counter[str] = Counter()
         seen_terms: dict[int, set[str]] = {}  # pm-lint: allow PM004 -- matched question terms keyed by memory record ID
         for record in self.records:
-            text = record.summary + " " + record.verification + " " + " ".join(call.facts for call in record.returns)
+            text = record.summary + " " + record.verification + " " + " ".join(
+                call.tool + " " + call.facts for call in record.returns)
             terms = self.question.terms.intersection(distinctive_terms(text))
             seen_terms[record.record_id] = set(terms)
             frequencies.update(terms)
@@ -317,6 +339,12 @@ class MinecraftHistoryInput(BaseModel):
             remaining = [row for row in remaining if row.record_id != best.record_id and row.record.run_id != best.record.run_id]
             covered.update(best.facets)
             selected.append(RankedHistory(0, best.observed_at, best.record_id, best.record, best.facets))
+            if self.question.compare_current and self.question.effects <= {effect for effect, _ in covered}:
+                # When reconciling a current report, older tasks sharing only the
+                # same nouns are tempting but misleading evidence of new progress.
+                matched = seen_terms[best.record_id]
+                remaining = [row for row in remaining if row.observed_at >= best.observed_at
+                             or not seen_terms[row.record_id] < matched]
         records = tuple(row.record for row in sorted(selected))
         return MinecraftHistorySelection(source_id=self.source_id, query=self.query, recipe=recipe,
             records=records, available_records=len(self.records))
@@ -326,29 +354,42 @@ class MinecraftHistoryInput(BaseModel):
         for index, call in enumerate(record.returns):
             effect = tool_effect(call.tool)
             score = 5 * int(effect in self.question.effects)
-            score += len(self.question.terms.intersection(distinctive_terms(call.facts)))
+            matches = self.question.terms.intersection(distinctive_terms(call.facts))
+            score += len(matches)
             if call.tool == "minecraft_inspect_block" and Effect.Build in self.question.effects:
                 score += 4
             if "body_busy" in call.facts:
                 score -= 4
             if call.tool == "minecraft_observe" and "inventory " in call.facts:
                 score += 1
-            returns.append(RankedReturn(score, index, selection_facet(call, record.worker_outcome)))
-        # Cover different operations before spending more slots on another return of the same kind.
+            returns.append(RankedReturn(score, index, selection_facet(call, record.worker_outcome), matches))
+        # Cover success and failure for each requested operation first. A second
+        # relevant result (e.g. the outward trip before the return home) is more
+        # informative than an unrelated operation from the same job.
         ordered = sorted(returns, reverse=True)
         retained: set[int] = set()
         covered: set[tuple[Effect, str]] = set()
         for row in ordered:
+            if self.question.effects and row.facet[0] not in self.question.effects:
+                continue
             if row.facet in covered:
                 continue
             covered.add(row.facet)
             retained.add(row.index)
             if len(retained) == recipe.returns_per_record:
                 break
+        # Repeated mentions of one object (e.g. every inventory delta) should
+        # not crowd out newer steps in the sequence after that object is covered.
+        covered_terms: set[str] = set()
         for row in ordered:
-            if len(retained) == recipe.returns_per_record:
-                break
-            retained.add(row.index)
+            if row.index in retained:
+                covered_terms.update(row.matches)
+        while len(retained) < min(recipe.returns_per_record, len(ordered)):
+            choices = [RankedReturn(row.score - len(row.matches & covered_terms), row.index,
+                                    row.facet, row.matches) for row in ordered if row.index not in retained]
+            best = max(choices)
+            retained.add(best.index)
+            covered_terms.update(best.matches)
         calls = tuple(HistoricalReturn(call_id=call.call_id, tool=call.tool, facts=evidence_excerpt(call.facts, 230))
                       for index, call in enumerate(record.returns) if index in retained)
         return MinecraftHistoryRecord(record_id=record.record_id, observed_at=record.observed_at, run_id=record.run_id,
