@@ -135,7 +135,9 @@ class SelfManagementTests(unittest.TestCase):
 
 class SelfManagementModuleTests(unittest.TestCase):
     def test_captured_direct_alias_updates_the_existing_run(self):
-        capture = json.loads((PROJECT_ROOT / "test_data/captures/alpha/game-existing-run-alias.json").read_text(encoding="utf-8"))["request"]
+        # Retain the routing fields of the original alpha capture (24092646^),
+        # without the accompanying memory and personality records.
+        capture = json.loads(Path(__file__).with_name("game-existing-run-alias.json").read_text(encoding="utf-8"))
         with TemporaryDirectory() as tmp:
             ghost = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"))
             module = SelfManagement("self_management", Application(BusSystem(), []), None,
