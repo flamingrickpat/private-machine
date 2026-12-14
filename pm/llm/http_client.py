@@ -7,6 +7,8 @@ Neither response bodies nor credentials appear in transport error messages.
 
 Chat responses use a per-prompt response sequence. Seeds are random and do
 not affect cache keys. A cache hit does not establish endpoint readiness.
+Busy SQLite transactions retry locally, including commit failures. A response
+already received stays with its original call throughout storage retries.
 
 :func:`wait_until_ready` extends the same endless wait to the readiness and
 tokenizer probes that do not go through :class:`JsonClient`.
@@ -14,29 +16,29 @@ tokenizer probes that do not go through :class:`JsonClient`.
 from __future__ import annotations
 
 import asyncio
-import secrets
 import json
-import sqlite3
-from contextlib import closing, nullcontext
-import sys
 import logging
+import secrets
+import sqlite3
+import sys
 from collections.abc import Awaitable
+from contextlib import closing, nullcontext
 from pathlib import Path
 from threading import Event
 from typing import TypeVar
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import JsonValue, TypeAdapter, BaseModel, ValidationError
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
-from pm.utils.llm_validation import format_error
-from pm.llm.compiler_exchange import HttpExchange, StudyPostBudget
-from pm.llm.config import Connection
-from pm.llm.prompt_log import ConversationCache, conversation_cache
 from pm.llm.cache import completion_hash
-from pm.llm.call_receipt import CallReceipt
-from pm.llm.prompt_images import store_prompt_images
+from pm.llm.call_receipt import CallReceipt, PromptWriteWait
+from pm.llm.compiler_exchange import HttpExchange, StudyPostBudget
 from pm.llm.concurrency import AdmissionRequest, connection_admission
+from pm.llm.config import Connection
+from pm.llm.prompt_images import store_prompt_images
+from pm.llm.prompt_log import ConversationCache, conversation_cache
+from pm.utils.llm_validation import format_error
 
 #: A value returned by one awaited endpoint operation.
 T = TypeVar("T")
@@ -199,6 +201,40 @@ class EndpointRetry:
         await cancellable(asyncio.sleep(self.delay_seconds), self.cancel)
 
 
+async def prepare_prompt(database: Path, request_hash: str, payload: JsonValue, cancel: Event | None) -> bytes | None:
+    """Serialize a prompt lookup and its first insertion, including any associated media."""
+    wait = PromptWriteWait("preparing prompt", cancel)
+    while True:
+        try:
+            with closing(sqlite3.connect(database, timeout=0)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("CREATE TABLE IF NOT EXISTS prompts(hash TEXT PRIMARY KEY, request TEXT NOT NULL, completion BLOB)")
+                row = db.execute("SELECT completion FROM prompts WHERE hash=?", (request_hash,)).fetchone()
+                if row is not None:
+                    return row[0]
+                db.execute("CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY, content BLOB NOT NULL)")
+                stored = store_prompt_images(db, payload)
+                request = json.dumps(stored, ensure_ascii=False, separators=(",", ":"))  # pm-lint: allow PM007 -- SQLite wire request JSON
+                db.execute("INSERT INTO prompts(hash,request) VALUES (?,?)", (request_hash, request))
+            return None
+        except sqlite3.OperationalError as error:
+            await wait.wait(error)
+
+
+async def save_completion(database: Path, request_hash: str, response: bytes, cancel: Event | None) -> None:
+    """Retry only the local update, after rollback and close, even when commit itself was busy."""
+    wait = PromptWriteWait("saving completion", cancel)
+    while True:
+        try:
+            with closing(sqlite3.connect(database, timeout=0)) as db, db:
+                result = db.execute("UPDATE prompts SET completion=? WHERE hash=?", (response, request_hash))
+                if result.rowcount != 1:
+                    raise RuntimeError(f"Missing prompt for completed request {request_hash}.")
+            return
+        except sqlite3.OperationalError as error:
+            await wait.wait(error)
+
+
 class JsonClient:
     """Share cancellable transient waits across compatible model endpoints.
 
@@ -261,7 +297,7 @@ class JsonClient:
                 headers["X-OpenRouter-Cache"] = "false"
         # The read timeout includes time queued inside a local inference server.
         receipt = CallReceipt(self.database if chat else None, self.connection.model,
-                              exchange.attempt_id if exchange is not None else None)
+                              exchange.attempt_id if exchange is not None else None, cancel=cancel)
         async with receipt, httpx.AsyncClient(timeout=httpx.Timeout(self.connection.request_timeout_seconds, connect=10.0)) as client:
             retries = 0
             while True:
@@ -279,25 +315,15 @@ class JsonClient:
                                 assert payload is not None
                                 request_hash = completion_hash(self.connection.base_url, payload)
                                 receipt.request_hash = request_hash
-                                self.database.parent.mkdir(parents=True, exist_ok=True)
-                                with closing(sqlite3.connect(self.database)) as db, db:
-                                    db.execute("create table if not exists prompts(hash text primary key, request text not null, completion blob)")
-                                    row = db.execute("select completion from prompts where hash=?", (request_hash,)).fetchone()
-                                    if row is None:
-                                        db.execute("create table if not exists media(id text primary key, content blob not null)")
-                                        stored = store_prompt_images(db, payload)
-                                        db.execute("insert or ignore into prompts(hash,request) values (?,?)",
-                                                   (request_hash, json.dumps(stored, ensure_ascii=False, separators=(",", ":"))))
-                                    conversation = conversation_cache() or self.conversation
-                                    previous_hash = conversation.previous_hash
-                                    conversation.previous_hash = request_hash
-                                    if cached_chat and previous_hash != request_hash and row is not None:
-                                        content, = row
-                                        if content is not None:
-                                            self.cache_hits += 1
-                                            receipt.cached = True
-                                            receipt.response = content
-                                            return TypeAdapter(dict[str, JsonValue]).validate_json(content)
+                                content = await prepare_prompt(self.database, request_hash, payload, cancel)  # pm-lint: allow PM005 -- exact HTTP wire payload
+                                conversation = conversation_cache() or self.conversation
+                                previous_hash = conversation.previous_hash
+                                conversation.previous_hash = request_hash
+                                if cached_chat and previous_hash != request_hash and content is not None:
+                                    self.cache_hits += 1
+                                    receipt.cached = True
+                                    receipt.response = content
+                                    return TypeAdapter(dict[str, JsonValue]).validate_json(content)
                             if self.study_budget is not None and exchange is None:
                                 study_reservation = self.study_budget.reserve(route, None)
                             if exchange is None:
@@ -368,8 +394,7 @@ class JsonClient:
                             raise provider_error
                         if request_hash is not None and self.database is not None:
                             receipt.response = response.content
-                            with closing(sqlite3.connect(self.database)) as db, db:
-                                db.execute("update prompts set completion=? where hash=?", (response.content, request_hash))
+                            await save_completion(self.database, request_hash, response.content, cancel)
                         return TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_python(data)
                 # Exhaustion is only reachable through an explicit diagnostic
                 # bound. Production keeps the same request until cancellation.
