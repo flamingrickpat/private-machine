@@ -1,6 +1,12 @@
 {
-  "next_id": 28,
+  "next_id": 29,
   "cards": [
+    {
+      "id": 28,
+      "title": "Restore natural healing and disable Babymode survival meters in simulations",
+      "description": "The previous profile kept Spamuel at 0.8 HP with full hunger on Babymode 0.7.0. With the installed server settings, a copy recovered to 20 HP after two meals through MCP. Verified a fresh world and the seven-day launcher preflight. Evidence in .runtime/regen1214/README.md.",
+      "status": "done"
+    },
     {
       "id": 27,
       "title": "Harden the public speech reviewer against missed material claims",
