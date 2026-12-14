@@ -20,6 +20,7 @@ from simulation.local_world import LocalWorld, Settings, SetupError
 from simulation.personas import CANON, DEFAULT_RUNS, canon_home, write_home
 from simulation.plans import ScenarioPlan
 from simulation.source import SimulationConfigOverrides, copy_simulation_config
+from simulation.templates import SimulationTemplate
 
 
 class Installation(Settings):
@@ -69,6 +70,24 @@ def prepare_seed(checkpoint: Path | None, destination: Path) -> Path:
     return destination
 
 
+def open_ended_minecraft_plan(template: SimulationTemplate) -> ScenarioPlan:
+    """Keep the original cast, actor perspective and one invitation per body for free play."""
+    plan = template.plan
+    if plan is None:
+        raise SetupError("Open-ended play requires a versioned Minecraft scenario.")
+    openings = [next(step for step in plan.steps if step.target == member.id).model_copy()
+                for member in template.participants]
+    for step in openings:
+        step.at = plan.start_time
+    opening_facts = {key for step in openings for key in step.fact_ids}
+    facts = [fact.model_copy() for fact in plan.facts if fact.id in opening_facts]
+    for fact in facts:
+        fact.at = plan.start_time
+    return ScenarioPlan(title=plan.title, brief=f"{plan.title}. Ongoing survival play.",
+                        start_time=plan.start_time, facts=facts, steps=openings,
+                        director=plan.director, open_ended_minecraft=True)
+
+
 def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_services: bool, resume: bool) -> bool:
     config = config.resolve()
     if not config.is_file():
@@ -85,16 +104,10 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
     campaign = BaselineCampaign(run_id, config, scenario)
     run = campaign.runs[0]
     if installation.open_ended_minecraft:
-        plan = run.template.plan
-        if scenario not in (Scenario.Coplay, Scenario.Multiplayer) or plan is None:
+        if scenario not in (Scenario.Coplay, Scenario.Multiplayer):
             raise SetupError("Open-ended play requires a versioned Minecraft scenario.")
-        openings = [next(step for step in plan.steps if step.target == member.id)
-                    for member in run.template.participants]
-        steps = [step.model_copy(update={"at": plan.start_time}) for step in openings]
-        opening_facts = {key for step in steps for key in step.fact_ids}
-        facts = [fact.model_copy(update={"at": plan.start_time}) for fact in plan.facts if fact.id in opening_facts]
-        run.template.plan = ScenarioPlan(title=plan.title, brief="Ongoing survival play with Jesse.",
-            start_time=plan.start_time, facts=facts, steps=steps, director=plan.director, open_ended_minecraft=True)
+        run.template.plan = open_ended_minecraft_plan(run.template)
+        run.template.brief = run.template.plan.brief
     if installation.time_multiplier is not None:
         run.template.time_multiplier = installation.time_multiplier
     root = DEFAULT_RUNS / "instances" / run.root.name

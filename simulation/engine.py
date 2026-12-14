@@ -668,7 +668,7 @@ class RunEngine:
             self.request.wait(.25)
 
     def minecraft_player_turn(self, turn: int) -> Step:
-        """Invite each player on entry, then revisit play every half hour of story time."""
+        """Check in by chat every half hour without assigning the human a Minecraft body."""
         openings = self.plan.steps
         opening = openings[turn % len(openings)]
         if turn < len(openings):
@@ -677,10 +677,11 @@ class RunEngine:
                         if row.get("delivery_id") == self.minecraft_turn_id(turn - 1))
         return Step(id=f"free-play-{turn}", at=previous.timestamp + timedelta(minutes=30),
                     target=opening.target, speaker=opening.speaker,
-                    instruction="You are playing Minecraft together. Pick up where your conversation left off.",
-                    actor_intent="Use what the player told you to suggest a concrete next survival goal. "
-                                 "Give work in progress room to finish. Ask what happened if you haven't heard.",
-                    completion="Deliver one player message.")
+                    instruction="Catch up by chat on your companion's Minecraft session. "
+                                "Pick up where your conversation left off.",
+                    actor_intent="Use what your companion told you. You can ask how things went, suggest "
+                                 "a survival goal or talk about your own day. Give ongoing work room to finish.",
+                    completion="Deliver one chat message.")
 
     def minecraft_turn_id(self, turn: int) -> str:
         """Identify an open-play invitation across controller restarts."""

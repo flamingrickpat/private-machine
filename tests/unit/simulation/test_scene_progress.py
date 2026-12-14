@@ -20,6 +20,7 @@ from simulation.plans import (
     facts_for_scene,
     future_facts,
 )
+from simulation.simulation_launcher import open_ended_minecraft_plan
 from simulation.templates import DailyPlan, DayRequest, SimulationTemplate
 
 
@@ -218,6 +219,20 @@ class SceneProgressTests(unittest.TestCase):
             assert template.plan is not None
             self.assertTrue(all(fact.at is None for fact in template.plan.facts))
             self.assertEqual(len({step.at for step in template.plan.steps}), 6)
+
+    def test_free_play_preserves_remote_jesse_and_invites_only_the_companion_bodies(self) -> None:
+        directory = REPO_ROOT / "test_data/simulation/baseline-v1"
+        for scenario in ("jesse-spamuel-minecraft", "two-spamuels-minecraft"):
+            template = SimulationTemplate.model_validate_json((directory / f"{scenario}.json").read_bytes())
+            assert template.plan is not None
+            free = open_ended_minecraft_plan(template)
+            self.assertEqual(free.director.actor_guidance, template.director.actor_guidance)
+            self.assertIn("she/her", free.director.actor_guidance)
+            self.assertIn("no avatar", free.director.actor_guidance)
+            self.assertEqual([step.target for step in free.steps], [body.id for body in template.participants])
+            self.assertTrue(all(step.speaker == "Jesse" and step.at == free.start_time for step in free.steps))
+            self.assertTrue(all(fact.at == free.start_time for fact in free.facts))
+            self.assertTrue(all(fact.at is None for fact in template.plan.facts))
 
     def test_a_fact_cannot_be_credited_twice_by_different_scenes(self) -> None:
         later = Step(

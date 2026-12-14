@@ -1,6 +1,10 @@
 # Two Spamuels in Minecraft
 
-See how two companions coordinate in a shared world.
+Spamuel 1 and Spamuel Alpha are the two players on the server. Jesse (she/her)
+texts them from her phone while she’s away from her PC. She has no avatar,
+inventory or view of either screen. Each message goes to the
+[player named in the scene][simulation.engine.RunEngine.minecraft_recipient]. Jesse learns
+what each companion saw or built from their chat messages.
 
 Use PowerShell in the `private-machine` folder. First [install the Minecraft
 mods and MCP](simulation-minecraft-server.md). Those steps create
@@ -14,9 +18,15 @@ notepad config.yaml
 ```
 
 Set the chat and embedding endpoints in `config.yaml`. See [model configuration](../models.md).
-The example simulation requires a capped OpenRouter key. For local inference, set
-`require_capped_openrouter_key: false` in `config_simulation.yaml`.
-Leave `base_checkpoint: null` to start from the synthetic Spamuel canon.
+In `config_simulation.yaml`, set `base_checkpoint: null` to give both companions
+separate homes from the same [synthetic Spamuel canon][simulation.simulation_launcher.prepare_seed].
+Preflight stops if a configured checkpoint path points to a missing file.
+
+The default plan covers six scenes over three story days. For ongoing play,
+set `open_ended_minecraft: true` in the same file. The [launcher][simulation.simulation_launcher.open_ended_minecraft_plan]
+keeps one opening request per player. Jesse’s scheduled check-ins then alternate
+between players every 30 minutes of story time. She can reply to either
+companion between check-ins.
 
 ## Start the simulation
 

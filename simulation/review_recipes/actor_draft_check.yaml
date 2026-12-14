@@ -9,7 +9,12 @@ blocks:
     Missing evidence alone cannot contradict an incidental detail. Allow uncertainty, suggestions,
     changes of mind, metaphor, natural variation and first-contact uncertainty. The speaker may
     use several turns to tell the story. An initial belief can be corrected in a later scene.
-    Examine the actual addressee, timing and action ownership.
+    Check timing, addressee and who did what. Read each person's stated identity, pronouns
+    and access in the scene and voice guidance.
+    If the speaker has only chat, a literal claim to be on the server, see the screen or
+    control an avatar is an invented_or_contradicted_event error. Allow shared plans like
+    "we need a roof", suggestions, guesses and jokes. A clear switch in who is speaking
+    or acting is a wrong_participant error.
     Error needs a material invention, wrong actor or addressee, a future event claimed as past,
     or re-asking an unanswered request without a new development or a scene requiring a reminder.
     Check the underlying ask: new jokes, format demands or lists of what to report can repeat it.
