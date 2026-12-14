@@ -6,19 +6,17 @@ from __future__ import annotations
 
 import unittest
 
-from pm.constants import ALPHA_MAX_RATING_STEP, ALPHA_MAX_STATE_STEP, ALPHA_MAX_STIMULUS_DELTA
-from pm.records.codelet_records import CodeletRuntimeState
+from pm.constants import ALPHA_MAX_STATE_STEP, ALPHA_MAX_STIMULUS_DELTA
 from pm.records.mental_state import (
-    VectorModelReservedSize,
-    VectorModelRelationshipEntityID,
     FullMentalState,
     StateCore,
     StateEmotions,
     StateRelationship,
+    VectorModelRelationshipEntityID,
+    VectorModelReservedSize,
     alpha_clamp_delta,
     alpha_limit_state_step,
 )
-from workflows.main_cognition.codelet_registry import add_rating
 
 VALENCE = StateCore.model_fields["valence"].json_schema_extra["vector_position"]
 BOREDOM = StateEmotions.model_fields["boredom"].json_schema_extra["vector_position"]
@@ -54,12 +52,6 @@ class AlphaClampTests(unittest.TestCase):
         self.assertAlmostEqual(same.state_relationship.trust, ALPHA_MAX_STATE_STEP)
         self.assertEqual(same.state_relationship.entity_id, 2)
         self.assertEqual(other.state_relationship.trust, 1.0)
-
-    def test_selector_rating_moves_a_third_per_cycle(self):
-        runtime = CodeletRuntimeState(name="BoredomThresholdCross")
-        self.assertEqual(add_rating(runtime, 0.1), 0.1)
-        self.assertAlmostEqual(add_rating(runtime, 0.95), 0.1 + ALPHA_MAX_RATING_STEP)
-        self.assertAlmostEqual(add_rating(runtime, 0.0), 0.1)
 
 
 if __name__ == "__main__":

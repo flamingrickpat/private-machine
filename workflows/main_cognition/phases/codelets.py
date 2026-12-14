@@ -9,8 +9,8 @@ Port of the codelet part of ``GhostCodelets.cognitive_cycle`` in
    and the group shards with their tails, the feeling, and the new stimuli),
    and an acknowledgement. Calls share the selected story records. The
    renderer applies the image limit across the story and each codelet's view.
-2. Score every registered codelet
-   (:func:`~workflows.main_cognition.codelet_registry.activation_score`).
+2. Freeze the situation and each eligible codelet's random draw for this cycle
+   (:class:`~workflows.main_cognition.codelet_registry.CodeletCompetition`).
 3. The selector call rates the top candidates. Each rating adds to the
    stored activation (port of ``AgentSelectCodelets``; the old code
    iterated the ratings without ``.items()``). The selector first names the
@@ -38,7 +38,7 @@ Port of the codelet part of ``GhostCodelets.cognitive_cycle`` in
 Model calls run in worker threads. Embeddings and every change of the CSM or
 the codelet state happen in the phase thread, in run order, so results are
 repeatable. An exhausted codelet is recorded as rejected. A deliberate quiet conversion
-consumes activation without creating a percept or boosting a pathway.
+counts as a use without creating a percept or boosting a pathway.
 """
 from __future__ import annotations
 
@@ -88,8 +88,8 @@ from workflows.main_cognition.percept_conversion import PerceptEvidence, Percept
 from workflows.main_cognition.vignette import VignetteRequest, consider_partner, new_partner_speech_ids
 from pm.llm.prompt_compiler import CompilerRuntime
 from workflows.main_cognition.codelet_registry import (
-    CodeletDefinition, activation_score, add_rating, apply_pathway_boost, fill,
-    load_definitions, mark_fired, pathway_boosts, ranked, wave_sizes,
+    CodeletCompetition, CodeletDefinition, add_rating, apply_pathway_boost, fill,
+    load_definitions, mark_fired, pathway_boosts, wave_sizes,
 )
 from workflows.main_cognition.csm_view import Embedder, StoredVectors, render_story, story_line, story_tokens
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
@@ -97,7 +97,7 @@ from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.appraise import partner_entity
 from workflows.main_cognition.phases.model import optional_answer, complete_prose, phase_prompts
 from workflows.main_cognition.schemas import (
-    ActivationScore, AgentCodeletJob, CodeletOutput, CodeletRatings, CodeletRun, CodeletsResult, CodeletVariant,
+    AgentCodeletJob, CodeletOutput, CodeletRatings, CodeletRun, CodeletsResult, CodeletVariant,
     RecordView,
 )
 from workflows.main_cognition.story_prefix import StoryPrefix
@@ -364,7 +364,7 @@ def integrate(work: CycleWork, embedder: Embedder | StoredVectors, definition: C
     For each variant: mini-appraise each percept, enter the percepts and the
     recommendation into the CSM, and endorse the records that the variant is
     about. Mark the codelet as fired. The wave's boosts follow in
-    :func:`apply_wave_boosts` after every recipient has spent its earlier activation.
+    :func:`apply_wave_boosts` after every recipient has consumed its earlier precursors.
     """
     if result.validation_failure:
         codelets.runs.append(CodeletRun(codelet=job.codelet, mode=job.mode, wave=job.wave, score=job.score,
@@ -452,7 +452,6 @@ def collect(context: RoleContext, work: CycleWork, prompts: PhasePrompts) -> Cod
     frame = CodeletFrame(story, prompts)
     embedder = Embedder(context, work.records)
     rng = random.Random(f"{request.run_id}:codelets")
-    tick = provisional_tick(work)
     registry = work.state.codelets
     stimulus_kinds = [item.kind for item in request.stimuli]
     situation = embedder.text(render_story(
@@ -461,13 +460,11 @@ def collect(context: RoleContext, work: CycleWork, prompts: PhasePrompts) -> Cod
     vectors = embedder.prefetch(definitions[name].signature_text(frame.companion, frame.entity) for name in eligible)
     signatures = {name: vectors[definitions[name].signature_text(frame.companion, frame.entity)] for name in eligible}
 
-    def score(names: list[str]) -> list[ActivationScore]:
-        return ranked([activation_score(definitions[name], registry.runtime(name), tick=tick,
-                                        stimulus_kinds=stimulus_kinds, state=work.state.mental_state,
-                                        similarity=cosine(signatures[name], situation), rng=rng)
-                       for name in names])
-
-    codelets.scores = score(eligible)
+    codelets.ranking_seed = f"{request.run_id}:codelet-rank"
+    similarities = {name: cosine(signatures[name], situation) for name in eligible}
+    competition = CodeletCompetition.prepare(definitions, stimulus_kinds, work.state.mental_state,
+                                              similarities, codelets.ranking_seed)  # pm-lint: allow PM005 -- cosine by name
+    codelets.scores = competition.rank(registry, eligible, codelets.budget)
     candidates = [definitions[item.codelet] for item in codelets.scores[:CODELET_SELECTOR_CANDIDATES]]
     codelets.echo_ids = echoes(work, embedder)
     answer = select(context, work, frame, candidates, codelets.echo_ids)
@@ -482,7 +479,7 @@ def collect(context: RoleContext, work: CycleWork, prompts: PhasePrompts) -> Cod
     bias = compute_attention_bias(work.state.mental_state)
     for wave, size in enumerate(wave_sizes(codelets.budget, CODELET_WAVES), start=1):
         waiting = [name for name in eligible if name not in ran]
-        chosen = score(waiting)[:size]
+        chosen = competition.rank(registry, waiting, codelets.budget)[:size]
         embedder.prefetch_records(work.state.csm.items)
         jobs: list[CodeletJob] = []
         for item in chosen:

@@ -1435,6 +1435,8 @@ class MainCogLoop(CognitiveWorkflow):
             codelet_runs=[CodeletRunRef.model_validate(run.model_dump(include=set(CodeletRunRef.model_fields)))
                           for run in codelets.runs],
             codelet_ratings=dict(codelets.ratings),
+            codelet_similarities={item.codelet: item.vector for item in codelets.scores},  # pm-lint: allow PM005 -- cosine by name
+            codelet_ranking_seed=codelets.ranking_seed,
             selector_patterns=codelets.patterns, echo_ids=list(codelets.echo_ids),
             pathway_boosts=[PathwayBoostRef.model_validate(boost.model_dump(include=set(PathwayBoostRef.model_fields)))
                             for boost in codelets.pathway_boosts],

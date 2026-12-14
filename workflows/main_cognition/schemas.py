@@ -562,7 +562,8 @@ class CodeletOutput(BaseModel):
 class ActivationScore(BaseModel):
     """The activation score of one codelet and its parts, for the trace.
 
-    See ``workflows.main_cognition.codelet_registry.activation_score``.
+    ``score`` is the unrounded rank value after subtracting ``fatigue``
+    and adding the signed ``noise``. See ``CodeletCompetition.rank``.
     """
 
     codelet: str = ""
@@ -572,9 +573,9 @@ class ActivationScore(BaseModel):
     state: float = 0.0
     vector: float = 0.0
     base: float = 0.0
-    recency: float = 0.0
+    recent_use: float = 0.0
+    fatigue: float = 0.0
     noise: float = 0.0
-    cooling: bool = False
 
 
 class PathwayBoost(BaseModel):
@@ -639,6 +640,7 @@ class CodeletsResult(BaseModel):
     definitions_digest: str = ""
     budget: int = 0
     scores: list[ActivationScore] = Field(default_factory=list[ActivationScore])
+    ranking_seed: str = ""
     ratings: dict[str, float] = Field(default_factory=dict[str, float])
     patterns: str = ""
     echo_ids: list[int] = Field(default_factory=list[int])

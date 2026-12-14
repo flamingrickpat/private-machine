@@ -81,26 +81,19 @@ ATTENTION_WINNERS_BROAD = 3  # Structures per shard that can win at a broad aper
 CODELET_OUTPUT_VARIANTS = 1  # Number of output variants that each codelet returns.
 DECISION_VARIANTS = 1  # Number of decision variants for each stimulus group.
 CODELET_BASE_ACTIVATION = 0.5  # Initial base-level activation of a codelet.
-CODELET_COOLDOWN_TICKS = 2  # Ticks after a run with a reduced activation score (old CodeletRuntime default).
 PATHWAY_SKIP_DECAY = 0.5  # Pathway strength factor for each unregistered codelet that a chain skips.
 PATHWAY_BOOST_SCALE = 0.25  # Stored activation that a pathway step of strength 1.0 adds. Old strengths are 1.4 to 1.9.
 
-# Codelet activation score (port of ActivationFactors in private-machine-head/pm/codelets/codelet.py).
-# score = W_ACTIVATION * stored + W_STIMULUS * stimulus + W_STATE * state + W_VECTOR * cosine
-#         + W_BASE * base - W_RECENCY * recency + W_RANDOM * noise, then the cooldown factor, clamped to [0, 1].
-CODELET_W_ACTIVATION = 1.0  # Weight of the stored activation (selector ratings and pathway boosts).
+# Codelet competition. Both half-lives count main cognition cycles, regardless of other activity.
+CODELET_SUPPORT_HALF_LIFE = 1.0  # Longer carries interests farther and slows changes of subject.
+CODELET_USE_HALF_LIFE = 3.0  # Longer makes fatigue build and recede more slowly.
+CODELET_RANK_TEMPERATURE = 0.08  # Gumbel noise as a fraction of the score range. Zero keeps ties in catalogue order.
 CODELET_W_STIMULUS = 0.35  # Weight of the stimulus match (1 when a current stimulus kind fits the codelet).
 CODELET_W_STATE = 0.2  # Weight of the match between the mental state and the codelet families.
 CODELET_W_VECTOR = 0.25  # Weight of the cosine similarity of signature and situation embeddings.
 CODELET_W_BASE = 0.2  # Weight of the base-level activation (attentional learning).
-CODELET_W_RECENCY = 0.05  # Weight of the recency penalty 1 / (1 + ticks since the last run).
-CODELET_W_RANDOM = 0.05  # Weight of the uniform noise in [0, 1) that prevents deadlocks.
-CODELET_COOLDOWN_FACTOR = 0.25  # Score factor while a codelet is in its cooldown.
-CODELET_ACTIVATION_DECAY = 0.5  # Factor for each cycle on the stored activation.
-CODELET_MAX_ACTIVATION = 1.0  # Upper bound of the stored activation.
 CODELET_BASE_LEARN_RATE = 0.1  # Part of the distance to 1.0 that a workspace entry adds to base-level activation.
 CODELET_BASE_FORGET = 0.995  # Factor for each cycle that slowly lowers base-level activation.
-CODELET_SELECTOR_WEIGHT = 0.5  # Stored activation that a selector rating of 1.0 adds.
 CODELET_SELECTOR_CANDIDATES = 62  # Let one selector call rate the full companion catalog. Triage limits execution separately.
 CODELET_ECHO_SIMILARITY = 0.5  # Embedding cosine at which an earlier line of the same speaker echoes the newest line. story_continuation replay: the four deferrals scored 0.51-0.59, most unrelated lines 0.36-0.40, one unrelated line 0.51. The selector reads the lines and judges them, so a false echo costs little.
 CODELET_BUDGET_DEFAULT = 4  # Codelet runs of a cycle when triage sets no budget.
@@ -162,16 +155,14 @@ EXPECTATION_EMOTION_GAIN = 0.35  # Joy (better) or sadness (worse) change for an
 # ##   These limits are hard failsafes for the first owner run with the     ##
 # ##   real persona. They hide the symptom, not the cause. In the A19F      ##
 # ##   review run, one stimulus moved core valence from +0.78 to -1.0 in    ##
-# ##   one tick, and the boredom codelet jumped to 0.95 on a tease.         ##
+# ##   one tick.                                                           ##
 # ##   The real fix is a tuned affect design (D27: sigma floor, gain,       ##
-# ##   half-life, appraisal calibration) and a calibrated codelet           ##
-# ##   selector. When that is done, DELETE this block and every use of      ##
+# ##   half-life, appraisal calibration). Then remove this block and        ##
 # ##   the ALPHA_* names (grep ALPHA_).                                     ##
 # ##                                                                        ##
 # ############################################################################
 ALPHA_MAX_STIMULUS_DELTA = 1.0 / 3.0  # ALPHA ONLY. Largest absolute delta of one record (stimulus appraisal, percept, expectation) on one EMA axis. The EMA reader clamps every sample, old stored ones too.
 ALPHA_MAX_STATE_STEP = 1.0 / 3.0  # ALPHA ONLY. Largest change of one mental state axis (core affect, every emotion including boredom, needs, relationship) from one cycle to the next.
-ALPHA_MAX_RATING_STEP = 1.0 / 3.0  # ALPHA ONLY. Largest change of the codelet selector rating of one codelet (for example BoredomThresholdCross) from its previous rating.
 # ############################################################################
 
 # Regulation mode. The appraise phase maps the appraisal and the accepted state to one mode.

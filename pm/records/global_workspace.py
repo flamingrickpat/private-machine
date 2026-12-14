@@ -105,6 +105,9 @@ class CycleTrace(BaseModel):
     codelet_budget: int = 0
     codelet_runs: list[CodeletRunRef] = Field(default_factory=list)
     codelet_ratings: dict[str, float] = Field(default_factory=dict)
+    # Older turns predate capture of the transient signature comparisons and ranking seed.
+    codelet_similarities: dict[str, float] = Field(default_factory=dict)  # pm-lint: allow PM004 -- cosine by eligible codelet name
+    codelet_ranking_seed: str = ""
     selector_patterns: str = ""
     echo_ids: list[int] = Field(default_factory=list)
     pathway_boosts: list[PathwayBoostRef] = Field(default_factory=list)

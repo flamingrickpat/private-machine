@@ -12,39 +12,29 @@ Port of ``CodeletSignature``, ``CodeletRuntime``, ``ActivationFactors``, and
 - The functions here are pure. They make no model calls and do no I/O,
   except :func:`load_definitions`, which reads the definitions file.
 
-Fixes of old bugs:
-
-- The old score used the cosine *distance* of signature and situation as a
-  match. This port uses the cosine similarity.
-- The old recency term ``1 - 1 / (1 + dt)`` grew with the time since the
-  last run, so it penalized codelets that had not run for a long time. This
-  port uses ``1 / (1 + dt)``, which penalizes a recent run.
-- The old state match was a placeholder that always returned 0. This port
-  matches the codelet families to the typed mental state
-  (:func:`family_state_match`).
+At intake the stored support and recent use decay separately. The selector
+adds one rating sample per candidate. Pathways can add unbounded support
+between waves. A completed run adds one use sample. Scoring never spends
+support, advances the averages, or rounds a candidate into a tie.
 """
 from __future__ import annotations
 
 import hashlib
 import math
 import random
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from pm.constants import (
-    ALPHA_MAX_RATING_STEP,
-    CODELET_ACTIVATION_DECAY,
     CODELET_BASE_FORGET,
     CODELET_BASE_LEARN_RATE,
-    CODELET_COOLDOWN_FACTOR,
-    CODELET_MAX_ACTIVATION,
-    CODELET_SELECTOR_WEIGHT,
-    CODELET_W_ACTIVATION,
+    CODELET_RANK_TEMPERATURE,
+    CODELET_SUPPORT_HALF_LIFE,
+    CODELET_USE_HALF_LIFE,
     CODELET_W_BASE,
-    CODELET_W_RANDOM,
-    CODELET_W_RECENCY,
     CODELET_W_STATE,
     CODELET_W_STIMULUS,
     CODELET_W_VECTOR,
@@ -60,7 +50,7 @@ from workflows.main_cognition.codelet_pathways import CodeletActivation, get_cod
 from workflows.main_cognition.codelet_percepts import CodeletFamily
 from workflows.main_cognition.schemas import ActivationScore, PathwayBoost
 
-#: The shipped definitions of the twelve selected codelets.
+#: The shipped definitions of the companion codelets.
 DEFAULT_DEFINITIONS = Path(__file__).resolve().parent / "codelets.yaml"
 
 
@@ -189,100 +179,98 @@ def family_state_match(families: list[CodeletFamily], state: FullMentalState) ->
 
 # ---- activation -----------------------------------------------------------
 
-def cooling(runtime: CodeletRuntimeState, tick: int) -> bool:
-    """Return True while the codelet is in its cooldown after its last run."""
-    return runtime.last_fired_tick is not None and tick - runtime.last_fired_tick < runtime.cooldown_ticks
+SUPPORT_RETENTION = 2.0 ** (-1.0 / CODELET_SUPPORT_HALF_LIFE)
+USE_RETENTION = 2.0 ** (-1.0 / CODELET_USE_HALF_LIFE)
 
 
-def activation_score(definition: CodeletDefinition, runtime: CodeletRuntimeState, *, tick: int,
-                     stimulus_kinds: list[str], state: FullMentalState, similarity: float,
-                     rng: random.Random) -> ActivationScore:
-    """Return the activation score of one codelet for this cycle.
+@dataclass(frozen=True, slots=True)
+class CodeletCue:
+    """One cycle's contextual evidence and one independent draw shared by all waves."""
 
-    Port of ``CodeletExecutor.activation_score``. The parts:
+    stimulus: float
+    state: float
+    vector: float
+    draw: float
 
-    - ``stored``: the stored activation (selector ratings, pathway boosts).
-    - ``stimulus``: 1 when the cycle has a stimulus whose kind the codelet
-      accepts, else 0.
-    - ``state``: :func:`family_state_match`.
-    - ``vector``: ``similarity``, the cosine similarity of the signature
-      embedding and the situation embedding, clamped to [0, 1].
-    - ``base``: the base-level activation.
-    - ``recency``: ``1 / (1 + ticks since the last run)``, or 0 before the
-      first run.
-    - ``noise``: uniform in [0, 1) from ``rng``.
-
-    The weighted sum uses the ``CODELET_W_*`` constants. During the cooldown
-    the sum is multiplied by ``CODELET_COOLDOWN_FACTOR``. The score is
-    clamped to [0, 1].
-    """
-    accepted = [kind for kind in stimulus_kinds if not definition.stimulus_kinds or kind in definition.stimulus_kinds]
-    stimulus = 1.0 if accepted else 0.0
-    state_match = family_state_match(definition.families, state)
-    vector = max(0.0, min(1.0, similarity))
-    recency = 0.0 if runtime.last_fired_tick is None else 1.0 / (1.0 + max(0, tick - runtime.last_fired_tick))
-    noise = rng.random()
-    total = (CODELET_W_ACTIVATION * runtime.activation + CODELET_W_STIMULUS * stimulus + CODELET_W_STATE * state_match
-             + CODELET_W_VECTOR * vector + CODELET_W_BASE * runtime.base_activation
-             - CODELET_W_RECENCY * recency + CODELET_W_RANDOM * noise)
-    is_cooling = cooling(runtime, tick)
-    if is_cooling:
-        total *= CODELET_COOLDOWN_FACTOR
-    return ActivationScore(codelet=definition.name, score=round(max(0.0, min(1.0, total)), 4),
-                           stored=round(runtime.activation, 4), stimulus=stimulus, state=round(state_match, 4),
-                           vector=round(vector, 4), base=round(runtime.base_activation, 4),
-                           recency=round(recency, 4), noise=round(noise, 4), cooling=is_cooling)
+    def support(self, runtime: CodeletRuntimeState) -> float:
+        """Combine persistent interest with the current situation and learned baseline."""
+        return (runtime.activation + CODELET_W_STIMULUS * self.stimulus + CODELET_W_STATE * self.state
+                + CODELET_W_VECTOR * self.vector + CODELET_W_BASE * runtime.base_activation)
 
 
-def ranked(scores: list[ActivationScore]) -> list[ActivationScore]:
-    """Return the scores from highest to lowest. Equal scores keep their order."""
-    return sorted(scores, key=lambda item: -item.score)
+@dataclass(frozen=True, slots=True)
+class CodeletCompetition:
+    """Rank the eligible catalogue repeatedly without resampling or advancing either EMA."""
+
+    cues: dict[str, CodeletCue]  # pm-lint: allow PM004 -- one frozen cue per eligible codelet name
+
+    @classmethod
+    def prepare(cls, definitions: dict[str, CodeletDefinition],  # pm-lint: allow PM004 -- loaded catalogue by stable name
+                stimulus_kinds: list[str], state: FullMentalState,
+                similarities: dict[str, float], seed: str) -> CodeletCompetition:  # pm-lint: allow PM004 -- signature cosine by eligible name
+        """Freeze each eligible codelet's evidence, independent of job order and model sampling."""
+        cues: dict[str, CodeletCue] = {}  # pm-lint: allow PM004 -- one entry per eligible name
+        for name, similarity in similarities.items():
+            definition = definitions[name]
+            matches = any(not definition.stimulus_kinds or kind in definition.stimulus_kinds for kind in stimulus_kinds)
+            # Sample a Gumbel quantile strictly inside (0, 1), including for an all-zero bit draw.
+            rng = random.Random(f"{seed}:{name}")
+            quantile = (rng.getrandbits(52) + 0.5) / (2 ** 52)
+            cues[name] = CodeletCue(stimulus=float(matches), state=family_state_match(definition.families, state),
+                                    vector=max(0.0, min(1.0, similarity)), draw=-math.log(-math.log(quantile)))
+        return cls(cues)  # pm-lint: allow PM005 -- the catalogue name identifies each cue
+
+    def rank(self, registry: CodeletRegistryState, waiting: list[str], budget: int) -> list[ActivationScore]:
+        """Price recent use in units of the strongest support for this cycle's available slots.
+
+        Recompute after each wave to include incoming pathway boosts. Keep the
+        same draw for each contender. Only the spread of the current scores
+        changes the noise scale. Equal scores can still compete in a flat field.
+        """
+        if not waiting:
+            return []
+        support = {name: self.cues[name].support(registry.runtime(name)) for name in waiting}
+        strongest = sorted(support.values(), reverse=True)[:max(1, budget)]
+        price = math.fsum(strongest) / len(strongest)
+        scores: list[ActivationScore] = []
+        for name, value in support.items():
+            runtime = registry.runtime(name)
+            cue = self.cues[name]
+            fatigue = runtime.recent_use * price
+            scores.append(ActivationScore(codelet=name, score=value - fatigue, stored=runtime.activation,
+                                          stimulus=cue.stimulus, state=cue.state, vector=cue.vector,
+                                          base=runtime.base_activation, recent_use=runtime.recent_use, fatigue=fatigue))
+        spread = max(item.score for item in scores) - min(item.score for item in scores)
+        for item in scores:
+            item.noise = CODELET_RANK_TEMPERATURE * spread * self.cues[item.codelet].draw
+            item.score += item.noise
+        if spread == 0.0 and CODELET_RANK_TEMPERATURE > 0.0:
+            return sorted(scores, key=lambda item: -self.cues[item.codelet].draw)  # pm-lint: allow PM003 -- flat-field sort key
+        return sorted(scores, key=lambda item: -item.score)  # pm-lint: allow PM003 -- descending numerical sort key
 
 
 def decay_registry(registry: CodeletRegistryState) -> None:
-    """Decay every codelet by one cycle.
+    """Advance the two moving averages and slow learning once, at main-cycle intake.
 
-    The stored activation keeps ``CODELET_ACTIVATION_DECAY`` of its value.
-    The base-level activation keeps ``CODELET_BASE_FORGET`` of its value, so
-    it falls slowly (LIDA attentional learning).
+    An absent codelet still loses momentum and recovers from recent use.
+    Ratings and executions supply the new samples later in this same cycle.
     """
     for runtime in registry.codelets.values():
-        runtime.activation *= CODELET_ACTIVATION_DECAY
+        runtime.activation *= SUPPORT_RETENTION
+        runtime.recent_use *= USE_RETENTION
         runtime.base_activation *= CODELET_BASE_FORGET
 
 
-def add_activation(runtime: CodeletRuntimeState, amount: float) -> None:
-    """Add ``amount`` to the stored activation, bounded by ``CODELET_MAX_ACTIVATION``."""
-    runtime.activation = max(0.0, min(CODELET_MAX_ACTIVATION, runtime.activation + amount))
-
-
-def add_rating(runtime: CodeletRuntimeState, rating: float) -> float:
-    """Add a selector rating (0 to 1) times ``CODELET_SELECTOR_WEIGHT`` to the stored activation.
-
-    !!! ALPHA RUN ONLY: TEMPORARY FAILSAFE. FIX PROPERLY LATER. !!!
-    The rating moves at most ``ALPHA_MAX_RATING_STEP`` from the previous
-    rating of the same codelet. In the A19F review run the selector rated
-    BoredomThresholdCross 0.95 on a tease. So a codelet can rise over some
-    cycles of repetition, but one cycle cannot spike it. The real fix is a
-    calibrated selector. Returns the rating that was applied.
-    """
-    if runtime.last_rating is not None:
-        rating = max(runtime.last_rating - ALPHA_MAX_RATING_STEP,
-                     min(runtime.last_rating + ALPHA_MAX_RATING_STEP, rating))
-    runtime.last_rating = rating
-    add_activation(runtime, CODELET_SELECTOR_WEIGHT * rating)
-    return rating
+def add_rating(runtime: CodeletRuntimeState, rating: float) -> None:
+    """Add the fresh selector sample once. Pathways may independently carry support above one."""
+    runtime.activation += (1.0 - SUPPORT_RETENTION) * rating
 
 
 def mark_fired(runtime: CodeletRuntimeState, tick: int, percept_ids: list[int]) -> None:
-    """Record one run. Port of ``CodeletExecutor.on_commit``.
-
-    The stored activation returns to 0, because the codelet spent it. The
-    precursor ids are cleared, because the codelet has seen them.
-    """
+    """Count a completed run, even a quiet one. Spend the seen precursors and retain interest."""
     runtime.last_fired_tick = tick
     runtime.total_runs += 1
-    runtime.activation = 0.0
+    runtime.recent_use += 1.0 - USE_RETENTION
     runtime.last_percept_ids = list(percept_ids)
     runtime.precursor_ids = []
 
@@ -359,28 +347,25 @@ def pathway_boosts(source: str, registered: set[str], pathways: dict[str, list[C
 def apply_pathway_boost(registry: CodeletRegistryState, boost: PathwayBoost) -> None:
     """Add ``PATHWAY_BOOST_SCALE * strength`` to the target and record its precursors."""
     runtime = registry.runtime(boost.target)
-    add_activation(runtime, PATHWAY_BOOST_SCALE * boost.strength)
+    runtime.activation += PATHWAY_BOOST_SCALE * boost.strength
     runtime.precursor_ids = list(dict.fromkeys([*runtime.precursor_ids, *boost.precursor_ids]))
 
 
 __all__ = [
+    "CodeletCompetition",
     "CodeletDefinition",
     "CodeletDefinitions",
     "DEFAULT_DEFINITIONS",
     "family_state_pressure",
     "LoadedDefinitions",
-    "activation_score",
-    "add_activation",
     "add_rating",
     "apply_pathway_boost",
-    "cooling",
     "decay_registry",
     "family_state_match",
     "fill",
     "load_definitions",
     "mark_fired",
     "pathway_boosts",
-    "ranked",
     "reinforce",
     "wave_sizes",
 ]

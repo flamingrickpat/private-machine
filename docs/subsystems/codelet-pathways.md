@@ -41,7 +41,7 @@ The boost lets gratitude compete after trust has come to mind. The current scene
 2. Walk downstream. Each unregistered codelet on the way multiplies the strength by `PATHWAY_SKIP_DECAY` (0.5).
 3. The first registered codelet gets the boost. A chain without a registered successor gives no boost.
 
-[`apply_pathway_boost`][workflows.main_cognition.codelet_registry.apply_pathway_boost] adds `PATHWAY_BOOST_SCALE * strength` to the stored activation of the target, up to `CODELET_MAX_ACTIVATION`.
+[`apply_pathway_boost`][workflows.main_cognition.codelet_registry.apply_pathway_boost] adds `PATHWAY_BOOST_SCALE * strength` to the stored activation of the target. Several sources can contribute in one cycle.
 It also adds the percepts of the run to the target's `precursor_ids` (port of `precursor_dict`).
 `SituationalModel.snapshot_for` gives those records the bonus `CSM_PRECURSOR_BONUS`.
 
@@ -52,7 +52,7 @@ The additive boost of the next registered codelet keeps the chain order and has 
 ## State
 
 The boosts change `CycleState.codelets`, so they survive to the next cycle.
-The stored activation decays by `CODELET_ACTIVATION_DECAY` in every cycle.
+Each boost fades with [the interest it supports](codelets.md#registry-state-and-activation).
 A run of the boosted codelet clears its precursor ids.
 The frame metadata of each tick records the boosts under `pathway_boosts`.
 

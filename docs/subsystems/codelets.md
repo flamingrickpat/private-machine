@@ -10,7 +10,7 @@ The percepts enter the CSM. They do not change the mental state until attention 
 
 The registry includes concerns such as grief, sexual desire, craftsmanship, envy, and relief.
 Each codelet keeps its own activation between cycles.
-An LLM selector, pathways, a cooldown, and base-level activation change that activation.
+A selector and pathways sustain interest. Recent use gives other concerns room to compete.
 Codelets run in waves, and a later wave sees the CSM after the earlier waves.
 
 After the codelets, the structure builders bind the CSM items, and attention moves them into workspace shards.
@@ -104,7 +104,7 @@ Only an agent uses the separate retrieval plan.
 
 The character card, history, and present exchange supply the personal details.
 A codelet can suggest an impulse that stays private. Its recommendation cannot establish a relationship, grant consent, or confirm a game action.
-Stable names let a returning persona retain the activation and cooldown of familiar concerns.
+Stable names let a returning persona retain the interest and recent use of familiar concerns.
 The registry creates a new entry when cognition first scores a new name.
 
 ### Prompt policy
@@ -119,36 +119,51 @@ The cycle still records the run. Its name alone supplies no evidence that the ch
 
 ## Registry state and activation
 
-The cycle state holds the runtime state of every codelet in [`CodeletRegistryState`][pm.records.codelet_records.CodeletRegistryState].
-It survives from cycle to cycle. Each [`CodeletRuntimeState`][pm.records.codelet_records.CodeletRuntimeState] holds:
+A concern can stay relevant across several turns. Each time it occupies a slot,
+the next choice needs stronger support to keep it ahead of a rising alternative.
+A question about the same unresolved problem can still justify another run.
+No fixed number of turns forces a switch.
 
-- `activation`: the stored activation. It decays by `CODELET_ACTIVATION_DECAY` in every cycle and returns to 0 after a run.
-- `base_activation`: the base-level activation. It rises when a percept of the codelet enters a workspace shard, and it falls slowly in every cycle (LIDA attentional learning).
-- `cooldown_ticks`, `last_fired_tick`, `total_runs`, `last_percept_ids`.
-- `precursor_ids`: percepts of an upstream pathway codelet. The codelet's CSM view favors them.
+The cycle state keeps a [registry][pm.records.codelet_records.CodeletRegistryState]
+with three time scales for each [codelet][pm.records.codelet_records.CodeletRuntimeState].
 
-[`activation_score`][workflows.main_cognition.codelet_registry.activation_score] ports the old formula:
+- **Interest** (`activation`) carries the selector's ratings as an exponential
+  moving average. [Pathway boosts](codelet-pathways.md) add to the same value.
+  Both contributions lose half their strength in one main cycle. Several
+  independent sources can raise the total above one.
+- **Recent use** (`recent_use`) tracks how often the codelet ran, with a
+  half-life of three main cycles. Completing a run adds a sample even if the
+  codelet deliberately stayed quiet. A rejected generation adds none.
+- **Learned baseline** (`base_activation`) rises when a percept wins workspace
+  attention and fades slowly. This preserves a longer history of useful work.
+
+[Intake][workflows.main_cognition.codelet_registry.decay_registry] advances these
+values once per main cycle. Unrelated ticks leave the averages alone.
+A run consumes the precursor IDs the codelet has seen and keeps its interest.
+A returning persona with older saved state starts with zero recorded recent use.
+
+[The competition][workflows.main_cognition.codelet_registry.CodeletCompetition]
+adds the current stimulus match, [family readouts][workflows.main_cognition.codelet_registry.family_state_match],
+signature similarity and learned baseline to interest. The signature is compared
+with the last four dialogue turns and current stimuli. Each wave computes the
+mean support among the strongest contenders for the cycle's budget.
 
 ```text
-score = W_ACTIVATION * stored + W_STIMULUS * stimulus + W_STATE * state + W_VECTOR * cosine
-        + W_BASE * base - W_RECENCY * recency + W_RANDOM * noise
+fatigue = recent use ? mean support of those contenders
+rank score = support ? fatigue + noise
 ```
 
-- `stimulus` is 1 when a current stimulus kind fits the codelet.
-- `state` is the mean of the family readouts of the mental state ([`family_state_match`][workflows.main_cognition.codelet_registry.family_state_match]).
-- `cosine` is the similarity of the signature embedding and the situation embedding. The situation is the last four dialogue turns and the stimuli.
-- `recency` is `1 / (1 + ticks since the last run)`.
-- During the cooldown the score is multiplied by `CODELET_COOLDOWN_FACTOR`.
-
-The weights are in `pm/constants.py`.
-The port fixes three old defects: the old score used the cosine distance, the old recency term penalized codelets that had not run for a long time, and the old state match always returned 0.
+The scheduler ranks at full precision. Each contender gets one seeded random
+draw for the whole cycle. Its effect scales with the range of scores, so
+close calls can go either way. When all scores tie, the draws break the tie.
+The half-lives, temperature and context weights live in `pm/constants.py`.
 
 ## Selection and waves
 
 [`collect`][workflows.main_cognition.phases.codelets.collect] runs these steps:
 
-1. Score every codelet.
-2. One selector call rates up to 62 candidates. This includes every concern in the shipped catalog. Each rating adds `CODELET_SELECTOR_WEIGHT * rating` to stored activation. Between two ratings of the same codelet, the applied value can move by at most one third. [`add_rating`][workflows.main_cognition.codelet_registry.add_rating]
+1. Score eligible codelets. The partner vignette requires new partner speech.
+2. One selector call rates up to 62 candidates, enough for every eligible concern in the shipped catalog. [Each rating][workflows.main_cognition.codelet_registry.add_rating] contributes once, before the first wave.
    The selector first writes the patterns of the recent story (`CodeletRatings.patterns`), then rates how clearly the trigger of each codelet is present, not how well it fits the mood.
    The prompt also lists the earlier lines of the same speaker that echo the newest line, with their count ([`echoes`][workflows.main_cognition.phases.codelets.echoes]). A line echoes when its embedding cosine with the stimulus is at least `CODELET_ECHO_SIMILARITY`.
    In the A19F step 5 replay, the selector rated `BoredomThresholdCross` 0.1 although Jesse deferred the choice for the fourth time. A repetition across many turns was invisible to a model that read the newest line first.
@@ -255,7 +270,7 @@ Embeddings never appear in a prompt.
 
 - one `CodeletPercept` record for each percept and each recommendation, with its appraisal vector, its delta vector, its percept type, its story fields, its target shard, and `causal`;
 - the `Structure` records of the cycle (see [structures, attention, and the workspace](workspace.md));
-- the GWT turn record. Its `trace` ([`CycleTrace`][pm.records.global_workspace.CycleTrace]) holds the codelet runs, the budget, the selector ratings, the pathway boosts, the definitions version and digest, the cost estimate, `percept_ids`, `structure_ids`, and `causal_percept_ids`. The attention scores are in the metadata of each `Structure` record;
+- the GWT turn record. Its `trace` ([`CycleTrace`][pm.records.global_workspace.CycleTrace]) holds the codelet runs, the budget, the selector ratings, the effective signature similarities, the ranking seed, the pathway boosts, the definitions version and digest, the cost estimate, `percept_ids`, `structure_ids`, and `causal_percept_ids`. The attention scores are in the metadata of each `Structure` record;
 - the cycle state with the CSM, the workspace, and the registry state.
 
 The phases use the provisional tick `previous tick + 1`.
@@ -289,7 +304,7 @@ Compare the two times. A public reply committed before the main turn cannot show
 | The cycle retries after a delay | Ten invalid answers of one call, or `CODELET_AGENT_ATTEMPTS` invalid agent sessions | Read the `model-output-rejection` files and the agent traces. |
 | `KeyError: 'embed_texts'` | The run has no embedding service | Pass `embeddings` to `build_main_cognition_tools`. |
 | An agent codelet raises "need workflow models" | The module has no classification sessions | Pass `workflow_models` to `MainCogLoop`. |
-| A codelet never runs | Low score, cooldown, or a small budget | Read `codelets.scores`, `codelets.ratings`, and `runs` in the report. |
+| A codelet never runs | Little current support, repeated recent use, or a small budget | Read `codelets.scores`, `codelets.ratings`, and `runs` in the report. |
 
 ## Limits
 
