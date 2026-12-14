@@ -1,6 +1,12 @@
 {
-  "next_id": 27,
+  "next_id": 28,
   "cards": [
+    {
+      "id": 27,
+      "title": "Harden the public speech reviewer against missed material claims",
+      "description": "Reviewed 560 requests with three matched Qwen draws per policy. The v5 critic caught more material errors overall. Reserved archive detection stayed flat and the blind writer comparison was nearly even. See dev/work_items/speech-reliability.md and local artifacts commit 83d1209.",
+      "status": "done"
+    },
     {
       "id": 26,
       "title": "Handle overlapping input and check the December Minecraft run",
