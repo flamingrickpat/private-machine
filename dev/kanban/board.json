@@ -1,6 +1,12 @@
 {
-  "next_id": 26,
+  "next_id": 27,
   "cards": [
+    {
+      "id": 26,
+      "title": "Handle overlapping input and check the December Minecraft run",
+      "description": "Reproduced the cancellation and verified ordinary and critical overlaps. Reviewed all 89 drafts, replayed the writers, shortened Minecraft status and prepared two seven-day scenarios. See dev/work_items/minecraft-shard-audit.md and .runtime/shards1213b/audit/index.html. The long runs have not started.",
+      "status": "done"
+    },
     {
       "id": 25,
       "title": "Keep shard dialogue and inner thoughts current across workflows",
