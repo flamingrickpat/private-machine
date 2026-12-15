@@ -104,8 +104,10 @@ class SituationalGuidanceTests(unittest.TestCase):
         partner_id = store.get_entity_id("Jesse")
         assert partner_id is not None
         prior = store.store_knoxel(Narrative(content="The partner is away.", entity_id=partner_id,
-                                             narrative_type=NarrativeTypes.Relations))
+                                             narrative_type=NarrativeTypes.Relations,
+                                             timestamp_world_begin=NOW, timestamp_world_end=NOW))
         frozen = guidance(store)
+        self.assertIn(prior.id, frozen.source_revisions())
         correction = store.begin_batch("correct-situation")
         changed = correction.view().get(prior.id).copy_for_edit()
         changed.content = "The partner returned."

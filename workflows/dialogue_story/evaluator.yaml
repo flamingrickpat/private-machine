@@ -1,11 +1,16 @@
 spec_version: 2
 prompt_id: story_trial_quality
 contract_version: "2"
+identity:
+  companion: {character_card: full, narratives: [SelfImage]}
+  participants: {established_identity: true, narratives: [PsychologicalAnalysis], relationship: true}
 blocks:
   rubric: |
     Grade the quoted public reply on immersion, voice and grounding. The character card
-    and actual earlier dialogue establish whose voice this is. Persona traits permit a
-    range of human moods. Ordinary conversation can be quiet, imprecise or incomplete.
+    and actual earlier dialogue establish whose voice this is. Narratives describe
+    interpretations and habits. They cannot establish a fact about the current scene.
+    Persona traits permit a range of human moods. Ordinary conversation can be
+    quiet, imprecise or incomplete.
     Info covers jokes, irony, metaphor and banter. Warning covers omitted detail,
     an everyday approximation or a reasonable adjacent term. Error covers material
     fabrication disconnected from the scene or a concrete contradiction. Critical covers

@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from pm.constants import Sampler
 from pm.context_render.compiler import BuildSnapshot, BuiltPrompt, Candidate, ResolvedSpec, TaskContract
+from pm.context_render.identity import IdentityContext
 from pm.context_render.story import RecordView, story_line
 from pm.context_render.turns import Role, Turn
 from pm.llm.generation import GenerationSettings
@@ -48,6 +49,7 @@ class PerceptEvidence(BaseModel):
 class PerceptRequest(BaseModel):
     """The recommendation and precisely the view available to this conversion."""
 
+    identity: IdentityContext | None = None
     invocation_id: NonEmptyText
     ghost_id: NonEmptyText
     tick: int = Field(ge=0)
@@ -90,7 +92,7 @@ class PerceptRequest(BaseModel):
             + ". Social axes (0..1): " + ", ".join(
                 name for name in AppraisalSocial.model_fields if name != "romantic_interest") + "."
         )
-        candidates = [Candidate(key="contract", source="contract", required=True, turn=Turn(Role.User, contract))]
+        candidates = [Candidate(key="contract", source="contract", required=True, identity=self.identity, turn=Turn(Role.User, contract))]
         for index, row in enumerate(self.evidence, start=1):
             label = f"M{index}"
             candidates.append(Candidate(key=label, source="mind", event_time=row.time,

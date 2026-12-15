@@ -1,5 +1,8 @@
 spec_version: 2
 prompt_id: codelet_percept_conversion
+identity:
+  companion: {character_card: intro, narratives: [EmotionalTriggers]}
+  participants: {established_identity: true, narratives: [PsychologicalAnalysis], relationship: true}
 contract_version: "1"
 blocks:
   conversion: |-

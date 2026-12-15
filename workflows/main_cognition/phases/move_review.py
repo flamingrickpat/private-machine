@@ -20,6 +20,7 @@ from pm.context_render.compiler import (
     ResolvedSpec,
     TaskContract,
 )
+from pm.context_render.identity import IdentityContext
 from pm.context_render.turns import Role, Turn
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.generation import GenerationSettings, ResponseFormat, ResponseSchema
@@ -61,6 +62,7 @@ class MoveSource(BaseModel):
 
 
 class MoveCase(BaseModel):
+    identity: IdentityContext | None = None
     invocation: str
     ghost: str
     character: str
@@ -83,6 +85,8 @@ class MoveCase(BaseModel):
             partner = scene.partner.name
             orientation.extend(scene.supported_capabilities)
             for row in [*scene.intentions, *scene.partner.context]:
+                if req.identity is not None and row.record_id in req.narrative_ids:
+                    continue
                 spoken[row.record_id] = MoveSource(key=f"R{row.record_id}", record_id=row.record_id,
                     kind=SourceKind.Context, text=f"{row.source} ({row.kind}): {row.text}", at=row.occurred_at_utc)
             for move in scene.recent_moves:
@@ -119,12 +123,15 @@ class MoveCase(BaseModel):
             sources.append(MoveSource(key=f"T{index+1}", kind=SourceKind.Task,
                 text=render_managed_runs([run]), at=req.cycle_time, current=True))
         return cls(invocation=uuid4().hex, ghost=str(req.self_entity_id or req.companion_name),
+                   identity=req.identity.for_partner(target_id) if req.identity is not None else None,
                    character=req.character_card or req.companion_name, partner=partner,
                    orientation="\n".join(orientation), at=req.cycle_time, proposal=proposal, evidence=tuple(sources))
 
     def snapshot(self) -> BuildSnapshot:
-        frame = f"Character\n{self.character}\nParticipant: {self.partner}\nTime: {self.at.isoformat()}\n{self.orientation}"
-        rows = [Candidate(key="frame", source="frame", required=True, turn=Turn(Role.User,frame))]
+        frame = f"Participant: {self.partner}\nTime: {self.at.isoformat()}\n{self.orientation}"
+        if self.identity is None:
+            frame = f"Character\n{self.character}\n" + frame
+        rows = [Candidate(key="frame", source="frame", required=True, identity=self.identity, turn=Turn(Role.User,frame))]
         for item in self.evidence:
             stamp = item.at.isoformat() if item.at else "time unknown"
             rows.append(Candidate(key=item.key, source="event" if item.current else "history",

@@ -8,6 +8,43 @@ When it exceeds 4,096 characters, triage sees the first and last 2,048 character
 The accepted cycle still holds the full text. Incoming messages retain their complete wording.
 The compiler checks the whole prompt against the configured token budget after this projection.
 
+## Who is in the decision?
+
+A name alone can invite a wrong guess about a speaker. Two people can also have
+very different relationships with the same companion. The host [captures the
+participants][pm.context_render.identity.capture_identity] from the decision's
+memory view, including their permitted reality, time and conversation. A review
+of one partner's proposed move narrows that audience again.
+
+The recipe selects what belongs in its required opening. For example, early
+triage uses the first descriptive paragraph of the card and the latest self-image.
+
+```yaml
+identity:
+  companion: {character_card: intro, narratives: [SelfImage]}
+  participants: {established_identity: true, narratives: [PsychologicalAnalysis], relationship: true}
+```
+
+The [identity frame][pm.context_render.identity.IdentityContext.render] distinguishes
+[a person's own words][pm.memory.identity_facts.established_identity] from a
+psychological interpretation. An imported quotation needs the original attributed
+dialogue. A subsequent accepted self-report can supersede it. A disputed report
+does not establish a preference. When evidence is missing, use the person's name.
+The companion's general relationship narrative concerns the configured partner.
+Another participant needs their own relationship record.
+
+The binder uses the latest account of attention. Event triage and percept
+conversion use emotional triggers, recall uses goals, the private interpretation
+of a partner's speech uses the companion's psychological profile, and move review
+uses the companion's action tendencies. Story quality uses self-image and the full
+card. These accounts describe tendencies. The current conversation can contradict them.
+
+The [compiler][pm.context_render.compiler.plan.Plan.with_identity] fits the
+opening before optional history competes for places. Inspect `identity_source_ids`
+on the fitted candidate to find its original records. An archived decision can
+only show identity evidence frozen at capture. Replaying a request that predates
+this capture cannot recover details from a later conversation.
+
 ## Follow one judgment in the debugger
 
 Open the character home containing the captured decision. In PowerShell, set `$characterHome` to the directory containing its `ghost.db` and launch the debugger from the repository root.

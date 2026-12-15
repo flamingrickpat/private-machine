@@ -1,5 +1,8 @@
 spec_version: 2
 prompt_id: structure_binder
+identity:
+  companion: {character_card: full, narratives: [AttentionFocus]}
+  participants: {established_identity: true, narratives: [PsychologicalAnalysis], relationship: true}
 contract_version: "1"
 blocks:
   binding: |-
@@ -25,7 +28,8 @@ sources:
   members: {from: {kind: authorized_records, pool: members}, order: {by: contract}}
   stimuli: {from: {kind: authorized_records, pool: stimuli}, order: {by: contract}}
 layout:
-  - message: {role: system, segments: [{reuse: global, text: "{{ block.binding }}"}, {reuse: call, text: "{{ source.frame }}"}]}
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.binding }}"}]}
+  - protocol: {source: frame}
   - protocol: {source: rules}
   - protocol: {source: broadcasts}
   - protocol: {source: members}

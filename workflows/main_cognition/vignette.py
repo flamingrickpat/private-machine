@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, ValidationInfo, model_validator
 
 from pm.constants import Sampler
 from pm.context_render.compiler import BuildSnapshot, BuiltPrompt, Candidate, ResolvedSpec, TaskContract
+from pm.context_render.identity import IdentityContext
 from pm.context_render.images import ImageCatalog, resolve_media
 from pm.context_render.story import RecordView
 from pm.context_render.turns import Role, Turn
@@ -56,6 +57,7 @@ def new_partner_speech_ids(request: CycleRequest) -> list[int]:
 class VignetteRequest(BaseModel):
     """The precise evidence available before the private inference."""
 
+    identity: IdentityContext | None = None
     invocation_id: NonEmptyText
     ghost_id: NonEmptyText
     tick: int
@@ -79,7 +81,7 @@ class VignetteRequest(BaseModel):
         image_ids = {match.group(1) for row in [*speech.values(), *background] for match in IMAGE_TAG.finditer(row.story)}
         ghost_id = str(request.self_entity_id) if request.self_entity_id is not None else "unidentified"
         return cls(invocation_id=request.run_id, ghost_id=ghost_id, tick=provisional_tick(work),
-            companion=request.companion_name, feeling=work.affect.felt or work.state_summary,
+            companion=request.companion_name, identity=request.identity, feeling=work.affect.felt or work.state_summary,
             speech=tuple(speech.values()), background=tuple(background),
             images=tuple(image for image in request.images if image.id in image_ids))
 
@@ -94,7 +96,7 @@ class VignetteRequest(BaseModel):
             "Cite the new speech that supports the reading and any background actually used. "
             "When there is only one new line, its citation is automatic."
         )
-        candidates = [Candidate(key="frame", source="frame", required=True, turn=Turn(Role.User, frame))]
+        candidates = [Candidate(key="frame", source="frame", required=True, identity=self.identity, turn=Turn(Role.User, frame))]
         catalog = ImageCatalog(self.images)
         for source, prefix, rows in (("background", "B", self.background), ("speech", "S", self.speech)):
             for index, row in enumerate(rows, start=1):

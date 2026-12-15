@@ -14,6 +14,7 @@ from pm.records.media import RecordImage
 from pm.llm.generation import GenerationSettings
 from pydantic import BaseModel, ConfigDict, Field, with_config
 from pm.context_render.budget import SelectionReceipt
+from pm.context_render.identity import IdentityContext
 from pm.memory.dependencies import SourceDependency
 from pm.memory.reconsolidation.assessment import StoryHistoryObservation
 from workflows.public_speech.public_context import DialogueTurn, MemoryLaneTemplate, PublicContext, ShardStoryLine, TimeTemplates
@@ -109,6 +110,8 @@ class StoryRequest(BaseModel):
     companion_name: str = Field(min_length=1)
     partner_name: str = Field(min_length=1)
     character_card_story: str
+    identity: IdentityContext | None = Field(default=None,
+        description="Identity evidence available to the trial grader at this reply's original capture.")
     supported_capabilities: list[str] = Field(default_factory=list)
     unsupported_capabilities: list[str] = Field(default_factory=list)
     capability_notes: list[str] = Field(default_factory=list)

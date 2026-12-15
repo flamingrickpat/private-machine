@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from pm.constants import STRUCTURE_BINDER_MAX
 from pm.context_render.compiler import BuildSnapshot, Candidate, ResolvedSpec, TaskContract
+from pm.context_render.identity import IdentityContext
 from pm.context_render.images import ImageCatalog, resolve_media
 from pm.context_render.story import TimedStoryRecord, render_story, story_line
 from pm.context_render.turns import Role, Turn
@@ -46,6 +47,7 @@ class BinderMember(BaseModel):
 
 
 class BinderInput(BaseModel):
+    identity: IdentityContext | None = None
     invocation: str
     ghost: str
     tick: int
@@ -73,7 +75,9 @@ class BinderInput(BaseModel):
                 story=story_line(row.view, with_id=False), activation=item.activation,
                 valence=item.valence, salience=item.salience))
         stimuli = render_story(work.records, [s.knoxel_id for s in request.stimuli], with_id=False)
-        frame = f"{request.companion_name}'s private attention. Partner: {request.user_name}.\n{request.character_card}"
+        frame = f"{request.companion_name}'s private attention."
+        if request.identity is None:
+            frame += f" Partner: {request.user_name}.\n{request.character_card}"
         if work.affect.felt or work.state_summary:
             frame += "\nCurrent feeling: " + (work.affect.felt or work.state_summary)
         broadcasts = tuple(b.summary for b in work.state.broadcasts if b.summary.strip())
@@ -81,7 +85,7 @@ class BinderInput(BaseModel):
         texts = (frame, stimuli, *broadcasts, *(member.story for member in members))
         cited = {image_id for text in texts for image_id in image_ids(text)}
         return cls(invocation=request.run_id, ghost=str(request.self_entity_id) if request.self_entity_id else "unidentified",
-            tick=work.state.tick_id, frame=frame, stimuli=stimuli,
+            tick=work.state.tick_id, frame=frame, identity=request.identity, stimuli=stimuli,
             broadcasts=broadcasts, images=tuple(image for image in request.images if image.id in cited),
             members=tuple(members), targets=targets)  # pm-lint: allow PM005 -- frozen shard-label map
 
@@ -100,8 +104,9 @@ class BinderInput(BaseModel):
             turn, = resolve_media((Turn(role, text),), catalog)
             return turn
 
+        role = Role.User if self.identity is not None else Role.System
         candidates = [
-            Candidate(key="identity", source="frame", required=True, turn=render(Role.System, self.frame)),
+            Candidate(key="identity", source="frame", required=True, identity=self.identity, turn=render(role, self.frame)),
             Candidate(key="rules", source="rules", required=True, turn=Turn(Role.User, rules)),
             Candidate(key="stimulus", source="stimuli", required=True,
                 turn=render(Role.User, "Current stimulus (context only):\n" + (self.stimuli or "(none)"))),

@@ -265,6 +265,7 @@ def evaluate_job(context: RoleContext, work: CycleWork, frame: CodeletFrame, def
                 shown_ids.add(key)
         ghost_id = str(work.request.self_entity_id) if work.request.self_entity_id is not None else "unidentified"
         request = PerceptRequest(invocation_id=work.request.run_id,
+            identity=work.request.identity,
             ghost_id=ghost_id, tick=provisional_tick(work), companion=frame.companion, mechanism=job.codelet,
             recommendation=prose, kinds=tuple(types), targets=frame.targets, evidence=tuple(evidence),
             agent_evidence_ids=tuple(agent_evidence_ids))

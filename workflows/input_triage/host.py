@@ -56,8 +56,9 @@ from pm import shard_constants, vclock
 from pm.utils.llm_validation import format_error
 from pm.bus.envelopes import Envelope, new_envelope
 from pm.constants import CYCLE_RETRY_DELAY_SECONDS, CYCLE_RETRY_MAX_DELAY_SECONDS
+from pm.context_render.identity import capture_identity
 from pm.context_render.story import record_view
-from pm.context_render.window import ShardContextCandidates, ShardContextRequest, native_private_feature
+from pm.context_render.window import ShardContextCandidates, ShardContextRequest, WindowIdentities, native_private_feature
 from pm.context_render.provenance import REPOSITORY, RuleCapture
 from pm.context_render.compiler.records import CommittedRecordKey, GrantedRecord, ReadGrant, RecordEnvelope
 from pm.context_render.budget import RequiredContextTooLarge
@@ -72,7 +73,7 @@ from pm.memory.snapshot import GhostConflict, Snapshot
 from pm.records.enums import FeatureType
 from pm.records.base import persisted_type_name
 from pm.records.conversation import ConversationContext
-from pm.records.memory_records import Entity, Feature
+from pm.records.memory_records import Feature
 from pm.records.media import RecordImage, image_ids
 from pm.records.workspace import SELF_SHARD, ShardKey
 from pm.runs.workflow_module import CognitiveWorkflow
@@ -246,7 +247,7 @@ class InputTriage(CognitiveWorkflow):
             if observer_id is None:
                 raise ValueError("Immediate entity maintenance requires the configured companion identity.")
             request.entity_extraction_input = capture_entity_extraction(self.entity_context_owner, view,
-                subject_ids=[item.entity_id for item in request.cycle.stimuli if item.entity_id is not None],
+                subject_ids=[item.entity_id for item in request.cycle.stimuli], incoming_speakers=True,
                 observer_entity_id=observer_id, source_ids=[item.knoxel_id for item in request.cycle.stimuli],
                 evidence_ids=list(request.evidence.record_fingerprints), as_of_utc=request.cycle.cycle_time,
                 token_budget=shard_constants.WORKSPACE_TAIL_TOKENS)
@@ -278,36 +279,41 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
     with ghost.lock:
         companion = ghost.get_companion_name()
         user = ghost.get_user_name()
-        entities = [record for record in view.all_knoxels.values() if isinstance(record, Entity)]
-        names = {name: entity.id for entity in entities for name in [entity.content, *entity.aliases]}
-        user_id = names.get(user)
-        self_id = names.get(companion)
         previous = deepcopy(ghost.latest_main_state(view))
         sources = [view.all_knoxels[InputSourcePayload.model_validate(item.payload).knoxel_id] for item in batch]
+        source_scopes = tuple(source.scope for source in sources)
+        now = vclock.utcnow()
+        window_request = ShardContextRequest(companion_name=companion, user_name=user, as_of_utc=now,
+            main_tick=previous.tick_id if previous is not None else None,
+            scopes=source_scopes, excluded_ids=frozenset(source.id for source in sources))
+        identities = WindowIdentities.from_view(view, window_request)
+        user_id = identities.user_id
+        self_id = identities.companion_id
         stimuli = [Stimulus(knoxel_id=source.id, source="user_input", text=source.content,
             correlation_id=envelope.correlation_id, scope=source.scope,
-            entity_id=dialogue_partner(source, names, user_id, self_id)  # pm-lint: allow PM005 -- actual entity IDs indexed by name or alias
+            entity_id=dialogue_partner(source, identities.names, user_id, self_id)  # pm-lint: allow PM005 -- actual entity IDs indexed by name or alias
                       if isinstance(source, Feature) else user_id)
             for source, envelope in zip(sources, batch, strict=True)]
         partner_ids = {item.entity_id for item in stimuli if item.entity_id is not None}
-        source_scopes = tuple(source.scope for source in sources)
         partner_scopes = {partner_id: tuple(source.scope for stimulus, source in zip(stimuli, sources, strict=True)
                                             if stimulus.entity_id == partner_id)
                           for partner_id in partner_ids}
-        now = vclock.utcnow()
         direct_partner = next(iter(partner_ids)) if len(partner_ids) == 1 else None
         shared = len(partner_ids) > 1
-        audience = ShardContextRequest(companion_name=companion, user_name=user, as_of_utc=now,
-            main_tick=previous.tick_id if previous is not None else None,
-            scopes=source_scopes, excluded_ids=frozenset(source.id for source in sources),
-            partner_entity_id=direct_partner, partner_entity_ids=frozenset(partner_ids) if shared else frozenset(),
-            partner_name=None if partner_ids else user, address_dialogue=shared)
+        audience = window_request.model_copy(update={  # pm-lint: allow PM005 -- restrict the same window to the observed speakers
+            "partner_entity_id": direct_partner, "partner_entity_ids": frozenset(partner_ids) if shared else frozenset(),
+            "partner_name": None if partner_ids else user, "address_dialogue": shared})
         candidates = ShardContextCandidates.read(view, audience)
         if shared and len(set(source_scopes)) > 1:
             # Each speaker contributes history in just the scopes of their own inputs.
             candidates = replace(candidates, dialogue=tuple(line for line in candidates.dialogue
                 if line.partner_id is not None and line.scope in partner_scopes[line.partner_id]))
         window = candidates.capture()
+        if not partner_ids and user_id is not None:
+            partner_scopes[user_id] = source_scopes
+        identity = capture_identity(view, audience=audience, character_card=ghost.ghost_config.character_card_story,
+                                    partner_scopes=partner_scopes)  # pm-lint: allow PM005 -- scopes per speaker ID
+        narrative_ids = identity.narrative_ids()
         # Current input is already rendered as a stimulus. Include it here so
         # Interaction can see its own accepted classification on a fresh view.
         conversation_audience = audience.model_copy(update={"excluded_ids": frozenset()})  # pm-lint: allow PM005 -- change a single audience constraint
@@ -328,7 +334,7 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
         keys = [SELF_SHARD, *(ShardKey(kind="entity", ref=str(key)) for key in sorted(partner_ids))]
         streams: list[ShardStream] = []
         records = {source.id: record_view(source) for source in sources}
-        for record_id in window.source_ids:
+        for record_id in (*window.source_ids, *narrative_ids):
             records[record_id] = record_view(view.get(record_id))
         if previous is not None:
             previous.workspace.entity_shards = {key: shard for key, shard in previous.workspace.entity_shards.items()
@@ -407,11 +413,13 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
             entity_names={key: view.get(key).content for key in partner_ids},  # pm-lint: allow PM005 -- names indexed by participant entity ID
             previous_state=previous, stimuli=stimuli, records=records, streams=streams,  # pm-lint: allow PM005 -- frozen records indexed by knoxel ID
             character_card=ghost.ghost_config.character_card_story,
+            identity=identity, narrative_ids=narrative_ids,
             state_summary=previous.broadcasts[-1].summary if previous and previous.broadcasts else "",
             active_goals=[item.content for item in goals], cycle_time=now,
             situational_guidance=guidance,
         )
         evidence_ids = set(records.keys())
+        evidence_ids.update(identity.source_ids())
         for conversation in conversations:
             evidence_ids.update(conversation.source_ids())
         evidence_ids.update(window.source_revisions())

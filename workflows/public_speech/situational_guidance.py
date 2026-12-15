@@ -19,6 +19,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from pm.context_render.identity import narrative_version
+from pm.context_render.window import ShardContextRequest, WindowIdentities
 from pm.memory.snapshot import Snapshot
 from pm.memory.evidence import evidence_role
 from pm.records.base import RecordBase, RecordScope
@@ -175,13 +177,10 @@ def build_situational_guidance(view: Snapshot, *, as_of_utc: datetime, companion
     world time from records committed before the original request.
     Sparse identity data remains unknown rather than invented.
     """
-    entities: dict[str, int] = {}
-    for record in view.all_knoxels.values():
-        if isinstance(record, Entity):
-            for name in [record.content, *record.aliases]:
-                entities[name] = record.id
-    companion_id = entities.get(companion_name)
-    user_id = entities.get(user_name)
+    identities = WindowIdentities.from_view(view, ShardContextRequest(companion_name=companion_name,
+        user_name=user_name, as_of_utc=as_of_utc, main_tick=None, scopes=tuple(scopes)))
+    companion_id = identities.companion_id
+    user_id = identities.user_id
     target_id = partner_entity_id if partner_entity_id is not None else user_id
     partner: EntitySituationEvidence | None = None
     if target_id is not None:
@@ -194,11 +193,11 @@ def build_situational_guidance(view: Snapshot, *, as_of_utc: datetime, companion
         for record in view.all_knoxels.values():
             if record.scope not in scopes:
                 continue
-            if isinstance(record, Narrative) and record.entity_id == target_id:
+            if (isinstance(record, Narrative) and record.entity_id == target_id
+                    and not record.tombstone and record.timestamp_world_begin <= as_of_utc
+                    and record.timestamp_world_end <= as_of_utc):
                 previous = narratives.get(record.narrative_type)
-                rank = (record.last_refined_with_tick or -1, record.timestamp_world_begin, record.id)
-                if previous is None or rank > (previous.last_refined_with_tick or -1,
-                                                previous.timestamp_world_begin, previous.id):
+                if previous is None or narrative_version(record) > narrative_version(previous):
                     narratives[record.narrative_type] = record
             elif isinstance(record, BeliefRecord) and record.active and target_id in record.about_entity_ids:
                 beliefs.append(record)
@@ -212,7 +211,7 @@ def build_situational_guidance(view: Snapshot, *, as_of_utc: datetime, companion
                 if (public_origin and record.causal and record.interlocus == InterlocusType.Public
                         and record.metadata.get("publication_status") in (None, "published")
                         and record.scope.frame == FrameEnum.InWorld
-                        and _dialogue_partner(record, entities, companion_id, user_id) == target_id):
+                        and _dialogue_partner(record, identities.names, companion_id, user_id) == target_id):
                     dialogue.append(record)
         # Identity and relationships already have narratives. Select their
         # newest versions rather than letting archived refinements compete.
@@ -302,7 +301,8 @@ def _render_source(source: SituationSource) -> str:
             f"{source.text}")
 
 
-def render_situational_guidance(guidance: SituationalGuidance, *, include_utterances: bool = True) -> str:
+def render_situational_guidance(guidance: SituationalGuidance, *, include_utterances: bool = True,
+                                identity_ids: frozenset[int] = frozenset()) -> str:
     """Present evidence for generic situational reasoning without deciding an action."""
     lines = ["Current situational grounding", f"Runtime world time: {guidance.as_of_utc.isoformat()} UTC.",
         f"Configured character: {guidance.companion_name}. Actual available capabilities: "
@@ -323,7 +323,7 @@ def render_situational_guidance(guidance: SituationalGuidance, *, include_uttera
         lines.append("Current observer-specific entity context:")
         lines.extend(render_entity_context(context) for context in partner.entity_contexts)
         lines.append("Legacy interpretive priors (up to four; current attributed claims and corrections take precedence):")
-        lines.extend(_render_source(source) for source in partner.context)
+        lines.extend(_render_source(source) for source in partner.context if source.record_id not in identity_ids)
         if include_utterances:
             lines.append("Recent interaction (up to eight actual lines, oldest first; not a complete history):")
             lines.extend(_render_source(source) for source in partner.recent_dialogue)

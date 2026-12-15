@@ -20,6 +20,7 @@ from workflows.public_speech.public_context import DialogueTurn, fit_workspace_l
 from pm import vclock
 
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from threading import Event
 from typing import TYPE_CHECKING
 
@@ -31,6 +32,8 @@ from pm.memory.temporal_context import TemporalCoverageSelection
 from pm.context_render.turns import Role
 from pm.context_render.budget import evidence_excerpt, PromptSelection, StoryTokenEstimator, RequiredContextTooLarge
 from pm.context_render.images import ImageBudget
+from pm.context_render.identity import capture_identity
+from pm.context_render.window import ShardContextRequest, WindowIdentities
 from workflows.public_speech.visual_guidance import SPEECH_VISION
 from pm.records.media import image_ids
 from pm.shard_constants import STORY_OBSERVATION_LIMIT, STORY_VISUAL_FRACTION
@@ -499,6 +502,15 @@ async def plan_story_request(
     workspace = situation.workspace
     from workflows.dialogue_story.guidance import opening_reference_ids
     view = ghost.snapshot()
+    observed_at = datetime.fromisoformat(situation.now) if situation.now else vclock.utcnow()
+    if observed_at.tzinfo is not None:
+        observed_at = observed_at.astimezone(UTC).replace(tzinfo=None)
+    audience = ShardContextRequest(companion_name=companion, user_name=user, as_of_utc=observed_at,
+                                   main_tick=None, scopes=(source.scope,))
+    partner = WindowIdentities.from_view(view, audience).user_id
+    card = ghost.get_simple_character_story_block()
+    identity = capture_identity(view, audience=audience, character_card=card,
+        partner_scopes={partner: (source.scope,)} if partner is not None else {})  # pm-lint: allow PM005 -- audience by entity ID
     planned = await plan_reply_context(view, "story", FocusInput(
         workspace=workspace, current_message=current, exclude_ids=[int(source.id)], current_ids=(int(source.id),)), embedding, cancel=cancel,
         total_tokens=settings.input_ceiling)
@@ -518,11 +530,12 @@ async def plan_story_request(
         images=resolve_public_images(ghost, public, image_texts),
         companion_name=companion,
         partner_name=user,
-        character_card_story=ghost.get_simple_character_story_block(),
+        character_card_story=card,
+        identity=identity,
         supported_capabilities=list(ghost.ghost_config.supported_capabilities),
         unsupported_capabilities=[str(item) for item in ghost.ghost_config.unsupported_capabilities],
         capability_notes=[str(item) for item in ghost.ghost_config.capability_notes],
-        now=situation.now or vclock.utcnow().isoformat(),
+        now=situation.now or observed_at.isoformat(),
         prior_dialogue=prior,
         current_user_message=current,
         current_message_id=int(source.id),

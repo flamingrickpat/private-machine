@@ -19,6 +19,7 @@ from pm.context_render.compiler import (
     ResolvedSpec,
     TaskContract,
 )
+from pm.context_render.identity import IdentityContext
 from pm.context_render.images import ImageCatalog, preview_image, resolve_media
 from pm.context_render.turns import Role, Turn
 from pm.llm.generation import GenerationSettings
@@ -47,6 +48,7 @@ class StoryGradeRequest(ClaimRequest):
     """A read-only trial snapshot without trial or recipe identity in the rendered scene."""
 
     card: str
+    identity: IdentityContext | None = None
     latest_speaker: str
     draft: str  # A saved trial can contain no publishable words after exhaustion.
     images: tuple[RecordImage, ...] = ()
@@ -95,6 +97,7 @@ class StoryGradeRequest(ClaimRequest):
         # A thought attributed to a speaker is not an utterance in the voice sample.
         history = tuple(row for row in story.prior_dialogue if row.kind == "speech")
         return cls(invocation_id=uuid4().hex, character=story.companion_name, card=story.character_card_story,
+            identity=story.identity,
             latest_speaker=story.current_message_speaker or story.partner_name,
             question=story.current_user_message, draft=candidate, facts=tuple(facts), conversation=history)
 
@@ -108,8 +111,12 @@ class StoryGradeRequest(ClaimRequest):
         catalog = ImageCatalog(self.images, pixel_ids=frozenset(previews), previews=previews)  # pm-lint: allow PM005 -- previews by original ID
         labels = {key: f"[scene image {number}]" for number, key in enumerate(previews.keys(), 1)}
 
-        rows = [Candidate(key="card", source="card", required=True, turn=Turn(Role.User,
-            f"Character being graded: {self.character}\nCharacter card:\n{self.card or '(no card supplied)'}"))]
+        frame = f"Character being graded: {self.character}"
+        if self.identity is None:
+            # Saved trials without a frozen identity may use only their original card.
+            frame += f"\nCharacter card:\n{self.card or '(no card supplied)'}"
+        rows = [Candidate(key="card", source="card", required=True, identity=self.identity,
+                          turn=Turn(Role.User, frame))]
         if labels:
             # Keep each attachment once in a required row. Optional memories
             # can be removed or reordered without losing or doubling a photo.

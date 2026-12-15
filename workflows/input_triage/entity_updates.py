@@ -24,22 +24,31 @@ from workflows.input_triage.schemas import (
 )
 
 
-def capture_entity_extraction(owner: EntityContextOwner, view: Snapshot, *, subject_ids: Sequence[int],
+def capture_entity_extraction(owner: EntityContextOwner, view: Snapshot, *, subject_ids: Sequence[int | None],
                               observer_entity_id: int, source_ids: Sequence[int], evidence_ids: Sequence[int],
-                              as_of_utc: datetime, token_budget: int) -> EntityExtractionInput:
-    """Freeze permitted subjects, accepted parents, and actual supplied source meanings."""
+                              as_of_utc: datetime, token_budget: int, incoming_speakers: bool = False) -> EntityExtractionInput:
+    """Freeze permitted subjects, accepted parents, and supplied source meanings.
+
+    Early triage pairs each incoming source with its own speaker, including
+    unknown speakers, in order. Other workflows can reason about someone
+    other than the speaker and supply their own list of permitted subjects.
+    """
     sources = [EntityExtractionSource(dependency=capture_source(view, key, current_head=key in view.all_knoxels),
                                      content=view.get(key).content, occurred_at_utc=view.get(key).timestamp_world_begin,
                                      scope=view.get(key).scope) for key in dict.fromkeys(evidence_ids)]
-    scopes = list(dict.fromkeys(view.get(key).scope for key in source_ids))
+    if incoming_speakers:
+        keys = [EntityContextKey(subject_entity_id=subject_id, observer_entity_id=observer_entity_id, scope=view.get(source_id).scope)
+                for subject_id, source_id in zip(subject_ids, source_ids, strict=True) if subject_id is not None]
+    else:
+        scopes = list(dict.fromkeys(view.get(key).scope for key in source_ids))
+        keys = [EntityContextKey(subject_entity_id=subject_id, observer_entity_id=observer_entity_id, scope=scope)
+                for subject_id in subject_ids if subject_id is not None for scope in scopes]
     families: list[EntityExtractionFamily] = []
-    for subject_id in dict.fromkeys(subject_ids):
-        for scope in scopes:
-            key = EntityContextKey(subject_entity_id=subject_id, observer_entity_id=observer_entity_id, scope=scope)
-            claim_keys = list(dict.fromkeys(claim.claim_key for claim in active_claims(view, key=key)))
-            context = project_entity_context(view, query=EntityProjectionQuery(key=key, claim_keys=claim_keys, token_budget=token_budget),
-                                             as_of_utc=as_of_utc)
-            families.append(EntityExtractionFamily(key=key, parent_receipt_id=owner.current_head(view, key), context=context))
+    for key in dict.fromkeys(keys):
+        claim_keys = list(dict.fromkeys(claim.claim_key for claim in active_claims(view, key=key)))
+        query = EntityProjectionQuery(key=key, claim_keys=claim_keys, token_budget=token_budget, require_identity=incoming_speakers)
+        context = project_entity_context(view, query=query, as_of_utc=as_of_utc)
+        families.append(EntityExtractionFamily(key=key, parent_receipt_id=owner.current_head(view, key), context=context))
     return EntityExtractionInput(source_ids=list(source_ids), sources=sources, families=families,
                                  input_commit_ids=sorted(view.commit_ids))
 

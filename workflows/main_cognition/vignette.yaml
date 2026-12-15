@@ -1,5 +1,8 @@
 spec_version: 2
 prompt_id: tom_vignette
+identity:
+  companion: {character_card: intro, narratives: [PsychologicalAnalysis]}
+  participants: {established_identity: true, narratives: [PsychologicalAnalysis], relationship: true}
 contract_version: "1"
 blocks:
   mechanism: |

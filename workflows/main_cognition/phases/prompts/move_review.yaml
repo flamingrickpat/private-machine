@@ -1,5 +1,8 @@
 spec_version: 2
 prompt_id: social_move_inhibition
+identity:
+  companion: {character_card: full, narratives: [BehaviorActionSelection]}
+  participants: {established_identity: true, narratives: [PsychologicalAnalysis], relationship: true}
 contract_version: "1"
 blocks:
   review: |

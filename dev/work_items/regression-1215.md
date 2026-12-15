@@ -81,7 +81,11 @@ Compare [eligible history](../../workflows/main_cognition/needs_history.py), [th
 
 ## 7. Identity in small prompts
 
-**Decide which identity facts can travel to early triage.** Jesse is a woman in the simulation. The first early prompts had no reliable pronoun evidence, and later private records including text #11482 used male pronouns. No clear public misgendering was found. Review [the request builder](../../workflows/input_triage/host.py), [projection](../../workflows/input_triage/projection.py) and `analysis/runtime/triage.csv`. Compare using the name under uncertainty with passing a previously established, scoped preference. Do not feed simulator-only facts into the companion. Include a correction and two simultaneous partners.
+**Keep identity evidence in the required prompt.** The original private triage reasons used male pronouns for Jesse. No clear public misgendering was found. The [identity capture](../../pm/context_render/identity.py) now distinguishes the speaker's own words from the companion's interpretations. The [canon](../../test_data/personas/spamuel/canon.yaml) points to Jesse's original dialogue #51. Existing checkpoints retain their own evidence.
+
+I admitted the first incoming message from each archive into a fresh copy of the canon. In both builds the required frame showed #7148, #51, #7268 and #7178 once each. OpenRouter Qwen used “her workday” in the text case after a truncated attempt and used Jesse's name in the Minecraft case. Both final prompts and the repair replayed exactly from their traces. These two examples demonstrate the evidence path. They give no estimate of the misgendering rate.
+
+I checked budgets by fitting the fresh identity against 260 archived root requests across seven roles. All required frames fit. This was an offline budget check with the original optional candidates for the main cycle roles. [Story grading](../../tests/unit/workflows/dialogue_story/test_grade_identity.py) was checked separately. [Role and audience tests](../../tests/unit/workflows/input_triage/test_identity.py) cover aliases, different partners and later revisions. [Correction tests](../../tests/unit/workflows/input_triage/test_identity_targets.py) check that claim references survive tight budgets and stay in the speaker's reality.
 
 ## 8. Runaway private prose
 

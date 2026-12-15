@@ -24,7 +24,8 @@ conversation: |
   For each change, copy the new input's integer knoxel_id. Examples of the shape only:
   {"knoxel_id": 1, "action": "open", "topic": "What did the message mean to you?"}
   {"knoxel_id": 2, "action": "defer", "target": "Q1"}
-  Open one concise topic per new turn, up to 160 characters. Use the speaker's meaning.
+  Use at most one open action per knoxel_id. Combine questions from one turn into one
+  concise topic, up to 160 characters. Use the speaker's meaning.
   Keep an earlier question under its displayed Q reference. Use revise with a corrected topic
   for corrections, reminders or renewed questions, defer for "it can wait", withdraw for
   "forget I asked". A choice to drop it is still open. Keep any unrelated questions intact.
@@ -47,7 +48,8 @@ extraction: |
   for unresolved issues that matter after this turn.
   Every claim requires subject_entity_id (integer), source_ids (list of evidence integers), layer,
   claim_key, statement (short attributed assertion), epistemic_kind, and confidence (number from 0 to 1).
-  Use source_ids, never source_id. Use epistemic_kind: observation, report, inference, or hypothetical.
+  Copy the subject_entity_id. Omit observer_entity_id. Always include source_ids as an array.
+  Use epistemic_kind: observation, report, inference, or hypothetical.
   A report also requires exact_quote containing a verbatim substring from its source.
   This is evidence maintenance, not a decision about permission to speak or act.
   Use only subject entity IDs and source IDs supplied in the frozen context.
@@ -57,6 +59,11 @@ extraction: |
   Preserve who asks and who should act. If someone repeats the companion's description, cite it as a reply to that description.
   Use the layer background, relationship, pattern, situation, perspective, or open_question as appropriate.
   Give claim_key a stable, meaningful proposition name. Reuse a supplied key for the same proposition.
+  When a speaker explicitly identifies themselves, record a background report about that speaker.
+  Use identity.name for a chosen name, identity.pronouns for stated pronouns and identity.gender
+  for a stated gender. Quote only the short, complete self-description. Keep corrections on the
+  same key and identify the claim they replace. Never infer one field from another, a name,
+  a quoted character, a third party, a hypothetical or a model's previous description.
   Confidence describes support for this attributed claim, not certainty about another mind.
   Use perspective_entity_id only for a claim about another entity's attributed knowledge or belief.
   Receiving and responding differ. Use interaction.dimension receive or respond only when this estimate has evidence.

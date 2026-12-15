@@ -1,5 +1,8 @@
 spec_version: 2
 prompt_id: input_triage
+identity:
+  companion: {character_card: intro, narratives: [SelfImage]}
+  participants: {established_identity: true, narratives: [PsychologicalAnalysis], relationship: true}
 contract_version: "2"
 projection: world-history-v3
 blocks:

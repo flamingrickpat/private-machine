@@ -26,6 +26,10 @@ from collections.abc import Sequence
 from pydantic import JsonValue
 
 from pm.bus.envelopes import Envelope
+from pm.context_render.identity import IdentityContext, capture_identity
+from pm.context_render.window import ShardContextRequest, WindowIdentities
+from pm.records.base import RecordScope
+from pm.records.enums import SourceKind
 from pm.records.memory_records import Feature
 from workflows.dialogue_story.schemas import StoryGuidance, StoryReport, StoryRequest
 from workflows.dialogue_story.guidance import accepted_story_guidance, death_after_guidance, opening_reference_ids
@@ -34,12 +38,52 @@ from workflows.main_cognition.schemas import ActionRequest
 from workflows.public_speech.public_dialogue import PublicDialogue, ReplyEvidence
 from workflows.public_speech.utterances import public_utterance
 
+
+def grade_identity(request: ActionRequest, evidence: ReplyEvidence, audience: ShardContextRequest,
+                   character_card: str) -> IdentityContext:
+    """Keep the original reply's audience and time boundary for later trial grading.
+
+    A coalesced request can carry a second public speaker, while the retrieved
+    conversation remains directed to the selected partner. Each additional
+    speaker contributes only the scopes of their actual incoming words.
+    """
+    view = evidence.view
+    identities = WindowIdentities.from_view(view, audience)
+    target = audience.partner_entity_id
+    if target is None and audience.partner_name:
+        target = identities.names.get(audience.partner_name)
+    companion = identities.companion_id
+    partners: dict[int, tuple[RecordScope, ...]] = {}  # pm-lint: allow PM004 -- visible scopes by speaker ID
+    for item in request.stimuli:
+        if item.knoxel_id not in view.revisions:
+            continue
+        source = view.get(item.knoxel_id)
+        if (not isinstance(source, Feature) or source.provenance is None
+                or source.provenance.source_kind not in (SourceKind.User, SourceKind.Agent)
+                or source.scope not in audience.scopes or source.timestamp_world_begin > audience.as_of_utc
+                or source.tombstone or (source.addressee_entity_id and source.addressee_entity_id != companion)):
+            continue
+        utterance = public_utterance(view, source)
+        if utterance is None:
+            continue
+        speaker = source.entity_id or identities.names.get(utterance.speaker)
+        if speaker is not None and speaker != companion and source.scope not in partners.get(speaker, ()):
+            partners[speaker] = (*partners.get(speaker, ()), source.scope)
+    if target is not None and target != companion and len(audience.scopes) == 1:
+        # A volunteered reply can have no incoming speech. A mixed-reality
+        # batch needs positive attribution before any one scope can be used.
+        partners.setdefault(target, audience.scopes)
+    return capture_identity(view, audience=audience, character_card=character_card,
+        partner_scopes=partners)  # pm-lint: allow PM005 -- scopes indexed by speaker ID
+
+
 class StoryDialogue(PublicDialogue):
     """Real Story generation module. Accepts typed actions targeting it."""
 
     DATA_TOPICS = frozenset({"action.request"})
     WORKFLOW_NAME = "dialogue_story"
     _story_guidance: StoryGuidance | None = None
+    _grade_identity: IdentityContext | None = None
     _death_record_id: int | None = None
     memory_work_reader: MemoryWorkReader | None = None
 
@@ -50,6 +94,8 @@ class StoryDialogue(PublicDialogue):
         planned = super().reply_context(request, evidence, late_ids)
         if planned.shard_window is None:
             raise ValueError(f"Story reply at main tick {request.gwt_tick} requires a live context window.")
+        self._grade_identity = grade_identity(request, evidence, planned.shard_window.request,
+                                              self.ghost.get_simple_character_story_block())
         self._story_guidance = accepted_story_guidance(self.ghost, request, planned.shard_window, evidence.view,
                                                        evidence.permitted_runs, evidence.outcome_ids)
         self._death_record_id = None
@@ -81,6 +127,8 @@ class StoryDialogue(PublicDialogue):
                   if action_request.knoxel_id is not None else None)
         intent = str(action.content) if action is not None else action_request.content
         spoken, planned, public = self.prepare_reply(action_request)
+        if self._grade_identity is None:
+            raise RuntimeError("Story grading requires the reply's original identity capture.")
         if self._story_guidance is not None:
             public.historical_sources = list(self._story_guidance.sources)
         spoken_ids = {item.knoxel_id for item in spoken}
@@ -118,7 +166,8 @@ class StoryDialogue(PublicDialogue):
         request = StoryRequest(
             companion_name=companion_name,
             partner_name=public.partner_name,
-            character_card_story=self.ghost.get_simple_character_story_block(),
+            character_card_story=self._grade_identity.character_card,
+            identity=self._grade_identity,
             supported_capabilities=[str(item) for item in self.ghost.ghost_config.supported_capabilities],
             unsupported_capabilities=[str(item) for item in self.ghost.ghost_config.unsupported_capabilities],
             capability_notes=[str(item) for item in self.ghost.ghost_config.capability_notes],

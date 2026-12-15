@@ -21,6 +21,7 @@ from pm.context_render.images import ImageCatalog, resolve_media
 from pm.context_render.provenance import render_field, render_section
 from pm.context_render.turns import Role, Turn
 from pm.memory.entity_history import EntityClaimView, EntityContextKey
+from pm.memory.identity_facts import identity_correction_target
 from pm.records.base import RecordScope
 from pm.utils import yaml_util
 from workflows.input_triage.schemas import InputTriageRequest, TriageSource
@@ -180,7 +181,9 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
         Path(__file__).with_name("prompts.yaml").read_text(encoding="utf-8")))
     identity = [f"Companion: {cycle.companion_name}. World time: {cycle.cycle_time.isoformat()} UTC.",
                 cycle.character_card]
-    if timeline:
+    if cycle.identity is not None:
+        identity = [f"World time: {cycle.cycle_time.isoformat()} UTC."]
+    elif timeline:
         identity = [character_introduction(cycle)]
         for record_id in cycle.narrative_ids:
             narrative = cycle.records.get(record_id)
@@ -191,7 +194,7 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
     if cycle.active_goals:
         goals_heading = "Intentions held before the incoming message" if refined else "Active goals"
         identity.append(goals_heading + ":\n" + "\n".join(cycle.active_goals))
-    candidates = [Candidate(key="character", source="identity", required=True,
+    candidates = [Candidate(key="character", source="identity", required=True, identity=cycle.identity,
                             turn=Turn(Role.User, "\n".join(identity)))]
     if refined and cycle.state_summary:
         # The broadcast is frozen in the previous state. Its cycle timestamp is
@@ -280,6 +283,10 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
     for record_id, priority in priorities.items():
         if record_id in current_ids:
             continue
+        if cycle.identity is not None and record_id in cycle.narrative_ids:
+            # The required frame owns narrative selection. Optional guidance
+            # cannot repeat a profile or introduce another role's dimension.
+            continue
         row = guidance_records.get(record_id)
         scope = scopes.get(record_id)
         scope_label = describe_scope(scope) if scope is not None else "scope unrecorded in archived input"
@@ -339,7 +346,8 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
                                     membership=tuple(sorted(memberships[record_id])), record_type=record_type, event_time=compiler_time(event_time)))
 
     response = [f"Classify every new input exactly once. Return JSON with items and codelet_budget (1 to {CODELET_BUDGET_MAX}, "
-                f"ordinary default {CODELET_BUDGET_DEFAULT}). Each item needs knoxel_id, category, input_kind, urgency and "
+                f"ordinary default {CODELET_BUDGET_DEFAULT}). Each item needs knoxel_id, category (exactly Insignificant, "
+                "Moderate, Significant or Critical), input_kind (e.g. message or question), urgency and "
                 "relevance from 0 to 1, one sentence of reasoning, evidence_ids, body_operation, and workflow_task. "
                 "For knoxel_id and evidence_ids copy integer reference numbers shown on the corresponding sources. "
                 "Use [] for absent evidence. Leave unrequested actions null."]
@@ -394,6 +402,7 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
                 claim_key = f"claim:{key.subject_entity_id}:{key.observer_entity_id}:{describe_scope(key.scope)}:{claim.claim_id}"
                 description = attributed_claim(cycle, key, claim_view) if refined else claim_text(key, claim_view)
                 candidates.append(Candidate(key=claim_key, source="claims",
+                    required=identity_correction_target(claim_view, key, family.context.as_of_utc),
                     turn=Turn(Role.User, description), claim_id=claim.claim_id,
                     revision=family.context.projected_meaning_fingerprint, salience=claim.confidence,
                     cite_fields=(CORRECTION, CHALLENGE), record_type=claim.epistemic_kind, event_time=compiler_time(claim.observed_at_utc)))
@@ -470,7 +479,7 @@ def chronological_triage(request: InputTriageRequest, snapshot: BuildSnapshot) -
     fixed: list[Candidate] = []
     history: list[Candidate] = []
     for candidate in snapshot.candidates:
-        if candidate.key == "character":
+        if candidate.key == "character" and cycle.identity is None:
             introduction = Turn(Role.User, character_introduction(cycle))
             fixed.append(candidate.model_copy(update={"turn": introduction}))  # pm-lint: allow PM005 -- change only the frozen candidate's presentation
         elif candidate.record_id is not None and candidate.source != "stimuli":

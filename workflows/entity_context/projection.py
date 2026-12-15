@@ -19,6 +19,7 @@ from pm.context_render.provenance import render_field, render_section
 from pm.context_render.budget import RequiredContextTooLarge
 from pm.memory.dependencies import SourceDependency, capture_source, changed_dependencies
 from pm.memory.entity_history import claim_meaning_id, claim_views
+from pm.memory.identity_facts import identity_correction_target
 from pm.memory.snapshot import Snapshot
 from pm.memory.store import MemoryStore
 from pm.memory.write_batch import WriteBatch
@@ -84,7 +85,9 @@ def project_entity_context(view: Snapshot, *, query: EntityProjectionQuery,
 
     Exact claim keys and interaction dimensions form the read frontier.
     Unrelated family appends do not become read-side cancellation guards.
-    Count limits omit whole claims and report that omission.
+    Early triage keeps every addressable identity report, including repeated
+    support with distinct correction IDs. The final compiler checks that these
+    mandatory targets fit. This local allowance limits optional claims.
     """
     if as_of_utc.tzinfo is not None:
         raise ValueError("Entity projection time must use naive UTC world time.")
@@ -103,7 +106,11 @@ def project_entity_context(view: Snapshot, *, query: EntityProjectionQuery,
         if changed_dependencies(view, (item.source for item in claim.evidence)):
             continue
         candidates.append(claim)
+    required: list[EntityClaimView] = []
     for item in claim_views(view, candidates, state.challenged_claim_ids, as_of_utc):
+        if query.require_identity and identity_correction_target(item, query.key, as_of_utc):
+            required.append(item)
+            continue
         meaning_id = claim_meaning_id(item)
         previous = equivalent.get(meaning_id)
         # Retain the earliest equivalent current support. A repeat report's
@@ -118,9 +125,10 @@ def project_entity_context(view: Snapshot, *, query: EntityProjectionQuery,
     minimum = _header(query) + "\n" + "\n".join(_interaction_lines([], include_interaction=query.include_interaction))
     if _tokens(minimum) > query.token_budget:
         raise RequiredContextTooLarge("The entity context budget cannot hold required identity and uncertainty grounding.")
-    selected: list[EntityClaimView] = []
+    selected = list(required)
     omission_notice = f"{len(relevant)} further relevant claims omitted by the context budget."
     used_tokens = _tokens(minimum) + (_tokens(omission_notice) + 1 if relevant else 0)
+    used_tokens += sum(_tokens(render_entity_claim(item)) + 1 for item in required)
     for item in relevant:
         cost = _tokens(render_entity_claim(item)) + 1
         if used_tokens + cost <= query.token_budget:
@@ -154,7 +162,7 @@ def project_entity_context(view: Snapshot, *, query: EntityProjectionQuery,
         projected_meaning_fingerprint=hashlib.sha256(meaning_text.encode()).hexdigest(),
         as_of_utc=as_of_utc, next_applicability_change_utc=min(deadlines) if deadlines else None,
         claims=selected, source_dependencies=list(dependencies.values()),
-        omitted_claim_count=len(relevant) - len(selected))
+        omitted_claim_count=len(required) + len(relevant) - len(selected))
 
 
 @render_section

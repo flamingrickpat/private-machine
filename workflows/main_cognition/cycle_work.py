@@ -22,6 +22,7 @@ No phase writes the memory store. The host owns the store and the bus.
 from __future__ import annotations
 
 from pm.llm.session import ModelSession
+from pm.context_render.identity import IdentityContext
 from pm.context_render.window import ShardContextWindow
 
 from pm.memory.retrieval import RetrievalTrace
@@ -95,8 +96,9 @@ class CycleRequest(BaseModel):
 
     ``self_entity_id`` is the entity record of the companion, or None.
     ``entity_names`` maps the entity of each stimulus group to its name.
-    ``narrative_ids`` are the newest narrative records of the self and of the
-    group entities. The retrieve phase puts them into the CSM. ``streams``
+    ``identity`` freezes the companion and the partners in this decision.
+    ``narrative_ids`` are their newest visible narrative records, including
+    the relevant relationship. The retrieve phase puts them into the CSM. ``streams``
     hold the newest stream records of each shard, for the shard tails.
     ``open_expectations`` are the newest pending expectations of the real,
     in-world reality, recorded by either loop, with the revisions that the
@@ -145,6 +147,7 @@ class CycleRequest(BaseModel):
     active_goal_records: list[GoalRecordView] = Field(default_factory=list[GoalRecordView])
     seconds_since_user_input: float | None = None
     character_card: str = ""
+    identity: IdentityContext | None = None
     images: tuple[RecordImage, ...] = ()
     # Path of a codelet definitions file. Empty selects codelets.yaml.
     codelet_definitions: str = ""

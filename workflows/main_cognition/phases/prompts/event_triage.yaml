@@ -1,5 +1,8 @@
 spec_version: 2
 prompt_id: cycle_event_triage
+identity:
+  companion: {character_card: full, narratives: [EmotionalTriggers]}
+  participants: {established_identity: true, narratives: [PsychologicalAnalysis], relationship: true}
 contract_version: "1"
 blocks:
   decision: |
@@ -22,7 +25,8 @@ sources:
   history: {from: {kind: authorized_records, pool: history}, order: {by: contract}}
   events: {from: {kind: authorized_records, pool: events}, order: {by: contract}}
 layout:
-  - message: {role: system, segments: [{reuse: global, text: "{{ block.decision }}"}, {reuse: call, text: "{{ source.frame }}"}]}
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.decision }}"}]}
+  - protocol: {source: frame}
   - protocol: {source: rules}
   - protocol: {source: background}
   - chronological: {sources: [history]}

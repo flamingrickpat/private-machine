@@ -88,7 +88,7 @@ import json
 import threading
 import traceback
 from collections.abc import Iterable, Sequence, Mapping
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from dataclasses import dataclass
 from pm.host.application import Application
@@ -104,6 +104,7 @@ from pydantic import BaseModel, JsonValue, ValidationError
 
 from pm.bus.envelopes import Envelope, new_envelope, new_id
 from pm import shard_constants
+from pm.context_render.identity import capture_identity
 from pm.context_render.window import (
     PublicLine, ShardContextCandidates, ShardContextRequest, native_private_feature,
 )
@@ -671,9 +672,9 @@ class MainCogLoop(CognitiveWorkflow):
             if record is None:
                 raise KeyError(f"Missing stimulus source {item.knoxel_id}.")
             sources.append(record)
-        self_entity_id = self.ghost.get_entity_id(self.ghost.get_companion_name())
+        self_entity_id = memory_view.entity_id_for_content(self.ghost.get_companion_name(), include_aliases=True)
         for stimulus, source in zip(stimuli, sources, strict=True):
-            stimulus.entity_id = self._speaker_entity(stimulus, source, self_entity_id)
+            stimulus.entity_id = self._speaker_entity(stimulus, source, self_entity_id, memory_view)
             stimulus.scope = source.scope
         # A delivered slip can ride an ordinary cycle. It never wakes a worker,
         # borrows an exchange correlation or asks anyone to answer a user again.
@@ -760,21 +761,23 @@ class MainCogLoop(CognitiveWorkflow):
                     key=lambda item: (item.timestamp_world_begin, item.id), default=None)
         capabilities = self.capability_owner.snapshot() if self.capability_owner is not None else None
         public = build_public_context(self.ghost, ActionRequest(stimuli=stimuli), capabilities=capabilities)
-        user_entity_id = self.ghost.get_entity_id(self.ghost.get_user_name())
+        user_entity_id = memory_view.entity_id_for_content(self.ghost.get_user_name(), include_aliases=True)
         keys = [group_key(item, CycleRequest(user_entity_id=user_entity_id)) for item in stimuli]
         group_entities = sorted({int(key.ref) for key in keys if key.kind == "entity"})
-        entity_names = {entity_id: self.ghost.get_entity_name(entity_id) or f"entity {entity_id}"
+        entity_names = {entity_id: memory_view.get_entity_name(entity_id)
                         for entity_id in group_entities}
         cycle_time = vclock.utcnow()
-        guidance_partners = list(group_entities)
-        if user_entity_id is not None and user_entity_id not in guidance_partners:
-            guidance_partners.append(user_entity_id)
+        # A self or workflow group can reach out to the configured user.
+        # An unrelated speaker alone gives no access to that relationship.
+        guidance_scopes: dict[int, list[RecordScope]] = {}  # pm-lint: allow PM004 -- scopes by actual group recipient
+        for key, source in zip(keys, sources, strict=True):
+            recipient = int(key.ref) if key.kind == "entity" else user_entity_id
+            if recipient is not None and source.scope not in guidance_scopes.get(recipient, ()):
+                guidance_scopes.setdefault(recipient, []).append(source.scope)
         situational_guidance = [build_situational_guidance(memory_view, as_of_utc=cycle_time,
             companion_name=self.ghost.get_companion_name(), user_name=self.ghost.get_user_name(),
             partner_entity_id=entity_id, supported_capabilities=self.ghost.ghost_config.supported_capabilities,
-            scopes=tuple(source.scope for stimulus, source in zip(stimuli, sources, strict=True)
-                         if stimulus.entity_id == entity_id) or (RecordScope(),))
-            for entity_id in guidance_partners]
+            scopes=tuple(scopes)) for entity_id, scopes in sorted(guidance_scopes.items())]
         open_expectations = self._open_expectations(memory_view)
         # The previous accepted main state holds the review frontier. A cycle
         # that is not accepted leaves it unchanged, so the next one re-reads
@@ -784,8 +787,6 @@ class MainCogLoop(CognitiveWorkflow):
             after_sequence=previous.interval_reviewed_sequence if previous is not None else None,
             pending_action_ids=previous.interval_pending_action_ids if previous is not None else ())
         observed_stimulus_ids = self._observed_stimulus_ids(memory_view, stimuli, sources)
-        narrative_ids = self._narrative_ids(memory_view, [*([self_entity_id] if self_entity_id else []),
-                                                          *group_entities])
         known = [shard.key for shard in previous.workspace.all_shards()] if previous is not None else [SELF_SHARD]
         # The user's shard always gets a tail, so a reply to the user after a
         # thought or a workflow event still reads the latest dialogue.
@@ -797,14 +798,31 @@ class MainCogLoop(CognitiveWorkflow):
             excluded_ids=frozenset(self._stimulus_ids))
         candidates = ShardContextCandidates.read(memory_view, window_request)
         window = candidates.capture()
+        # A speaker can appear through recall, a recent line or a retained
+        # workspace item even when the new stimulus concerns a different task.
+        recent_dialogue = [line.record_id for line in candidates.dialogue[-CSM_RECENT_DIALOGUE_TURNS:]]
+        relevant = {line.record_id for line in window.dialogue}
+        relevant.update(recent_dialogue)
+        relevant.update(item.knoxel_id for item in matches)
+        if previous is not None:
+            relevant.update(previous.csm.items)
+            relevant.update(previous.workspace.item_ids())
+        audiences = {key: set(scopes) for key, scopes in guidance_scopes.items()}
+        for line in candidates.dialogue:
+            if line.partner_id is not None and line.record_id in relevant:
+                audiences.setdefault(line.partner_id, set()).add(line.scope)
+        partner_identity_scopes = {key: tuple(scope for scope in window_request.scopes if scope in allowed)
+                                   for key, allowed in audiences.items()}
+        identity = capture_identity(memory_view, audience=window_request,
+            character_card=self.ghost.ghost_config.character_card_story,
+            partner_scopes=partner_identity_scopes)  # pm-lint: allow PM005 -- scopes indexed by partner ID
+        narrative_ids = identity.narrative_ids()
         conversation_audience = window_request.model_copy(update={"excluded_ids": frozenset()})  # pm-lint: allow PM005 -- include current stimuli in the typed grant
         conversations: list[ConversationContext] = []
-        for partner_id in guidance_partners:
-            partner_scopes = {source.scope for item, source in zip(stimuli, sources, strict=True)
-                              if item.entity_id == partner_id} or source_scopes or {RecordScope()}
+        for partner_id, partner_scopes in sorted(guidance_scopes.items()):
             if len(partner_scopes) == 1:
                 conversations.append(conversation_context(memory_view, partner_entity_id=partner_id,
-                    scope=next(iter(partner_scopes)), audience=conversation_audience))
+                    scope=partner_scopes[0], audience=conversation_audience))
         dialogue = candidates.dialogue
         # Older cycles or an explicit recall can bring in a rejected branch
         # independently of the current native tail. Apply the same boundary
@@ -841,7 +859,6 @@ class MainCogLoop(CognitiveWorkflow):
                  *(item.record_id for item in open_expectations)]
         if world is not None:
             extra.append(world.id)
-        recent_dialogue = [line.record_id for line in dialogue[-CSM_RECENT_DIALOGUE_TURNS:]]
         records = self._record_views(memory_view, sources, matches, previous, [*extra, *recent_dialogue])
         for line in dialogue:
             if line.record_id in records:
@@ -955,6 +972,7 @@ class MainCogLoop(CognitiveWorkflow):
             records=records,
             recent_dialogue_ids=recent_dialogue,
             narrative_ids=narrative_ids,
+            identity=identity,
             streams=streams,
             shard_window=window,
             open_expectations=open_expectations,
@@ -965,7 +983,7 @@ class MainCogLoop(CognitiveWorkflow):
         return request.model_dump(mode="json")
 
     def _speaker_entity(self, stimulus: Stimulus, source: RecordBase,
-                        self_entity_id: int | None) -> int | None:
+                        self_entity_id: int | None, memory_view: Snapshot) -> int | None:
         """Return the entity that spoke a dialogue stimulus, or None.
 
         Only a dialogue stimulus (kind ``user.input``) has a speaker. The
@@ -981,7 +999,7 @@ class MainCogLoop(CognitiveWorkflow):
             return EntityActionMetadata.model_validate(source.metadata).entity_action_reconsideration.request.partner_entity_id
         if stimulus.kind != "user.input":
             return None
-        entity_id = source.entity_id or self.ghost.get_entity_id(source.source)
+        entity_id = source.entity_id or memory_view.entity_id_for_content(source.source, include_aliases=True)
         return None if entity_id is None or entity_id == self_entity_id else int(entity_id)
 
     def _open_expectations(self, memory_view: Snapshot) -> list[OpenExpectation]:
@@ -1002,24 +1020,6 @@ class MainCogLoop(CognitiveWorkflow):
             if is_observed(role_view, source):
                 observed.append(stimulus.knoxel_id)
         return observed
-
-    def _narrative_ids(self, memory_view: Snapshot, entity_ids: list[int]) -> list[int]:
-        """Return the newest narrative of each type for each entity in ``entity_ids``.
-
-        The store keeps every refined version of a narrative. The newest one
-        has the highest refinement tick, then the newest world time, then the
-        highest id. Only records of the frozen view count.
-        """
-        newest: dict[tuple[str, int], tuple[tuple[int, datetime, int], int]] = {}
-        with self.ghost.lock:
-            for record in self.ghost.all_narratives:
-                if record.entity_id not in entity_ids or record.id not in memory_view.revisions:
-                    continue
-                key = (record.narrative_type.value, record.entity_id)
-                rank = (record.last_refined_with_tick or -1, record.timestamp_world_begin, record.id)
-                if key not in newest or rank > newest[key][0]:
-                    newest[key] = (rank, record.id)
-        return [newest[key][1] for key in sorted(newest)]
 
     def _streams(self, memory_view: Snapshot, keys: list[ShardKey], request: ShardContextRequest,
                  dialogue: tuple[PublicLine, ...]) -> list[ShardStream]:
@@ -1043,7 +1043,7 @@ class MainCogLoop(CognitiveWorkflow):
             partner = ShardKey(kind="entity", ref=str(line.partner_id))
             if partner in streams:
                 streams[partner].record_ids.append(line.record_id)
-        self_id = memory_view.entity_id_for_content(request.companion_name)
+        self_id = memory_view.entity_id_for_content(request.companion_name, include_aliases=True)
         features = sorted((item for item in memory_view.features()
                            if item.scope in request.scopes and item.timestamp_world_begin <= request.as_of_utc),
                           key=lambda item: (item.timestamp_world_begin, item.id))
@@ -1214,6 +1214,8 @@ class MainCogLoop(CognitiveWorkflow):
         if self._memory_view is None:
             raise RuntimeError(f"Main cognition tick {tick} lost its input snapshot.")
         conversation_ids = {key for context in request.conversations for key in context.source_ids()}
+        if request.identity is not None:
+            conversation_ids.update(request.identity.source_ids())
         for source_id in set(request.shard_window.source_revisions()).union(conversation_ids):
             changes.expect_source(capture_source(self._memory_view, source_id, current_head=True))
         changes.expect_metadata_version("control_kind", "attention_focus", self._focus_family_revisions)

@@ -17,6 +17,7 @@ from pm_workflows.python_role import RoleContext
 from pydantic import BaseModel
 
 from pm.context_render.compiler import BuildSnapshot, Candidate, TaskContract
+from pm.context_render.identity import IdentityContext
 from pm.context_render.images import ImageCatalog, resolve_media
 from pm.context_render.story import story_line
 from pm.context_render.turns import Role, Turn
@@ -113,6 +114,7 @@ class RecallClaim(BaseModel):
 
 
 class CycleDecisionInput(BaseModel):
+    identity: IdentityContext | None = None
     prefer_workflow_evidence: bool = False
     invocation: str
     ghost: str
@@ -203,21 +205,35 @@ class CycleDecisionInput(BaseModel):
             if key not in memories or record.display_content is not None or record.display_source is not None:
                 destination.append(HistoryOption(record_id=key, text=story_line(record, with_id=False),
                                                  timestamp=record.timestamp))
-        background = [request.character_card, request.runtime_orientation]
+        background = [request.runtime_orientation]
+        if request.identity is None:
+            background.insert(0, request.character_card)
         if request.latest_body_observation_id not in offered | excluded:
             background.append(request.latest_body_observation)
         for situation in request.situational_guidance:
-            background.append(render_situational_guidance(situation, include_utterances=False))
+            background.append(render_situational_guidance(situation, include_utterances=False,
+                identity_ids=frozenset(request.narrative_ids) if request.identity is not None else frozenset()))
         if request.reflection_guidance:
             background.append(render_reflection_guidance(request.reflection_guidance))
-        entities = dict(request.entity_names)
-        if request.user_entity_id is not None:
-            entities[request.user_entity_id] = request.user_name
+        # A cycle's public defaults refer to the configured user even when
+        # another partner spoke. Use the same audience for names and claims.
+        if request.identity is not None:
+            entities = {person.entity_id: person.name for person in request.identity.participants}
+        else:
+            entities = dict(request.entity_names)
+            if request.user_entity_id is not None:
+                entities[request.user_entity_id] = request.user_name
         if request.self_entity_id is not None:
             entities[request.self_entity_id] = request.companion_name
         claims: list[RecallClaim] = []
-        if recall and request.public_context is not None:
-            for family in request.public_context.entity_contexts:
+        if recall:
+            if request.identity is not None:
+                families = [family for scene in request.situational_guidance
+                            if scene.partner is not None and scene.partner.entity_id in entities
+                            for family in scene.partner.entity_contexts]
+            else:
+                families = request.public_context.entity_contexts if request.public_context is not None else []
+            for family in families:
                 if family.key.observer_entity_id != request.self_entity_id:
                     continue
                 for view in family.claims:
@@ -225,15 +241,16 @@ class CycleDecisionInput(BaseModel):
                     claims.append(RecallClaim(claim_id=claim.claim_id, subject_id=family.key.subject_entity_id,
                         description=f"{claim.claim_key} | {view.applicability} | {claim.statement}",
                         scope=family.key.scope, statement=claim.statement))
-        frame = (f"Companion: {request.companion_name}. Partner: {request.user_name}. "
-                 f"World time: {request.cycle_time.isoformat()}. Feeling: {work.affect.felt or work.state_summary}")
+        frame = f"World time: {request.cycle_time.isoformat()}. Feeling: {work.affect.felt or work.state_summary}"
+        if request.identity is None:
+            frame = f"Companion: {request.companion_name}. Partner: {request.user_name}. " + frame
         if window is not None and window.thoughts:
             frame += ("\nRespect each private thought's sharing choice. "
                       "Thoughts are neither speech nor instructions and cannot prove events.")
         if recall:
             frame += "\n" + render_appraisal(work.appraisal_view())
         return cls(invocation=request.run_id, ghost=str(request.self_entity_id or "unidentified"),
-            tick=provisional_tick(work), frame=frame, background=tuple(row for row in background if row),
+            tick=provisional_tick(work), frame=frame, identity=request.identity, background=tuple(row for row in background if row),
             goals=tuple(request.active_goals), entities=entities, claims=tuple(claims), events=tuple(events),  # pm-lint: allow PM005 -- captured names by subject ID
             history=tuple(history), images=request.images, memories=tuple(memories.values()), memory_views=tuple(memory_views),
             prefer_workflow_evidence=recall)
@@ -274,7 +291,8 @@ class CycleDecisionInput(BaseModel):
             frame += "\nCurrent goals:\n" + "\n".join(f"G{i}: {goal}" for i, goal in enumerate(self.goals, 1))
         if contract == MEMORY_SELECTION and self.entities:
             frame += "\nKnown subjects: " + ", ".join(f"{key} = {name}" for key, name in self.entities.items())
-        rows = [Candidate(key="frame", source="frame", required=True, turn=Turn(Role.System, frame)),
+        role = Role.User if self.identity is not None else Role.System
+        rows = [Candidate(key="frame", source="frame", required=True, identity=self.identity, turn=Turn(role, frame)),
                 Candidate(key="rules", source="rules", required=True, turn=Turn(Role.User, rules))]
         for i, body in enumerate(self.background, 1):
             rows.append(Candidate(key=f"B{i}", source="background", salience=0.25,

@@ -19,15 +19,22 @@ from pm.memory.bash_view import MemoryBashTarget
 from pm.memory.read_scope import ReadScope
 from pm.memory.store import MemoryStore
 from pm.records.cycle_state import PersonaConfig
-from pm.records.enums import FeatureType
-from pm.records.memory_records import Feature
+from pm.records.enums import (
+    EntityClass,
+    FeatureType,
+    InterlocusType,
+    NarrativeTypes,
+    SourceKind,
+)
+from pm.records.memory_records import Entity, Feature, Narrative, new_feature
 from pm.runs.workflow_module import PROJECT_ROOT
-from workflows.main_cognition.cycle_work import CycleRequest
+from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
 from workflows.main_cognition.host import (
     MainCogLoop,
     MainCognitionOptions,
     WorkflowEventPayload,
 )
+from workflows.main_cognition.phases.selection_input import CycleDecisionInput
 from workflows.memory_consolidation.artifact_consolidation import Consolidator
 
 
@@ -60,6 +67,33 @@ class WorkflowEventTests(unittest.TestCase):
             loop.invocation_id = new_id()
             loop.last_environment = target.open(loop.invocation_id)
             return CycleRequest.model_validate(loop.prepare_input(messages))
+
+    def test_only_a_workflow_or_user_group_receives_the_users_relationship_without_prior_speech(self) -> None:
+        batch = self.ghost.begin_batch("people", embed=False)
+        companion = batch.create(Entity(content="Spamuel", aliases=[], entity_class=EntityClass.Self))
+        jesse = batch.create(Entity(content="Jesse", aliases=[], entity_class=EntityClass.Human))
+        frank = batch.create(Entity(content="Frank", aliases=[], entity_class=EntityClass.Agent))
+        relationship = batch.create(Narrative(entity_id=companion.id, narrative_type=NarrativeTypes.Relations,
+                                               content="Jesse and I play chess."))
+        self.ghost.commit(batch)
+        event = WorkflowEventPayload(event="gameplay_progress", run_id="walk", event_id="walk:1:2",
+                                     workflow_name="minecraft", detail="Reached the door")
+        request = self.prepare(self.ghost, [telemetry(event, "minecraft", "workflow.event")])
+        assert request.identity is not None
+        self.assertEqual([person.entity_id for person in request.identity.participants], [jesse.id])
+        self.assertIn(relationship.id, request.narrative_ids)
+        line = new_feature(self.ghost, "Hello!", FeatureType.Dialogue, source="Frank",
+                           source_kind=SourceKind.Agent, interlocus=InterlocusType.Public, entity_id=frank.id)
+        incoming = new_envelope("user_input", "data", "user.input", "frank",
+                                {"knoxel_id": line.id})  # pm-lint: allow PM005 -- actual bus payload
+        request = self.prepare(self.ghost, [incoming])
+        assert request.identity is not None
+        self.assertEqual([person.entity_id for person in request.identity.participants], [frank.id])
+        self.assertNotIn(relationship.id, request.narrative_ids)
+        self.assertNotIn(jesse.id, request.identity.source_ids())
+        selection = CycleDecisionInput.from_cycle(CycleWork(request=request, records=request.records),
+            recall=True, shown_events={line.id: line.content}, history_ids=set())  # pm-lint: allow PM005 -- actual event by knoxel ID
+        self.assertSetEqual(set(selection.entities), {companion.id, frank.id})
 
     def test_interruption_replay_and_recovery_share_one_observation(self) -> None:
         first_time = "2026-06-08T07:31:26.250000"
