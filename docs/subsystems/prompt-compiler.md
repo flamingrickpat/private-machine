@@ -2,6 +2,12 @@
 
 Input triage judges whether a new message can proceed under the companion's current guidance. The judgment needs the original message, the character's situation, and enough evidence to interpret what changed. The host captures the evidence it can authorize at that moment. The compiler decides which optional records to show within the configured model's budget.
 
+The last private workspace broadcast can be much longer than the message that prompted it.
+[`capture_triage`][workflows.input_triage.projection.capture_triage] keeps the broadcast as required evidence.
+When it exceeds 4,096 characters, triage sees the first and last 2,048 characters and the omitted count.
+The accepted cycle still holds the full text. Incoming messages retain their complete wording.
+The compiler checks the whole prompt against the configured token budget after this projection.
+
 ## Follow one judgment in the debugger
 
 Open the character home containing the captured decision. In PowerShell, set `$characterHome` to the directory containing its `ghost.db` and launch the debugger from the repository root.

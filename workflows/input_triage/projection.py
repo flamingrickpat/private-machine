@@ -14,6 +14,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from pm.constants import CODELET_BUDGET_DEFAULT, CODELET_BUDGET_MAX
+from pm.context_render.budget import evidence_excerpt
 from pm.context_render.compiler import BuildSnapshot, Candidate, GraphEdge, TaskContract
 from pm.context_render.compiler.records import FeatureFields, RecordEnvelope
 from pm.context_render.images import ImageCatalog, resolve_media
@@ -31,6 +32,10 @@ EVIDENCE = "items.evidence_ids"
 CLAIM_SOURCE = "entity_extraction.claims.source_ids"
 CORRECTION = "entity_extraction.claims.correction_target_ids"
 CHALLENGE = "entity_extraction.claims.challenge_target_ids"
+
+# A private broadcast is generated prose. Keep its opening and conclusion
+# without letting one long generation crowd out the incoming speech.
+PRIOR_BROADCAST_CHARACTERS = 4096
 
 TRIAGE_CONTRACT = TaskContract(
     prompt_id="input_triage", contract_version="2", use_local_aliases=True,
@@ -133,6 +138,12 @@ def historical_record_text(source_label: str, body: str) -> str:
     return f"[{source_label}]\n{body}"
 
 
+@render_field
+def prior_broadcast(summary: str) -> str:
+    """Bound the displayed evidence only. Keep the full summary on the accepted cycle."""
+    return evidence_excerpt(summary, PRIOR_BROADCAST_CHARACTERS)
+
+
 def capture_triage(request: InputTriageRequest, projection: str | None = None) -> BuildSnapshot:
     """Project exactly this request. Required stimuli retain their complete original text."""
     cycle = request.cycle
@@ -149,7 +160,7 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
             if narrative is not None and cycle.self_entity_id in narrative.entity_ids:
                 identity.append("Current self-narrative\n" + narrative.content)
     if cycle.state_summary and not refined:
-        identity.append("Current state of mind: " + cycle.state_summary)
+        identity.append("Current state of mind: " + prior_broadcast(cycle.state_summary))
     if cycle.active_goals:
         goals_heading = "Intentions held before the incoming message" if refined else "Active goals"
         identity.append(goals_heading + ":\n" + "\n".join(cycle.active_goals))
@@ -164,8 +175,9 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
             broadcast = previous.broadcasts[-1]
             if broadcast.tick_id == previous.tick_id:
                 when = compiler_time(previous.timestamp)
+        header = f"{cycle.companion_name}'s last workspace broadcast (private): "
         candidates.append(Candidate(key="prior-broadcast", source="workspace", required=True, event_time=when,
-            turn=Turn(Role.User, f"{cycle.companion_name}'s last workspace broadcast (private): " + cycle.state_summary)))
+            turn=Turn(Role.User, header + prior_broadcast(cycle.state_summary))))
     metadata: dict[int, TriageSource] = {item.dependency.record_id: item for item in request.compiler_sources}  # pm-lint: allow PM004 -- captured record metadata by knoxel ID
     scopes: dict[int, RecordScope] = {key: item.scope for key, item in metadata.items()}  # pm-lint: allow PM004 -- captured scope by knoxel ID
     extraction = request.entity_extraction_input

@@ -153,6 +153,30 @@ class ReportReminderTests(unittest.TestCase):
             return retire_obsolete_minecraft_reply(self.store, request.task_receipt, action_id=request.knoxel_id,
                 source_id=request.stimuli[0].knoxel_id, control=self.control.publication_control())
 
+    def test_long_private_broadcast_cannot_displace_the_incoming_message(self) -> None:
+        message = self.submit("Did you actually leave the room?")
+        request = self.prepare(message)
+        original = "At the window. " + "I kept waiting. " * 3300 + "Now at the beach."
+        request.cycle.state_summary = original
+        snapshot = capture_triage(request, "world-history-v3")
+        broadcast = next(row for row in snapshot.candidates if row.key == "prior-broadcast")
+        self.assertTrue(broadcast.required)
+        excerpt = broadcast.turn.content.text
+        self.assertIn(original[:2048], excerpt)
+        self.assertIn(f"[{len(original) - 4096} source characters omitted]", excerpt)
+        self.assertTrue(excerpt.endswith(original[-2048:]))
+        self.assertLess(len(excerpt), 4300)
+        self.assertEqual(request.cycle.state_summary, original)
+        stimulus = next(row for row in snapshot.candidates if row.key == f"input:{message.id}")
+        self.assertTrue(stimulus.required)
+        self.assertIn(message.content, stimulus.turn.content.text)
+        self.assertIn(message.content, self.prompt(request).rendered.raw_text)
+
+        request.cycle.state_summary = "The doors are open."
+        short = capture_triage(request, "world-history-v3")
+        ordinary = next(row for row in short.candidates if row.key == "prior-broadcast")
+        self.assertEqual(ordinary.turn.content.text, "Spamuel's last workspace broadcast (private): The doors are open.")
+
     def test_idle_status_grant_is_read_only_and_bypasses_only_its_own_critical_input(self) -> None:
         source = self.submit("Stay there. Where are you now?")
         disconnected = self.prepare(source, idle=False)
