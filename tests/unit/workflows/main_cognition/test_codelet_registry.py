@@ -219,12 +219,12 @@ class MiniAppraisalTests(unittest.TestCase):
 
 
 class CsmEndorsementTests(unittest.TestCase):
-    def test_two_codelets_endorsing_one_record_raise_its_activation(self):
+    def test_two_codelets_endorsing_one_record_raise_its_activation(self) -> None:
         model = SituationalModel()
-        embeddings = {7: [1.0, 0.0]}
-        model.add_or_boost(SituationalItem(record_id=7, activation=0.5), "retrieval", embeddings.__getitem__)
-        model.add_or_boost(SituationalItem(record_id=7), "BoredomThresholdCross", embeddings.__getitem__)
-        model.add_or_boost(SituationalItem(record_id=7), "HumorousRemarkPlanner", embeddings.__getitem__)
+        item = SituationalItem(record_id=7, activation=0.5)
+        embeddings = {item.record_id: [1.0, 0.0]}
+        for name in ("retrieval", "BoredomThresholdCross", "HumorousRemarkPlanner"):
+            model.add_or_boost(item, name, embeddings)  # pm-lint: allow PM005 -- vectors keyed by record id
         self.assertAlmostEqual(model.items[7].activation, 0.5 + 2 * CSM_BOOST)
         self.assertEqual(model.items[7].endorsers, ["retrieval", "BoredomThresholdCross", "HumorousRemarkPlanner"])
 
