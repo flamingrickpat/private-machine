@@ -18,10 +18,9 @@ from pm.memory.snapshot import Snapshot
 from pm.records.base import RecordBase
 from pm.records.media import MEDIA_KEY, metadata_media
 
-
 _LIFECYCLE_METADATA_KEYS: frozenset[str] = frozenset({
     "exchange_status", "public_reply_id", "publication_status",
-    "recovery_outcome", "dispatch_status", "execution_status",
+    "recovery_outcome", "dispatch_status", "execution_status", "delivery_check",
 })
 
 

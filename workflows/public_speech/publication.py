@@ -5,25 +5,36 @@ utterance in accepted recovery. Consumers deduplicate by utterance ID.
 """
 from __future__ import annotations
 
-from pm import vclock
-
 from threading import Event
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from pm import vclock
 from pm.bus.bus import BusSystem
 from pm.bus.envelopes import Envelope, new_id
 from pm.memory.causal import public_acknowledgement_id
-from pm.records.memory_records import ActionSchemaRecord, Feature
-from pm.records.world_records import BodyEpisodeRecord
 from pm.records.base import Provenance, RecordBase, RecordScope
 from pm.records.enums import ActionType, FeatureType, InterlocusType, SourceKind
-from workflows.entity_context.projection import EntityContextChanged, expect_entity_context, validate_entity_context
+from pm.records.memory_records import ActionSchemaRecord, Feature
+from pm.records.world_records import BodyEpisodeRecord
+from workflows.entity_context.projection import (
+    EntityContextChanged,
+    expect_entity_context,
+    validate_entity_context,
+)
 from workflows.main_cognition.experience import utterance_metadata
+from workflows.public_speech.dependencies import (
+    InteractionContextChanged,
+    latest_partner_input,
+    validate_dependencies,
+)
 from workflows.public_speech.publication_control import PublicationControl
-from workflows.public_speech.speech_text import reject_classifier_report, validate_public_speech
-from workflows.public_speech.dependencies import InteractionContextChanged, latest_partner_input, validate_dependencies
+from workflows.public_speech.speech_slip import PossibleSlip, SlipCue
+from workflows.public_speech.speech_text import (
+    reject_classifier_report,
+    validate_public_speech,
+)
 
 if TYPE_CHECKING:
     from pm.memory.store import MemoryStore
@@ -171,6 +182,7 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
                         observation: BodyEpisodeRecord | None = None,
                         action_id: int | None = None, context: PublicContext | None = None,
                         recovery: str = "", review_reason: str = "", review_judgment: str = "",
+                        possible_slip: PossibleSlip | None = None,
                         addressee_entity_id: int | None = None,
                         cognitive_control: PublicationControl | None = None,
                         action_guidance_tick: int | None = None,
@@ -320,6 +332,14 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
                 batch.set_lifecycle(key, exchange_status="resolved", public_reply_id=reply.id, recovery_outcome=recovery)
         if action_id is not None and action_id in ghost.revisions:
             batch.set_lifecycle(action_id, dispatch_status="admitted", execution_status="completed", public_reply_id=reply.id)
+            # Keep dormant evidence on the private action. Nothing enters cognition before delivery.
+            if (possible_slip is not None and not recovery and review_judgment != "block"
+                    and context is not None and isinstance(action, ActionSchemaRecord)
+                    and "deception_intent_id" not in reply.metadata
+                    and ghost.get_entity_id(context.partner_name or context.user_name)
+                    == (addressee_entity_id or ghost.get_entity_id(ghost.get_user_name()))
+                    and possible_slip.can_attach(batch.view(), action, context, text)):
+                batch.set_lifecycle(action_id, delivery_check=possible_slip.model_dump(mode="json"))  # pm-lint: allow PM007 -- durable outbox guard
         ghost.commit(batch)
         return reply.id
 
@@ -371,9 +391,20 @@ def acknowledge_reply(ghost: MemoryStore, reply_id: int) -> None:
         reply = ghost.snapshot({reply_id}).get(reply_id) if reply_id in ghost.revisions else None
         if reply is None or reply.metadata.get("publication_status") != "pending":
             return
-        batch = ghost.begin_batch(public_acknowledgement_id(reply_id))
+        batch = ghost.begin_batch(public_acknowledgement_id(reply_id), embed=False)
         batch.depend_on([reply_id], authority=reply_id)
         batch.set_lifecycle(reply_id, publication_status="published")
+        if isinstance(reply, Feature) and "action_schema_id" in reply.metadata:
+            action_id = reply.metadata["action_schema_id"]
+            action = ghost.snapshot({action_id}, capture=False).get_knoxel_by_id(action_id)
+            if (action is not None and action.metadata.get("public_reply_id") == reply_id
+                    and "delivery_check" in action.metadata):
+                check = PossibleSlip.model_validate(action.metadata["delivery_check"])
+                partner_id = reply.addressee_entity_id or ghost.get_entity_id(ghost.get_user_name())
+                view = batch.view()
+                if partner_id and partner_id in view.revisions and check.matches(reply.content):
+                    cue = SlipCue(reply_id=reply_id, action_id=action_id, partner_entity_id=partner_id, check=check)
+                    cue.stage(batch, reply.scope, ghost.get_companion_name(), view.get_entity_name(partner_id))
         ghost.commit(batch)
 
 

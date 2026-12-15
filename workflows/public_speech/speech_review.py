@@ -47,6 +47,7 @@ from workflows.public_speech.public_context import (
     task_lines,
 )
 from workflows.public_speech.situational_guidance import render_situational_guidance
+from workflows.public_speech.speech_slip import PossibleSlip
 
 REVIEW_FILE = Path(__file__).resolve().parent / "speech_review.yaml"
 
@@ -84,6 +85,7 @@ class SpeechReview(BaseModel):
     reviewed_evidence_ids: tuple[int, ...] = ()
     director_notes: tuple[str, ...] = ()
     review_diagnostic: str = ""
+    possible_slip: PossibleSlip | None = None
 
 
 def select_spoken_text(candidate: str, review: SpeechReview) -> str:
@@ -362,6 +364,9 @@ def publication_review(decision: ClaimDecision) -> SpeechReview:
         result.review_diagnostic = first.diagnostic or (second.diagnostic if second else "Missing confirmation.")
         return result
     if not decision.confirmed or second is None or second.answer is None:
+        result.possible_slip = decision.possible_slip()
+        if result.possible_slip is not None and result.possible_slip.source_id is not None:
+            result.reviewed_evidence_ids = (result.possible_slip.source_id,)
         result.reason = "No agreement on a material error." if answer.material else "Draft accepted."
         return result
 
@@ -412,6 +417,27 @@ def publication_review(decision: ClaimDecision) -> SpeechReview:
         result.findings.append(ReviewFinding(kind=second.answer.kind.value, quote=other, severity=FindingSeverity.Critical))
         result.reason = "Both readings requested a factual rewrite of the body report, citing different passages."
     result.director_notes = (direction,)
+    if (answer.kind == second.answer.kind == FindingKind.Contradiction and answer.line == second.answer.line
+            and answer.source == second.answer.source):
+        source = int(answer.source[1:])
+        request = decision.request
+        # A precise reminder must be recoverable from the writer's own evidence.
+        # Neither the rejected utterance nor either reviewer supplies its wording.
+        reminder = ""
+        if source == 1 and request.body_snapshot and source in request.slip_rows:
+            reading = request.body_snapshot.partition(". ")[2]
+            sample = " ".join(reading.splitlines()[:3])
+            if len(sample) > 200:
+                sample = sample[:196].rsplit(" ", 1)[0] + "..."
+            reminder = f"Check your present-tense claim against this body reading before answering. {sample}"
+        elif any(item.number == source for item in request.images):
+            reminder = ("Check exactly what was visible in the latest frame." if source in request.slip_rows else
+                        "A picture from an earlier moment cannot establish what is visible now.")
+        elif source in request.slip_rows:
+            stamp = request.facts[source - 1].text.partition(". ")[0]
+            reminder = f"{stamp}. Recheck that particular outcome at its own time before reporting it."
+        if reminder:
+            result.director_notes += (reminder,)
     return result
 
 
