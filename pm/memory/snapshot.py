@@ -94,6 +94,14 @@ class Snapshot:
         latest = max(self.commit_order(record_id) for record_id in record_ids)
         return latest.record_id
 
+    def latest_producer_sequence(self) -> int:
+        """Return the latest insertion in this frozen grant, including historical versions.
+
+        The producer index is shared with the writer and can already contain
+        later commits. Only records in this snapshot can advance its boundary.
+        """
+        return max((self._producer_sequences.get(key, 0) for key in self.revisions), default=0)
+
     def features(self) -> Iterator[Feature]:
         """Read visible features in one database visit on a cold checkpoint.
 

@@ -4,9 +4,9 @@ Real store, no model (B07 Pass 3, decision D4).
 """
 from __future__ import annotations
 
+import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 
 from pm.memory.dependencies import capture_source
 from pm.memory.snapshot import GhostConflict
@@ -15,16 +15,31 @@ from pm.memory.write_batch import WriteBatch
 from pm.records.base import Provenance, RecordScope
 from pm.records.cognitive_records import ExpectationRecord, Intention
 from pm.records.cycle_state import CycleState, PersonaConfig
-from pm.records.enums import ActionType, EntityClass, FeatureType, InterlocusType, SourceKind
+from pm.records.enums import (
+    ActionType,
+    EntityClass,
+    FeatureType,
+    InterlocusType,
+    SourceKind,
+)
 from pm.records.global_workspace import GwtTurnRecord
 from pm.records.memory_records import ActionSchemaRecord, Entity, Feature
 from pm.records.mental_state import FullMentalState
-from workflows.interaction.schemas import InteractionDecision, InteractionOutcome, InteractionReceipt
+from workflows.interaction.schemas import (
+    InteractionDecision,
+    InteractionOutcome,
+    InteractionReceipt,
+)
 from workflows.main_cognition.cycle_commits import apply_goal_changes
 from workflows.main_cognition.expectations import SOURCE_REF
-from workflows.main_cognition.interval_review import build_interval_review, render_interval_review
+from workflows.main_cognition.interval_review import (
+    IntervalReview,
+    build_interval_review,
+    render_interval_review,
+)
 from workflows.main_cognition.schemas import ActionRequest, GoalChange
 from workflows.public_speech.dependencies import WorkDependencies
+from workflows.public_speech.publication import acknowledge_reply, commit_public_reply
 from workflows.public_speech.situational_guidance import GuidanceDisposition
 
 
@@ -70,12 +85,31 @@ class IntervalReviewTests(unittest.TestCase):
     def frontier(self) -> int:
         return max(self.store.snapshot(capture=False).revisions)
 
-    def accept_main_cycle(self, batch: WriteBatch, *, through: int) -> None:
+    def accept_main_cycle(self, batch: WriteBatch, *, through: int, sequence: int | None = None,
+                          pending: tuple[int, ...] = ()) -> None:
         """Commit a main turn whose state records the review frontier, as ``_accepted_state`` does."""
+        view = self.store.snapshot(capture=False)
+        batch.depend_on(view.revisions)
+        batch.depend_on_commits(view.commit_ids)
         batch.set_gwt(GwtTurnRecord(tick_id=batch.tick_id, slot_id="main", knoxel_ids=[self.message.id],
                                     summary="Main cognition took stock."),
-                      CycleState(tick_id=batch.tick_id, mental_state=FullMentalState(), interval_reviewed_through=through))
+                      CycleState(tick_id=batch.tick_id, mental_state=FullMentalState(), interval_reviewed_through=through,
+                                 interval_reviewed_sequence=sequence, interval_pending_action_ids=pending))
         self.store.commit(batch)
+
+    def accept_review(self, name: str, review: IntervalReview) -> None:
+        self.accept_main_cycle(self.store.begin_batch(name, new_tick=True, embed=False),
+                               through=review.through_record_id, sequence=review.through_sequence,
+                               pending=review.pending_action_ids)
+
+    def review_since_acceptance(self, store: MemoryStore) -> IntervalReview:
+        view = store.snapshot(capture=False)
+        previous = store.latest_main_state(view)
+        if previous is None:
+            raise AssertionError("Expected a visible accepted main cycle.")
+        return build_interval_review(view, after_record_id=previous.interval_reviewed_through,
+                                     after_sequence=previous.interval_reviewed_sequence,
+                                     pending_action_ids=previous.interval_pending_action_ids)
 
     def latest_main_frontier(self, store: MemoryStore) -> int | None:
         main_ticks = {tick for tick, turn in store.gwt_turns.items() if turn.slot_id == "main"}
@@ -125,7 +159,125 @@ class IntervalReviewTests(unittest.TestCase):
         [move] = review.moves
         self.assertEqual(move.move.action.record_id, action.id)
         self.assertEqual(move.origin, request.action_origin)
+        self.assertEqual(review.pending_action_ids, ())
         self.assertIn("in response to a direct task request", render_interval_review(review, companion_name="Spamuel"))
+
+    def test_a_low_id_action_committed_after_acceptance_is_reviewed_exactly_once_even_across_restart(self) -> None:
+        first = self.store.begin_batch("main-1", new_tick=True, embed=False)
+        self.accept_main_cycle(first, through=self.frontier())
+        slow = self.store.begin_batch("slow-selection", embed=False)
+        slow.start_subtick(first.tick_id)
+        slow.preserve_on_recovery()
+        request = ActionRequest(action_id="late", action_origin="interaction", content="Answer Jesse.")
+        action = slow.create(ActionSchemaRecord(content=request.content, action_type=ActionType.Reply,
+            metadata={"action_id": request.action_id, "dispatch_status": "pending",  # pm-lint: allow PM005 -- stored dispatch metadata
+                      "dispatch_payload": request.payload()}))
+        fast = self.store.begin_batch("fast-arrival", embed=False)
+        arrival = fast.create(Feature(content="New arrival", feature_type=FeatureType.StateUpdate))
+        fast.preserve_on_recovery()
+        self.store.commit(fast)
+        frozen = self.store.snapshot(capture=False)
+        earlier = self.review_since_acceptance(self.store)
+        self.accept_review("main-2", earlier)
+        self.store.commit(slow)
+        self.assertLess(action.id, arrival.id)
+        self.assertNotIn(action.id, frozen.revisions)
+        self.assertEqual(frozen.latest_producer_sequence(), earlier.through_sequence)
+        self.assertEqual(earlier.through_record_id, arrival.id)
+        self.assertEqual(earlier.moves, [])
+        later = self.review_since_acceptance(self.store)
+        self.assertEqual([item.move.action.record_id for item in later.moves], [action.id])
+        self.assertEqual(later.through_record_id, earlier.through_record_id)
+        self.assertGreater(later.through_sequence, earlier.through_sequence)
+        # Older accepted states had only the highest visible ID.
+        legacy = build_interval_review(self.store.snapshot(capture=False), after_record_id=arrival.id)
+        self.assertEqual(legacy.moves, later.moves)
+        # A normal restart cancels pending dispatches, preserving the original choice.
+        self.store = MemoryStore.load(self.path)
+        restored = self.review_since_acceptance(self.store)
+        [choice] = restored.moves
+        self.assertEqual(choice.move.action.record_id, action.id)
+        self.assertEqual(choice.move.status, "failed")
+        self.assertFalse(choice.delivery_update)
+        self.accept_review("main-3", restored)
+        self.assertEqual(self.review_since_acceptance(MemoryStore.load(self.path)).moves, [])
+
+    def test_delivery_on_an_existing_record_survives_restart_and_reports_only_the_outcome_once(self) -> None:
+        start = self.frontier()
+        action = self.act("Ask about tomorrow.", intention_ids=[self.goal_v1])
+        selected = build_interval_review(self.store.snapshot(capture=False), after_record_id=start)
+        self.assertEqual(selected.pending_action_ids, (action.id,))
+        self.accept_review("main-1", selected)
+        line = "Is tomorrow still good?"
+        reply_id = commit_public_reply(self.store, line, "", commit_id="committed-reply", action_id=action.id,
+                                       addressee_entity_id=self.jesse.id)
+        if reply_id is None:
+            raise AssertionError("The chosen reply was unexpectedly retired.")
+        committed = self.review_since_acceptance(self.store)
+        self.assertEqual(committed.moves, [])
+        self.assertEqual(committed.pending_action_ids, (action.id,))
+        # A first review at this point knows words were drafted but cannot say they went out.
+        before_publication = build_interval_review(self.store.snapshot(capture=False), after_record_id=start)
+        self.assertEqual(before_publication.moves[0].move.status, "committed")
+        self.assertNotIn(line, render_interval_review(before_publication, companion_name="Spamuel"))
+        self.accept_review("main-2", committed)
+        acknowledge_reply(self.store, reply_id)
+        delivered = self.review_since_acceptance(self.store)
+        self.assertEqual(delivered.through_sequence, committed.through_sequence)
+        [outcome] = delivered.moves
+        self.assertTrue(outcome.delivery_update)
+        self.assertEqual(outcome.move.status, "delivered")
+        self.assertEqual(delivered.pending_action_ids, ())
+        rendered = render_interval_review(delivered, companion_name="Spamuel")
+        self.assertIn(f"said [{reply_id}]: {line}", rendered)
+        self.assertNotIn("Spamuel chose", rendered)
+        self.accept_review("main-3", delivered)
+        self.assertEqual(self.review_since_acceptance(MemoryStore.load(self.path)).moves, [])
+
+    def test_two_choices_in_one_interval_follow_commit_order(self) -> None:
+        start = self.frontier()
+        slow = self.store.begin_batch("slow", embed=False)
+        first_id = slow.create(ActionSchemaRecord(content="Ask when she will be here.", action_type=ActionType.Reply,
+            metadata={"action_id": "slow", "dispatch_status": "pending",  # pm-lint: allow PM005 -- stored dispatch metadata
+                      "dispatch_payload": {"action_origin": "main"}}))
+        first_commit = self.act("Ask whether tomorrow works.", intention_ids=[self.goal_v1])
+        self.store.commit(slow)
+        review = build_interval_review(self.store.snapshot(capture=False), after_record_id=start)
+        self.assertLess(first_id.id, first_commit.id)
+        self.assertEqual([item.move.action.record_id for item in review.moves], [first_commit.id, first_id.id])
+
+    def test_restart_discards_unsent_words_and_settles_pending_delivery_as_failed(self) -> None:
+        start = self.frontier()
+        action = self.act("Ask about tomorrow.", intention_ids=[self.goal_v1])
+        line = "Is tomorrow still good?"
+        reply_id = commit_public_reply(self.store, line, "", commit_id="draft", action_id=action.id)
+        self.assertIsNotNone(reply_id)
+        first = build_interval_review(self.store.snapshot(capture=False), after_record_id=start)
+        self.assertEqual(first.pending_action_ids, (action.id,))
+        self.accept_review("main-1", first)
+        self.store = MemoryStore.load(self.path)
+        after_restart = self.review_since_acceptance(self.store)
+        [outcome] = after_restart.moves
+        self.assertTrue(outcome.delivery_update)
+        self.assertEqual(outcome.move.status, "failed")
+        self.assertEqual(after_restart.pending_action_ids, ())
+        self.assertNotIn(line, render_interval_review(after_restart, companion_name="Spamuel"))
+        self.accept_review("main-2", after_restart)
+        self.assertEqual(self.review_since_acceptance(MemoryStore.load(self.path)).moves, [])
+
+    def test_cancellation_retires_pending_speech_without_reporting_it_as_said(self) -> None:
+        start = self.frontier()
+        action = self.act("Ask about tomorrow.", intention_ids=[self.goal_v1])
+        self.accept_review("main-1", build_interval_review(self.store.snapshot(capture=False), after_record_id=start))
+        cancel = self.store.begin_batch("cancel", embed=False)
+        cancel.set_lifecycle(action.id, dispatch_status="cancelled", execution_status="cancelled")
+        self.store.commit(cancel)
+        cancelled = self.review_since_acceptance(self.store)
+        [outcome] = cancelled.moves
+        self.assertTrue(outcome.delivery_update)
+        self.assertEqual(outcome.move.status, "failed")
+        self.assertIsNone(outcome.move.utterance)
+        self.assertEqual(cancelled.pending_action_ids, ())
 
     def test_a_cycle_that_is_not_accepted_leaves_the_frontier_unchanged(self) -> None:
         start = self.frontier()

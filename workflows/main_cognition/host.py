@@ -784,7 +784,9 @@ class MainCogLoop(CognitiveWorkflow):
         # that is not accepted leaves it unchanged, so the next one re-reads
         # the same interval.
         interval_review = build_interval_review(memory_view,
-            after_record_id=previous.interval_reviewed_through if previous is not None else None)
+            after_record_id=previous.interval_reviewed_through if previous is not None else None,
+            after_sequence=previous.interval_reviewed_sequence if previous is not None else None,
+            pending_action_ids=previous.interval_pending_action_ids if previous is not None else ())
         observed_stimulus_ids = self._observed_stimulus_ids(memory_view, stimuli, sources)
         narrative_ids = self._narrative_ids(memory_view, [*([self_entity_id] if self_entity_id else []),
                                                           *group_entities])
@@ -1873,8 +1875,10 @@ class MainCogLoop(CognitiveWorkflow):
         review = work.request.interval_review
         if review is None:
             raise ValueError("An accepted main cycle requires the interval review it was built with.")
-        # The next accepted cycle reviews only what came after this view.
+        # Preserve the snapshot's ID for Story and its commit order for the next review.
         state.interval_reviewed_through = review.through_record_id
+        state.interval_reviewed_sequence = review.through_sequence
+        state.interval_pending_action_ids = review.pending_action_ids
         state.dispatches = [ActionDispatchRef(
             action_id=created_id, group=dispatch.group, correlation_id=dispatch.correlation_id,
             workflow=dispatch.workflow_name, action_type=dispatch.action_type,

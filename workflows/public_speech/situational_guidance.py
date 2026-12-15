@@ -260,7 +260,8 @@ def recent_move(view: Snapshot, action: ActionSchemaRecord, *, scopes: Sequence[
     """Project one selected action with its actual utterance and delivery status.
 
     ``selected`` means admitted for dispatch, ``failed`` means its execution
-    failed, was cancelled, or was rejected, ``committed`` means a reply was
+    failed, was cancelled or rejected, or its pending reply was discarded
+    on restart. ``committed`` means a reply was
     committed but not yet published, and ``delivered`` means it was published.
     ``scopes`` are the interaction scopes the reply must lie in; a reply outside
     them, or one that is not public dialogue, is a broken record and raises.
@@ -284,6 +285,8 @@ def recent_move(view: Snapshot, action: ActionSchemaRecord, *, scopes: Sequence[
         if as_of_utc is not None and (reply.tombstone or reply.timestamp_world_begin > as_of_utc):
             return RecentMove(action=_source(view, action), status=status)
         delivery = _MoveMetadata.model_validate(reply.metadata)
+        if delivery.publication_status == "discarded":
+            return RecentMove(action=_source(view, action), status="failed")
         status = "delivered" if delivery.publication_status == "published" else "committed"
         if as_of_utc is not None and status == "committed":
             return RecentMove(action=_source(view, action), status=status,
