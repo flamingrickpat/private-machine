@@ -85,6 +85,8 @@ Compare [eligible history](../../workflows/main_cognition/needs_history.py), [th
 
 ## 8. Runaway private prose
 
-**Decide how to stop a degenerate generation before it enters memory.** The triage excerpt prevents the observed crash. The source broadcast is still 52,082 characters at old tick 897. Model call `cbd326caaf264e6eaa7d2a757a1478b0` produced 11,559 completion tokens and repeated one seven-word phrase 62 times.
+**Reject runaway prose before it enters memory.** The archived broadcast still contains 52,082 characters at old tick 897. Model call `cbd326caaf264e6eaa7d2a757a1478b0` produced 11,559 completion tokens and repeated one seven-word phrase 62 times.
 
-Inspect [experience generation](../../workflows/main_cognition/phases/experience.py), its [prompt](../../workflows/main_cognition/phases/prompts/experience.yaml) and the [main commit](../../workflows/main_cognition/host.py). Compare a narrower output allowance with detecting repeated clauses. Keep the feeling seed and genuinely sustained thought. Test long coherent prose as a negative control and check later shard and prompt sizes.
+The [chat client](../../pm/llm/activation.py) rejected that completion and no other among 5,511 nonempty archived responses from five simulations. Its two most frequent content words appeared 238 and 163 times. The [boundary tests](../../tests/unit/pm/llm/test_prose_repetition.py) cover 32 versus 33, stop words, JSON, reasoning, and tool calls.
+
+I restored the archived image, verified the original wire request and replayed the cached response in an isolated database. The [retry loop](../../pm/llm/stage_model.py) reused the exact messages, changed the seed from 1426476444 to 182566535 and made one OpenRouter Qwen request. The accepted answer contained 2,016 characters. For that replay only, I allowed a 131,072-token context because the current estimator put the old input at 57,416 tokens, above the usual 53,248 input ceiling. This tests recovery. It does not measure later shard sizes or establish how often long coherent prose will trigger the heuristic.

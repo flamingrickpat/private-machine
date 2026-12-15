@@ -29,6 +29,13 @@ After exhaustion, ordinary interaction can retain a usable decision and choose a
 Triage can keep attributable categories without authorizing an operation. Flexible Minecraft plan review can release a structurally valid plan.
 The worker still needs evidence of the result before it reports success.
 
+A successful HTTP response can still contain a generation stuck in a loop.
+The [chat client][pm.llm.activation.ChatMessage.check_repetition] checks visible prose
+for a repeated ending or two unusually frequent words, excluding common English words
+from the frequency check. Tool calls, structured answers and private reasoning are exempt.
+The [stage model][pm.llm.stage_model.complete_chat_with_retry] logs the rejection and
+resamples the same prompt with a fresh seed when the decision has attempts left.
+
 A workflow can select reasoning settings appropriate to its task. The client
 translates those settings for the provider. During a live run, use the
 [profiler](timeline.md) to compare generation time with waiting time.

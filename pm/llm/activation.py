@@ -6,6 +6,8 @@ pauses the caller instead of raising ModelError. A failed script and a wrong
 served alias follow the same wait. Cancellation ends every wait, and live
 tests still fail on the first error. Logic errors retain their tracebacks.
 The owner covers clients in this process, not unrelated external model users.
+The chat client checks visible prose before returning a sample to a workflow.
+The caller owns resampling within the decision's remaining attempt budget.
 """
 from __future__ import annotations
 
@@ -14,7 +16,9 @@ import asyncio
 import json
 import httpx
 import logging
+import re
 import secrets
+from collections import Counter
 from pm.llm.chat_protocol import ChatProfile, FittedChatRequest, PreparedChat, prepare_chat
 from pm.llm.compiler_exchange import HttpExchange
 from collections.abc import Sequence
@@ -31,7 +35,7 @@ from pm.llm.config import Connection
 from pm.llm.prompt_encoding import TurnInput
 from pm.llm.completion import Completion, Reasoning, ProviderTokenUsage
 from pm.llm.http_client import TruncatedCompletionError
-from pm.llm.generation import GenerationSettings
+from pm.llm.generation import GenerationSettings, ResponseFormat
 from pm.context_render.turns import Role, Turn, ProviderState, ToolCall
 from pm.context_render.prompt import RenderSettings, require_rendered_prompt
 
@@ -237,6 +241,26 @@ class ChatToolCall(BaseModel):
     function: ChatFunctionCall
 
 
+# Count whole words, excluding digits, single letters and parts of identifiers.
+PROSE_WORD = re.compile(r"\b[^\W\d_]{2,}\b")
+PROSE_WORD_REPEAT_LIMIT = 32
+
+
+def _structured_reply(content: str) -> bool:
+    """Recognize prompt-requested JSON even when there is no wire schema."""
+    candidate_json = content.strip()
+    if candidate_json.startswith("```") and candidate_json.endswith("```"):
+        candidate_json = candidate_json.partition("\n")[2][:-3].strip()
+    if not candidate_json.startswith(("{", "[")):
+        return False
+    try:
+        json.loads(candidate_json)
+    except json.JSONDecodeError:
+        # Bracketed narration still needs checking.
+        return False
+    return True
+
+
 class ChatMessage(BaseModel):
     """One provider assistant message, keeping provider extras for replay.
 
@@ -251,6 +275,38 @@ class ChatMessage(BaseModel):
     reasoning: str | None = None
     reasoning_content: str | None = None
     reasoning_details: list[dict[str, JsonValue]] | None = None
+
+    def check_repetition(self, response_format: ResponseFormat | None) -> None:
+        """Reject a stuck final answer before its text can enter working memory.
+
+        A loop may vary its wording and end normally. Count frequent content
+        words across the whole answer as well as checking for a repeated suffix.
+        Tool arguments, private reasoning and repeated JSON keys are outside
+        this check. Only counts enter diagnostics, preserving private text.
+        """
+        if not self.content or self.tool_calls:
+            return
+        if response_format is not None and response_format.type != "text":
+            return
+        words = self.content.split()
+        if len(words) >= 96:
+            last_word = words[-1].casefold().strip(".,")
+            if last_word.isalpha() and all(word.casefold().strip(".,") == last_word for word in words[-96:]):
+                raise RetryableCompletionError("The completion ended with 96 repetitions of the same word.")
+
+        counts = Counter(PROSE_WORD.findall(self.content.casefold()))
+        frequent = [word for word, count in counts.items() if count > PROSE_WORD_REPEAT_LIMIT]
+        if len(frequent) < 2 or _structured_reply(self.content):
+            return
+
+        # Avoid loading the scientific stack on ordinary short completions.
+        from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
+
+        repetitions = [counts[word] for word in frequent if word not in ENGLISH_STOP_WORDS]
+        if len(repetitions) >= 2:
+            repetitions.sort(reverse=True)
+            raise RetryableCompletionError(
+                f"Two distinct content words occurred {repetitions[0]} and {repetitions[1]} times in the completion.")
 
 
 class ChatChoice(BaseModel):
@@ -365,14 +421,7 @@ class ChatClient:
         message = result.choices[0].message
         if not (message.content or "").strip() and not message.tool_calls:
             raise EmptyCompletionError("The model returned no content or tool call. Inspect its generation config.")
-        if message.content and not message.tool_calls and settings.response_format is None:
-            # A long suffix of the same natural-language word indicates a stuck
-            # decoder. Preserve structured arrays, tool payloads and shorter emphatic repetitions.
-            words = message.content.rstrip().split()
-            if len(words) >= 96:
-                last_word = words[-1].casefold().strip(".,")
-                if last_word.isalpha() and all(word.casefold().strip(".,") == last_word for word in words[-96:]):
-                    raise RetryableCompletionError("The completion ended with 96 repetitions of the same word.")
+        message.check_repetition(settings.response_format)
         if wire.reasoning_excluded:
             # Local servers can retain reasoning in their wire response. Hide
             # it here too, while preserving final content, usage and raw logs.
