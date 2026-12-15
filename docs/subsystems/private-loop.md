@@ -434,7 +434,13 @@ A changed expectation target rejects that projection without refreshing its old 
 
 Both loops use the same keyed GWT map.
 The `slot_id` is `main` for main cognition and `inner` for private cognition.
-The private loop reads recent main turns and accepted mental state before execution.
+When [preparing a private request][workflows.inner_thought.host.PrivateThoughtLoop.prepare_input],
+the loop takes the frame and background feelings from the same visible main cycle.
+The displayed age counts world time since that appraisal. Thinking about the
+same concern for another minute makes the appraisal a minute older, even when
+the private loop has just sampled its [felt-state channels](#felt-state-channels).
+Before the first main appraisal, a character with imported history keeps the
+last imported feelings and their original age.
 It never writes the main workspace or changes accepted mental state directly.
 
 `begin_batch(new_tick=True)` reserves ticks under the store lock.

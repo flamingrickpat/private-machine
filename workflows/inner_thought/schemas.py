@@ -725,8 +725,9 @@ class InnerRequest(BaseModel):
     context_limits: tuple[str, ...] = Field(default=(), description="Explicit limits on ancillary context supplied to this private operation.")
     user_name: str = ""
     state_summary: str = ""
-    #: The accepted mental state of the last cycle, or None before the first cycle.
+    #: The last visible main appraisal or imported state, absent before either exists.
     mental_state: FullMentalState | None = None
+    #: World seconds since that appraisal or seed, independent of private sampling.
     mental_state_age_seconds: float = 0.0
     seconds_since_user_input: float | None = None
     tick_id: int = 0

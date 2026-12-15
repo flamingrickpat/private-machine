@@ -12,6 +12,8 @@ Both loops share one MemoryStore and one companion identity. Every cross-loop
 read carries a revision, and the commit rejects a proposal whose source
 changed. The inner loop never writes the main loop's workspace and never changes
 mental state directly: only the main appraisal path does that.
+Private projections keep their own sampling time. The background feelings
+shown to the next inquiry retain the time of their main appraisal.
 
 Reading map: schemas and request_views define named input and persisted
 contracts; nominations retains generated batches; inquiry owns graph staging;
@@ -53,7 +55,7 @@ import json
 from pathlib import Path
 from threading import Event
 import traceback
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 from pydantic import JsonValue
 
 from workflows.cognitive_control.schemas import ControlConfig
@@ -414,7 +416,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
             self.bus.put(new_envelope(self.module_id, "telemetry", "thought.rejected", "",
                                       {**diagnostic, "diagnostic_path": str(path)}))
 
-    def prepare_input(self, batch: list[Envelope]) -> dict[str, Any]:
+    def prepare_input(self, batch: list[Envelope]) -> dict[str, JsonValue]:
         """Freeze one private request from committed state.
 
         The returned mapping is the serialized prompt payload; the typed
@@ -422,35 +424,49 @@ class PrivateThoughtLoop(CognitiveWorkflow):
         revision the loop read, so the commit can reject a proposal built on
         state the main loop already replaced.
         """
-        view = getattr(self.last_environment, "ghost_view", None) or self.ghost.snapshot()
+        environment = self.last_environment
+        if environment is None:
+            view = self.ghost.snapshot()
+        elif isinstance(environment, MemoryBashEnvironment) and environment.ghost_view is not None:
+            view = environment.ghost_view
+        else:
+            raise TypeError("Private thought requires a frozen memory view.")
         with self.ghost.lock:
             tick = self.ghost.current_tick_id
-            states = list(self.ghost.read_cycles())
-            main_turns = self.ghost.gwt_turns_of("main", limit=3)
+            states = self.ghost.read_cycles()
+            main_cycle = self.ghost.latest_main_state(view)
+            feeling_cycle = main_cycle
+            if feeling_cycle is None:
+                # Imported character history can have cycles without workspace turns.
+                # Preserve the last seed until main appraisal takes over. A private
+                # projection can only copy feelings, never refresh them.
+                for cycle in reversed(states):
+                    if cycle.tick_id not in self.ghost.gwt_turns:
+                        feeling_cycle = cycle
+                        break
             thoughts = self._recent_private_thoughts()
             goals = active_intentions(view)
             expectations = pending_expectations(view)
-            latest_appraisal = self._latest_appraisal()
+            latest_appraisal = self._latest_appraisal(view)
             startup_gap = self._startup_gap_seconds()
             latest_user = self._latest_user_dialogue()
             private_thought_ids = self._private_thought_ids()
             open_episode, latest_thought = self._open_episode()
             now = vclock.utcnow()
 
-        previous_cycle = states[-1] if states else None
-        # The private cycle keeps the accepted EMA state of the main cycle
-        # unchanged. A typed copy keeps the personality and the expression
-        # readouts, which a vector round trip would lose. Before the first
-        # cycle the state is the EMA readout of an empty history: the defaults.
-        mental_state = (deepcopy(previous_cycle.mental_state)
-                        if previous_cycle is not None else FullMentalState())
-        age_seconds = max(0.0, (vclock.utcnow() - previous_cycle.timestamp).total_seconds()) \
-            if previous_cycle is not None else 0.0
+        # A typed copy preserves personality and expression readouts. Before the
+        # first appraisal an unseeded character has no accepted feelings to show.
+        if feeling_cycle is None:
+            mental_state = FullMentalState()
+            age_seconds = 0.0
+        else:
+            mental_state = deepcopy(feeling_cycle.mental_state)
+            age_seconds = max(0.0, (now - feeling_cycle.timestamp).total_seconds())
 
         main_frame = MainFrameView()
         frame_age = 0
-        if main_turns:
-            newest = main_turns[0]
+        if main_cycle is not None:
+            newest = view.gwt_turns[main_cycle.tick_id]
             surprise = 0.0
             if latest_appraisal is not None:
                 surprise = float((latest_appraisal.metadata or {}).get("emotion_delta", {}).get(
@@ -458,9 +474,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
             # A frame whose only stimuli were the loop's own thoughts is
             # self-feedback. The trigger policy must not treat it as fresh
             # outside material and start another cycle from it.
-            frame_cycle = next((item for item in reversed(states)
-                                if item.tick_id == newest.tick_id), None)
-            claimed = frame_cycle.claimed_ids() if frame_cycle is not None else []
+            claimed = main_cycle.claimed_ids()
             self_feedback = bool(claimed and all(int(key) in private_thought_ids for key in claimed))
             # The subjective experience of the newest main turn stands for
             # the main workspace. Before A19F the attention frame did.
@@ -486,8 +500,8 @@ class PrivateThoughtLoop(CognitiveWorkflow):
             companion_name=self.ghost.get_companion_name(),
             character=self.ghost.get_simple_character_story_block(),
             user_name=self.ghost.get_user_name(),
-            state_summary=self._state_summary(previous_cycle),
-            mental_state=previous_cycle.mental_state if previous_cycle is not None else None,
+            state_summary=self._state_summary(view, feeling_cycle),
+            mental_state=feeling_cycle.mental_state if feeling_cycle is not None else None,
             mental_state_age_seconds=age_seconds,
             seconds_since_user_input=seconds_since_user_input(self.ghost, []),
             tick_id=tick,
@@ -1050,10 +1064,10 @@ class PrivateThoughtLoop(CognitiveWorkflow):
                 raise ValueError(f"A private thought {knoxel.id} has no recognized loop: {loop!r}.")
         return thoughts
 
-    def _latest_appraisal(self) -> Feature | None:
-        """Return the newest committed appraisal record, or None before one exists."""
+    def _latest_appraisal(self, view: Snapshot) -> Feature | None:
+        """Return the newest appraisal visible in the same view as the main frame."""
         latest: Feature | None = None
-        for knoxel in self.ghost.all_features:
+        for knoxel in view.features():
             if (knoxel.metadata or {}).get("origin") == "appraisal":
                 if latest is None or knoxel.tick_id > latest.tick_id:
                     latest = knoxel
@@ -1085,11 +1099,11 @@ class PrivateThoughtLoop(CognitiveWorkflow):
                 latest = knoxel
         return latest
 
-    def _state_summary(self, cycle: CycleState | None) -> str:
+    def _state_summary(self, view: Snapshot, cycle: CycleState | None) -> str:
         """Return the one-line accepted-state summary the private prompt carries."""
         if cycle is None:
             return "(no accepted state yet)"
-        turn = self.ghost.gwt_turns[cycle.tick_id] if cycle.tick_id in self.ghost.gwt_turns else None
+        turn = view.gwt_turns.get(cycle.tick_id)
         return f"tick {cycle.tick_id}, loop: {turn.slot_id if turn is not None else 'none'}"
 
     def _candidates(
