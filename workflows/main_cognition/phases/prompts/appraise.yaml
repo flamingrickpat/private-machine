@@ -39,10 +39,11 @@ user_template: |
   - "certainty" [0, 1]: confidence in what happened.
   - "control_self" [0, 1]: how much control {companion_name} has over the outcome.
   - "agency_other" [0, 1]: how much another character caused the outcome.
-  - "novelty" [0, 1]: familiar (0) to surprising (1). Retelling the same discovery adds no novelty.
+  - "novelty" [0, 1]: familiar (0) to entirely new (1). Retelling a discovery adds no novelty.
   - "norm_violation" [0, 1]: severity of a broken moral or social rule.
   - "bodily_threat" [0, 1]: immediate danger.
-  - "pattern_fit" [0, 1]: poor match (0) to strong match (1) with a known pattern.
+  - "pattern_fit" [0, 1]: how well the event fits what {companion_name} could have expected beforehand.
+    A new detail in an ordinary update can have high novelty and high fit. A sudden reversal has low fit.
   - "aversive_pressure" [0, 1]: pressure to escape an unpleasant state.
   - "attractor_distance" [0, 1]: near a wanted state (0) to far from it (1).
   - "repulsor_distance" [0, 1]: far from an unwanted state (0) to close to it (1).
@@ -74,6 +75,9 @@ user_template: |
     For these two brief feelings give the strength of the new response or a negative change if it subsides.
     A feeling already in the story supplies context only. For curiosity, novelty and salient uncertainty
     already count. Add a change only for a distinct new interest or loss of interest they miss.
+    Novelty and pattern_fit already contribute to surprise. Add surprise only for a distinct reaction
+    they miss and identify the expectation that broke. A pleasant routine can stay calm. A joke can
+    be amusing without changing a goal or violating a norm.
 
   Put "expectation_error" at the top level, outside "appraisal". Use -1 to 1 for worse (-)
   or better (+) than {companion_name} expected. Use 0 when no expectation is listed above.

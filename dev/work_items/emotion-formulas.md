@@ -1,5 +1,10 @@
 # Emotion formulas after needs appraisal
 
+**Follow-up on 15 December 2026.** The [event calibration](emotion-calibration.md)
+compares the version below with the latest equations. It includes a
+[local map of 122 decisions](../../.runtime/emotion-formulas/calibration/map/index.html).
+The earlier figures on this page refer to the first revision.
+
 **Decision, 15 December 2026.** Use the revised calculation in a fresh instrumented simulation.
 The earlier calculation placed intimate excitement first in 45 of 50 accepted states.
 The revised one placed it first in three. The evidence supports removing the automatic

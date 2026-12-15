@@ -130,6 +130,29 @@ An unfilled need alone supplies no discovery. An expression refresh or prompt re
 cannot apply the gain again. The resulting curiosity enters the existing emotion
 history, attention calculation and codelet competition.
 
+### Surprise, danger and positive feelings
+
+Imagine hearing a new detail about a familiar routine. It can be interesting
+without violating an expectation. [Appraisal][pm.records.mental_state.compute_state_delta]
+computes the automatic surprise response as `novelty² × (1 − pattern_fit)`.
+A missing fit measurement contributes no discount. At novelty 0.4 and fit 0.9,
+the response is 0.016. At novelty 0.9 and fit 0.1, it is 0.729. These values
+precede explicit corrections, per-event limits and normalization. A model
+can also cite a distinct expectation that broke and supply an explicit correction.
+
+The same unexpected event can be frightening or playful. Physical exposure
+contributes fear in proportion to threat, lack of control and activation.
+The stronger of this route and the existing low-dominance route counts once.
+Threat dampens automatic playfulness, which also needs some control or a
+benign violation. A sudden loss of oxygen can therefore evoke fear on its own.
+
+Goal progress still supplies joy. Lower activation reduces its strength.
+Personal control and the other party's share of responsibility limit pride.
+Warmth together with emotional openness can support tenderness even when
+no task advanced. Threat, negative valence and high activation weaken this
+route. The automatic tenderness signal gives equal weight to this response
+and contentment. Either can contribute alone. Neither can establish romance.
+
 ### Company, attraction and excitement
 
 The [needs readout][pm.records.mental_state.StateNeeds] measures pressure for company as
@@ -164,8 +187,14 @@ their original times. Changing a formula does not reinterpret an old checkpoint.
 [`pm.records.mental_state.ema_baselined_normalize`][] computes the readout for each axis:
 
 - The EMA sums core affect, emotions, needs, and the relationship (`EMA_STATE_MODELS`). The other axes read their field defaults.
-- `level` is the running sum of the deltas.
+- Each sample adds its delta to `level`.
 - `ema` follows `level` with the half-life. Before each sample it moves by `alpha = 1 - 2 ** (-dt / half_life)`.
+- An emotion with zero as both its minimum and its resting value can subside to zero.
+  If a decrease would carry `level` below `ema`, the level stops at that moving baseline.
+  Otherwise several interpretations of one moment could cancel the response to a later event,
+  even after the feeling disappeared. Signed inhibition, core affect, relationships and needs
+  still track changes in both directions. A private percept that omits novelty leaves
+  surprise alone. An explicit zero means the event felt familiar.
 - `dev = level - ema` after each sample is one deviation sample.
 - A last catch-up step moves `ema` from the newest sample to the cycle time.
   So a feeling fades while no new feature arrives.
@@ -202,7 +231,7 @@ A sample concerns an entity when the Feature names it in `entity_id` or in the r
 
 ## Departures from the old code
 
-- The delta is the step from the current readout to the appraised state, as in the old `cognitive_cycle`. The raw level is the running sum of all deltas and has no bound. That is intended: only the deviation of the level from its EMA baseline is read out. An earlier port derived the delta against the raw level. Its sign flips came from the old scale floor of 0.001, not from this rule. With that floor, one small delta pinned the readout at a bound.
+- The delta is the step from the current readout to the appraised state. The raw level can grow beyond the displayed range. Only the deviation from its moving baseline affects the readout.
 - The EMA sums only the parts that an appraisal changes. Old features carry deltas on appraisal axes and cognition from the replaced A07 projection. Summed, they put ego strength at 1.0 and so the half-life at 1 second. In the old generation these axes never had deltas, so they read their baseline.
 - The old EMA moved after the new delta. After a gap of several half-lives a new event then read as no change. The port moves the EMA first, so a new event always shows.
 - The readout uses each field's default. A supply returns to 0.5 and the closeness drive returns to zero.

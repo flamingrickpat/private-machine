@@ -151,6 +151,8 @@ def percept_affect(base: FullMentalState, general: AppraisalGeneral, social: App
     mood without changing relationship beliefs. A generated interpretation
     is not another observation of the partner. ``entity_id`` retains the
     caller's attribution; ``base`` stays unchanged.
+    A percept that omits novelty leaves surprise alone. An explicit zero
+    means familiar and can settle the reaction.
     The delta is the result minus the copy, on the EMA axes only. A percept
     does not change the mental state. Its delta can enter the EMA history
     after attention puts the percept into a workspace shard. Then the commit
@@ -160,6 +162,8 @@ def percept_affect(base: FullMentalState, general: AppraisalGeneral, social: App
     probe.appraisal_general = general.model_copy()
     probe.appraisal_social = social.model_copy()
     derived, _ = compute_state_delta(probe)
+    if "novelty" not in general.model_fields_set:
+        derived.state_emotions.surprise = base.state_emotions.surprise
     return derived, ema_delta(derived, probe)
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from pm.constants import AFFECT_DIRECT_DELTA_GAIN
 from pm.context_render.prompt import RenderSettings
@@ -12,8 +12,11 @@ from pm.records.codelet_records import CodeletPercept
 from pm.records.enums import FeatureType
 from pm.records.mental_state import (
     FullMentalState,
+    MentalStateSample,
+    StateEmotions,
     StateNeeds,
     StateRelationship,
+    compute_mental_state,
     derive_expression,
     features_to_history,
 )
@@ -44,6 +47,118 @@ def partner_request() -> CycleRequest:
 
 
 class EmotionFormulaTests(unittest.TestCase):
+    def test_only_a_percept_that_judges_novelty_can_settle_surprise(self) -> None:
+        base = FullMentalState()
+        base.state_emotions.surprise = 0.18
+        unrelated = AppraisalResult.model_validate_json('{"appraisal":{"perceived_warmth":0.4}}')
+        familiar = AppraisalResult.model_validate_json('{"appraisal":{"novelty":0.0}}')
+        for cue, expected in ((unrelated, 0.18), (familiar, 0.0)):
+            percept, delta = percept_affect(base, cue.general(), cue.social(), entity_id=None)
+            self.assertEqual(percept.state_emotions.surprise, expected)
+            self.assertAlmostEqual(delta[405], expected - 0.18)
+        self.assertEqual(base.state_emotions.surprise, 0.18)
+
+    def test_settled_emotions_cannot_cancel_a_new_reaction(self) -> None:
+        now = datetime(2026, 6, 8)
+        positions = StateEmotions.get_vector_positions()
+        for name, pos in positions.items():
+            if name == "propriety_inhibition":
+                continue
+            with self.subTest(emotion=name):
+                samples = [
+                    MentalStateSample(timestamp=now + timedelta(seconds=i), delta={pos: change})  # pm-lint: allow PM005 -- sparse state by vector position
+                    for i, change in enumerate((0.3, -0.3, -0.3, -0.3, 0.2))
+                ]
+                reference = [sample.model_copy(deep=True) for sample in samples]
+                for sample in reference[2:4]:
+                    sample.delta.clear()
+                personality = FullMentalState().state_personality
+                stamp = samples[-1].timestamp
+                state = compute_mental_state(samples, now=stamp, half_life_s=10, personality=personality)
+                clean = compute_mental_state(reference, now=stamp, half_life_s=10, personality=personality)
+                self.assertGreater(state.to_list()[pos], 0)
+                self.assertAlmostEqual(state.to_list()[pos], clean.to_list()[pos])
+                self.assertEqual(samples[2].delta[pos], -0.3)
+
+    def test_signed_inhibition_and_need_shortfall_still_accumulate(self) -> None:
+        now = datetime(2026, 6, 8)
+        samples = [
+            MentalStateSample(timestamp=now, delta={441: change, 306: change, 405: change})  # pm-lint: allow PM005 -- sparse state by vector position
+            for change in (-0.3, 0.1)
+        ]
+        state = compute_mental_state(samples, now=now, half_life_s=60, personality=FullMentalState().state_personality)
+        self.assertLess(state.state_emotions.propriety_inhibition, 0)
+        self.assertLess(state.state_needs.learning_growth, 0.5)
+        self.assertGreater(state.state_emotions.surprise, 0)
+
+    def test_interesting_detail_and_violated_expectation_have_different_responses(self) -> None:
+        base = FullMentalState()
+        routine = AppraisalResult.model_validate_json('{"appraisal":{"novelty":0.4,"pattern_fit":0.9}}')
+        new, _ = appraise_state(base, routine, entity_id=None)
+        self.assertAlmostEqual(new.state_emotions.surprise, 0.016)
+        self.assertGreater(new.state_emotions.curiosity, new.state_emotions.surprise)
+        reversal = AppraisalResult.model_validate_json('{"appraisal":{"novelty":0.9,"pattern_fit":0.1}}')
+        startled, _ = appraise_state(base, reversal, entity_id=None)
+        self.assertAlmostEqual(startled.state_emotions.surprise, 0.729)
+        self.assertGreater(startled.state_emotions.surprise, startled.state_emotions.curiosity)
+        for cue in (routine, reversal):
+            percept, _ = percept_affect(base, cue.general(), cue.social(), entity_id=None)
+            direct, _ = appraise_state(base, cue, entity_id=None)
+            self.assertEqual(percept.state_emotions, direct.state_emotions)
+
+    def test_missing_pattern_and_explicit_reaction_remain_bounded(self) -> None:
+        detail = AppraisalResult.model_validate_json('{"appraisal":{"novelty":0.3}}')
+        base = FullMentalState()
+        ordinary, _ = appraise_state(base, detail, entity_id=None)
+        self.assertAlmostEqual(ordinary.state_emotions.surprise, 0.09)
+        detail.emotion_delta["surprise"] = 0.4
+        reaction, _ = appraise_state(base, detail, entity_id=None)
+        self.assertAlmostEqual(reaction.state_emotions.surprise, 0.09 + 0.4 * AFFECT_DIRECT_DELTA_GAIN)
+        detail.emotion_delta["surprise"] = -0.5
+        settled, _ = appraise_state(base, detail, entity_id=None)
+        self.assertEqual(settled.state_emotions.surprise, 0.0)
+
+    def test_physical_danger_alone_can_lead_to_fear(self) -> None:
+        base = FullMentalState()
+        danger = AppraisalResult.model_validate_json(
+            '{"appraisal":{"bodily_threat":0.85,"control_self":0.1,"novelty":0.5,"pattern_fit":0.5}}'
+        )
+        urgent, _ = appraise_state(base, danger, entity_id=None)
+        self.assertGreater(urgent.state_emotions.fear, 0.6)
+        self.assertGreater(urgent.state_emotions.fear, urgent.state_emotions.surprise)
+        self.assertGreater(urgent.state_emotions.fear, urgent.state_emotions.playfulness)
+        self.assertEqual(urgent.state_emotions.anger, 0)
+        danger.appraisal["bodily_threat"] = 0.0
+        safe, _ = appraise_state(base, danger, entity_id=None)
+        self.assertEqual(safe.state_emotions.fear, 0.0)
+        self.assertGreater(safe.state_emotions.playfulness, urgent.state_emotions.playfulness)
+
+    def test_another_person_succeeding_can_bring_joy_without_personal_credit(self) -> None:
+        base = FullMentalState()
+        event = AppraisalResult.model_validate_json(
+            '{"appraisal":{"goal_congruence":0.9,"control_self":0.8,"agency_other":1.0}}'
+        )
+        shared, _ = appraise_state(base, event, entity_id=None)
+        event.appraisal["agency_other"] = 0.0
+        own, _ = appraise_state(base, event, entity_id=None)
+        self.assertEqual(shared.state_emotions.pride, 0.0)
+        self.assertGreater(shared.state_emotions.joy, 0.0)
+        self.assertEqual(own.state_emotions.joy, shared.state_emotions.joy)
+        self.assertGreater(own.state_emotions.pride, shared.state_emotions.pride)
+
+    def test_openness_can_be_tender_without_being_an_achievement_or_a_peak(self) -> None:
+        disclosure = AppraisalResult.model_validate_json(
+            '{"appraisal":{"perceived_warmth":1.0,"perceived_intimacy":1.0,"certainty":1.0}}'
+        )
+        response, _ = appraise_state(FullMentalState(), disclosure, entity_id=3)
+        self.assertAlmostEqual(response.state_emotions.tenderness, 0.5)
+        self.assertEqual(response.state_emotions.joy, 0)
+        self.assertEqual(response.state_emotions.intimacy_arousal, 0)
+        self.assertEqual(response.state_emotions.surprise, 0)
+        disclosure.appraisal["perceived_intimacy"] = 0.0
+        friendly, _ = appraise_state(FullMentalState(), disclosure, entity_id=3)
+        self.assertEqual(friendly.state_emotions.tenderness, 0)
+
     def test_safety_and_closeness_cannot_supply_a_romantic_or_intimate_cue(self) -> None:
         state = FullMentalState(state_needs=StateNeeds(connection=0.1, closeness_need=0.9))
         friendly = {

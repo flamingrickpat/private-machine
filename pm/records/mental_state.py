@@ -727,12 +727,25 @@ def compute_state_delta(current_ms: FullMentalState, relationship_entity_id: int
         (0.8 + 0.2 * nor)  # noradrenaline: vigilance/fight bias
     )
 
-    # anger   = _clamp01( neg * a * max(0.0, d) * (ap.agency_other + ap.norm_violation) * (0.8 + 0.2*nor) )
-    fear    = _clamp01( neg * a * max(0.0,-d) * (ap.bodily_threat + (1.0 - ap.control_self)) * (0.8 + 0.2*cor) )
+    # Danger can feel frightening even when no other agent violated a norm.
+    # Let the stronger route count once when both describe the same threat.
+    low_dominance = neg * a * max(0.0, -d) * (ap.bodily_threat + (1.0 - ap.control_self)) * (0.8 + 0.2 * cor)
+    exposed = ap.bodily_threat * (1.0 - ap.control_self) * a
+    fear = _clamp01(max(low_dominance, exposed))
     sadness = _clamp01( neg * (1.0 - a) * (1.0 - ap.certainty) * (0.9 + 0.1*cor) )
     disgust = _clamp01( neg * (0.6*ap.norm_violation + 0.2*ap.novelty + 0.2*ap.bodily_threat) )
-    joy     = _clamp01( pos * (0.5 + 0.5*ap.control_self) * ((ap.goal_congruence+1.0)/2.0) * (0.85 + 0.3*dop) )
-    tenderness = _clamp01( pos * (0.4 + 0.6*(0.5+0.5*soc.perceived_warmth)) * (1.0 - a) * (0.8 + 0.3*oxy) )
+    # Familiar events can still be interesting. Surprise needs a departure
+    # from the expected pattern. Sparse judgments with no fit cue use novelty squared.
+    surprise = ap.novelty ** 2 * (1.0 - ap.pattern_fit)
+    success = pos * (0.5 + 0.5 * ap.control_self) * ((ap.goal_congruence + 1.0) / 2.0) * (0.85 + 0.3 * dop)
+    joy = _clamp01(success) * (0.5 + 0.5 * a)
+    # A quiet exchange can feel tender even without making progress on a goal.
+    warmth = 0.5 + 0.5 * soc.perceived_warmth
+    contentment = pos * (0.4 + 0.6 * warmth) * (1.0 - a) * (0.8 + 0.3 * oxy)
+    openness = soc.perceived_warmth * soc.perceived_intimacy * (1.0 - 0.5 * a) * (1.0 - ap.bodily_threat) * (1.0 - neg)
+    # Share the weight. Either route by itself can matter without treating
+    # every close exchange as a peak response.
+    tenderness = 0.5 * (_clamp01(contentment) + openness)
     # A discovery can be certain. A familiar topic can have a salient open
     # question. Default uncertainty and hunger for learning alone supply neither.
     gap = ap.salience * max(0.0, 1.0 - 2.0 * ap.certainty)
@@ -741,7 +754,9 @@ def compute_state_delta(current_ms: FullMentalState, relationship_entity_id: int
                          * current_ms.state_needs.learning_gain)
     shame      = _clamp01( neg * (1.0 - d) * (0.6*soc.embarrassment + 0.4*ap.norm_violation) * (0.9 + 0.1*cor) )
     guilt      = _clamp01( neg * (0.6*ap.norm_violation + 0.4*soc.fairness) * (0.7 + 0.3*ser) )
-    pride      = _clamp01( pos * (0.6*ap.control_self + 0.4*ap.certainty) * (0.8 + 0.2*d) )
+    # Personal credit is weaker when the outcome was controlled by someone else.
+    pride = _clamp01(pos * (0.6 * ap.control_self + 0.4 * ap.certainty) * (0.8 + 0.2 * d))
+    pride *= (1.0 - ap.agency_other) * ap.control_self
 
     propriety_1 = _propriety_update(current_ms, core)
 
@@ -749,7 +764,8 @@ def compute_state_delta(current_ms: FullMentalState, relationship_entity_id: int
     benign_v  = _clamp01( ap.norm_violation * (1.0 - ap.bodily_threat) * (0.6 + 0.4*(0.5+0.5*soc.perceived_warmth)) )
     resolution= _clamp01( 0.5*ap.certainty + 0.5*ap.control_self )
     amusement = _clamp01( ap.novelty * benign_v * resolution * (0.85 + 0.30*dop + 0.20*oxy) * (1.0 - 0.35*cor) )
-    playfulness = _clamp01( ap.novelty * (0.6 + 0.4*(0.5+0.5*soc.perceived_warmth)) * (0.5 + 0.3*dop + 0.2*ser) )
+    playfulness = _clamp01(ap.novelty * (0.6 + 0.4 * warmth) * (0.5 + 0.3 * dop + 0.2 * ser))
+    playfulness *= (1.0 - ap.bodily_threat) * max(ap.control_self, benign_v)
     social_laughter = _clamp01( amusement * (0.5 + 0.5*(0.5+0.5*soc.perceived_warmth)) * (0.5 + 0.5*oxy) )
     teasing_edge   = _clamp01( benign_v * (0.5 + 0.5*(1.0 - ser)) * (0.3 + 0.7*(0.5+0.5*soc.perceived_warmth)) )
 
@@ -758,7 +774,7 @@ def compute_state_delta(current_ms: FullMentalState, relationship_entity_id: int
     # and warmth cannot establish either on their own.
     prev_emotions = current_ms.state_emotions
     emotions = StateEmotions(
-        joy=joy, sadness=sadness, anger=anger, fear=fear, disgust=disgust, surprise=_clamp01(ap.novelty),
+        joy=joy, sadness=sadness, anger=anger, fear=fear, disgust=disgust, surprise=surprise,
         tenderness=tenderness, curiosity=curiosity, shame=shame, guilt=guilt, pride=pride,
         intimacy_arousal=prev_emotions.intimacy_arousal,
         propriety_inhibition=_clamp11(propriety_1),
@@ -971,12 +987,15 @@ def ema_deviations(
     half_life_s: float,
     now: datetime.datetime | None,
     ignore_zero_deltas: bool = False,
+    floor_at_baseline: frozenset[int] = frozenset(),
 ) -> EmaDeviations:
     """Replay the supplied causal history in world time, preserving ties.
 
     The normalizer and the needs limiter must agree on the amount that
     has accumulated before adaptive scaling. Each can supply just the axes
     it needs. Keep zero observations in the scale unless explicitly omitted.
+    For axes in ``floor_at_baseline``, a decrease can extinguish the response
+    but cannot accumulate below its moving baseline and cancel a later event.
     The final catch-up to ``now`` advances the clock without creating a sample.
     Neither the history nor the starting vector changes.
     """
@@ -996,6 +1015,8 @@ def ema_deviations(
         previous = timestamp
         for i in axes:
             level[i] += delta[i]
+            if i in floor_at_baseline and level[i] < baseline[i]:
+                level[i] = baseline[i]
             if not ignore_zero_deltas or delta[i] != 0.0:
                 trace.samples[i].append(level[i] - baseline[i])
     if now is not None:
@@ -1017,6 +1038,7 @@ def ema_baselined_normalize(
     tanh_gain: float = MENTAL_STATE_TANH_GAIN,
     *,
     ignore_zero_deltas: bool = False,
+    floor_at_baseline: frozenset[int] = frozenset(),
 ) -> list[float]:
     """Return the time-aware, EMA-baselined readout of a delta history.
 
@@ -1028,7 +1050,8 @@ def ema_baselined_normalize(
        seconds. Before each sample, ``ema += alpha * (level - ema)`` with
        ``alpha = 1 - exp(-ln 2 * dt / half_life_s)`` for the time ``dt``
        since the previous sample. Then the sample adds its delta to the level.
-    3. ``level - ema`` after each sample is one deviation sample. With
+    3. For axes in ``floor_at_baseline``, stop the level at the EMA on
+       the way down. Then ``level - ema`` is one deviation sample. With
        ``ignore_zero_deltas``, only a nonzero delta on that axis adds a
        deviation sample. Other axes still catch up through elapsed time.
     4. ``now`` (optional) adds a last catch-up step from the newest sample to
@@ -1055,6 +1078,7 @@ def ema_baselined_normalize(
     trace = ema_deviations(
         history, axes=axes, start_level=[0.0] * vec_len if start_level is None else start_level,
         half_life_s=half_life_s, now=now, ignore_zero_deltas=ignore_zero_deltas,
+        floor_at_baseline=floor_at_baseline,
     )
 
     out = [0.0] * vec_len
@@ -1243,7 +1267,9 @@ def compute_mental_state(
     - ``ema_k = ema_(k-1) + alpha_k * (level_(k-1) - ema_(k-1))`` with
       ``alpha_k = 1 - 2 ** (-dt_k / half_life_s)``, for the time ``dt_k``
       since the previous sample;
-    - ``dev_k = level_k - ema_k``.
+    - For feelings whose default and minimum are zero, set
+      ``level_k = max(level_k, ema_k)`` before taking ``dev_k = level_k - ema_k``.
+      Signed inhibition, core affect, needs and relationships retain both directions.
 
     One last catch-up step moves the EMA from the newest sample to ``now``.
     So the deviation fades while no feature arrives: the time between
@@ -1259,9 +1285,15 @@ def compute_mental_state(
     Call :func:`derive_expression` after the relationship is set, so the
     expression readouts match the state.
     """
+    bounds = _collect_axis_bounds()
+    defaults = _collect_axis_defaults()
+    intensities = frozenset(
+        pos for pos in StateEmotions.get_vector_positions().values()
+        if bounds[pos][0] == defaults[pos] == 0.0
+    )
     vector = ema_baselined_normalize(
         [(sample.timestamp, sample.vector()) for sample in samples],
-        VectorModelReservedSize, half_life_s, _collect_axis_bounds(), _collect_axis_defaults(), now=now)
+        VectorModelReservedSize, half_life_s, bounds, defaults, now=now, floor_at_baseline=intensities)
     state = FullMentalState(state_personality=personality.model_copy())
     for part in (state.state_core, state.state_emotions, state.state_needs):
         part.from_vector(vector)

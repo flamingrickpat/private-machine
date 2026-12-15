@@ -57,7 +57,7 @@ from workflows.main_cognition.phases.appraise import update_affect
 from workflows.main_cognition.schemas import AppraisalResult
 
 REAL_MANIFEST = PROJECT_ROOT / "workflows" / "main_cognition" / "main_cognition.workflow.md"
-JOY = StateEmotions.model_fields["joy"].json_schema_extra["vector_position"]
+JOY = StateEmotions.get_vector_positions()["joy"]
 TRUST = StateRelationship.model_fields["trust"].json_schema_extra["vector_position"]
 CONNECTION = StateNeeds.model_fields["connection"].json_schema_extra["vector_position"]
 CERTAINTY = AppraisalGeneral.model_fields["certainty"].json_schema_extra["vector_position"]
@@ -149,12 +149,22 @@ class AppraisalResultTests(unittest.TestCase):
 
 class AppraiseStateTests(unittest.TestCase):
     def test_axes_derive_emotions_and_the_delta_is_the_change(self):
-        start = create_empty_state()
+        # A first cycle reads the declared defaults, including neutral
+        # neuromodulators. An all-zero vector is a separate low-activation case.
+        start = FullMentalState()
         good = AppraisalResult(appraisal={"goal_congruence": 0.9, "control_self": 0.8, "certainty": 0.8})
         state, delta = appraise_state(start, good, entity_id=None)
         self.assertGreater(state.state_emotions.joy, 0.3)
         self.assertAlmostEqual(delta[JOY], state.state_emotions.joy - start.state_emotions.joy)
         self.assertIsNone(state.state_relationship)
+
+        depleted, change = appraise_state(create_empty_state(), good, entity_id=None)
+        # Same achievement with zero dopamine, no safety boost and little arousal.
+        success = (0.9 * 0.9 * 0.9) * 0.9 * 0.95 * 0.85
+        activation = 0.4 * (1.0 - 0.8) * 0.85
+        self.assertAlmostEqual(depleted.state_emotions.joy, success * (0.5 + 0.5 * activation))
+        self.assertAlmostEqual(change[JOY], depleted.state_emotions.joy)
+        self.assertLess(depleted.state_emotions.joy, state.state_emotions.joy)
 
     def test_explicit_deltas_and_expectation_error_add_to_the_derived_values(self):
         start = FullMentalState()
