@@ -24,6 +24,7 @@ from pm.llm.stage_model import LazyStageModel
 from pm.llm.session import ModelSession
 from pm.runs.role_runtime import PMWorkflowRuntime
 from pm.runs.managed_boundary import ManagedRunBoundary
+from pm.runs.visual_observation import VisualObservation
 from contextlib import contextmanager, nullcontext
 from pm.host.cognition_profiler import CognitionProfiler, SpanEvidence
 from typing import Generator
@@ -777,6 +778,14 @@ class ManagedRunSupervisor:
             if row is not None and not row["published"]:
                 row["published"] = True
                 self._persist(current)
+
+    def publish_observation(self, folder: Path, capture: VisualObservation) -> int | None:
+        """Fence the short file-to-memory commit against cancellation and instruction changes."""
+        with self.dispatch_authorization(capture.run_id, capture.execution_epoch, capture.instruction_revision) as active:
+            if not active:
+                return None
+            run = ManagedRunReceipt.from_dict(self.status(capture.run_id))
+            return capture.publish(self.ghost, run, folder)
 
     def milestone(self, run_id: str, epoch: int, key: str, summary: str, evidence: str, observed_at: datetime | None = None) -> None:
         """Publish one retained attempt boundary to cognition with stable identity.

@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Callable, TypedDict
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 
 from pm.runs.run_receipt import ManagedRunReceipt
+from pm.runs.visual_observation import published_observation
 from pm.constants import BODY_EPISODE_TAGGED_IMAGES
 from pm.records.media import MediaProvenance, RecordImage, attach_images, image_from_bytes, with_tags
 from pm.utils import yaml_util
@@ -42,6 +43,14 @@ TEXT_SUFFIXES = frozenset({".md", ".txt", ".yaml", ".yml", ".json"})
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _TEXT_DIRECTORIES = ("outbox", "scratch")
 _IMAGE_DIRECTORIES = ("screenshots", "frames", "images")
+
+
+class TextArtifact(TypedDict):
+    """A saved report or observation from the run directory."""
+
+    path: str
+    text: str
+    sha256: str
 
 
 class ImageArtifact(TypedDict):
@@ -69,6 +78,7 @@ class EpisodeArtifact(BaseModel):
     action_count: int = 0
     content: str = ""
     instruction_revision: int = Field(default=0, ge=0)
+    execution_epoch: int = Field(default=1, ge=1)
     images: list[str] | None = None
     image_labels: dict[str, str] | None = None  # pm-lint: allow PM004 -- selected captions by relative image path
     image_sources: dict[str, MediaProvenance] = Field(default_factory=dict)  # pm-lint: allow PM004 -- media provenance by relative path
@@ -124,10 +134,10 @@ class Consolidator:
             return self.clock.utc().timestamp()
         return self.clock.monotonic()
 
-    def inventory(self, artifact_path: str | Path) -> list[dict]:
+    def inventory(self, artifact_path: str | Path) -> list[TextArtifact]:
         """Return the real text artifacts with their content hashes."""
         root = Path(artifact_path)
-        items: list[dict] = []
+        items: list[TextArtifact] = []
         for directory in _TEXT_DIRECTORIES:
             base = root / directory
             if not base.is_dir():
@@ -182,7 +192,7 @@ class Consolidator:
                 })
         return items
 
-    def _key(self, run_id: str, inventory: list[dict], images: list[ImageArtifact]) -> str:
+    def _key(self, run_id: str, inventory: list[TextArtifact], images: list[ImageArtifact]) -> str:
         digest = hashlib.sha256(
             "\n".join(
                 [*(f"{item['path']}:{item['sha256']}" for item in inventory),
@@ -196,7 +206,7 @@ class Consolidator:
     def proposals(
         self,
         run_id: str,
-        inventory: list[dict],
+        inventory: list[TextArtifact],
         images: list[ImageArtifact] | None = None,
         root: Path | None = None,
     ) -> list[Any]:
@@ -213,10 +223,18 @@ class Consolidator:
                     "memory_kind": "artifact_report", "factual_promotion": False}
         proposals: list[Any] = []
 
+        with self.ghost.lock:
+            run = self.ghost.managed_runs.get(run_id)
+            active_epoch = run.get("execution_epoch", 1) if run is not None else 1
         report = by_path.get("outbox/report.yaml")
         from workflows.tool_call.consolidation import is_tool_call_report, tool_call_outcome
         if report is not None and root is not None and is_tool_call_report(self._parsed(report["text"])):
-            proposals.append(tool_call_outcome(run_id, report["text"], root))
+            # Resumed tool sessions retain the prior outbox. The report's
+            # content-addressed copies cannot prove when a camera call occurred.
+            published = frozenset(item["sha256"] for item in images
+                                  if published_observation(self.ghost, run_id, item["path"], item["sha256"]) is not None
+                                  or active_epoch > 1)
+            proposals.append(tool_call_outcome(run_id, report["text"], root, published_digests=published))
         elif report is not None:
             summary = self._report_summary(report["text"])
             proposals.append(Feature(
@@ -248,23 +266,24 @@ class Consolidator:
                 metadata={**metadata, "kind": "experience"},
             ))
 
-        proposals.extend(self._spatial_proposals(run_id, by_path, images))
+        world = by_path.get("outbox/world.yaml")
+        proposals.extend(self._spatial_proposals(run_id, world["text"] if world else None, images, active_epoch))
         return proposals
 
-    def _spatial_proposals(self, run_id: str, by_path: dict, images: list[ImageArtifact]) -> list[Any]:
-        world = by_path.get("outbox/world.yaml")
-        if world is None and not images:
+    def _spatial_proposals(self, run_id: str, world_text: str | None, images: list[ImageArtifact],
+                           active_epoch: int) -> list[WorldPlaceRecord | WorldObjectRecord | BodyEpisodeRecord]:
+        if world_text is None and not images:
             return []
         data = {}
-        if world is not None:
+        if world_text is not None:
             try:
-                data = yaml_util.safe_load(world["text"]) or {}
+                data = yaml_util.safe_load(world_text) or {}
             except yaml_util.YAMLError:
                 data = {}
         if not isinstance(data, dict):
             data = {}
 
-        proposals: list[Any] = []
+        proposals: list[WorldPlaceRecord | WorldObjectRecord | BodyEpisodeRecord] = []
         for place in data.get("places", []) or []:
             proposals.append(WorldPlaceRecord(
                 content=str(place.get("content") or place.get("place_key") or "known place"),
@@ -301,8 +320,26 @@ class Consolidator:
             paths = episode.images or list(images_by_path)
             attached: list[dict[str, JsonValue]] = []  # pm-lint: allow PM004 -- durable per-file evidence links
             media: list[RecordImage] = []
+            retained_paths: list[str] = []
             for path in paths:
                 item = images_by_path[path]
+                # The live record owns the timestamp and pixels. A finished
+                # task links that exact occurrence without making it look new.
+                observation_id = published_observation(self.ghost, run_id, path, item["sha256"])
+                if observation_id is not None:
+                    attached.append({  # pm-lint: allow PM005 -- portable link to the original observation
+                        "media_type": item["media_type"], "source_artifact": path,
+                        "sha256": item["sha256"], "observation_id": observation_id,
+                    })
+                    continue
+                if active_epoch > 1 and (episode.execution_epoch != active_epoch or path not in (episode.image_labels or ())):
+                    # Preserve the file reference. A retained folder or an old
+                    # world document cannot supply pixels for a fresh execution.
+                    attached.append({  # pm-lint: allow PM005 -- portable link to retained evidence
+                        "media_type": item["media_type"], "source_artifact": path, "sha256": item["sha256"],
+                    })
+                    continue
+                retained_paths.append(path)
                 source = episode.image_sources.get(path) or MediaProvenance(source="tool")
                 provenance = source.model_copy(update={"run_id": run_id, "artifact_path": path})  # pm-lint: allow PM005 -- actual artifact identity
                 image = image_from_bytes(base64.b64decode(item["base64"], validate=True), provenance=provenance)
@@ -319,7 +356,8 @@ class Consolidator:
                 outcome=episode.outcome,
                 action_count=episode.action_count,
                 evidence={**episode.evidence, "images": attached, "run_id": run_id},
-                metadata={"run_id": run_id, "kind": "episode", "instruction_revision": episode.instruction_revision},
+                metadata={"run_id": run_id, "kind": "episode", "instruction_revision": episode.instruction_revision,
+                          "execution_epoch": episode.execution_epoch},
             )
             # The same bytes can be observed twice. Preserve both file links
             # while attributing shared pixels to the latest selected view.
@@ -330,8 +368,9 @@ class Consolidator:
             if episode.image_labels is None:
                 lines = tags[-BODY_EPISODE_TAGGED_IMAGES:] if BODY_EPISODE_TAGGED_IMAGES else []
             else:
-                tags_by_path = dict(zip(paths, tags, strict=True))
-                lines = [f"{label} {tags_by_path[path]}".strip() for path, label in episode.image_labels.items()]
+                tags_by_path = dict(zip(retained_paths, tags, strict=True))
+                lines = [f"{label} {tags_by_path[path]}".strip() for path, label in episode.image_labels.items()
+                         if path in tags_by_path]
             record.content = with_tags(record.content, lines)
             proposals.append(record)
         return proposals
@@ -410,6 +449,8 @@ class Consolidator:
                        for item in inventory if item["path"] in paths]
             if kind == "episode":
                 sources.extend({"path": item["path"], "sha256": item["sha256"]} for item in images)
+                batch.depend_on(item["observation_id"] for item in proposal.evidence["images"]
+                                if "observation_id" in item)
             # Identity includes the typed payload and its exact artifact hashes.
             # Unchanged report and observation files survive progress snapshots
             # without producing another memory of the same material.

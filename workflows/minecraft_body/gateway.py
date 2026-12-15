@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections import deque
+from datetime import datetime
+import hashlib
 
 from pm.utils.operating_system import OperatingSystem
 import asyncio
@@ -11,6 +13,7 @@ import math
 import threading
 import time
 
+from pm import vclock
 from pm.runs.role_runtime import PMWorkflowRuntime
 from pm.host.cognition_profiler import SpanEvidence, SpanKind
 from pm.host.folder_target import FolderEnvironment
@@ -29,6 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from workflows.minecraft_body.lease import BodyEpoch, StaleEpoch
 from workflows.minecraft_body.call_outcomes import GameplayEvidence
 from workflows.minecraft_body.journal import read_actor_journal
+from workflows.minecraft_body.episode_artifact import CaptureCall, ObservationReceipt
 
 
 READ_TOOLS = frozenset({
@@ -191,6 +195,15 @@ class BodyGateway:
         current = runtime.instructions()
         self.instruction: str = current["instruction"]
         self.revision: int = current["revision"]
+        # A same-execution restart can close the gap between a flushed journal
+        # and a Ghost commit. Explicit resume requires new observations.
+        if runtime.managed_boundary is not None and isinstance(environment, FolderEnvironment):
+            for entry in self.previous:
+                if (entry["event"] == "result" and entry.get("ok") and entry.get("observation")
+                        and entry["revision"] == self.revision
+                        and entry.get("execution_epoch", 1) == runtime.managed_boundary.epoch):
+                    for capture in CaptureCall.model_validate(entry).observations():
+                        runtime.managed_boundary.publish_observation(environment.root, capture)
 
     def camera_guidance(self) -> str:
         """Describe only the image channel offered to this worker."""
@@ -301,6 +314,7 @@ class BodyGateway:
                  "session": self.token.session if self.token else None}
         managed = self.runtime.managed_boundary if isinstance(self.runtime, PMWorkflowRuntime) else None
         if managed is not None:
+            start["execution_epoch"] = managed.epoch
             with managed.authorize(self.revision) as authorized:
                 if authorized:
                     self._append(start)
@@ -323,6 +337,7 @@ class BodyGateway:
                 result = self.transport.fenced_call(name, arguments, self.token)
             else:
                 result = self.transport.call(name, arguments)
+            world_time = vclock.utcnow()
         except Exception as error:
             self._append({**start, "event": "uncertain", "error": f"{type(error).__name__}: {error}"})
             self.runtime.stop_event.set()
@@ -331,16 +346,40 @@ class BodyGateway:
             finished.set()
             if watcher is not None:
                 watcher.join()
-        images = []
+        images: list[dict[str, str]] = []  # pm-lint: allow PM004 -- saved paths and media types in the actor journal
+        digests: list[str] = []
         for index, frame in enumerate(result.get("images") or []):
+            if not isinstance(self.environment, FolderEnvironment):
+                raise TypeError("Saving camera observations requires the actor's task folder.")
             suffix = "png" if "png" in frame["media_type"] else "jpg"
             path = f"screenshots/call-{seq:05d}-{index}.{suffix}"
-            self.environment.write_binary(path, base64.b64decode(frame["base64"]))
-            images.append({"path": path, "media_type": frame["media_type"]})
+            raw = base64.b64decode(frame["base64"], validate=True)
+            self.environment.write_binary(path, raw)
+            images.append({"path": path, "media_type": frame["media_type"]})  # pm-lint: allow PM005 -- on-disk actor receipt
+            digests.append(hashlib.sha256(raw).hexdigest())
         receipt = {**start, "event": "result", "time": time.time(),
                    "ok": result["ok"], "result": result["result"], "images": images}
+        if managed is not None and images and result["ok"]:
+            with self.transport.read_lock:
+                latest = self.transport.latest
+                body_session = latest.observation.body_session if latest is not None else ""
+            observed = result["result"]
+            observed_session = observed.get("body_session") if isinstance(observed, dict) else None
+            if isinstance(observed_session, str):
+                body_session = observed_session
+            observation = ObservationReceipt(
+                run_id=managed.run_id, execution_epoch=managed.epoch, body_session=body_session,
+                received_at=datetime.fromisoformat(result["observed_at"]), world_time=world_time, digests=tuple(digests))
+            receipt["observation"] = observation.model_dump(mode="json")  # pm-lint: allow PM007 -- durable actor journal
         self.receipts.append(receipt)
         self._append(receipt)
+        if managed is not None and "observation" in receipt:
+            if not isinstance(self.environment, FolderEnvironment):
+                raise TypeError("Publishing visual observations requires a managed task folder.")
+            if self.token is not None:
+                self.transport.leases.validate(self.endpoint, self.token)
+            for capture in CaptureCall.model_validate(receipt).observations():
+                managed.publish_observation(self.environment.root, capture)
         if name == "minecraft_observe" and result["ok"]:
             self.observed_epoch = True
         return {**result, "images": images, "instruction_revision": self.revision,

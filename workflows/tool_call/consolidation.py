@@ -48,7 +48,7 @@ def is_tool_call_report(data: object) -> bool:
     return isinstance(data, dict) and "schema" in data and data["schema"] == REPORT_SCHEMA
 
 
-def _images(report: ToolCallReport, root: Path) -> tuple[list[RecordImage], list[str]]:
+def _images(report: ToolCallReport, root: Path, published_digests: frozenset[str]) -> tuple[list[RecordImage], list[str]]:
     """Return the images of a report and the notes about files that cannot become images.
 
     A local artifact becomes an image only when the host verified its bytes
@@ -72,13 +72,18 @@ def _images(report: ToolCallReport, root: Path) -> tuple[list[RecordImage], list
         if image.sha256 != digest:
             notes.append(f"{path} changed after the session; its image is not kept")
             continue
+        # A session copies tool output to content-addressed outbox files.
+        # Its live camera occurrences already carry their own timestamps.
+        if digest in published_digests:
+            continue
         # The same bytes from a tool result and a saved file are one image.
         if image.id not in {known.id for known in images}:
             images.append(image)
     return images, notes
 
 
-def tool_call_outcome(run_id: str, report_text: str, root: Path) -> Feature:
+def tool_call_outcome(run_id: str, report_text: str, root: Path, *,
+                      published_digests: frozenset[str] = frozenset()) -> Feature:
     """Return the outcome record of one tool-call report. The caller commits it.
 
     Raises when the report is malformed or a reported file is missing:
@@ -105,7 +110,7 @@ def tool_call_outcome(run_id: str, report_text: str, root: Path) -> Feature:
     for item in report.artifacts:
         where = item.claim.path or item.claim.uri
         lines.append(f"Artifact {where}: {item.reason}")
-    images, notes = _images(report, root)
+    images, notes = _images(report, root, published_digests)
     lines += notes
     if not report.verified:
         lines.append("Nobody verified that the goal itself was met.")

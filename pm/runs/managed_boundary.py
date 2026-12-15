@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Generator, TypedDict
 from pm.memory.agent_tools import guard_source_meanings
@@ -10,6 +11,7 @@ from pm.memory.dependencies import SourceDependency
 
 if TYPE_CHECKING:
     from pm.runs.supervisor import ManagedRunSupervisor
+    from pm.runs.visual_observation import VisualObservation
 
 
 class InstructionRevisionChanged(RuntimeError):
@@ -56,6 +58,14 @@ class ManagedRunBoundary:
 
     def milestone(self, key: str, summary: str, evidence: str, observed_at: datetime | None = None) -> None:
         self.supervisor.milestone(self.run_id, self.epoch, key, summary, evidence, observed_at)
+
+    def publish_observation(self, folder: Path, capture: VisualObservation) -> int | None:
+        """Publish the result of a completed tool call without emitting a progress stimulus."""
+        if self.cancel.is_set() or capture.run_id != self.run_id or capture.execution_epoch != self.epoch:
+            return None
+        if self.leaf is not None and capture.instruction_revision != self.leaf.expected_revision:
+            return None
+        return self.supervisor.publish_observation(folder, capture)
 
     def wait_for_stop(self) -> None:
         self.supervisor.wait_for_stop(self.cancel)
