@@ -22,9 +22,10 @@ actions. This module is the canonical subsystem overview.
 
 **Inputs.** One bus batch of stimuli, plus the committed state that the batch
 was admitted against. The host materializes workflow questions and workflow
-events as ``WorldEvent`` records, resolves every stimulus against the frozen
-invocation view, retrieves memory candidates by embedding, and records the
-revisions it read.
+events as ``WorldEvent`` records. A managed receipt keeps its original record
+when a cycle is interrupted or the supervisor redelivers it. The host resolves
+each stimulus against the frozen invocation view, retrieves memory candidates
+by embedding, and records the revisions it read.
 
 **Execution boundary.** The application supplies one completion callable.
 :func:`build_main_cognition_tools` binds it as the ``llm_complete`` tool of
@@ -115,6 +116,7 @@ from pm.memory.dependencies import SourceDependency, capture_source
 from pm.llm.http_client import ModelError
 from pm.llm.prompt_encoding import TurnInput
 from pm.memory.snapshot import GhostCancelled, Snapshot
+from pm.memory.read_scope import ReadScope
 from pm.memory.store import MemoryStore
 from pm.memory.write_batch import WriteBatch
 from pm.records.base import Provenance, RecordBase, RecordScope
@@ -192,16 +194,12 @@ ACTION_BY_NAME = {member.value: member for member in ActionType}
 
 
 
-class WorkflowQuestionPayload(BaseModel):
-    """The payload of a ``workflow.question`` telemetry message."""
-
-    question: str = ""
-
-
 class WorkflowEventPayload(BaseModel):
-    """The payload fields of a ``workflow.event`` message that cognition reads."""
+    """Fields read from workflow telemetry. Only the supervisor supplies a durable event ID."""
 
     run_id: str = ""
+    event_id: str = ""
+    question: str = ""
     workflow_name: str = ""
     event: str = ""
     detail: str = ""
@@ -618,9 +616,9 @@ class MainCogLoop(CognitiveWorkflow):
     def prepare_input(self, batch: list[Envelope]) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- workflow envelope serialized from CycleRequest
         """Build the typed cycle request from the batch and committed state.
 
-        Side effects: event stimuli become new store records (see
-        ``_stimulus_from``). The method records the revisions that the cycle
-        read, so the commit can reject the cycle when one of them changed.
+        Each workflow receipt supplies one stimulus, even if a requeued
+        delivery and its replay meet in this batch. The method records the
+        revisions read by the cycle so a change can reject a stale commit.
         """
         if self._critical_interrupted.is_set():
             self.run_stop.set()
@@ -635,6 +633,8 @@ class MainCogLoop(CognitiveWorkflow):
         for envelope in batch:
             knoxel_id, text, kind = self._stimulus_from(envelope)
             if knoxel_id is None:
+                continue
+            if kind in {"workflow.event", "workflow.question"} and knoxel_id in self._stimulus_revisions:
                 continue
             source_name = envelope.source
             if envelope.topic == "workflow.event":
@@ -1058,62 +1058,70 @@ class MainCogLoop(CognitiveWorkflow):
                 views[key] = record_view(memory_view.get(key))
         return views  # pm-lint: allow PM005 -- views keyed by knoxel ID
 
-    def _stimulus_from(self, envelope: Envelope) -> tuple[int | None, str, str]:
-        """Resolve one envelope to ``(record id, text, kind)``.
+    def _workflow_record(self, envelope: Envelope, event: WorkflowEventPayload, content: str) -> int:
+        """Return the WorldEvent ID owned by a supervisor receipt or local delivery.
 
-        The record id is None when the envelope names no record. Workflow
-        questions and workflow events become new ``WorldEvent`` records, with
-        the store write as a side effect. Retrying a rejected cycle must reuse
-        those records, so the result is cached for the handled batch. The cache
-        does not survive restart.
+        A supervisor replay may have a new bus ID and delivery time. Its
+        append-only observation depends only on the persisted receipt, so it
+        survives recovery independently of the interrupted cycle's reads.
+        A local message without that authority keeps its provisional lifetime.
         """
-        cached = self._event_stimuli
-        if envelope.id in cached:
-            return cached[envelope.id]
-        if envelope.topic == "workflow.question" and envelope.kind == "telemetry":
-            question = WorkflowQuestionPayload.model_validate(envelope.payload).question.strip()
-            if not question:
-                return None, "", ""
-            feature = new_feature(
-                self.ghost, f"Workflow question from {envelope.source}: {question}",
-                FeatureType.WorldEvent, source=envelope.source or "workflow",
-                source_kind=SourceKind.Workflow,
-                metadata={"origin": "workflow.question", "correlation_id": envelope.correlation_id},
-            )
-            result = feature.id, question, "workflow.question"
-            self._event_stimuli = {**cached, envelope.id: result}
-            return result
-        if envelope.topic == "workflow.event" and envelope.kind == "telemetry":
-            event = WorkflowEventPayload.model_validate(envelope.payload)
-            run_id = event.run_id.strip()
-            state = event.event.strip()
-            if not run_id or not state:
-                return None, "", ""
-            # Keep progress detail and evidence so the cycle can judge the task.
-            detail = (event.detail or event.message).strip()
+        commit_id = (f"workflow-receipt:{event.event_id}" if event.event_id
+                     else f"workflow-delivery:{envelope.id}")
+        with self.ghost.lock:
+            receipt = self.ghost.applied_commits.get(commit_id)
+        if receipt is None:
             artifact = event.artifact_path.strip()
             # The Minecraft worker journals live progress. Its terminal hook
             # owns artifact consolidation after the final body checkpoint.
-            if artifact and event.workflow_name != "minecraft":
-                self.consolidator.consolidate(run_id, artifact)
-            text = f"Managed run {run_id} {state}"
-            if detail:
-                text += f": {detail}"
-            feature = new_feature(
-                self.ghost, text, FeatureType.WorldEvent, source=event.workflow_name or envelope.source or "workflow",
-                source_kind=SourceKind.Workflow,
-                metadata={
-                    "origin": "workflow.event",
-                    "correlation_id": envelope.correlation_id,
-                    "run_id": run_id,
-                    "event": state,
-                    "artifact_path": artifact,
-                    "evidence": dict(envelope.payload),
-                    "executed_at": event.executed_at or vclock.utcnow().isoformat(),
-                },
-            )
-            result = feature.id, text, "workflow.event"
-            self._event_stimuli = {**cached, envelope.id: result}
+            if envelope.topic == "workflow.event" and artifact and event.workflow_name != "minecraft":
+                self.consolidator.consolidate(event.run_id.strip(), artifact)
+            with ReadScope() if event.event_id else nullcontext():
+                changes = self.ghost.begin_batch(commit_id)
+                if event.event_id:
+                    changes.preserve_on_recovery()
+                new_feature(
+                    self.ghost, content, FeatureType.WorldEvent, changes=changes,
+                    source=event.workflow_name or envelope.source or "workflow", source_kind=SourceKind.Workflow,
+                    metadata={  # pm-lint: allow PM005 -- serialize the original envelope at the WorldEvent storage boundary
+                        "origin": envelope.topic,
+                        "correlation_id": envelope.correlation_id,
+                        "run_id": event.run_id.strip(),
+                        "event": event.event.strip(),
+                        "artifact_path": artifact,
+                        "evidence": dict(envelope.payload),
+                        "executed_at": event.executed_at or vclock.utcnow().isoformat(),
+                    },
+                )
+                receipt = self.ghost.commit(changes)
+        record_id, = receipt.added_ids
+        record = self.ghost.get_knoxel_by_id(record_id)
+        if (not isinstance(record, Feature) or record.content != content
+                or record.metadata["origin"] != envelope.topic or record.metadata["run_id"] != event.run_id.strip()):
+            raise ValueError(f"Workflow receipt {commit_id} conflicts with its original observation {record_id}.")
+        return record_id
+
+    def _stimulus_from(self, envelope: Envelope) -> tuple[int | None, str, str]:
+        """Resolve a bus stimulus. Keep this batch's workflow references available for inspection."""
+        if envelope.topic in {"workflow.question", "workflow.event"} and envelope.kind == "telemetry":
+            event = WorkflowEventPayload.model_validate(envelope.payload)
+            if envelope.topic == "workflow.question":
+                text = event.question.strip()
+                if not text:
+                    return None, "", ""
+                content = f"Workflow question from {envelope.source}: {text}"
+            else:
+                run_id = event.run_id.strip()
+                state = event.event.strip()
+                if not run_id or not state:
+                    return None, "", ""
+                detail = (event.detail or event.message).strip()
+                text = f"Managed run {run_id} {state}"
+                if detail:
+                    text += f": {detail}"
+                content = text
+            result = self._workflow_record(envelope, event, content), text, envelope.topic
+            self._event_stimuli[envelope.id] = result
             return result
         knoxel_id = KnoxelPayload.model_validate(envelope.payload).knoxel_id
         if knoxel_id is None:

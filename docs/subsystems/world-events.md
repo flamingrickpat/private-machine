@@ -86,6 +86,25 @@ whose ID belongs to that accepted workspace. After a rejected cycle the
 observer checks the latest body state again. A rejection of an older warning
 cannot revive it after a more recent transition.
 
+## Remembering a managed task once
+
+A task can report progress while cognition is still deciding what to do.
+If a new partner message interrupts the cycle, the companion must reconsider
+the report without experiencing the same progress twice.
+
+The managed-run supervisor assigns each event an `event_id` before delivery.
+[`workflows.main_cognition.host.MainCogLoop.prepare_input`][] uses that identity
+to commit one `WorldEvent` for the event or question. Its source is the
+supervisor receipt, so it survives a restart even if the interrupted cycle
+never commits. A replay may have a different bus ID and delivery time.
+The host reuses the first record and its original time, and includes the
+record once if both deliveries arrive in the same batch.
+
+For a task event, follow `metadata.evidence.event_id` back to the managed
+run's control file. A later milestone with identical wording has its own ID.
+Local status checks without a supervisor ID use the bus envelope identity,
+so two independent requests can both report the same position.
+
 ## State, cancellation, and failures
 
 The module owns the sampling deadlines, warning state, last selected conditions,
