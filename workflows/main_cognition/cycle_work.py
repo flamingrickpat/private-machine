@@ -35,6 +35,7 @@ from pydantic import BaseModel, Field
 
 
 from pm.records.cycle_records import StimulusGroup
+from pm.records.conversation import ConversationContext
 from pm.records.cycle_state import CycleState
 from pm.records.mental_state import MentalStateSample, PersonalityProfile
 from workflows.cognitive_control.schemas import FocusState, WaitRequest
@@ -154,6 +155,7 @@ class CycleRequest(BaseModel):
     narrative_ids: list[int] = Field(default_factory=list[int])
     streams: list[ShardStream] = Field(default_factory=list[ShardStream])
     shard_window: ShardContextWindow | None = None
+    conversations: tuple[ConversationContext, ...] = ()
     open_expectations: list[OpenExpectation] = Field(default_factory=list[OpenExpectation])
     #: Stimuli that report an observed event. A thought, a reconsideration
     #: marker, or another derived stimulus is left out and moves no expectation.

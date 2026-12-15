@@ -22,6 +22,7 @@ from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.generation import GenerationSettings
 from pm.llm.prompt_compiler import CompilerRuntime
 from pm.llm.structured import ModelFormatError
+from pm.records.conversation import ConversationChange
 from workflows.entity_context.schemas import EntityClaimDraft, EntityContextProposal, EntityExtractionDraft
 from workflows.input_triage.entity_updates import hydrate_entity_extraction
 from workflows.input_triage.projection import EVENT, EVIDENCE, TRIAGE_CONTRACT
@@ -120,14 +121,17 @@ class InputTriageCompiler:
         rejected_answer: str | None = None
         omitted_claims: list[str] = []
         proposals: list[EntityContextProposal] | None = None
+        conversation_changes: tuple[ConversationChange, ...] = ()
         thinking_repairs = self.runtime.session.model.connection.io.max_attempts_before_disable_thinking
         try:
             if extraction is None:
                 result = self.runtime.complete(built, InputClassification, validation, include_failed_output=True,
                     max_attempts_before_disable_thinking=thinking_repairs)
+                conversation_changes = references.resolve_conversation(result, validation, request)
             else:
                 answer = self.runtime.complete(built, InputTriageAnswer, validation, include_failed_output=True,
                     max_attempts_before_disable_thinking=thinking_repairs)
+                conversation_changes = references.resolve_conversation(answer, validation, request)
                 result = TriageResult(items=answer.items, codelet_budget=answer.codelet_budget)
                 omitted_claims.extend(validation.malformed_claims)
                 proposals = accepted_entity_proposals(extraction, answer.entity_extraction, references, omitted_claims)
@@ -149,5 +153,5 @@ class InputTriageCompiler:
             guidance_tick=request.guidance_tick, result=classification, evidence=request.evidence, body_target=request.body_target,
             allow_idle_status=request.allow_idle_status,
             reminded_source_id=request.pending_report_id if classification.items[0].body_operation == "reminder" else None,
-            entity_proposals=proposals, compilation=compilation)
+            entity_proposals=proposals, compilation=compilation, conversation_changes=conversation_changes)
         return ClassifiedInput(assessment, built, rejected_answer, tuple(omitted_claims))

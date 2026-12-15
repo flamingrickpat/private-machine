@@ -48,6 +48,7 @@ TRIAGE_CONTRACT = TaskContract(
 class TriageInstructions(BaseModel):
     workflow_requests: str
     extraction: str
+    conversation: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +145,32 @@ def prior_broadcast(summary: str) -> str:
     return evidence_excerpt(summary, PRIOR_BROADCAST_CHARACTERS)
 
 
+def question_labels(cycle: CycleRequest) -> dict[int, str]:  # pm-lint: allow PM004 -- local question references by opening message ID
+    """Keep question labels distinct across speakers and separate from event numbers."""
+    labels: dict[int, str] = {}  # pm-lint: allow PM004 -- opening question IDs
+    for conversation in cycle.conversations:
+        for source_id in conversation.matters:
+            labels[source_id] = f"Q{len(labels) + 1}"  # pm-lint: allow PM005 -- count displayed question references
+    return labels  # pm-lint: allow PM005 -- domain map keyed by opening message ID
+
+
+@render_section
+def conversation_instructions(cycle: CycleRequest, instructions: str) -> str:
+    """Only these displayed questions are eligible for revision by this incoming batch."""
+    labels = question_labels(cycle)
+    lines = [instructions]
+    for conversation in cycle.conversations:
+        speaker = entity_name(cycle, conversation.partner_entity_id)
+        lines.append(f"Conversation with {speaker} ({describe_scope(conversation.scope)})")
+        if conversation.quiet_source_id is not None:
+            lines.append("An explicit request to stay quiet is active.")
+        if not conversation.matters:
+            lines.append("No earlier question is available.")
+        for topic in conversation.matters.values():
+            lines.append(f"{labels[topic.source_id]} ({topic.state}) {topic.topic}")
+    return "\n".join(lines)
+
+
 def capture_triage(request: InputTriageRequest, projection: str | None = None) -> BuildSnapshot:
     """Project exactly this request. Required stimuli retain their complete original text."""
     cycle = request.cycle
@@ -217,10 +244,17 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
                 memberships.setdefault(item.record_id, set()).add("workspace")
                 if item.record_id not in priorities:
                     priorities[item.record_id] = RecordPriority("workspace", item.activation_at_entry)
+    # Bound optional conversation history by partner turns as well as by the
+    # global prompt allowance. Mandatory window passages are added below.
+    recent_by_partner = {conversation.partner_entity_id: conversation.recent_dialogue_ids
+                         for conversation in cycle.conversations}
     for stream in cycle.streams:
         for position, record_id in enumerate(stream.record_ids, 1):
             recency = position / len(stream.record_ids)
             if stream.key.kind == "entity":
+                recent_ids = recent_by_partner.get(int(stream.key.ref))
+                if recent_ids is not None and record_id not in recent_ids:
+                    continue
                 priorities[record_id] = RecordPriority("dialogue", 0.3 + 0.6 * recency)
                 memberships.setdefault(record_id, set()).add("dialogue")
             else:
@@ -340,6 +374,8 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
         options = [f"- {option.name}: {option.description}" for option in request.direct_workflows]
         candidates.append(Candidate(key="workers", source="capabilities", required=True, turn=Turn(Role.User,
             instructions.workflow_requests + "\nAvailable workflows\n" + "\n".join(options))))
+    if cycle.conversations:
+        response.append(conversation_instructions(cycle, instructions.conversation))
     edges: list[GraphEdge] = []
     if extraction is not None:
         response.append(("Optional memory updates\n" if refined else "") + instructions.extraction)

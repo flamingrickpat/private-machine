@@ -12,6 +12,11 @@ stages accepted claims beside the classification in one recovery-preserved
 batch. A stale immediate proposal holds classification acceptance until fresh
 extraction succeeds. Entity claims remain estimates, not speech permissions.
 
+The same receipt preserves which conversational matters the speaker opened,
+corrected, postponed or withdrew. Each partner has a separate projection
+within the current reality. A request for quiet has its own source so that
+postponing a question need never forbid talking about something else.
+
 ``CognitiveControl`` accepts the assessment into the memory store. Unclassified
 input temporarily holds publication; a Critical assessment requires an accepted
 main cycle containing its sources. Main cognition consumes that assessment
@@ -60,11 +65,13 @@ from pm.llm.http_client import ModelError
 from pm.llm.structured import ModelFormatError
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.memory.bash_view import MemoryBashEnvironment
+from pm.memory.conversation import conversation_context
 from pm.memory.store import MemoryStore
 from pm.llm.concurrency import InferenceRole, inference_role
 from pm.memory.snapshot import GhostConflict, Snapshot
 from pm.records.enums import FeatureType
 from pm.records.base import persisted_type_name
+from pm.records.conversation import ConversationContext
 from pm.records.memory_records import Entity, Feature
 from pm.records.media import RecordImage, image_ids
 from pm.records.workspace import SELF_SHARD, ShardKey
@@ -278,7 +285,7 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
         previous = deepcopy(ghost.latest_main_state(view))
         sources = [view.all_knoxels[InputSourcePayload.model_validate(item.payload).knoxel_id] for item in batch]
         stimuli = [Stimulus(knoxel_id=source.id, source="user_input", text=source.content,
-            correlation_id=envelope.correlation_id,
+            correlation_id=envelope.correlation_id, scope=source.scope,
             entity_id=dialogue_partner(source, names, user_id, self_id)  # pm-lint: allow PM005 -- actual entity IDs indexed by name or alias
                       if isinstance(source, Feature) else user_id)
             for source, envelope in zip(sources, batch, strict=True)]
@@ -301,6 +308,18 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
             candidates = replace(candidates, dialogue=tuple(line for line in candidates.dialogue
                 if line.partner_id is not None and line.scope in partner_scopes[line.partner_id]))
         window = candidates.capture()
+        # Current input is already rendered as a stimulus. Include it here so
+        # Interaction can see its own accepted classification on a fresh view.
+        conversation_audience = audience.model_copy(update={"excluded_ids": frozenset()})  # pm-lint: allow PM005 -- change a single audience constraint
+        conversations: list[ConversationContext] = []
+        for partner_id in sorted(partner_ids):
+            scopes_for_partner = set(partner_scopes[partner_id])
+            if len(scopes_for_partner) != 1:
+                # The entity shard cannot present two distinct realities as one.
+                continue
+            scope = next(iter(scopes_for_partner))
+            conversations.append(conversation_context(view, partner_entity_id=partner_id,
+                scope=scope, audience=conversation_audience))
         dialogue = {line.record_id: line for line in candidates.dialogue}
         ordered_features = sorted(TimedFeature(record.timestamp_world_begin, record.id, record)
             for record in view.features() if record.id in view.revisions and audience.visible(record)
@@ -316,6 +335,9 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
                                                 if key in partner_ids}
             previous.workspace.workflow_shards.clear()
             for shard in previous.workspace.all_shards():
+                # The current grant can exclude a matter held by the previous
+                # cycle. Only the fresh scoped projection above crosses here.
+                shard.conversation = None
                 scopes = partner_scopes[int(shard.key.ref)] if shard.key.kind == "entity" else source_scopes
                 eligible: set[int] = set()
                 for record_id in [*shard.item_ids(), *shard.tail_ids]:
@@ -376,7 +398,7 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
             if image is not None:
                 images.append(image)
         cycle = CycleRequest(
-            images=tuple(images), shard_window=window,
+            images=tuple(images), shard_window=window, conversations=tuple(conversations),
             latest_body_observation_id=world.id if world else None,
             latest_body_observation=(f"Last observed at {world.timestamp_world_begin} [source {world.id}]: {world.content[:1200]}"
                                      if world else ""),
@@ -390,6 +412,8 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
             situational_guidance=guidance,
         )
         evidence_ids = set(records.keys())
+        for conversation in conversations:
+            evidence_ids.update(conversation.source_ids())
         evidence_ids.update(window.source_revisions())
         if world is not None:
             evidence_ids.add(world.id)

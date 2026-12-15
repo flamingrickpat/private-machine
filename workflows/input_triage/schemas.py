@@ -14,6 +14,9 @@ from pm.context_render.compiler.records import ReadGrant, RecordEnvelope
 from pm.context_render.provenance import RuleReturn
 from pm.memory.dependencies import SourceDependency
 from pm.records.base import RecordScope
+from pm.records.conversation import (
+    MATTER_TOPIC_CHARACTERS, ConversationAction, ConversationChange, ConversationContext,
+)
 from workflows.entity_context.schemas import EntityClaimDraft, EntityContextKey, EntityContextProposal, EntityContextView, EntityExtractionDraft, EntityUpdateResult
 
 from workflows.main_cognition.cycle_work import CycleRequest
@@ -62,6 +65,16 @@ class EntityExtractionInput(BaseModel):
     input_commit_ids: list[str]
 
 
+class ConversationDraft(BaseModel):
+    """Local event and question references supplied by the classifier."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    knoxel_id: int = Field(strict=True)
+    action: ConversationAction
+    target: str | None = None
+    topic: str | None = Field(default=None, max_length=MATTER_TOPIC_CHARACTERS)
+
+
 class InputTriageCheck(TriageCheck):
     """Authority to cite a visible record in the frame of a particular event."""
 
@@ -70,10 +83,14 @@ class InputTriageCheck(TriageCheck):
     allow_idle_status: bool = False
     allow_report_reminder: bool = False
     malformed_claims: list[str] = Field(default_factory=list[str])
+    conversations: dict[int, ConversationContext] = Field(default_factory=dict[int, ConversationContext])  # pm-lint: allow PM004 -- captured conversation by event reference
+    question_ids: dict[str, int] = Field(default_factory=dict[str, int])  # pm-lint: allow PM004 -- opening record by displayed question reference
 
 
 class InputClassification(TriageResult):
     """Enforce the early-input contract at the model-response boundary."""
+
+    conversation_changes: list[ConversationDraft] = Field(default_factory=list[ConversationDraft])
 
     @model_validator(mode="after")
     def check_grants(self, info: ValidationInfo) -> Self:
@@ -82,6 +99,27 @@ class InputClassification(TriageResult):
         if not isinstance(info.context, InputTriageCheck):
             raise TypeError("Input classification requires InputTriageCheck.")
         check = info.context
+        categories = {item.knoxel_id: item.category for item in self.items}
+        changed: set[tuple[int, str]] = set()
+        for draft in self.conversation_changes:
+            conversation = check.conversations.get(draft.knoxel_id)
+            if conversation is None:
+                raise ValueError(f"No conversation was offered for event {draft.knoxel_id}.")
+            if draft.action in ("open", "quiet", "resume"):
+                if draft.target is not None:
+                    raise ValueError(f"{draft.action} needs no target. Only use Q references for earlier questions.")
+                target = "new" if draft.action == "open" else "boundary"
+            else:
+                if draft.target is None or check.question_ids.get(draft.target) not in conversation.matters:
+                    raise ValueError("Choose only a displayed Q reference for this speaker and reality.")
+                target = draft.target
+            if (draft.knoxel_id, target) in changed:
+                raise ValueError(f"Give one change for {target} in event {draft.knoxel_id}.")
+            changed.add((draft.knoxel_id, target))
+            if draft.action == "open" and not draft.topic:
+                raise ValueError("A newly opened question needs a short topic.")
+            if draft.action == "quiet" and categories[draft.knoxel_id] != "Critical":
+                raise ValueError("An explicit request to stop speaking requires Critical. Permission to wait is defer.")
         for item in self.items:
             if not (0 <= item.urgency <= 1 and 0 <= item.relevance <= 1):
                 raise ValueError("Urgency and relevance must each be between 0 and 1.")
@@ -209,6 +247,7 @@ class EarlyTriageAssessment(BaseModel):
     allow_idle_status: bool = False
     reminded_source_id: int | None = None
     result: TriageResult
+    conversation_changes: tuple[ConversationChange, ...] = ()
     evidence: TriageEvidence
     reconsideration_epoch: int = Field(default=0, ge=0)
     routine_task_action_ids: dict[int, int] = Field(default_factory=dict[int, int],  # pm-lint: allow PM004 -- action IDs indexed by source knoxel ID

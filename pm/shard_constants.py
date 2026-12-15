@@ -26,6 +26,12 @@ WORKSPACE_TAIL_TOKENS = 6_000  # Additional native stream, per shard.
 WORKSPACE_TAIL_CANDIDATES = 96  # Newest stream records offered for a native tail.
 DIALOGUE_THOUGHT_LIMIT = 12  # Ordinary self-tail thoughts in a historical reply transcript.
 
+# A partner's conversation context holds references, not an extra text window.
+# The consuming prompt still fits dialogue inside its existing token allowance.
+CONVERSATION_RECENT_LINES = 16
+CONVERSATION_ACTIVE_MATTERS = 8  # Most recently changed open or postponed matters per partner and scope.
+CONVERSATION_RECENT_EVIDENCE = 3  # Show the opening ID plus this many supporting turns per question.
+
 # Attention selection weights are unitless and independent of recent windows.
 WORKSPACE_HOLD_BONUS = 0.1  # Priority bonus for retaining a current item.
 WORKSPACE_MIN_RATING = 0.6  # Admission threshold outside reserved places.

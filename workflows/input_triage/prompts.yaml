@@ -18,6 +18,23 @@ workflow_requests: |
   items, locations, return conditions, and other task boundaries. Use [] if there are none.
   The worker receives the whole original message, including any requirements you do not quote.
 
+conversation: |
+  Add conversation_changes beside items. Use [] unless a partner raises or changes a genuine
+  question or asks for quiet. A question may wait, be declined or go unanswered.
+  For each change, copy the new input's integer knoxel_id. Examples of the shape only:
+  {"knoxel_id": 1, "action": "open", "topic": "What did the message mean to you?"}
+  {"knoxel_id": 2, "action": "defer", "target": "Q1"}
+  Open one concise topic per new turn, up to 160 characters. Use the speaker's meaning.
+  Keep an earlier question under its displayed Q reference. Use revise with a corrected topic
+  for corrections, reminders or renewed questions, defer for "it can wait", withdraw for
+  "forget I asked". A choice to drop it is still open. Keep any unrelated questions intact.
+  Use quiet only for an explicit demand to stop talking (Critical), resume for an invitation
+  to speak again during quiet. Neither takes a target. "No need to fill the silence" permits
+  silence and leaves speech possible. Opening a new question counts as a fresh invitation to
+  answer. If the partner explicitly asks for quiet in that same turn, include quiet as well.
+  Treat these summaries as private interpretations. Never infer permission to perform work.
+  Skip body controls, worker requests, rhetorical banter and already retracted questions.
+
 extraction: |
   In this same answer, also supply entity_extraction: {"claims": []}.
   Dialogue history already remembers this exchange.
@@ -61,4 +78,4 @@ extraction: |
   joked or commented on the current scene. "Still wearing the same hat? Very you!" yields
   no claims. "Still wearing it? I'm off shift and can reply now" updates only the speaker's
   ability to respond. An empty claims list is often the best answer.
-  Add entity_extraction beside the existing items and codelet_budget fields. Return only the combined JSON object.
+  Add entity_extraction alongside all other requested fields. Return only the combined JSON object.

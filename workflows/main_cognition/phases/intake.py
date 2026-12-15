@@ -113,6 +113,18 @@ def set_tails(work: CycleWork) -> None:
 
 def refresh_workspace_tails(workspace: GlobalWorkspace, request: CycleRequest) -> None:
     """Update the named workspace from this selection's frozen streams."""
+    # A previous main snapshot can predate a withdrawal or a local answer.
+    # Never carry its projection into a different scope or read grant.
+    for existing in workspace.entity_shards.values():
+        existing.conversation = None
+    for conversation in request.conversations:
+        # One entity shard has no scope axis. A mixed-frame batch keeps its
+        # separate contexts on the request instead of exposing a merged view.
+        if sum(item.partner_entity_id == conversation.partner_entity_id for item in request.conversations) != 1:
+            continue
+        key = ShardKey(kind="entity", ref=str(conversation.partner_entity_id))
+        shard = workspace.ensure_shard(key)
+        shard.conversation = conversation
     exclude = {item.knoxel_id for item in request.stimuli}
     for stream in request.streams:
         shard = workspace.ensure_shard(stream.key)

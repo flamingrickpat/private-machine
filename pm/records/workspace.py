@@ -17,6 +17,7 @@ from typing import Iterator, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from pm.records.conversation import ConversationContext
 from pm.utils import yaml_util
 
 ShardKind = Literal["self", "entity", "workflow"]
@@ -74,6 +75,8 @@ class WorkspaceShard(BaseModel):
     key: ShardKey = Field(default_factory=ShardKey)
     items: list[WorkspaceItem] = Field(default_factory=list)
     tail_ids: list[int] = Field(default_factory=list)
+    conversation: ConversationContext | None = Field(default=None,
+        description="Open matters and recent public turns for this partner in one reality and frame.")
     requirement_set: str = ""
 
     def item_ids(self) -> list[int]:
