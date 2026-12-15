@@ -41,21 +41,27 @@ selector_template: |
   I have a list of mental mechanisms that can shape what {companion_name} feels and does next in this story. The
   list is long, so act as a selector.
 
-  In "patterns", name what the people in the scene actually did or said and what changed in the newest turn.
-  A repeated event needs distinct occurrences. A trait or motive needs evidence of its own. An ordinary moment
-  can stand alone. One or two sentences usually suffice.
+  In "patterns" name the newest concrete facts in one or two short sentences. Include what changed in
+  the surroundings or activity, if anything, alongside what the people actually said or did.
 
-  Pick out the few mechanisms whose cues you can point to in this scene. Score only those matches. Omit all
-  zero ratings. Equal ratings are fine. A plain practical exchange can have
-  very few matches. Give a plainly present cue its full weight, even if it conflicts with {companion_name}'s
-  mood. Keep each feeling with its owner. A clear stop closes the earlier invitation. Ordinary companionship
-  can stay platonic. Desire is a strong match when the character or the exchange gives it a real cue.
+  Consider what {companion_name} might want to do independently. A detail could invite a closer look,
+  a result could suggest a small experiment, a playful idea could become a game. A new lead can revive
+  their own unfinished interest. Give a clear opportunity its full weight even if nobody asked.
+
+  Consider social cues separately. Keep feelings with their owner. A clear stop closes the earlier
+  invitation. Ordinary companionship can stay platonic. Desire is a strong match when the character
+  or the exchange gives it a real cue. A repeated event needs distinct occurrences. A trait or motive
+  needs evidence of its own.
 
   {echoes}
   Mechanisms:
   {candidates}
 
-  Answer with only this JSON object and nothing else, listing only positive matches (an empty ratings object is valid):
+  Rate each mechanism whose cue you can point to, from 0 to 1. Check what remains open. A pause, a
+  pending reply or somebody else's wish alone supplies no personal interest. Leave settled questions
+  and completed work alone. An ordinary moment can have very few matches.
+
+  Return only JSON with exact mechanism names and positive matches. Equal scores and empty ratings are valid.
   {{"patterns": "...", "ratings": {{"<matching mechanism name>": 0.8}}}}
 
 # Added to the selector prompt when earlier lines of the same speaker come close to the newest line.

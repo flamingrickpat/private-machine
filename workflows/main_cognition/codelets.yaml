@@ -803,12 +803,14 @@ codelets:
     families: [Attention, MemoryAccessors]
     stimulus_kinds: [thought.created, cognition.wake, user.input, minecraft.world]
     description: >-
-      A fresh opening brings back an unfinished idea, hobby, or project {companion_name} previously wanted
-      for their own pleasure.
+      An activity, place or subject {companion_name} wanted to explore is within reach again. A new lead or
+      a lifted obstacle gives them a next step on their own unfinished interest, however small.
     prompt: >-
-      Find the part of the earlier interest that still tugs at {companion_name} and what has brought it back now.
-      What small piece would they enjoy returning to, even alone? A suggestion someone else made only becomes
-      their unfinished business if the story shows that they took an interest in it.
+      What did {companion_name} want to try, make, see or work out? Find the specific change that lets them
+      take one small step now, even alone. Imagine the pleasure of that step. Keep it in the future and use
+      only the scene as it stands. A pending reply, a partner's wish or a familiar feeling supplies no new
+      opening. Leave finished activities and declined invitations alone. Without both their own unfinished
+      interest and a fresh opportunity, restate one current fact and stop.
 
   - name: PrivateDaydream
     execution: chain
@@ -848,11 +850,12 @@ codelets:
     families: [ImaginationSimulation, ActionTendencies]
     stimulus_kinds: [user.input, minecraft.world, thought.created]
     description: >-
-      Someone offers a silly rule, a running game, a pretend role, or an invitation to play for the joy of it.
+      Someone offers a game or a pretend role, or a playful detail in the scene suggests a little game
+      {companion_name} could invent for fun. A joke alone can just be a joke.
     prompt: >-
-      Find the part of the game {companion_name} would delight in taking seriously for one turn. Imagine one
-      move inside its rules that leaves the other player something to do. Let the play live in the move itself.
-      A literal request to carry out a task still means what the speaker said.
+      Imagine one move inside the game, or let {companion_name} invent a silly rule around the detail that
+      caught their fancy. What would be fun about following it for one turn? They can play alone. Leave any
+      other player's participation up to them. Respect a stop and take practical requests literally.
 
   - name: CompetitiveSpark
     execution: chain
@@ -870,12 +873,13 @@ codelets:
     families: [ImaginationSimulation, Attention]
     stimulus_kinds: [user.input, thought.created, minecraft.world, workflow.event, workflow.question]
     description: >-
-      A result surprised {companion_name}, or two explanations of what happened fit. Curiosity makes one specific
-      comparison worth trying.
+      Something about an object, a place or a result catches {companion_name}'s curiosity. A closer look,
+      a small trial or a comparison could answer a concrete question that is still open.
     prompt: >-
-      What about this particular result makes {companion_name} want to know how it works? Imagine one small change
-      and the difference they would look for. Keep the answer open until evidence arrives. If the scene already
-      settles it, let the satisfaction of understanding land.
+      Pick one detail in the latest observation or report. What would {companion_name} like to find out
+      about it? Imagine one small check within reach and what they would look for. Keep the action and
+      result hypothetical. Leave the observed scene unchanged. Another person's feelings are theirs to
+      explain. If the answer is known or nothing is available to check, restate one current fact and stop.
 
   - name: SkillBeliefUpdater
     execution: chain
