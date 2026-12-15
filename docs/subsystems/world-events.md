@@ -105,6 +105,21 @@ run's control file. A later milestone with identical wording has its own ID.
 Local status checks without a supervisor ID use the bus envelope identity,
 so two independent requests can both report the same position.
 
+## Answering while the body moves
+
+The companion can answer a question before main cognition has appraised its latest experiences.
+The accepted workspace still provides the last appraisal. Current measurements and delivered words establish what happened since then.
+A message establishes who spoke. A thought establishes what occurred to the companion. Either can contain a mistake.
+
+1. [Ordinary interaction][workflows.interaction.host.Interaction.prepare_input] freezes the world clock, body state, authorized task reports and committed sources for a new choice. It can show one camera preview with a longest edge of 384 pixels.
+2. [Reply preparation][workflows.public_speech.public_dialogue.PublicDialogue.freeze_reply] restores that grant. Story, the assistant and review can fit different amounts of history. A new picture or thought waits for the next choice. A main action arriving later starts a fresh execution with its original motivation.
+3. [Visual selection][pm.memory.observations.plan_observations] dates every picture. For five world minutes the latest eligible frame can serve as the current view. An observed change of viewpoint, session or connection retires it earlier. Older pictures remain available for historical questions. A still cannot establish motion.
+4. Review sees the pictures displayed to the writer. An explicit tool result can add evidence to the same operation. Partner input, critical reconsideration, changed permissions and a new body life can still stop publication.
+
+A body worker receives its original context at session start. At the next local tool response [the actor adapter][workflows.minecraft.continuation.ActorUpdates] can add recent dialogue and private thoughts that the worker has yet to see.
+Each update carries at most four items and 512 tokens. Previous updates remain in the session history.
+These lines grant no permission to change a task. They stay separate from the server result and the actor journal.
+
 ## State, cancellation, and failures
 
 The module owns the sampling deadlines, warning state, last selected conditions,

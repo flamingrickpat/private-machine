@@ -238,13 +238,13 @@ A rename changes Python identifiers only.
 
 - Definition: the read-only view, built for each main cycle, of what the companion did since its last accepted cycle: each action with its delivery status, the intention versions that held when it was chosen and how those goals stand now, the expectations it opened, and the fast-path exchanges that set accepted guidance aside.
 - Owner: `workflows/main_cognition/interval_review.py`.
-- Relations: the appraise and goals phases read it. Its frontier is `CycleState.interval_reviewed_through`.
+- Relations: appraisal and goals read it. The review tracks the producer sequence and pending speech actions.
 - Not: a summary or a memory record. It writes nothing.
 
 ### review frontier
 
-- Definition: the highest record id that the last accepted main cycle's interval review read (`CycleState.interval_reviewed_through`). The next review reads only higher ids.
-- Relations: an accepted cycle moves it; a refused cycle does not.
+- Definition: the latest producer transaction visible to the last accepted main review (`CycleState.interval_reviewed_sequence`). A writer can reserve an earlier record ID and commit it later. The review also checks pending actions for a final delivery outcome.
+- Relations: only an accepted cycle advances this boundary. Story uses `interval_reviewed_through` as its historical record anchor.
 
 ### observed evidence
 

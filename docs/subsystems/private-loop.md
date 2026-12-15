@@ -36,6 +36,13 @@ Its injected `run_private_inquiry` tool calls [`workflows.inner_thought.graph_ex
 Child stages use the existing workflow kernel and configured model transport.
 Private stages receive a frozen read-only memory environment, without the public grounding block.
 
+### Other activities during a thought
+
+[Private preparation][workflows.inner_thought.host.PrivateThoughtLoop.prepare_input] captures recent attributed dialogue in the observer's reality and the body's latest available reading.
+The [shared allowance][pm.context_render.recent_experience.recent_experience] covers four items and 512 tokens, including attribution.
+Already offered candidates keep their own space. The private operation reads this same context across its steps, including repairs.
+A later message reaches the next opportunity. This passive context supplies no trigger, task authority or additional source for a citation.
+
 ## Execution flow
 
 One invocation can retain a nomination batch, select attention, and execute one graph operation.
