@@ -19,8 +19,8 @@ from workflows.minecraft.persona import MinecraftPersona
 from threading import Event
 from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, Field, JsonValue
-from pm import vclock
-from pm.context_render.window import ShardContextRequest, capture_shard_context
+from pm import shard_constants, vclock
+from pm.context_render.window import ShardContextCandidates, ShardContextRequest
 from pm.records.base import RecordScope
 from pm.records.workspace import GlobalWorkspace, ShardKey
 from pm.llm.mcp_config import MinecraftConfig
@@ -139,11 +139,16 @@ class MinecraftContextOwner:
         workspace = prepare_request_workspace(main.workspace if main is not None else GlobalWorkspace(), key, None)
         companion = store.get_companion_name()
         user = store.get_user_name()
-        window = capture_shard_context(view, ShardContextRequest(
+        candidates = ShardContextCandidates.read(view, ShardContextRequest(
             companion_name=companion, user_name=user, main_tick=tick, as_of_utc=vclock.utcnow(),
             scopes=scopes, excluded_ids=excluded_ids))
+        window = candidates.capture()
+        # A long opening message can crowd older lines out of the persona.
+        # They must not reappear as new activity after the first tool call.
+        limit = shard_constants.RECENT_EXPERIENCE_ITEMS
+        opening = (*candidates.dialogue[-limit:], *candidates.thoughts[-limit:])
         request = ActionRequest(group=key, gwt_tick=tick, shard_window=window,
             shards=[RequestShard(name=self.workflow, shard=workspace.shard(key))])
         return MinecraftPersona(companion_name=companion, user_name=user,
             character_card=store.get_simple_character_story_block(), workspace=shard_story(view, request, companion),
-            window=window.receipt())
+            window=window.receipt(), opening_activity_ids=tuple(item.record_id for item in opening))

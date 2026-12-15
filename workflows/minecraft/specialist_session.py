@@ -2,6 +2,7 @@
 from __future__ import annotations
 from pm.utils.llm_validation import format_error
 from workflows.minecraft.runtime import require_minecraft_runtime
+from workflows.minecraft.continuation import ActorUpdates
 from pm.runs.managed_boundary import BoundaryReadSettings
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.structured import repair_agent_result
@@ -265,7 +266,9 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
             from contextlib import nullcontext
             session = (nullcontext(runtime.agent_model) if runtime.agent_model is not None else
                        runtime.classification_session("Default", False, runtime.stop_event))
-            with session as model, serve_services({"minecraft_actor": gateway.server(schemas)}) as servers:
+            server = gateway.server(schemas)
+            server.add_middleware(ActorUpdates(runtime.memory_store, request.persona_context))
+            with session as model, serve_services({"minecraft_actor": server}, loopback_only=True) as servers:
                 # The shared classification session disables thinking by default.
                 # Sustained execution needs its own model copy with thinking enabled.
                 model = replace(model, enable_thinking=True)

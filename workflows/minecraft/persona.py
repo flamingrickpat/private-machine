@@ -14,6 +14,9 @@ class MinecraftPersona(BaseModel):
     character_card: str
     workspace: str = Field(description="Workflow memories, current public exchange and marked private activity.")
     window: WindowReceipt
+    opening_activity_ids: tuple[int, ...] = Field(default=(),
+        description="Recent source IDs already eligible at opening, including lines too long for the initial window. "
+                    "A later actor response only needs genuinely new activity.")
 
     def orientation(self) -> str:
         """Distinguish remembered context from instructions and verified gameplay evidence."""

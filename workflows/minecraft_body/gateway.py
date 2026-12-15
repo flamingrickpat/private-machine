@@ -401,7 +401,8 @@ class BodyGateway:
             atomic_json(self.environment._path("scratch/decision-evidence.json"), self.gameplay.decision_snapshot())
 
     def diagnose(self, diagnosis: str, evidence_sequences: list[int], next_tool: str,
-                 next_arguments: dict, recovery_action: bool = False) -> dict:
+                 next_arguments: dict[str, JsonValue],  # pm-lint: allow PM004 -- live MCP arguments by tool parameter
+                 recovery_action: bool = False) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- diagnostic tool response
         """Bind fresh diagnostic evidence to one concrete next action.
 
         This private tool sends no world command. Recovery actions require an
@@ -508,8 +509,11 @@ class BodyGateway:
             server.add_tool(GatewayTool(name=schema["name"], description=schema["description"],
                                       parameters=schema["parameters"], gateway=self))
         if not isinstance(self, SessionBodyGateway):
-            server.add_tool(Tool.from_function(self.boundary, name="actor_instructions"))
-        server.add_tool(Tool.from_function(self.diagnose, name="actor_diagnose"))
+            # Sustained actors get separate private context blocks on local responses.
+            server.add_tool(Tool.from_function(self.boundary, name="actor_instructions", output_schema=None))
+            server.add_tool(Tool.from_function(self.diagnose, name="actor_diagnose", output_schema=None))
+        else:
+            server.add_tool(Tool.from_function(self.diagnose, name="actor_diagnose"))
         return server
 
 

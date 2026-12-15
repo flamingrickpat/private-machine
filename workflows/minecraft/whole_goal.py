@@ -23,6 +23,7 @@ from pm.llm.prompt_log import log_directory
 from pm.runs.managed_boundary import BoundaryReadSettings
 from pm.utils import yaml_util
 from workflows.minecraft.runtime import require_minecraft_runtime
+from workflows.minecraft.continuation import ActorUpdates
 from workflows.minecraft.host import MinecraftContextOwner
 from workflows.minecraft.schemas import BodyRoleResult, MinecraftRequest, render_goal
 from workflows.minecraft.execution_contracts import UncertainWorldEffect
@@ -76,7 +77,8 @@ class GoalSession:
             if reply.get("reason") != "instruction_changed":
                 raise RuntimeError(f"Minecraft body observation failed: {reply}")
 
-    def guidance(self, topic: Literal["navigator", "miner", "builder", "recovery", "gatherer"]) -> str:
+    @staticmethod
+    def guidance(topic: Literal["navigator", "miner", "builder", "recovery", "gatherer"]) -> str:
         """Read the available survival guidance for a specific gameplay problem."""
         return (Path(__file__).with_name("resources") / f"{topic}.md").read_text(encoding="utf-8")
 
@@ -186,8 +188,10 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
             allowed = [schema for schema in gateway.tool_schemas
                        if not request.allowed_tools or schema["name"] in request.allowed_tools]
             server = gateway.server(allowed)
-            server.add_tool(Tool.from_function(progress.guidance, name="actor_guidance"))
-            server.add_tool(Tool.from_function(progress.milestone, name="actor_milestone"))
+            updates = ActorUpdates(runtime.memory_store, request.persona_context)
+            server.add_middleware(updates)
+            server.add_tool(Tool.from_function(progress.guidance, name="actor_guidance", output_schema=None))
+            server.add_tool(Tool.from_function(progress.milestone, name="actor_milestone", output_schema=None))
             worker_guidance = (
                 "Carry out the player's current request as the companion's Minecraft body. "
                 "Inspect the requested target before acting. Stop at the requested effect and record its post-check. "
@@ -232,7 +236,7 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
             instructions = (render_goal(request.goal, gateway.revision, request.original_request)
                             + "\nObserved world: "
                             + render_world_observation(initial) + "\n" + worker_guidance)
-            with serve_services({"minecraft_actor": server}) as servers:
+            with serve_services({"minecraft_actor": server}, loopback_only=True) as servers:
                 servers["minecraft_actor"]["requestTimeoutMs"] = 660000
                 config = context.kernel_data / "actor-mcp.json"
                 config.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
@@ -241,10 +245,11 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                 attempt = 1
                 while True:
                     runtime.check_cancelled()
-                    # Every new pm-coder session gets its own capture. An
-                    # uninterrupted tool loop keeps its original prompt.
+                    # The next session opens with a refreshed persona. Inside
+                    # a session, local tool responses carry only new activity.
                     if attempt > 1:
                         request.persona_context = MinecraftContextOwner("minecraft").refresh(runtime, request.persona_context)
+                        updates.begin_session(request.persona_context)
                     persona = request.persona_context
                     environment.write_text(f"scratch/goal-persona-{attempt}.json", persona.model_dump_json())  # pm-lint: allow PM007 -- archived request on disk
                     prompt = instructions + "\n" + persona.orientation()
