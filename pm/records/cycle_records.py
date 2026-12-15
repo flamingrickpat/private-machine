@@ -52,11 +52,11 @@ class ActionPlan(BaseModel):
     evidence_ids: tuple[PositiveInt, ...]
     deception: IntendedDeception | None = None
 
-    def private_description(self) -> str:
+    def private_description(self, *, include_deception: bool = True) -> str:
         """Keep the choice and its grounds together for private review and routing."""
         lines = [f"Situation: {self.situation}", f"Action: {self.action}", f"Intended effect: {self.intended_effect}",
                  f"Evidence IDs: {list(self.evidence_ids)}"]
-        if self.deception is not None:
+        if include_deception and self.deception is not None:
             lines.append(f"Chosen false impression for {self.deception.recipient}: {self.deception.false_impression}")
             lines.append(f"Known fact IDs: {list(self.deception.known_fact_ids)}")
         return "\n".join(lines)

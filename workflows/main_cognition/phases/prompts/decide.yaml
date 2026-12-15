@@ -70,11 +70,17 @@ user_template: |
   - "evidence_ids" lists the relevant integer IDs from the available evidence below. Cite at least one if
     available, otherwise use []. Include the actual observation or outcome when making a claim about it.
     Keep IDs out of the three prose fields.
-  Only when you deliberately choose to mislead the current partner in a reply, add "deception" inside that
-  choice. Give this object "recipient" (the partner's name), "false_impression" (the precise false belief you
-  intend) and "known_fact_ids" (IDs marked original source, also in evidence_ids, establishing the true fact).
-  Otherwise omit deception. A request to lie, a joke, uncertainty, withholding or an earlier bluff alone doesn't
-  make this your choice. A question cannot establish its answer.
+  Decide afresh for each action. By default omit "deception". In particular, revealing the truth, explaining
+  an earlier trick or correcting a mistake stays candid even when you want the listener to believe you.
+  Only add "deception" if this action deliberately leads the current listener to a specific belief you know
+  is false. State the actual fact in "situation" and the incompatible claim you will convey in "action".
+  Give "deception" a "recipient" (the partner's name), "false_impression" (the precise incompatible claim)
+  and "known_fact_ids" (original sources in evidence_ids establishing the actual fact). Check that the two
+  claims cannot both be true. Choose the specific alternative now. The writer needs the exact false detail.
+  For example, if the present is in the attic and you choose to mislead someone about its location, your
+  action could be to tell them it is in the cellar. The false impression is "The present is in the cellar."
+  Once you tell them it is in the attic, omit deception. A request, joke, uncertainty or withholding alone
+  supplies no false claim. A question cannot establish its answer.
   Include any additional fields requested below in the same object.
 
 # How a stimulus group reads in the story, by group kind.

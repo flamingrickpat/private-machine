@@ -156,7 +156,9 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
     chosen = decision.text
     plan = decision.plan
     if plan is not None:
-        chosen = IMAGE_TAG.sub("[picture reference]", plan.private_description())
+        # Infer presentation from the move independently. RouteCheck still needs the original
+        # declaration and sources before it can grant a deliberate exception.
+        chosen = IMAGE_TAG.sub("[picture reference]", plan.private_description(include_deception=False))
         originals = [f"{item.record_id}  {item.label}" for item in decision_sources(work, group)
                      if item.original and item.record_id in plan.evidence_ids]
         chosen += "\nOriginal sources cited for this choice\n" + ("\n".join(originals) or "(none)")

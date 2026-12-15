@@ -47,6 +47,16 @@ class ActionPlanTests(unittest.TestCase):
                 self.assertEqual(ActionDecision.model_validate_json(saved.model_dump_json()).plan, plan)  # pm-lint: allow PM007 -- verify the encoded decision contract
             self.assertFalse(schema.model_validate_json('{"plans":[]}', context=self.check).variants)
 
+    def test_routing_can_assess_the_move_without_being_given_the_deception_label(self) -> None:
+        direction = self.bluff.private_description(include_deception=False)
+        self.assertIn(self.bluff.action, direction)
+        self.assertIn(self.bluff.intended_effect, direction)
+        self.assertIn(self.bluff.situation, direction)
+        self.assertNotIn("Chosen false impression", direction)
+        self.assertNotIn("Known fact IDs", direction)
+        self.assertIn("The word is plum.", self.bluff.private_description())
+        self.assertTrue(self.bluff.permits_deception("Jesse", frozenset({7})))
+
     def test_legacy_text_is_readable_but_cannot_supply_a_new_move(self) -> None:
         old = '{"variants":["Answer Jesse honestly."]}'
         self.assertIsNone(DecisionAnswer.model_validate_json(old).action_decision(self.group).plan)
