@@ -1,6 +1,7 @@
 """Temporary loopback MCP listeners: distinct ports, real calls, cleanup."""
 import asyncio
 import socket
+import threading
 import unittest
 
 from fastmcp import Client, FastMCP
@@ -62,6 +63,7 @@ class McpLifetimeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             registry.serve({"solo": _echo_server("solo", "again")})
         self.assertEqual(registry.active_services, [])
+        self.assertFalse(any(worker.name == "mcp-solo" for worker in threading.enumerate()))
         registry.close()
 
 
