@@ -51,6 +51,7 @@ from pm.records.enums import RecordSubtypeBase
 from pm.memory.yaml_codec import ghost_state_to_dict, load_ghost_state_from_yaml
 from pm.memory.vector_index import RecordVectors, VectorIndex
 from pm.memory.embeddings import EmbeddingService, run_embedding_work
+from pm.memory.echo_calibration import calibrate_echoes, dataset_digest
 from pm.memory.checkpoint import CommitReceipt, Checkpoint, append_commit, copy_database, promote_input_roots, store_position, read_checkpoint, write_checkpoint
 from pm.records.media import MEDIA_KEY, RecordImage, merge_alt_text, metadata_media
 
@@ -485,6 +486,7 @@ class MemoryStore(RecordIndex):
             # Validate the projection before publishing a clean artifact.
             cleaned = self._restore(data, None)
             write_checkpoint(destination, cleaned.checkpoint_data())
+            self.embedding_index.export_similarity(destination)
             if self.checkpoint is not None and self.checkpoint.is_file():
                 with closing(sqlite3.connect(destination)) as db, db:
                     db.execute("attach database ? as original", (str(self.checkpoint),))
@@ -750,6 +752,8 @@ class MemoryStore(RecordIndex):
         """
         self.embeddings = embeddings
         self.check_embeddings(embeddings)
+        if self.checkpoint is not None or self.embedding_index.echo_calibration is not None:
+            run_embedding_work(embeddings.check_image_support())
         records = self.snapshot().all_knoxels
         if isinstance(records, RecordMembership):
             completed = 0
@@ -766,32 +770,53 @@ class MemoryStore(RecordIndex):
         embedded = self.embedding_index.count_vectors(records)
         if self.checkpoint is not None:
             self.save()
+        if self.checkpoint is not None or self.embedding_index.echo_calibration is not None:
+            # An offline scratch index can be rebuilt without starting cognition.
+            self.initialize_similarity(embeddings)
         return embedded
 
-    def initialize_embeddings(self, embeddings: EmbeddingService) -> None:
+    def initialize_similarity(self, embeddings: EmbeddingService, *, defer_images: bool = False) -> None:
+        """A fork inherits the finished fit. Changing labels only refits the rule."""
+        previous = self.embedding_index.read_calibration()
+        if previous is not None and previous.matches(embeddings, dataset_digest()):
+            self.embedding_index.echo_calibration = previous
+        else:
+            self.embedding_index.save_calibration(run_embedding_work(calibrate_echoes(embeddings)))
+        visual = self.embedding_index.visual
+        visual.initialize(embeddings, self.snapshot(capture=False).all_knoxels)
+        if not defer_images and visual.available.is_set():
+            run_embedding_work(visual.encode_pending(embeddings))
+
+    def initialize_embeddings(self, embeddings: EmbeddingService, *, defer_images: bool = False) -> None:
         """Embed all missing records on load. Save once when vectors or the format change.
 
-        The endpoint probe runs first, so a store never absorbs vectors from a
-        broken encoder. A model change or a dimension change drops the old
-        vectors, and the vector index rebuilds itself at the new size.
+        A changed model or dimension invalidates the affected rows. A new
+        deployment revision under the same name also needs a fresh encoding.
+        Live companions leave pending images to their cancellable worker.
         """
         self.embeddings = embeddings
-        #self.check_embeddings(embeddings)
+        previous = self.embedding_index.read_calibration()
+        different_space = previous is not None and previous.profile != embeddings.config.compiler_profile().identity()
+        if previous is None or different_space:
+            self.check_embeddings(embeddings)
+            run_embedding_work(embeddings.check_image_support())
         records = self.snapshot().all_knoxels
         if isinstance(records, RecordMembership):
-            missing_ids = self.embedding_index.require_encoding(records, embeddings.config.model, embeddings.dimensions)
+            missing_ids = (list(records) if different_space else
+                           self.embedding_index.require_encoding(records, embeddings.config.model, embeddings.dimensions))
             if missing_ids:
                 run_embedding_work(embeddings.encode_stored_records(records, missing_ids, self.embedding_index))
             changed_model = self.previous_emb_model != embeddings.config.model
             self.previous_emb_model = embeddings.config.model
             if missing_ids or changed_model or self._restart_commit_id is not None:
                 self.save(accept_pending_inputs=False)
+            self.initialize_similarity(embeddings, defer_images=defer_images)
             return
         changed_model = bool(self.previous_emb_model and self.previous_emb_model != embeddings.config.model)
         for record in records.values():
             if not record.embedding_model and record.embedding:
                 record.embedding_model = self.previous_emb_model
-            if (changed_model or record.embedding_model != embeddings.config.model
+            if (different_space or changed_model or record.embedding_model != embeddings.config.model
                     or len(record.embedding) != embeddings.dimensions):
                 record.embedding = []
         missing = any(not record.embedding for record in records.values())
@@ -800,6 +825,7 @@ class MemoryStore(RecordIndex):
         if self.checkpoint is not None:
             if missing or changed_model or not self.checkpoint.exists():
                 self.save()
+        self.initialize_similarity(embeddings, defer_images=defer_images)
 
     def checkpoint_data(self) -> Checkpoint:
         """Collect all typed records for an explicit export."""
@@ -859,8 +885,16 @@ class MemoryStore(RecordIndex):
                         self._pending_input_roots.clear()
                     return
                 write_checkpoint(self.checkpoint, self.checkpoint_data())
-                self.embedding_index = VectorIndex(self.checkpoint)
+                rebind = self.embedding_index.path != self.checkpoint
+                if rebind:
+                    old_index = self.embedding_index
+                    if old_index.echo_calibration is not None:
+                        old_index.export_similarity(self.checkpoint)
+                    self.embedding_index = VectorIndex(self.checkpoint)
+                    self.embedding_index.echo_calibration = old_index.echo_calibration
                 self._bind_memberships(self.checkpoint)
+                if rebind and self.embeddings is not None and self.embedding_index.echo_calibration is not None:
+                    self.embedding_index.visual.initialize(self.embeddings, self._all_knoxels)
                 self._baseline_needs_save = False
                 self._restart_commit_id = None
 
@@ -1233,6 +1267,7 @@ class MemoryStore(RecordIndex):
                 self._visible_history = {**self._visible_history, **batch._new, **{key: records[key] for key in batch._lifecycle}}
             self.applied_commits = {**self.applied_commits, batch.commit_id: receipt}
             batch._closed = True
+            self.embedding_index.visual.enqueue(records[key] for key in receipt.added_ids if key in records)
             import logging
             logging.getLogger(__name__).debug("Memory commit id=%s tick=%s added=%s updated=%s", receipt.commit_id,
                                               receipt.tick_id, len(receipt.added_ids), len(receipt.updated_ids))

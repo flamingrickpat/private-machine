@@ -95,7 +95,6 @@ CODELET_W_BASE = 0.2  # Weight of the base-level activation (attentional learnin
 CODELET_BASE_LEARN_RATE = 0.1  # Part of the distance to 1.0 that a workspace entry adds to base-level activation.
 CODELET_BASE_FORGET = 0.995  # Factor for each cycle that slowly lowers base-level activation.
 CODELET_SELECTOR_CANDIDATES = 62  # Let one selector call rate the full companion catalog. Triage limits execution separately.
-CODELET_ECHO_SIMILARITY = 0.5  # Embedding cosine at which an earlier line of the same speaker echoes the newest line. story_continuation replay: the four deferrals scored 0.51-0.59, most unrelated lines 0.36-0.40, one unrelated line 0.51. The selector reads the lines and judges them, so a false echo costs little.
 CODELET_BUDGET_DEFAULT = 4  # Codelet runs of a cycle when triage sets no budget.
 CODELET_BUDGET_MAX = 12  # Most codelet runs that triage can grant to one cycle.
 CODELET_WAVES = 2  # Waves of one cycle. A later wave sees the CSM after the earlier waves.

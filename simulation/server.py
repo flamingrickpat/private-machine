@@ -279,7 +279,7 @@ class Simulation:
                 if self.inspector(parent.run_id, parent.participant).optimization.status().state == "running":
                     raise ValueError("Wait for this ghost's optimization to finish before continuing.")
             else:
-                source = fresh_spamuel_source(self.runs_root / "seeds").root
+                source = fresh_spamuel_source(self.runs_root / "seeds", config=config).root
             run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-") + uuid4().hex[:8]
             engine = create_capture(self.run_root(run_id), source, config, request,
                                     parent.run_id if parent else None, parent.participant if parent else None)
@@ -340,7 +340,7 @@ class Simulation:
                         raise ValueError("Use letters, numbers, underscores, or hyphens for a home folder.")
                     target = self.homes_root / name
                     if kind == "canon":
-                        created = canon_home(target, cache_root=self.runs_root / "seeds")
+                        created = canon_home(target, cache_root=self.runs_root / "seeds", config=config)
                     else:
                         source = self.home(body["source"])
                         selected = self.checkpoint(source, body["snapshot"]) if body.get("snapshot") else None

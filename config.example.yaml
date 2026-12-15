@@ -49,7 +49,7 @@ chat:
     retry_completion_token_limit: null
 embedding:
   base_url: http://127.0.0.1:8081/v1
-  model: pplx-embed-v1-0.6b
+  model: pplx-embed-v2-context-0.6b
   api_key: ''
   dimensions: 1024
   disable_threading: false
@@ -63,7 +63,7 @@ embedding:
   retry_completion_token_limit: null
   max_concurrent_requests: 8
   request_timeout_seconds: null
-  response_model: pplx-embed-v1-0.6b
+  response_model: pplx-embed-v2-context-0.6b
 thought_delay: 180
 profile_cognition: true
 tool_call:

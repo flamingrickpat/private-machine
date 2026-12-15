@@ -588,7 +588,7 @@ def main() -> None:
                 atomic_json(stage / "continuation.json", {"prior_run": str(prior_run),  # pm-lint: allow PM005 -- continuation evidence on disk
                             "retained_inputs": [turn.input_record_id for turn in prior_turns], "clock": start.isoformat()})
             else:
-                home = canon_home(stage / "spamuel")
+                home = canon_home(stage / "spamuel", config=config)
                 last_event = last_known_activity(home.open_store())
                 if last_event is None:
                     raise RuntimeError("The shipped Spamuel canon has no continuity time.")

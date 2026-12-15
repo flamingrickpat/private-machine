@@ -60,7 +60,6 @@ from pm_workflows.python_role import RoleContext
 from pydantic import BaseModel, Field
 
 from pm.constants import (
-    CODELET_ECHO_SIMILARITY,
     CODELET_OUTPUT_VARIANTS,
     CODELET_PERCEPT_TEMPERATURE,
     CODELET_PERCEPT_TYPES,
@@ -287,8 +286,8 @@ def echoes(work: CycleWork, embedder: Embedder) -> list[int]:
 
     For each stimulus of an entity group, the candidates are the lines of
     the same entity in the tail of the group's shard (the recent dialogue).
-    A line echoes the stimulus when the cosine similarity of their story
-    line embeddings is at least ``CODELET_ECHO_SIMILARITY``. The selector
+    A line echoes the stimulus when the cosine similarity of their raw
+    embeddings reaches the ghost's calibrated threshold. The selector
     reads these lines. A request or a dodge that comes back for the fourth
     time is a pattern across many turns. A model that reads the newest line
     first easily misses it (A19F step 5 replay: boredom rated 0.1).
@@ -300,10 +299,18 @@ def echoes(work: CycleWork, embedder: Embedder) -> list[int]:
         entity = int(group.key.ref)
         lines = [record_id for record_id in work.state.workspace.shard(group.key).tail_ids
                  if work.records[record_id].feature_type == "Dialogue" and entity in work.records[record_id].entity_ids]
+        if not lines or not group.stimulus_ids:
+            continue
+        if embedder.index is None or embedder.index.echo_calibration is None:
+            raise RuntimeError("Initialize the ghost's echo calibration before selecting codelets.")
+        calibration = embedder.index.echo_calibration
+        if calibration.profile != embedder.service.config.compiler_profile().identity():
+            raise RuntimeError("The codelet encoder differs from the calibrated memory encoder.")
         embedder.prefetch_records([*lines, *group.stimulus_ids])
         for stimulus_id in group.stimulus_ids:
             found.extend(record_id for record_id in lines
-                         if cosine(embedder.record(stimulus_id), embedder.record(record_id)) >= CODELET_ECHO_SIMILARITY)
+                         if record_id != stimulus_id
+                         and cosine(embedder.record(stimulus_id), embedder.record(record_id)) >= calibration.threshold)
     return list(dict.fromkeys(found))
 
 

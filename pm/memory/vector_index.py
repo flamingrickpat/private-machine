@@ -13,6 +13,8 @@ import numpy as np
 import sqlite_vector
 
 from pm.records.base import RecordBase
+from pm.memory.echo_calibration import EchoCalibration
+from pm.memory.visual_index import VisualIndex
 
 
 #: The stored similarity vectors of a group of records, keyed by knoxel ID. A record
@@ -26,10 +28,39 @@ class VectorIndex:
     def __init__(self, path: Path | None = None) -> None:
         self.lock = RLock()
         self.path = path
+        self.echo_calibration: EchoCalibration | None = None
         self.uri = path.resolve().as_uri() if path is not None else f"file:{uuid4().hex}?mode=memory&cache=shared"
+        self.visual = VisualIndex(self.uri)
         self.anchor = None if path else sqlite3.connect(self.uri, uri=True)
         if self.anchor is not None:
             self.anchor.execute("create table knoxels(id integer primary key, embedding blob)")
+
+    def read_calibration(self) -> EchoCalibration | None:
+        """A missing row denotes a legacy checkpoint or an unfinished first boot."""
+        with self.lock, closing(sqlite3.connect(self.uri, uri=True)) as db:
+            if not db.execute("select 1 from sqlite_master where type='table' and name='echo_calibration'").fetchone():
+                return None
+            row = db.execute("select receipt from echo_calibration where id=1").fetchone()
+        return EchoCalibration.model_validate_json(row[0]) if row else None
+
+    def save_calibration(self, calibration: EchoCalibration) -> None:
+        """Publish the new fit only after every batch succeeded."""
+        with self.lock, closing(sqlite3.connect(self.uri, uri=True)) as db, db:
+            db.execute("create table if not exists echo_calibration(id integer primary key check(id=1), receipt text not null)")
+            db.execute("insert or replace into echo_calibration values (1,?)", (calibration.model_dump_json(),))
+        self.echo_calibration = calibration
+
+    def export_similarity(self, destination: Path) -> None:
+        """Preserve the fit and only vectors with media in a newly written checkpoint."""
+        receipt = self.read_calibration()
+        if receipt is not None:
+            VectorIndex(destination).save_calibration(receipt)
+        with closing(sqlite3.connect(destination, uri=True)) as db, db:
+            db.execute("attach database ? as original", (self.uri,))
+            if db.execute("select 1 from original.sqlite_master where name='media_embeddings'").fetchone():
+                VisualIndex.ensure_schema(db)
+                db.execute("""insert or replace into main.media_embeddings
+                    select v.* from original.media_embeddings v join main.media m on m.id=v.media_id""")
 
     @property
     def ids(self) -> set[int]:

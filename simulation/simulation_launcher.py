@@ -51,7 +51,7 @@ def model_settings(source: Path, destination: Path) -> None:
     copy_simulation_config(source, destination, SimulationConfigOverrides(profile=True))
 
 
-def prepare_seed(checkpoint: Path | None, destination: Path) -> Path:
+def prepare_seed(checkpoint: Path | None, destination: Path, config: Path) -> Path:
     """Use a staged home so an interruption cannot leave a partially written seed."""
     if checkpoint is not None and checkpoint.name == "ghost.db":
         home = checkpoint.parent
@@ -60,7 +60,7 @@ def prepare_seed(checkpoint: Path | None, destination: Path) -> Path:
     with TemporaryDirectory(dir=destination.parent) as temporary:
         home = Path(temporary) / "seed"
         if checkpoint is None:
-            canon_home(home)
+            canon_home(home, config=config)
         else:
             write_home(MemoryStore.from_checkpoint(checkpoint), home)
         # This seed belongs to the exact launch, including retries after a setup error.
@@ -160,7 +160,7 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
                 return True
             seed = root / "seed"
             if not resume or not run.root.exists():
-                seed = prepare_seed(checkpoint, seed)
+                seed = prepare_seed(checkpoint, seed, campaign.config)
             for member in run.template.participants:
                 member.home = str(seed)
             from simulation.current import append_current

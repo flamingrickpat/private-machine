@@ -38,12 +38,13 @@ Reading map: ``_managed_workflows`` (managed run specifications and body assignm
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 from pm import vclock
@@ -121,6 +122,33 @@ class CompanionApplication(OperatorApplication):
     shutdown_triage_sources: frozenset[int] = frozenset()
     shutdown_main_cycle: AdmittedCycle | None = None
     shutdown_interaction_cycle: AdmittedCycle | None = None
+    visual_worker: Thread | None = None
+    visual_stop: Event
+
+    def run(self) -> None:
+        """One cancellable encoder per real ghost, independent of body leases."""
+        if self.supervisor.ghost.embeddings is not None:
+            self.visual_stop = Event()
+            self.visual_worker = Thread(target=self.index_images, name="visual-memory")
+            self.visual_worker.start()
+        super().run()
+
+    def index_images(self) -> None:
+        """A missing vector delays search, never the publication of a camera reading."""
+        ghost = self.supervisor.ghost
+        try:
+            service = ghost.embeddings
+            if service is None:
+                raise RuntimeError("Visual memory requires the ghost's encoder.")
+            while not self.visual_stop.is_set():
+                visual = ghost.embedding_index.visual
+                if visual.available.wait(0.5):
+                    asyncio.run(visual.encode_pending(service, self.visual_stop))
+        except asyncio.CancelledError as error:
+            if not self.visual_stop.is_set():
+                self.on_error(error)
+        except Exception as error:
+            self.on_error(error)
 
     def resume_checkpoint_work(self) -> None:
         self.supervisor.resume_checkpoint_answers()
@@ -162,10 +190,18 @@ class CompanionApplication(OperatorApplication):
         return self.supervisor.active_worker_ids()
 
     def cancel_workers(self) -> None:
+        if self.visual_worker is not None:
+            self.visual_stop.set()
         self.supervisor.stop()
 
     def finish_workers(self, *, graceful: bool) -> None:
-        self.supervisor.shutdown(preserve_parked=graceful)
+        if self.visual_worker is not None:
+            self.visual_stop.set()
+        try:
+            self.supervisor.shutdown(preserve_parked=graceful)
+        finally:
+            if self.visual_worker is not None:
+                self.visual_worker.join()
         if graceful:
             for module in self.modules:
                 if isinstance(module, WorkflowModule):
@@ -557,7 +593,7 @@ def build_app(
             from pm.host.cognition_profiler import CognitionProfiler
             app.profiler = CognitionProfiler(runtime_root, ghost.checkpoint)
         context_embeddings = EmbeddingService(loaded.embedding)
-        ghost.initialize_embeddings(context_embeddings)
+        ghost.initialize_embeddings(context_embeddings, defer_images=True)
         if tool_call is None:
             tool_call = loaded.tool_call
         if cognitive_control_config is None:

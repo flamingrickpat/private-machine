@@ -22,6 +22,9 @@ from pydantic import BaseModel
 from pm.app.character_home import CharacterFile, CharacterHome
 from pm.host.durable_files import ProcessLock, atomic_json
 from pm.memory.store import MemoryStore
+from pm.llm.config import load_config
+from pm.memory.embeddings import EmbeddingService
+from pm.memory.echo_calibration import POLICY, dataset_digest
 from pm.memory.checkpoint import copy_database
 from pm.paths import REPO_ROOT
 from pm.records.mental_state import PersonalityProfile
@@ -79,28 +82,38 @@ def write_home(store: MemoryStore, destination: Path) -> CharacterHome:
     return home
 
 
-def canon_home(destination: Path, *, cache_root: Path = DEFAULT_RUNS / "seeds") -> CharacterHome:
-    """Load the complete synthetic Spamuel canon and cache its trusted conversion."""
+def canon_home(destination: Path, *, cache_root: Path = DEFAULT_RUNS / "seeds",
+               config: str | Path | None = None) -> CharacterHome:
+    """Fork a prepared seed. Offline imports can omit the serving configuration."""
+    seed = fresh_spamuel_source(cache_root, config=config)
+    return write_home(MemoryStore.from_checkpoint(seed.ghost_db), destination)
+
+
+def fresh_spamuel_source(cache_root: Path, *, config: str | Path | None = None) -> CharacterHome:
+    """Prepare once per encoder and corpus, publishing only a complete immutable fork.
+
+    The mutable conversion cache is per encoder. A label change reuses those
+    expensive vectors while creating a new calibrated seed for future forks.
+    """
     digest = hashlib.sha256(CANON.read_bytes()).hexdigest()
+    service = EmbeddingService(load_config(config).embedding) if config is not None else None
+    identity = digest
+    if service is not None:
+        digest += "-" + service.config.compiler_profile().fingerprint()
+        identity = hashlib.sha256((digest + dataset_digest() + POLICY).encode()).hexdigest()
     cached = cache_root / f"spamuel-{digest}.db"
-    if cached.exists():
-        store = MemoryStore.from_checkpoint(cached)
-    else:
-        store = MemoryStore.from_yaml(CANON, checkpoint=cached)
-        store.save()
-    return write_home(store, destination)
-
-
-def fresh_spamuel_source(cache_root: Path) -> CharacterHome:
-    """Keep a private immutable seed derived only from the shipped character canon."""
-    digest = hashlib.sha256(CANON.read_bytes()).hexdigest()
-    seed = CharacterHome(cache_root / digest)
+    seed = CharacterHome(cache_root / identity)
     if seed.ghost_db.is_file():
         return seed
     with closing(ProcessLock(cache_root / ".canon.lock").acquire(wait=True)):
         if not seed.ghost_db.is_file():
+            if not cached.exists():
+                MemoryStore.from_yaml(CANON, checkpoint=cached).save()
+            store = MemoryStore.from_checkpoint(cached)
+            if service is not None:
+                store.initialize_embeddings(service)
             with TemporaryDirectory(dir=cache_root) as staging:
-                prepared = canon_home(Path(staging) / "home", cache_root=cache_root)
+                prepared = write_home(store, Path(staging) / "home")
                 prepared.root.rename(seed.root)
     return seed
 
