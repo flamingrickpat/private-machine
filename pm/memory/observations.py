@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from io import BytesIO
 
 import numpy as np
@@ -128,6 +128,24 @@ def recall_observations(view: Snapshot, question_id: int, selected_ids: Sequence
     return (observation_item(view, best),) if best is not None else ()
 
 
+class CameraContinuity(BaseModel):
+    """Body-owned facts that can retire a viewpoint before its world-time expiry."""
+
+    connected: bool
+    session: str
+    life: str | int | None = None
+    deaths: int | None = None
+    changed_at: datetime | None = None
+
+    def permits(self, record: BodyEpisodeRecord) -> bool:
+        if not self.connected or not self.session or record.metadata.get("body_session") != self.session:
+            return False
+        received = record.evidence.get("received_at")
+        # Compare host receipt times to the host's movement clock, never to simulated time.
+        return self.changed_at is None or (
+            isinstance(received, str) and datetime.fromisoformat(received) >= self.changed_at)
+
+
 @dataclass(frozen=True, slots=True)
 class VisualQuery:
     """The original planner's grant, world clock and already encoded focus."""
@@ -137,6 +155,31 @@ class VisualQuery:
     text: str
     vector: Sequence[float]
     selected: frozenset[int]
+    camera: CameraContinuity | None = None
+
+
+class ChoiceView(BaseModel):
+    """One bounded preview of the same original available to a fast reply."""
+
+    record_id: int
+    captured_at: datetime
+    preview: RecordImage
+
+    @classmethod
+    def capture(cls, view: Snapshot, audience: ShardContextRequest,
+                camera: CameraContinuity | None) -> ChoiceView | None:
+        from pm import shard_constants
+        from pm.context_render.images import preview_image
+        query = VisualQuery(permitted=view.all_knoxels.keys(), audience=audience,
+                            text="", vector=(), selected=frozenset(), camera=camera)
+        # Without a query vector the planner only returns the current frame.
+        for item in plan_observations(view, query):
+            source = view.get(item.knoxel_id)
+            tagged = image_ids(item.text)
+            image = next(image for image in metadata_media(source.metadata).images if image.id in tagged)
+            return cls(record_id=source.id, captured_at=source.timestamp_world_end,
+                       preview=preview_image(image, shard_constants.FAST_VIEW_MAX_EDGE))
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,13 +263,17 @@ def plan_observations(view: Snapshot, query: VisualQuery) -> tuple[EvidenceItem,
                 continue
             reading = VisualReading(record, image)
             readings[image.id] = reading
-            if (capture and now - record.timestamp_world_end <= timedelta(minutes=BODY_VISION_MINUTES)
+            if (capture and isinstance(record, BodyEpisodeRecord)
+                    and (query.camera is None or query.camera.permits(record))
+                    and now - record.timestamp_world_end <= timedelta(minutes=BODY_VISION_MINUTES)
                     and (recent is None or record.timestamp_world_end >= recent.record.timestamp_world_end)):
                 recent = reading
 
     results: list[EvidenceItem] = []
     if recent is not None:
-        results.append(recent.evidence(view, reason="latest body capture in snapshot", score=1.0))
+        latest = recent.evidence(view, reason="latest body capture in snapshot", score=1.0)
+        latest.lane = "current_observation"
+        results.append(latest)
     if not readings or not len(query.vector):
         return tuple(results)
     # Rank pixels even when neither the scene caption nor an English cue

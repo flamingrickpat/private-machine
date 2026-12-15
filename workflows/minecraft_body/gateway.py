@@ -513,7 +513,7 @@ class BodyGateway:
             server.add_tool(Tool.from_function(self.boundary, name="actor_instructions", output_schema=None))
             server.add_tool(Tool.from_function(self.diagnose, name="actor_diagnose", output_schema=None))
         else:
-            server.add_tool(Tool.from_function(self.diagnose, name="actor_diagnose"))
+            server.add_tool(Tool.from_function(self.diagnose, name="actor_diagnose"))  # pm-lint: allow PM003 -- FastMCP registers the bound method
         return server
 
 

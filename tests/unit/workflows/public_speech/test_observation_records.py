@@ -11,7 +11,7 @@ from pm.context_render.turns import Text
 from pm.context_render.window import ShardContextRequest
 from pm.llm.config import EmbeddingConfig
 from pm.memory.embeddings import EmbeddingService
-from pm.memory.observations import VisualQuery, plan_observations, recall_observations, task_observation_ids
+from pm.memory.observations import CameraContinuity, ChoiceView, VisualQuery, plan_observations, recall_observations, task_observation_ids
 from pm.memory.store import MemoryStore
 from pm.records.base import Provenance, RecordScope
 from pm.records.cycle_state import PersonaConfig
@@ -69,7 +69,8 @@ class ObservationRecords(unittest.TestCase):
         frame = BodyEpisodeRecord(content=image.tag, body_id="desk-probe",
                                   timestamp_world_begin=when, timestamp_world_end=when)
         frame.metadata = {"run_id": "desk", "kind": "visual_observation", "instruction_revision": 2,
-                          "execution_epoch": epoch}
+                          "execution_epoch": epoch, "body_session": "desk-A"}
+        frame.evidence["received_at"] = when.isoformat()
         attach_images(frame.metadata, [image])
         batch.create(frame)
         self.store.commit(batch)
@@ -140,6 +141,23 @@ class ObservationRecords(unittest.TestCase):
         audience = ShardContextRequest(companion_name="Lin", user_name="Rae", main_tick=7, as_of_utc=now)
         query = VisualQuery((older, current), audience, "Where did I leave the keys?", (1.0, 0.0), frozenset())
         self.assertEqual([item.knoxel_id for item in plan_observations(self.store.snapshot(), query)], [current, older])
+
+    def test_viewpoint_requires_the_same_session_and_no_later_turn(self) -> None:
+        self.open_visual_index()
+        now = self.episode.timestamp_world_end
+        key = self.capture(self.image, now)
+        audience = ShardContextRequest(companion_name="Lin", user_name="Rae", main_tick=7, as_of_utc=now)
+        view = self.store.snapshot()
+        current = CameraContinuity(connected=True, session="desk-A", changed_at=now)
+        preview = ChoiceView.capture(view, audience, current)
+        assert preview is not None
+        self.assertEqual(preview.record_id, key)
+        self.assertEqual(plan_observations(view, VisualQuery((key,), audience, "", (), frozenset(), current))[0].lane,
+                         "current_observation")
+        for camera in (CameraContinuity(connected=False, session="desk-A"),
+                       CameraContinuity(connected=True, session="desk-B"),
+                       CameraContinuity(connected=True, session="desk-A", changed_at=now + timedelta(seconds=1))):
+            self.assertIsNone(ChoiceView.capture(view, audience, camera))
 
     def test_archived_report_excludes_earlier_execution_even_when_its_pixels_rank_highest(self) -> None:
         self.open_visual_index()

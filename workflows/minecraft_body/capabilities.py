@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pm import vclock
+from pm.memory.observations import CameraContinuity
 from workflows.minecraft_body.lease import BODY_LEASES
 from workflows.minecraft_body.mcp_client import MinecraftTransport
 from workflows.minecraft_body.world_text import render_world_observation
@@ -94,6 +95,7 @@ class CapabilityEvidenceLimit(BaseModel):
 
 
 class CapabilitySnapshot(BaseModel):
+    camera: CameraContinuity | None = None
     runtime_orientation: str = ""
     model_config = ConfigDict(extra="forbid")
     text: bool = True
@@ -109,6 +111,21 @@ class CapabilitySnapshot(BaseModel):
     self_model: CapabilityInspection = Field(default_factory=CapabilityInspection)
     emotion_state: StateEmotions | None = None
     evidence_limit: CapabilityEvidenceLimit = Field(default_factory=CapabilityEvidenceLimit)
+
+    def public_authority(self) -> tuple[str, tuple[str, ...], str, str | int | None, int | None]:
+        """Changes that retire a reply, independent of ordinary movement or new pictures."""
+        camera = self.camera
+        return (self.minecraft.status, tuple(self.minecraft.tools),
+                camera.session if camera else "", camera.life if camera else None, camera.deaths if camera else None)
+
+    def passive_body_summary(self) -> str:
+        """A last dated measurement for thought, without active assignments or tool menus."""
+        body = self.minecraft
+        if body.status == "connected" and body.observation_summary:
+            return f"Minecraft observation. {body.observation_summary}"
+        if body.status == "disconnected":
+            return "The Minecraft body is disconnected."
+        return ""
 
     def body_abilities(self, name: str) -> list[str]:
         """Only describe an assigned body. Image evidence has its own record channel."""
@@ -223,6 +240,8 @@ class CapabilitySnapshotOwner:
     def snapshot(self) -> CapabilitySnapshot:
         from workflows.introspection.inspection_owner import capability_inspection
         snapshot = capability_snapshot(self.store, self.supervisor.workflows)
+        # A text-only launch can reopen a checkpoint from a body session.
+        snapshot.camera = CameraContinuity(connected=False, session="")
         active: list[str] = []
         body_work: list[ActiveMinecraftWork] = []
         for row in self.store.read_run_receipts().values():
@@ -237,6 +256,11 @@ class CapabilitySnapshotOwner:
             with self.transport.read_lock:
                 reading = self.transport.latest
                 connected = self.transport.connected
+                snapshot.camera = CameraContinuity(connected=connected is True,
+                    session=reading.observation.body_session if reading else "",
+                    life=reading.observation.player.life_id if reading else None,
+                    deaths=reading.observation.death_count if reading else None,
+                    changed_at=self.transport.view_changed_at)
                 avatar = self.transport.avatar_identity
                 play_observation = ""
                 if reading is not None and body_work:

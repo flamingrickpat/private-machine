@@ -571,16 +571,22 @@ class MemoryStore(RecordIndex):
             self.rebuild_knoxel_indexes()
             self.embedding_index.rebuild(self._all_knoxels.values())
 
-    def recovery_snapshot(self, visible_ids: Iterable[int] | None = None, *, capture: bool = True) -> Snapshot:
+    def recovery_snapshot(self, visible_ids: Iterable[int] | None = None, *, capture: bool = True,
+                          through_commits: frozenset[str] | None = None) -> Snapshot:
         """Read the default clean projection without replacing live runtime state.
 
         Explicit recovery roots remain visible. Unaccepted branches and their
         lifecycle overlays do not enter. Persistent vector reads use the IDs of this projection. IDs and counters remain
-        unchanged. Capture records only the projected record and commit IDs.
+        unchanged. A resumed choice can request its original accepted commit
+        set, including the lifecycle overlays and heads at that boundary.
         """
         with self.lock:
             self._ensure_history()
             accepted = self.causal_history.accepted()
+            if through_commits is not None:
+                if not through_commits.issubset(accepted):
+                    raise GhostConflict("The original choice includes commits that are no longer accepted.")
+                accepted = set(through_commits)
             projection = self._recovery_records(accepted)
             ids = projection.head_ids if visible_ids is None else visible_ids
             if isinstance(projection.records, RecordMembership):
@@ -597,7 +603,7 @@ class MemoryStore(RecordIndex):
             if capture and reads is not None:
                 reads.observe(self, records, accepted)
             return Snapshot(records, gwt, {key: self.revisions[key] for key in allowed},
-                            embedding_index=self.embedding_index if self.embedding_index.path else None,
+                            embedding_index=self.embedding_index if self.embedding_index.path or self.embedding_index.visual.profile else None,
                             commit_ids=frozenset(accepted), historical_records=historical,
                             _producer_sequences=self._producer_sequences)
 

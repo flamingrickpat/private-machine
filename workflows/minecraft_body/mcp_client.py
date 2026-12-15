@@ -6,7 +6,7 @@ when the live server reports a change of life or a connection failure.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from threading import RLock
 from workflows.minecraft_body.world_text import BodyReading, InspectedBlock, WorldObservation
 
@@ -121,6 +121,7 @@ class MinecraftTransport:
         self.headers: dict[str, str] = {}
         self.read_lock = RLock()
         self.latest: BodyReading | None = None
+        self.view_changed_at: datetime | None = None
         self.connected: bool | None = None
         self.tools: tuple[str, ...] = ()
         self.avatar_identity: MinecraftAvatarIdentity | None = None
@@ -145,8 +146,14 @@ class MinecraftTransport:
                     raise
                 data = TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_python(
                     result.data if result.data is not None else result.structured_content)
-                observed_at = datetime.now(timezone.utc)
+                observed_at = datetime.now(UTC)
                 with self.read_lock:
+                    prior = self.latest
+                    if name.startswith(("minecraft_walk_", "minecraft_look_")) or name in {
+                            "minecraft_respawn", "minecraft_rotate", "minecraft_disconnect", "minecraft_fine_control",
+                            "minecraft_pillar_up", "minecraft_smelt_item", "minecraft_mine_vein", "minecraft_harvest_tree"}:
+                        # Even an interrupted walk can change position.
+                        self.view_changed_at = observed_at
                     if data.get("reason") in {"not_connected", "not_spawned"} or name == "minecraft_disconnect" and data["ok"]:
                         self.connected = False
                         self.latest = None
@@ -161,11 +168,18 @@ class MinecraftTransport:
                         self.latest = BodyReading(observed_at=observed_at,
                                                   observation=WorldObservation.model_validate(data))
                         self.connected = True
+                    if prior is not None and (self.latest is None
+                            or prior.observation.camera != self.latest.observation.camera
+                            or prior.observation.body_session != self.latest.observation.body_session
+                            or prior.observation.player.life_id != self.latest.observation.player.life_id
+                            or prior.observation.death_count != self.latest.observation.death_count):
+                        self.view_changed_at = observed_at
                 return {"tool": name, "arguments": arguments, "ok": not result.is_error and data["ok"] is True,
                     "result": data, "images": _extract_images(result.content), "observed_at": observed_at.isoformat()}
         except TaskServiceError:
             with self.read_lock:
                 self.latest = None
+                self.view_changed_at = datetime.now(UTC)
                 self.connected = None
             raise
 

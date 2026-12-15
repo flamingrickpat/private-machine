@@ -330,10 +330,14 @@ class BodyReading(BaseModel):
                  f"health {player.health_reading()}, hunger {player.food}/20, inventory {inventory}."]
         if player.biome:
             lines.append(f"Biome: {player.biome}.")
+        if "is_day" in player.model_fields_set:
+            lines.append("Daytime." if player.is_day else "Nighttime.")
         if "death_count" in world.model_fields_set:
             lines.append(f"Deaths this body session: {world.death_count}.")
         if "nearby_entities" in world.model_fields_set:
-            kinds = sorted({entity.entity_type for entity in world.nearby_entities})
+            from collections import Counter
+            counts = Counter(entity.entity_type for entity in world.nearby_entities)
+            kinds = [f"{count} {kind}" for kind, count in sorted(counts.items())]
             lines.append(f"Nearby entities in this observation: {', '.join(kinds) or 'none'}.")
         return " ".join(lines)
 
