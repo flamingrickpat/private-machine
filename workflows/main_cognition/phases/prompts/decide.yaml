@@ -60,8 +60,8 @@ user_template: |
   Use only the words of the story. Do not name tools, systems, or the parts of the mind.
   If {companion_name} does nothing at all about {part}, answer with an empty list.
 
-  Answer with only this JSON object and nothing else, with exactly {variants} entries or none:
-  {{"variants": ["..."]}}
+  Return one JSON object. Give "variants" exactly {variants} entries or an empty array.
+  Include any additional fields requested below in the same object.
 
 # How a stimulus group reads in the story, by group kind.
 part_entity: "{name}"

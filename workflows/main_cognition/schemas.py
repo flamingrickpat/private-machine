@@ -30,7 +30,7 @@ from pm.records.workspace import ShardKey, WorkspaceShard
 from pm.records.base import RecordScope
 from workflows.cognitive_control.schemas import FocusProposal, FocusState, WaitRequest
 from workflows.public_speech.public_context import ActionOrigin, Presentation
-from workflows.public_speech.dependencies import WorkDependencies
+from workflows.public_speech.dependencies import ConversationFrontier, WorkDependencies
 from workflows.entity_context.schemas import EntityContextView, EntityClaimLayer
 
 
@@ -150,6 +150,7 @@ class ActionDispatch(BaseModel):
     depends_on: list[str] = Field(default_factory=list[str])
     requires_completed: list[str] = Field(default_factory=list[str])
     gwt_tick_id: int | None = None
+    answer_ids: list[int] | None = None
     status: str = "proposed"  # proposed | dispatched | queued | rejected
     rejection_reason: str = ""
     presentation: Presentation = Field(default_factory=Presentation)
@@ -232,6 +233,9 @@ class ActionRequest(BaseModel):
     workflow_deferred: bool = False
     interaction_selection_id: str = ""
     interaction_dependencies: WorkDependencies | None = None
+    conversation_frontier: ConversationFrontier | None = None
+    answer_ids: list[int] | None = Field(default=None,
+        description="Explicit speech targets. An empty list leaves every conversational matter open.")
     entity_contexts: list[EntityContextView] = Field(default_factory=list[EntityContextView])
 
     @field_validator("task_receipt", mode="before")
@@ -970,6 +974,7 @@ class DecisionCheck(BaseModel):
     """
 
     workflow_names: list[str] = Field(default_factory=list[str])
+    eligible_answer_ids: frozenset[int] = frozenset()
     allow_imperfect: bool = False
 
 
@@ -986,6 +991,7 @@ class DecisionAnswer(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     variants: list[str] = Field(default_factory=list[str])
+    answer_ids: list[int] | None = None
 
     @model_validator(mode="after")
     def _story_words(self, info: ValidationInfo) -> Self:
@@ -995,6 +1001,14 @@ class DecisionAnswer(BaseModel):
         check = info.context
         if not isinstance(check, DecisionCheck):
             raise TypeError("Decision validation requires DecisionCheck.")
+        if self.answer_ids:
+            if not self.variants or not set(self.answer_ids).issubset(check.eligible_answer_ids):
+                raise ValueError("Only select listed answer_ids for a spoken move. For silence return an empty list.")
+            self.answer_ids = list(dict.fromkeys(self.answer_ids))
+        if check.eligible_answer_ids and self.variants and self.answer_ids is None:
+            if not check.allow_imperfect:
+                raise ValueError("Include answer_ids for the questions this move addresses, or [] if none.")
+            self.answer_ids = []
         if check.allow_imperfect:
             self.variants = [text.strip() for text in self.variants if text.strip()][:DECISION_VARIANTS]
             return self
@@ -1159,6 +1173,7 @@ class RoutedDecision(BaseModel):
     stimulus_ids: list[int] = Field(default_factory=list[int])
     correlation_id: str = ""
     decision: str = ""
+    answer_ids: list[int] | None = None
     route: RouteChoice = Field(default_factory=RouteChoice)
 
 

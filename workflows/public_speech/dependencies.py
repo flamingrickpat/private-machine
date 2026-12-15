@@ -8,6 +8,7 @@ tick without owning intentions or treating every later event as cancellation.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from hashlib import sha256
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -16,9 +17,12 @@ from pm.memory.dependencies import SourceDependency, capture_source, source_fing
 from pm.memory.snapshot import GhostConflict, Snapshot
 from pm.memory.store import MemoryStore
 from pm.records.base import RecordScope
-from pm.records.enums import FeatureType, InterlocusType, SourceKind
+from pm.records.enums import EntityClass, FeatureType, InterlocusType, SourceKind
 from pm.records.memory_records import Entity, Feature
-from workflows.entity_context.projection import EntityContextChanged, validate_entity_context
+from workflows.entity_context.projection import (
+    EntityContextChanged,
+    validate_entity_context,
+)
 from workflows.entity_context.schemas import EntityContextView
 
 
@@ -28,6 +32,43 @@ class InteractionContextChanged(GhostConflict):
 
 class PartnerFrontierChanged(InteractionContextChanged):
     """New input or an answer to a later exchange changed the conversation."""
+
+
+class ConversationFrontier(BaseModel):
+    """The partner inputs visible at selection, independent of context fitting.
+
+    The latest ID locates the boundary in committed dialogue. A digest covers
+    the whole visible prefix so a changed grant, correction or recovery branch
+    cannot masquerade as an unchanged conversation. Only the digest and the
+    last ID travel with each action, keeping receipts small on long histories.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    partner_entity_id: int | None
+    partner_name: str | None
+    scopes: tuple[RecordScope, ...] = Field(min_length=1)
+    latest_partner_input_id: int | None
+    input_digest: str
+
+    def late_partner_lines(self, view: Snapshot) -> list[int]:
+        """Return appended inputs in commit order or require a new choice if the prefix changed."""
+        inputs = _partner_inputs(view, partner_entity_id=self.partner_entity_id,
+                                 partner_name=self.partner_name, scopes=self.scopes)
+        end = 0
+        if self.latest_partner_input_id is not None:
+            if self.latest_partner_input_id not in inputs:
+                raise PartnerFrontierChanged(f"Partner input {self.latest_partner_input_id} is no longer visible.")
+            end = inputs.index(self.latest_partner_input_id) + 1
+        if _input_digest(inputs[:end]) != self.input_digest:
+            raise PartnerFrontierChanged("Earlier partner input changed in the conversation.")
+        return inputs[end:]
+
+    def validate_current(self, view: Snapshot) -> None:
+        """Reject a stale speech choice before drafting or committing it."""
+        late_ids = self.late_partner_lines(view)
+        if late_ids:
+            raise PartnerFrontierChanged(f"Partner input advanced from {self.latest_partner_input_id} to {late_ids[-1]}.")
 
 
 class WorkDependencies(BaseModel):
@@ -44,6 +85,7 @@ class WorkDependencies(BaseModel):
     scopes: list[RecordScope] = Field(min_length=1)
     source_ids: list[int]
     latest_partner_input_id: int | None
+    conversation_frontier: ConversationFrontier | None = None
     selected_through_id: int | None = Field(default=None,
         description="Newest actual stimulus of an ordinary choice, excluding background evidence.")
     later_reply_id: int | None = Field(default=None,
@@ -59,32 +101,58 @@ def is_public_player_dialogue(source: Feature) -> bool:
             and source.provenance.source_kind == SourceKind.User)
 
 
-def _partner_input(record: Feature, *, partner_entity_id: int | None,
+def _partner_input(view: Snapshot, record: Feature, *, partner_entity_id: int | None,
                    partner_name: str | None, scopes: Sequence[RecordScope]) -> bool:
     """Identify actual attributed input in this partner's reality and frame."""
     if (record.feature_type != FeatureType.Dialogue or not record.causal
             or record.interlocus != InterlocusType.Public or record.scope not in scopes
+            or record.metadata.get("publication_status") not in {None, "published"}
             or record.provenance is None
             or record.provenance.source_kind not in {SourceKind.User, SourceKind.Agent}):
         return False
+    if record.addressee_entity_id:
+        listener = view.all_knoxels.get(record.addressee_entity_id)
+        if not isinstance(listener, Entity) or listener.entity_class != EntityClass.Self:
+            return False
     if partner_entity_id is not None and record.entity_id:
         return record.entity_id == partner_entity_id
     return partner_name is not None and record.source == partner_name
+
+
+def _partner_inputs(view: Snapshot, *, partner_entity_id: int | None,
+                    partner_name: str | None, scopes: Sequence[RecordScope]) -> list[int]:
+    """List visible incoming dialogue in journal order, including exchanges already resolved."""
+    inputs = [view.commit_order(record.id) for record in view.features()
+              if record.id in view.revisions and _partner_input(view, record, partner_entity_id=partner_entity_id,
+                                partner_name=partner_name, scopes=scopes)]
+    return [position.record_id for position in sorted(inputs)]
+
+
+def _input_digest(ids: Sequence[int]) -> str:
+    """Digest immutable input identities without coupling speech to delivery metadata."""
+    return sha256(",".join(str(key) for key in ids).encode("ascii")).hexdigest()
+
+
+def capture_conversation_frontier(view: Snapshot, *, partner_entity_id: int | None,
+                                  partner_name: str | None, scopes: Sequence[RecordScope]) -> ConversationFrontier:
+    """Capture only from the deciding invocation's original snapshot, before staging any outputs."""
+    selected_scopes = tuple(dict.fromkeys(scopes))
+    inputs = _partner_inputs(view, partner_entity_id=partner_entity_id, partner_name=partner_name,
+                             scopes=selected_scopes)
+    return ConversationFrontier(partner_entity_id=partner_entity_id, partner_name=partner_name,
+                                scopes=selected_scopes, latest_partner_input_id=inputs[-1] if inputs else None,
+                                input_digest=_input_digest(inputs))
 
 
 def latest_partner_input(view: Snapshot, *, partner_entity_id: int | None,
                          partner_name: str | None, scopes: Sequence[RecordScope],
                          before: int | None = None) -> int | None:
     """Return the newest committed input identity for this exact partner before the given turn."""
-    latest: int | None = None
-    for record in view.all_knoxels.values():
-        if before is not None and record.id >= before:
-            continue
-        if isinstance(record, Feature) and _partner_input(record, partner_entity_id=partner_entity_id,
-                                                        partner_name=partner_name, scopes=scopes):
-            if latest is None or record.id > latest:
-                latest = record.id
-    return latest
+    inputs = _partner_inputs(view, partner_entity_id=partner_entity_id, partner_name=partner_name, scopes=scopes)
+    for key in reversed(inputs):
+        if before is None or view.commit_order(key) < view.commit_order(before):
+            return key
+    return None
 
 
 def later_exchange_reply(view: Snapshot, *, selected_through_id: int | None,
@@ -96,17 +164,21 @@ def later_exchange_reply(view: Snapshot, *, selected_through_id: int | None,
     It does not by itself resolve an older question. Unrelated public speech, a
     global generation frontier and acknowledgements of delivery are insufficient.
     """
-    if selected_through_id is None or latest_partner_input_id is None or latest_partner_input_id <= selected_through_id:
+    if selected_through_id is None or latest_partner_input_id is None:
+        return None
+    selected = view.commit_order(selected_through_id)
+    through = view.commit_order(latest_partner_input_id)
+    if through <= selected:
         return None
     latest: int | None = None
-    for record in view.all_knoxels.values():
-        if not selected_through_id < record.id <= latest_partner_input_id or not isinstance(record, Feature):
-            continue
+    for record in view.features():
         reply_id = record.metadata.get("public_reply_id")
-        if (isinstance(reply_id, int) and record.metadata.get("exchange_status") == "resolved"
-                and (latest is None or reply_id > latest)
-                and _partner_input(record, partner_entity_id=partner_entity_id,
-                                   partner_name=partner_name, scopes=scopes)):
+        if (isinstance(reply_id, int) and reply_id in view.all_knoxels
+                and record.id in view.revisions and record.metadata.get("exchange_status") == "resolved"
+                and selected < view.commit_order(record.id) <= through
+                and _partner_input(view, record, partner_entity_id=partner_entity_id,
+                                   partner_name=partner_name, scopes=scopes)
+                and (latest is None or view.commit_order(reply_id) > view.commit_order(latest))):
             latest = reply_id
     return latest
 
@@ -130,15 +202,16 @@ def capture_dependencies(view: Snapshot, source_ids: Sequence[int], *, guidance_
             raise TypeError("A dependency partner must identify an Entity record.")
         partner_name = identity.content
     else:
-        for record_id in sorted(selected_ids, reverse=True):
-            record = view.get(record_id)
+        for position in sorted((view.commit_order(key) for key in selected_ids), reverse=True):
+            record = view.get(position.record_id)
             if (isinstance(record, Feature) and record.feature_type == FeatureType.Dialogue
                     and record.provenance is not None
                     and record.provenance.source_kind in {SourceKind.User, SourceKind.Agent}):
                 partner_name = record.source
                 break
-    newest = latest_partner_input(view, partner_entity_id=partner_entity_id,
-                                  partner_name=partner_name, scopes=selected_scopes)
+    frontier = capture_conversation_frontier(view, partner_entity_id=partner_entity_id,
+                                             partner_name=partner_name, scopes=selected_scopes)
+    newest = frontier.latest_partner_input_id
     later_reply_id = later_exchange_reply(view, selected_through_id=selected_through_id,
         latest_partner_input_id=newest, partner_entity_id=partner_entity_id,
         partner_name=partner_name, scopes=selected_scopes)
@@ -149,7 +222,8 @@ def capture_dependencies(view: Snapshot, source_ids: Sequence[int], *, guidance_
         input_commit_ids=sorted(view.commit_ids), guidance_tick=guidance_tick,
         critical_epoch=critical_epoch, partner_entity_id=partner_entity_id, partner_name=partner_name,
         scopes=selected_scopes, source_ids=selected_ids, entity_contexts=list(entity_contexts),
-        latest_partner_input_id=newest, selected_through_id=selected_through_id, later_reply_id=later_reply_id)
+        conversation_frontier=frontier, latest_partner_input_id=newest,
+        selected_through_id=selected_through_id, later_reply_id=later_reply_id)
 
 
 def validate_dependencies(ghost: MemoryStore, dependencies: WorkDependencies, *,
@@ -177,12 +251,11 @@ def validate_dependencies(ghost: MemoryStore, dependencies: WorkDependencies, *,
         if record is None or source_fingerprint(record) != dependency.fingerprint:
             raise conflict_type(f"Source {dependency.record_id} changed meaning.")
     if current_partner_input:
-        newest = latest_partner_input(current, partner_entity_id=dependencies.partner_entity_id,
-            partner_name=dependencies.partner_name, scopes=dependencies.scopes)
-        if newest != dependencies.latest_partner_input_id:
-            raise PartnerFrontierChanged("New partner input requires a refreshed interaction context.")
+        if dependencies.conversation_frontier is None:
+            raise PartnerFrontierChanged("The saved choice lacks its original conversation frontier.")
+        dependencies.conversation_frontier.validate_current(current)
         later_reply_id = later_exchange_reply(current, selected_through_id=dependencies.selected_through_id,
-            latest_partner_input_id=newest, partner_entity_id=dependencies.partner_entity_id,
+            latest_partner_input_id=dependencies.latest_partner_input_id, partner_entity_id=dependencies.partner_entity_id,
             partner_name=dependencies.partner_name, scopes=dependencies.scopes)
         if later_reply_id != dependencies.later_reply_id:
             raise PartnerFrontierChanged("Speech answering a later partner input requires a fresh ordinary choice.")

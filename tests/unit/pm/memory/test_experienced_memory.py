@@ -33,6 +33,7 @@ from workflows.main_cognition.schemas import AppraisalAffect
 from workflows.main_cognition.cycle_commits import apply_appraisal
 from workflows.dialogue_story.schemas import StoryRequest
 from workflows.dialogue_story.steps import build_story_messages, load_prompts
+from workflows.public_speech.dependencies import capture_conversation_frontier
 
 
 class ExperiencedMemoryTests(unittest.TestCase):
@@ -50,13 +51,15 @@ class ExperiencedMemoryTests(unittest.TestCase):
 
     def test_story_preserves_selected_action_beside_current_stimulus(self):
         original = self.say("The follow-up email still contained the wrong attachment.")
+        current = self.say("Recall a past failed method.")
+        frontier = capture_conversation_frontier(self.ghost.snapshot(), partner_entity_id=None,
+                                                 partner_name="Jesse", scopes=[current.scope])
         action = self.ghost.store_knoxel(ActionSchemaRecord(
             content=f"Recall the unsuccessful attachment correction reported in original {original.id}.",
             action_type=ActionType.Reply,
         ))
         module = StoryDialogue.__new__(StoryDialogue)
         module.ghost = self.ghost
-        current = self.say("Recall a past failed method.")
         memory = self.retrieve("wrong attachment", limit=1).matches[0].text
         self.assertIn(original.metadata["executed_at"], memory)
         # The user's shard tail holds the original report. The reply reads
@@ -65,7 +68,7 @@ class ExperiencedMemoryTests(unittest.TestCase):
         from workflows.main_cognition.schemas import ActionRequest, RequestShard, Stimulus
         user_shard = ShardKey(kind="entity", ref="1")
         payload = ActionRequest(
-            knoxel_id=action.id, partner_name="Jesse",
+            knoxel_id=action.id, partner_name="Jesse", conversation_frontier=frontier,
             stimuli=[Stimulus(knoxel_id=current.id, text=str(current.content))],
             shards=[RequestShard(name="self", shard=WorkspaceShard(key=SELF_SHARD)),
                     RequestShard(name="Jesse", shard=WorkspaceShard(key=user_shard, tail_ids=[original.id]))])

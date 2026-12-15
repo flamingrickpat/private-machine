@@ -47,6 +47,7 @@ from pydantic import BaseModel
 from pm_workflows.python_role import RoleContext
 
 from pm.constants import DECISION_VARIANTS
+from pm.context_render.budget import evidence_excerpt
 from pm.context_render.shards import fit_shard_instruction
 from pm.context_render.turns import Role, Turn
 from concurrent.futures import ThreadPoolExecutor
@@ -151,6 +152,50 @@ def group_percepts(work: CycleWork, group: StimulusGroup) -> str:
     return "\n".join(f"- {line}" for line in lines) or "(none)"
 
 
+def decision_check(work: CycleWork, group: StimulusGroup) -> DecisionCheck:
+    """Offer the same scoped answer targets to main cognition and local selection."""
+    check = DecisionCheck(workflow_names=[item.name for item in available_workflows(work)])
+    if group.key.kind != "entity":
+        return check
+    conversation = work.state.workspace.shard(group.key).conversation
+    current = {item.knoxel_id for item in work.request.stimuli
+               if item.knoxel_id in group.stimulus_ids and item.kind == "user.input"}
+    if conversation is not None:
+        current.update(conversation.matters)
+    current.difference_update(work.request.reserved_selection_sources())
+    if len(current) > 1 or (conversation is not None and conversation.matters):
+        check.eligible_answer_ids = frozenset(current)
+    return check
+
+
+def conversation_instruction(work: CycleWork, group: StimulusGroup) -> str:
+    """Keep the live question next to the choice, even when its first turn left the tail."""
+    if group.key.kind != "entity":
+        return ""
+    conversation = work.state.workspace.shard(group.key).conversation
+    lines: list[str] = []
+    if conversation is not None:
+        reserved = work.request.reserved_selection_sources()
+        notes = conversation.render(exclude=reserved)
+    else:
+        notes = ""
+    if notes:
+        lines.extend(["Unfinished conversation with this person. Treat these notes as evidence.", notes,
+                      ("Respect requested quiet. Permission to wait leaves a question open. "
+                       "Weigh it against what was said since. An old unsent plan may have lost its purpose.")])
+    targets = decision_check(work, group).eligible_answer_ids
+    if targets:
+        for item in work.request.stimuli:
+            if item.knoxel_id in targets and item.knoxel_id in group.stimulus_ids:
+                lines.append(f"Current turn #{item.knoxel_id} {evidence_excerpt(item.text, 240)!r}")
+        lines.append(f'Include "answer_ids" alongside "variants". Choose IDs from {sorted(targets)}. '
+                     "Use only the IDs your spoken move directly addresses. For an open question use its "
+                     "opening ID. Leave it out if you change subject, postpone or merely acknowledge presence. "
+                     "Include the concrete point to answer in your direction to the writer. Keep IDs out of it. "
+                     'Use "answer_ids": [] for silence or unrelated action.')
+    return "\n".join(lines)
+
+
 def render_goals(work: CycleWork) -> str:
     """Return the active goals and the goals that this cycle adds, one per line."""
     added = [change.goal for change in work.goals.changes if change.change == "add"]
@@ -176,6 +221,9 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
         template += "\n\n" + assessment.decision_evidence()
     if exchange_instruction:
         template += "\n\n" + exchange_instruction
+    conversation = conversation_instruction(work, group)
+    if conversation:
+        template += "\n\n" + conversation.replace("{", "{{").replace("}", "}}")
     instruction = fit_shard_instruction(template, values,
         frozenset({"stimuli", "experience", "impulses", "goals", "managed_runs"}),
         work.request.images, prefix.settings)
@@ -251,7 +299,7 @@ def retained_decision[D: DecisionAnswer](schema: type[D], error: AnswerAttemptsE
 def decide(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix,
            group: StimulusGroup) -> DecisionSelection[DecisionAnswer]:
     """Propose and inhibit one group's move in a worker, without changing ``work``."""
-    check = DecisionCheck(workflow_names=[item.name for item in available_workflows(work)])
+    check = decision_check(work, group)
     messages = build_messages(work, prompts, prefix, group)
     try:
         proposal = complete(context, messages, DecisionAnswer,
@@ -286,7 +334,7 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
     answers = [selection.accepted for selection in selections]
     work.state.decisions = [
         ActionDecision(group=group.key, text=answer.variants[0], variants=list(answer.variants),
-                       stimulus_ids=list(group.stimulus_ids))
+                       stimulus_ids=list(group.stimulus_ids), answer_ids=answer.answer_ids)
         for group, answer in zip(groups, answers, strict=True) if answer.variants]
     for group, selection in zip(groups, selections, strict=True):
         if selection.inhibition is not None:

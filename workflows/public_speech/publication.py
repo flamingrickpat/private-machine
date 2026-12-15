@@ -137,7 +137,7 @@ def retire_obsolete_minecraft_reply(ghost: MemoryStore, receipt: TaskReceipt | N
             return ""
         reminders = control.report_reminders(source_id)
     replacement: int
-    if latest is not None and latest > source.id and latest not in reminders:
+    if latest is not None and view.commit_order(latest) > view.commit_order(source.id) and latest not in reminders:
         replacement = latest
         reason = f"Player message {latest} superseded Minecraft reply to {source.id}."
     elif receipt.awaiting_stop_observation:
@@ -181,8 +181,8 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
     ``addressee_entity_id`` is the entity that the reply answers, or None for
     the user. The reply record stores it, so the dialogue with a second
     entity stays in the shard of that entity. Completed exchanges return no
-    new utterance. Changed evidence raises GhostConflict. Ordinary interaction
-    additionally checks its partner frontier. Terminal task replies retain
+    new utterance. Changed evidence raises GhostConflict. Conversational
+    choices also check their partner frontier. Terminal task replies retain
     their explicit origin because a new outcome can warrant later speech.
     """
     with ghost.lock:
@@ -203,8 +203,11 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
                 return None
             if lifecycle.dispatch_status == "deferred":
                 raise InteractionContextChanged("The selected public action already awaits reconsideration.")
+        explicit_targets = context is not None and context.answer_ids is not None
         covered_ids: set[int] = set(context.stimulus_user_ids) if context is not None else set()
-        if exchange is not None:
+        if context is not None and context.answer_ids is not None:
+            covered_ids = set(context.answer_ids)
+        elif exchange is not None:
             covered_ids.add(exchange.id)
         origin = context.action_origin if context is not None else action_origin
         reminders: set[int] = set()
@@ -242,6 +245,8 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
                 retire_answered_action(ghost, action, {previous})
                 return None
         batch = ghost.begin_batch(commit_id, cancel=cancel)
+        if origin == "interaction" and action_id is not None:
+            batch.continue_subtick(action_id)
         if addressee_entity_id is not None:
             batch.thread_name = f"dialogue:{addressee_entity_id}"
         inputs: set[int] = set(context.revisions) if context is not None else set()
@@ -304,7 +309,8 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
                       "generation_user_frontier": context.user_frontier if context is not None else None,
                       "generation_state_tick": context.state_tick if context is not None else None,
                       "generation_source_revisions": dict(context.revisions) if context is not None else {},
-                      "responding_to_ids": (sorted(covered_ids) if reminders else
+                      "answered_matter_ids": list(context.answered_matter_ids) if context is not None else [],
+                      "responding_to_ids": (sorted(covered_ids) if reminders or explicit_targets else
                                             list(context.stimulus_user_ids) if context is not None else []),
                       "executed_at": vclock.now_aware().isoformat()},
         ))
@@ -329,6 +335,8 @@ def validate_public_context(ghost: MemoryStore, context: PublicContext) -> None:
         lifecycle = _PublicActionLifecycle.model_validate(action.metadata)
         if lifecycle.dispatch_status == "deferred":
             raise InteractionContextChanged("The selected public action already awaits reconsideration.")
+    if context.conversation_frontier is not None:
+        context.conversation_frontier.validate_current(ghost.snapshot(capture=False))
     if context.interaction_dependencies is not None:
         validate_dependencies(ghost, context.interaction_dependencies, current_partner_input=True)
     for entity_context in context.entity_contexts:

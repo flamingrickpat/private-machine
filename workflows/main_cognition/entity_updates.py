@@ -32,6 +32,8 @@ class EntityActionReconsideration(BaseModel):
     request: ActionRequest
     reason: str
     correlation_id: str
+    refresh_input_id: int | None = Field(default=None,
+        description="A newer partner message owns the next choice. Do not retry the discarded direction.")
 
 
 class EntityActionMetadata(BaseModel):

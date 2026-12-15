@@ -62,8 +62,7 @@ class StoryDialogue(PublicDialogue):
         entity. The intent is the decision text of the stored action. The
         transcript, the shard story, and the evidence come from the
         workspace shards of the cycle that chose the reply (``reply_context``).
-        Partner lines that arrived after that cycle join the current message,
-        so the reply answers the newest line and not an older one.
+        A changed conversation sends the move back for a fresh choice.
         """
         assert self.ghost is not None
         action_request = ActionRequest.model_validate(batch[0].payload)

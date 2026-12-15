@@ -8,31 +8,37 @@ drafts within the configured validation budget. Internal errors reach the applic
 """
 from __future__ import annotations
 
-from workflows.minecraft_body.capabilities import CapabilitySnapshotOwner
-
 import logging
-from typing import TYPE_CHECKING
 from collections.abc import Sequence
-from pm.llm.completion import AnswerAttemptsExhausted
+from typing import TYPE_CHECKING
 
+from pm import vclock
+from pm.bus.envelopes import Envelope, new_envelope, new_id
+from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.concurrency import InferenceRole, inference_role
-from pm.utils.llm_validation import format_error
 from pm.records.memory_records import Feature
 from pm.records.world_records import BodyEpisodeRecord
-
-from pm.bus.envelopes import Envelope, new_id
-from workflows.main_cognition.schemas import ActionMetadata, ActionRequest, Stimulus
-from workflows.public_speech.public_context import build_public_context, order_dialogue
-from workflows.public_speech.shard_context import ReplyLink, capture_reply_window, reply_scopes, shard_context
-from pm import vclock
-from pm.context_render.window import ShardContextRequest, public_line
-from workflows.public_speech.publication import (
-    commit_public_reply, exchange_record, publish_reply, retire_answered_action, retire_obsolete_minecraft_reply,
-)
-from pm.bus.envelopes import new_envelope
 from pm.runs.workflow_module import CognitiveWorkflow
-from workflows.public_speech.publication_control import PublicationControl, ReplySuperseded
-from workflows.public_speech.dependencies import InteractionContextChanged
+from pm.utils.llm_validation import format_error
+from workflows.main_cognition.schemas import ActionMetadata, ActionRequest, Stimulus
+from workflows.minecraft_body.capabilities import CapabilitySnapshotOwner
+from workflows.public_speech.dependencies import (
+    InteractionContextChanged,
+    PartnerFrontierChanged,
+)
+from workflows.public_speech.public_context import build_public_context, order_dialogue
+from workflows.public_speech.publication import (
+    commit_public_reply,
+    exchange_record,
+    publish_reply,
+    retire_answered_action,
+    retire_obsolete_minecraft_reply,
+)
+from workflows.public_speech.publication_control import (
+    PublicationControl,
+    ReplySuperseded,
+)
+from workflows.public_speech.shard_context import capture_reply_window, shard_context
 
 if TYPE_CHECKING:
     from pydantic import JsonValue
@@ -116,9 +122,8 @@ class PublicDialogue(CognitiveWorkflow):
                        late_ids: Sequence[int] = ()) -> PublicContext:
         """Freeze the public context of one reply and keep it for the publication guard.
 
-        ``late_ids`` are partner lines that arrived after the deciding cycle.
-        They join the stimulus set of the context, so the commit resolves
-        them and the revision guard covers them.
+        Only confirmed task reminders may join a selected exchange. Ordinary
+        conversation changes go through selection again.
         """
         # Refresh the durable private ontology before the snapshot. The review
         # reads the terms and bindings from the frozen public context.
@@ -146,8 +151,8 @@ class PublicDialogue(CognitiveWorkflow):
 
         With no configured embedding service, the reply uses its shard context.
         Configured service and internal planning errors propagate.
-        The shard tail stops at the cycle that chose the action. Partner lines
-        that arrived after that cycle are read from the live store and added.
+        The shard tail stops at the cycle that chose the action. Approved
+        report reminders can be read from the live store and added.
         """
         import asyncio
         assert self.ghost is not None
@@ -163,7 +168,10 @@ class PublicDialogue(CognitiveWorkflow):
         if request.action_origin == "task_reply":
             return shard
         # Build the focus from the workspace, stimuli, and goals.
-        from workflows.public_speech.context_planning import FocusInput, plan_reply_context
+        from workflows.public_speech.context_planning import (
+            FocusInput,
+            plan_reply_context,
+        )
         stimulus_texts = [s.text for s in request.stimuli if s.text]
         focus = FocusInput(
             workspace=request.workspace or "",
@@ -209,12 +217,13 @@ class PublicDialogue(CognitiveWorkflow):
     def prepare_reply(self, request: ActionRequest) -> tuple[list[Stimulus], PlannedContext, PublicContext]:
         """Return the partner lines, the shard context, and the public context of one action.
 
-        The reply answers the stimuli of the action. Partner lines that
-        arrived after the deciding cycle join them, so a slow cycle does not
-        answer an old line. Both public workflows use this one path, so they
-        cannot drift apart.
+        A new ordinary message requires a fresh choice. It cannot silently
+        join this action's answer targets. Both public workflows use this
+        check before planning, then recheck the same boundary at publication.
         """
         late = self.late_partner_lines(request)
+        if late and request.action_origin != "task_reply":
+            raise PartnerFrontierChanged(f"New partner inputs {late} arrived after selection.")
         spoken = self.partner_stimuli(request) + self.late_stimuli(request, late)
         planned = self.reply_context(request, late)
         public = self.public_context(request, planned, late_ids=late)
@@ -237,18 +246,6 @@ class PublicDialogue(CognitiveWorkflow):
                                        entity_id=request.partner_entity_id))
         return result
 
-    def cycle_frontier(self, request: ActionRequest) -> int:
-        """Return the newest record id that the deciding cycle saw.
-
-        The stimuli and the shard contents of the request are all committed at
-        or before that cycle. Record ids increase with time, so the maximum is
-        the boundary between what the cycle knew and what arrived later.
-        """
-        ids = [item.knoxel_id for item in request.stimuli]
-        for item in request.shards:
-            ids += [*item.shard.item_ids(), *item.shard.tail_ids]
-        return max(ids, default=0)
-
     def late_partner_lines(self, request: ActionRequest) -> list[int]:
         """Return the partner Dialogue ids that arrived after the deciding cycle, oldest first.
 
@@ -262,59 +259,60 @@ class PublicDialogue(CognitiveWorkflow):
         if request.recovery_outcome or request.action_origin == "task_reply":
             return []
         assert self.ghost is not None
-        frontier = self.cycle_frontier(request)
-        partner = request.partner_name or self.ghost.get_user_name()
-        from pm.records.enums import SourceKind
+        frontier = request.conversation_frontier
+        if frontier is None and request.interaction_dependencies is not None:
+            frontier = request.interaction_dependencies.conversation_frontier
+        if frontier is None:
+            if request.knoxel_id is None:
+                # Standalone render requests have no previously committed decision.
+                return []
+            raise PartnerFrontierChanged(f"Action {request.knoxel_id} lacks its original conversation frontier.")
         with self.ghost.lock:
-            view = self.ghost.snapshot()
-            audience = ShardContextRequest(companion_name=self.ghost.get_companion_name(),
-                user_name=self.ghost.get_user_name(), partner_name=partner, partner_entity_id=request.partner_entity_id,
-                scopes=reply_scopes(view, request), main_tick=request.gwt_tick, as_of_utc=vclock.utcnow())
-            return sorted(record.id for record in self.ghost.all_features
-                          if record.id > frontier and record.provenance is not None
-                          and record.provenance.source_kind in {SourceKind.User, SourceKind.Agent}
-                          and public_line(view, record, audience) is not None)
+            return frontier.late_partner_lines(self.ghost.snapshot(capture=False))
 
-    def stale_reply_reason(self, envelope: Envelope, request: ActionRequest) -> str:
-        """Return why this action must not produce a reply now, or an empty string.
+    def resolved_target_replies(self, envelope: Envelope, request: ActionRequest) -> set[int]:
+        """Return the resolving replies only when every selected question has an answer.
 
-        Two rules protect the conversation:
-
-        - One reply per exchange per cycle. A cycle can release two actions
-          for the same partner line. The second one would answer a line the
-          first one already answered.
-        - A reply that answers nothing current. When every stimulus of the
-          action is already resolved and no newer partner line arrived, the
-          action has no open question left.
-
-        A newer partner line does not make the reply stale. The reply
-        re-anchors to that line instead (``late_partner_lines``).
-
-        A terminal task receipt adds evidence after an acknowledgment. Its
-        action has its own durable public-reply identity.
+        A reconsideration marker cannot keep an answered exchange open.
+        A volunteered line has no targets. A terminal task report remains
+        independent of any earlier acknowledgment of the task.
         """
         if request.recovery_outcome:
-            return ""
+            return set()
         if (request.action_origin == "task_reply" and request.task_receipt is not None
                 and not request.task_receipt.admission_only):
-            return ""
+            return set()
         assert self.ghost is not None
-        exchange = exchange_record(self.ghost, envelope.correlation_id) if envelope.correlation_id else None
-        if exchange is None:
-            return ""
-        resolver = exchange.metadata.get("public_reply_id")
-        if resolver and exchange.metadata.get("exchange_status") == "resolved":
-            reply = self.ghost.get_knoxel_by_id(int(resolver))
-            answered_tick = (reply.metadata.get("generation_state_tick") if reply is not None else None)
-            if answered_tick is not None and answered_tick == request.gwt_tick:
-                return (f"Exchange {envelope.correlation_id} already got its reply in cycle "
-                        f"{request.gwt_tick} (record {resolver}).")
-            answered = ReplyLink.model_validate(reply.metadata).responding_to_ids if reply is not None else ()
-            open_ids = [item.knoxel_id for item in request.stimuli if item.knoxel_id not in answered]
-            if not open_ids and not self.late_partner_lines(request):
-                return (f"Every line of exchange {envelope.correlation_id} is already answered "
-                        f"(record {resolver}).")
-        return ""
+        if request.answer_ids is None:
+            targets = {item.knoxel_id for item in self.partner_stimuli(request)}
+            exchange = exchange_record(self.ghost, envelope.correlation_id) if envelope.correlation_id else None
+            if exchange is not None:
+                targets.add(exchange.id)
+        else:
+            targets = set(request.answer_ids)
+        if not targets:
+            return set()
+        view = self.ghost.snapshot(targets, capture=False)
+        replies: set[int] = set()
+        for key in targets:
+            source = view.get(key)
+            reply_id = source.metadata.get("public_reply_id")
+            if source.metadata.get("exchange_status") != "resolved" or not isinstance(reply_id, int):
+                return set()
+            replies.add(reply_id)
+        return replies
+
+    def stale_reply_reason(self, envelope: Envelope, request: ActionRequest, *, retire: bool = False) -> str:
+        """Check every explicit target and optionally retire a fully answered action under the same lock."""
+        assert self.ghost is not None
+        with self.ghost.lock:
+            replies = self.resolved_target_replies(envelope, request)
+            if not replies:
+                return ""
+            if retire and request.knoxel_id is not None:
+                action = self.ghost.snapshot({request.knoxel_id}, capture=False).get(request.knoxel_id)
+                retire_answered_action(self.ghost, action, replies)
+            return f"Every selected exchange already has a reply in {sorted(replies)}."
 
     def deliver(self, envelope: Envelope) -> None:
         """Queue speech without reserving the endpoint between model calls."""
@@ -334,7 +332,7 @@ class PublicDialogue(CognitiveWorkflow):
             action = self.ghost.get_knoxel_by_id(request.knoxel_id) if request.knoxel_id is not None else None
             if action is not None:
                 action_state = ActionMetadata.model_validate(action.metadata)
-                if (action_state.public_reply_id is not None or action_state.dispatch_status == "cancelled"
+                if (action_state.public_reply_id is not None or action_state.dispatch_status in {"cancelled", "deferred"}
                         or action_state.recovery_outcome == "speech_validation_exhausted"):
                     continue
             control = self.cognitive_control
@@ -343,13 +341,8 @@ class PublicDialogue(CognitiveWorkflow):
                     and not control.wait_for_classification(self.stop_event)):
                 return
             with self.ghost.lock:
-                stale = self.stale_reply_reason(envelope, request)
-                if stale and request.knoxel_id is not None:
-                    current = self.ghost.snapshot({request.knoxel_id}).get(request.knoxel_id)
-                    exchange = exchange_record(self.ghost, envelope.correlation_id)
-                    assert exchange is not None, "An answered exchange must have a source."
-                    retire_answered_action(self.ghost, current, {int(exchange.metadata["public_reply_id"])})
-                elif request.action_origin == "task_reply" and request.stimuli:
+                stale = self.stale_reply_reason(envelope, request, retire=True)
+                if not stale and request.action_origin == "task_reply" and request.stimuli:
                     stale = retire_obsolete_minecraft_reply(self.ghost, request.task_receipt,
                         action_id=request.knoxel_id, source_id=request.stimuli[-1].knoxel_id, control=control)
             if stale:
@@ -382,7 +375,10 @@ class PublicDialogue(CognitiveWorkflow):
                 elif self._interrupted_epoch is not None:
                     self.supersede_reply(envelope,
                         f"Critical assessment {self._interrupted_epoch} interrupted obsolete public calculation.")
-                    self.retry_body_report(envelope, request)
+                    if request.action_origin == "task_reply":
+                        self.retry_body_report(envelope, request)
+                    else:
+                        self.refresh_superseded_action(envelope, request)
             except AnswerAttemptsExhausted as error:
                 diagnostic = format_error(error)
                 logging.getLogger(__name__).error("Speech validation exhausted for %s: %s", envelope.correlation_id, diagnostic)
@@ -400,11 +396,32 @@ class PublicDialogue(CognitiveWorkflow):
                      "recovery_outcome": "speech_validation_exhausted"}, causation_id=envelope.id))
             except (ReplySuperseded, InteractionContextChanged) as error:
                 self.supersede_reply(envelope, str(error))
-                if control is not None and not self.retry_body_report(envelope, request):
-                    control.refresh_action(request)
+                self.refresh_superseded_action(envelope, request)
             finally:
                 with self.ghost.lock:
                     self._composing_reply = False
+
+    def refresh_superseded_action(self, envelope: Envelope, request: ActionRequest) -> None:
+        """Reconsider an outstanding move once, even if Critical raced a publication conflict."""
+        control = self.cognitive_control
+        if control is None:
+            return
+        assert self.ghost is not None
+        with self.ghost.lock:
+            self._composing_reply = False
+            self._interrupted_epoch = None
+            if request.knoxel_id is not None:
+                action = self.ghost.snapshot({request.knoxel_id}, capture=False).get(request.knoxel_id)
+                state = ActionMetadata.model_validate(action.metadata)
+                if state.public_reply_id is not None or state.dispatch_status != "pending":
+                    return
+            if self.stale_reply_reason(envelope, request, retire=True):
+                return
+            if request.action_origin != "task_reply":
+                control.refresh_action(request)
+                return
+        if not self.retry_body_report(envelope, request):
+            control.refresh_action(request)
 
     def retry_body_report(self, envelope: Envelope, request: ActionRequest) -> bool:
         """Refresh interrupted speech from its accepted action, never repeat a body command."""
@@ -502,8 +519,7 @@ class PublicDialogue(CognitiveWorkflow):
                 self._reply_committed = True
         except InteractionContextChanged as error:
             self.supersede_reply(envelope, str(error))
-            if self.cognitive_control is not None and not self.retry_body_report(envelope, request):
-                self.cognitive_control.refresh_action(request)
+            self.refresh_superseded_action(envelope, request)
             return
         except GhostConflict as error:
             self.reject_reply(batch, str(error), status="stale")

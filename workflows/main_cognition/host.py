@@ -73,6 +73,8 @@ from contextlib import AbstractContextManager, nullcontext
 from pm.host.cognition_profiler import ProfileEvent, SpanEvidence, SpanKind
 
 from pm.memory.retrieval import MEMORY_TYPES, RecallPolicy, RecallSources, RetrievalTrace, candidate, scoped_records
+from pm.memory.conversation import conversation_context
+from pm.records.conversation import ConversationContext
 from pm.memory.reconsolidation.assessment import MemoryWorkReader
 
 from workflows.minecraft_body.capabilities import CapabilitySnapshotOwner
@@ -137,6 +139,7 @@ from workflows.inference_settings import REASONING
 from workflows.main_cognition.action_request import partner_key, request_shards
 from workflows.main_cognition.catalogue import WorkflowCatalogue
 from workflows.main_cognition.codelet_agent import CodeletAgent
+from workflows.input_triage.schemas import InputSourcePayload
 from workflows.main_cognition.csm_view import record_view
 from workflows.main_cognition.cycle_work import CycleRequest, CycleWork, provisional_tick
 from workflows.main_cognition.experience import consolidate_cycle, update_beliefs
@@ -179,7 +182,9 @@ from workflows.main_cognition.cycle_commits import (
 )
 from workflows.public_speech.minecraft_history import MinecraftHistorySelection, select_minecraft_history
 from workflows.public_speech.public_context import build_public_context
-from workflows.public_speech.dependencies import latest_partner_input
+from workflows.public_speech.dependencies import (
+    PartnerFrontierChanged, capture_conversation_frontier, is_public_player_dialogue,
+)
 from workflows.public_speech.situational_guidance import build_situational_guidance
 
 if TYPE_CHECKING:
@@ -406,8 +411,12 @@ class MainCogLoop(CognitiveWorkflow):
         # group correlation and action attribution on the latest message.
         batch = list(batch)
         user_positions = [index for index, item in enumerate(batch) if item.topic == "user.input"]
-        user_envelopes = sorted((batch[index] for index in user_positions),
-                                key=lambda item: KnoxelPayload.model_validate(item.payload).knoxel_id)
+        user_envelopes = [batch[index] for index in user_positions]
+        if len(user_envelopes) > 1:
+            ids = [InputSourcePayload.model_validate(item.payload).knoxel_id for item in user_envelopes]
+            order = self.ghost.snapshot(ids, capture=False)
+            ranked = sorted((order.commit_order(key), index) for index, key in enumerate(ids))
+            user_envelopes = [user_envelopes[index] for _, index in ranked]
         for index, envelope in zip(user_positions, user_envelopes, strict=True):
             batch[index] = envelope
         with self.ghost.lock:
@@ -590,7 +599,13 @@ class MainCogLoop(CognitiveWorkflow):
         A user message first goes through the query rewrite provider, when the
         application supplies one.
         """
-        frontier = max(((item.tick_id, item.sub_tick_id) for item in sources), default=None)
+        # A late auxiliary result keeps its original basis and turn number.
+        # Only the producer sequence orders it against a different basis.
+        # Host events created after capture can lie outside this frozen grant.
+        order = memory_view
+        if any(source.id not in memory_view.revisions for source in sources):
+            order = self.ghost.snapshot([source.id for source in sources], capture=False)
+        through_sequence = max((order.commit_order(source.id).sequence for source in sources), default=None)
         scopes = {(item.scope.reality_id, item.scope.frame.value) for item in sources} or None
         if self.embedding_config_path and self._embeddings is None:
             from pm.memory.embeddings import EmbeddingService
@@ -603,8 +618,9 @@ class MainCogLoop(CognitiveWorkflow):
             rewrite = QueryRewrite(query=original_query)
         retrieval = asyncio.run(self.ghost.retrieve_experiences(
             rewrite.query, self._embeddings, view=memory_view,
-            frontier=frontier, scopes=scopes, cancel=self.run_stop,
+            scopes=scopes, cancel=self.run_stop,
             recall=RecallPolicy(current_event_ids=frozenset(item.knoxel_id for item in stimuli),
+                through_sequence=through_sequence,
                 observer_entity_id=self.ghost.get_entity_id(self.ghost.get_companion_name()),
                 event_evidence=rewrite.evidence_use == "event"),
         ))
@@ -726,7 +742,7 @@ class MainCogLoop(CognitiveWorkflow):
         if extra_focus:
             # Deliberate recall can add a missed record, but cannot undo the
             # observer, scope, current-event or attribution restrictions.
-            scoped = scoped_records(memory_view, frontier=trace.frontier,
+            scoped = scoped_records(memory_view, frontier=trace.frontier, through_sequence=trace.through_sequence,
                 scopes=set(trace.scopes) if trace.scopes is not None else None,
                 record_types=MEMORY_TYPES.union(memory_view.get(key).type.value for key in extra_focus))
             RecallSources().filter(memory_view, scoped, RecallPolicy(current_event_ids=frozenset(self._stimulus_ids),
@@ -754,7 +770,9 @@ class MainCogLoop(CognitiveWorkflow):
         entity_names = {entity_id: self.ghost.get_entity_name(entity_id) or f"entity {entity_id}"
                         for entity_id in group_entities}
         cycle_time = vclock.utcnow()
-        guidance_partners = list(dict.fromkeys([*group_entities, *([user_entity_id] if user_entity_id is not None else [])]))
+        guidance_partners = list(group_entities)
+        if user_entity_id is not None and user_entity_id not in guidance_partners:
+            guidance_partners.append(user_entity_id)
         situational_guidance = [build_situational_guidance(memory_view, as_of_utc=cycle_time,
             companion_name=self.ghost.get_companion_name(), user_name=self.ghost.get_user_name(),
             partner_entity_id=entity_id, supported_capabilities=self.ghost.ghost_config.supported_capabilities,
@@ -781,6 +799,14 @@ class MainCogLoop(CognitiveWorkflow):
             excluded_ids=frozenset(self._stimulus_ids))
         candidates = ShardContextCandidates.read(memory_view, window_request)
         window = candidates.capture()
+        conversation_audience = window_request.model_copy(update={"excluded_ids": frozenset()})  # pm-lint: allow PM005 -- include current stimuli in the typed grant
+        conversations: list[ConversationContext] = []
+        for partner_id in guidance_partners:
+            partner_scopes = {source.scope for item, source in zip(stimuli, sources, strict=True)
+                              if item.entity_id == partner_id} or source_scopes or {RecordScope()}
+            if len(partner_scopes) == 1:
+                conversations.append(conversation_context(memory_view, partner_entity_id=partner_id,
+                    scope=next(iter(partner_scopes)), audience=conversation_audience))
         dialogue = candidates.dialogue
         # Older cycles or an explicit recall can bring in a rejected branch
         # independently of the current native tail. Apply the same boundary
@@ -874,6 +900,7 @@ class MainCogLoop(CognitiveWorkflow):
                     histories.append(history_selection)
         request = CycleRequest(
             minecraft_histories=tuple(histories),
+            conversations=tuple(conversations),
             images=tuple(captured_images[key] for key in sorted(captured_images)),
             interaction_source_ids=interaction_sources,
             workflow_request_source_ids=sorted(task_sources),
@@ -1186,7 +1213,8 @@ class MainCogLoop(CognitiveWorkflow):
             raise RuntimeError(f"Main cognition tick {tick} has no captured shard context.")
         if self._memory_view is None:
             raise RuntimeError(f"Main cognition tick {tick} lost its input snapshot.")
-        for source_id in request.shard_window.source_revisions():
+        conversation_ids = {key for context in request.conversations for key in context.source_ids()}
+        for source_id in set(request.shard_window.source_revisions()).union(conversation_ids):
             changes.expect_source(capture_source(self._memory_view, source_id, current_head=True))
         changes.expect_metadata_version("control_kind", "attention_focus", self._focus_family_revisions)
         if request.needs_history is not None:
@@ -1347,7 +1375,8 @@ class MainCogLoop(CognitiveWorkflow):
         duplicates = []
         reserved_sources = request.reserved_selection_sources()
         for dispatch in work.dispatches:
-            if reserved_sources.intersection(dispatch.stimulus_ids):
+            if (reserved_sources.intersection(dispatch.stimulus_ids)
+                    or reserved_sources.intersection(dispatch.answer_ids or ())):
                 rejected.append(dispatch.model_copy(update={"status": "rejected",
                     "rejection_reason": "Another workflow owns selection for this input."}))
                 continue
@@ -1396,6 +1425,7 @@ class MainCogLoop(CognitiveWorkflow):
             partner = partner_key(dispatch.group, request.user_entity_id)
             action_request = ActionRequest(
                 action_id=dispatch.action_id, workflow_name=dispatch.workflow_name, gwt_tick=tick,
+                answer_ids=dispatch.answer_ids if terminal_reply is None else None,
                 content=dispatch.content, arguments=dispatch.arguments, group=dispatch.group,
                 partner_entity_id=int(partner.ref) if partner is not None else None,
                 partner_name=shard_label(partner, request) if partner is not None else request.user_name,
@@ -1413,6 +1443,12 @@ class MainCogLoop(CognitiveWorkflow):
                 entity_contexts=[context for guidance in request.situational_guidance
                     if guidance.partner is not None and guidance.partner.entity_id == (int(partner.ref) if partner is not None else request.user_entity_id)
                     for context in guidance.partner.entity_contexts])
+            if dispatch.action_type == "Reply" and terminal_reply is None:
+                scopes = [context.key.scope for context in action_request.entity_contexts]
+                scopes.extend(view.get(item.knoxel_id).scope for item in action_stimuli)
+                action_request.conversation_frontier = capture_conversation_frontier(
+                    self._memory_view, partner_entity_id=action_request.partner_entity_id or request.user_entity_id,
+                    partner_name=action_request.partner_name, scopes=scopes or [RecordScope()])
             action = changes.create(ActionSchemaRecord(
                 content=dispatch.content,
                 action_type=ACTION_BY_NAME[dispatch.action_type],
@@ -1634,21 +1670,51 @@ class MainCogLoop(CognitiveWorkflow):
         return TerminalReconsideration(request=original,
             only_terminal_cause=dialogue_ids.issubset(item.knoxel_id for item in original.stimuli))
 
+    def _newer_speech_input(self, request: ActionRequest) -> int | None:
+        """Find the actual pending exchange that can replace an obsolete spoken move.
+
+        A new user input already has its own triage and cognition event. Interaction
+        will wait for that assessment, skip Critical or task-owned inputs, and
+        respect any previously selected silence. Never turn a receipt into work.
+        """
+        frontier = request.conversation_frontier
+        if (not self.interaction_enabled or frontier is None or request.action_origin != "main"
+                or request.task_receipt is not None or request.recovery_outcome):
+            return None
+        current = self.ghost.snapshot(capture=False)
+        try:
+            later = frontier.late_partner_lines(current)
+        except PartnerFrontierChanged:
+            # A change in the earlier evidence requires full reconsideration.
+            return None
+        if not later:
+            return None
+        source = current.get(later[-1])
+        if isinstance(source, Feature) and is_public_player_dialogue(source) and source.metadata.get("exchange_correlation"):
+            return source.id
+        return None
+
     def _stage_entity_reconsideration(self, changes: WriteBatch, request: ActionRequest, reason: str) -> Feature:
         """Retain selected intent and terminal task evidence as a new causal event."""
         if request.knoxel_id is None:
             raise ValueError("A deferred public action requires its durable action identity.")
         action = changes.view().get(request.knoxel_id)
         metadata = ActionMetadata.model_validate(action.metadata)
+        refresh_id = self._newer_speech_input(request)
         payload = EntityActionReconsideration(action_record_id=request.knoxel_id, request=request, reason=reason,
-                                              correlation_id=metadata.dispatch_correlation)
+                                              correlation_id=metadata.dispatch_correlation, refresh_input_id=refresh_id)
         task_evidence = ""
         if request.task_receipt:
             from workflows.public_speech.task_receipts import render_task_receipt
             task_evidence = "\nThe task already has this terminal receipt; do not execute it again:\n" + render_task_receipt(
                 request.task_receipt)
-        return changes.create(Feature(content=f"A selected public action awaits reconsideration: {reason}\n"
-            f"Original selected move: {request.content}{task_evidence}",
+        if refresh_id is not None:
+            content = f"An unsent reply expired. The next choice belongs to the conversation at #{refresh_id}."
+        elif request.action_origin == "main" and request.conversation_frontier is not None:
+            content = f"An unsent reply expired. {reason} Consider the partner's current wishes and any open question."
+        else:
+            content = f"A selected public action awaits reconsideration: {reason}\nOriginal selected move: {request.content}{task_evidence}"
+        return changes.create(Feature(content=content,
             feature_type=FeatureType.StateUpdate, interlocus=InterlocusType.PrivateInternal, causal=True,
             scope=action.scope, provenance=Provenance(source_kind=SourceKind.System, source_ref="entity.action_reconsider"),
             metadata={"entity_action_reconsideration": payload.model_dump(mode="json")},
@@ -1656,11 +1722,20 @@ class MainCogLoop(CognitiveWorkflow):
                 operation="entity.action_reconsider", parent_record_ids=[request.knoxel_id])))
 
     def _publish_entity_reconsideration(self, feature: Feature) -> None:
-        """Queue one distinct failure-of-direction cause, never the original input again."""
+        """Wake the newer exchange's owner or send the unresolved cause back to main."""
         if feature.id in self._published_entity_reconsiderations:
             return
         payload = EntityActionMetadata.model_validate(feature.metadata).entity_action_reconsideration
         self._published_entity_reconsiderations.add(feature.id)
+        if payload.refresh_input_id is not None:
+            source = self.ghost.snapshot({payload.refresh_input_id}, capture=False).get(payload.refresh_input_id)
+            if source.metadata.get("exchange_status") == "pending":
+                # The ordinary selector coalesces by ID. Target it directly so
+                # this wake-up cannot reclassify, appraise or execute a task twice.
+                trigger = InputSourcePayload(knoxel_id=source.id)
+                self.bus.put(new_envelope("user_input", "data", "user.input",
+                    str(source.metadata["exchange_correlation"]), trigger.model_dump(mode="json"), target="interaction"))  # pm-lint: allow PM007 -- targeted bus envelope
+            return
         self.bus.put(new_envelope(self.module_id, "data", "entity.action_reconsider",
             payload.correlation_id, {"knoxel_id": feature.id}))
 
@@ -1716,7 +1791,7 @@ class MainCogLoop(CognitiveWorkflow):
         if not isinstance(action, ActionSchemaRecord):
             raise TypeError("A selected direction requires its action record.")
         if request.action_origin == "main" and action.action_type == ActionType.Reply:
-            reason = self._stale_conversation_direction(request, scope=action.scope)
+            reason = self._stale_conversation_direction(request)
             if reason is not None:
                 return reason
         now = vclock.utcnow()
@@ -1730,7 +1805,7 @@ class MainCogLoop(CognitiveWorkflow):
                 return "This cycle's entity update changed the meaning that governed its selected action."
         return None
 
-    def _stale_conversation_direction(self, request: ActionRequest, *, scope: RecordScope) -> str | None:
+    def _stale_conversation_direction(self, request: ActionRequest) -> str | None:
         """Find partner dialogue that arrived after this cycle's frozen view.
 
         A newly committed utterance already owns its conversational move even
@@ -1743,23 +1818,15 @@ class MainCogLoop(CognitiveWorkflow):
         if frozen is None:
             raise ValueError("Current-direction acceptance requires the cycle's frozen memory view.")
         current = self.ghost.snapshot(capture=False)
-        partner_id = request.partner_entity_id
-        if partner_id is None:
-            partner_id = self.ghost.get_entity_id(self.ghost.get_user_name())
-        scopes = list(dict.fromkeys(context.key.scope for context in request.entity_contexts))
-        for stimulus in request.stimuli:
-            source = frozen.get(stimulus.knoxel_id) if stimulus.knoxel_id in frozen.revisions else current.get(stimulus.knoxel_id)
-            if source.scope not in scopes:
-                scopes.append(source.scope)
-        if not scopes:
-            scopes = [scope]
-        previous_input = latest_partner_input(frozen, partner_entity_id=partner_id,
-            partner_name=request.partner_name, scopes=scopes)
-        current_input = latest_partner_input(current, partner_entity_id=partner_id,
-            partner_name=request.partner_name, scopes=scopes)
-        if current_input != previous_input:
-            return (f"Partner input advanced from {previous_input} to {current_input} "
-                    "while this main decision was being calculated.")
+        frontier = request.conversation_frontier
+        if frontier is None:
+            raise ValueError("A main reply must retain its frozen conversation.")
+        partner_id = frontier.partner_entity_id
+        scopes = frontier.scopes
+        try:
+            frontier.validate_current(current)
+        except PartnerFrontierChanged as error:
+            return str(error)
         companion_name = self.ghost.get_companion_name()
         user_id = self.ghost.get_entity_id(self.ghost.get_user_name())
         for record in current.all_knoxels.values():

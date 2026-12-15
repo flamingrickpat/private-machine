@@ -25,7 +25,8 @@ from pm.memory.bash_view import MemoryBashTarget
 from pm.memory.dependencies import source_fingerprint
 from pm.memory.snapshot import GhostConflict
 from pm.memory.store import MemoryStore
-from pm.records.cycle_records import StimulusGroup
+from pm.records.conversation import ConversationChange
+from pm.records.cycle_records import ActionDecision, StimulusGroup
 from pm.records.cycle_state import CycleState, PersonaConfig
 from pm.records.enums import EntityClass, FeatureType
 from pm.records.global_workspace import GwtTurnRecord
@@ -40,10 +41,13 @@ from workflows.interaction.records import interaction_owned_sources, interaction
 from workflows.interaction.schemas import InteractionDecision, InteractionOutcome, InteractionReceipt, InteractionRequest
 from workflows.interaction.steps import prepare_work, selection_messages
 from workflows.main_cognition.host import MainCogLoop, MainCognitionOptions
+from workflows.main_cognition.phases.decide import conversation_instruction, decision_check
+from workflows.main_cognition.phases.route import group_of
 from workflows.main_cognition.schemas import ActionDispatch, RouteChoice, TriageItem, TriageResult
 from workflows.main_cognition.story_prefix import StoryPrefix
 from workflows.memory_consolidation.artifact_consolidation import Consolidator
 from workflows.public_speech.dependencies import PartnerFrontierChanged
+from workflows.public_speech.public_context import build_public_context
 from workflows.public_speech.publication import acknowledge_reply, commit_public_reply
 from workflows.public_speech.publication_control import ReplySuperseded
 from workflows.public_speech.user_input import UserInputProxy
@@ -100,13 +104,20 @@ class InteractionBoundaryTests(unittest.TestCase):
         correlation = self.input.submit(text, images=images)
         return self.classify(correlation, category)
 
-    def classify(self, correlation: str, category: str) -> Envelope:
+    def classify(self, correlation: str, category: str, *, question: str = "") -> Envelope:
         """Complete triage for an input that has already reached the store."""
         source = next(record for record in self.store.all_features
                       if record.metadata.get("exchange_correlation") == correlation)
         view = self.store.recovery_snapshot(capture=False)
         fingerprints = {source.id: source_fingerprint(source)}
+        changes: tuple[ConversationChange, ...] = ()
+        if question:
+            partner = self.store.get_entity_id("Jesse")
+            assert partner is not None
+            changes = (ConversationChange(partner_entity_id=partner, scope=source.scope, source_id=source.id,
+                action="open", matter_id=source.id, topic=question, weight=0.8),)
         self.control.accept_triage(EarlyTriageAssessment(source_ids=[source.id], source_fingerprints=fingerprints,
+            conversation_changes=changes,
             guidance_tick=self.store.states[-1].tick_id,
             evidence=TriageEvidence(record_fingerprints=fingerprints, commit_ids=sorted(view.commit_ids),
                                     current_head_ids=[source.id]),
@@ -137,6 +148,117 @@ class InteractionBoundaryTests(unittest.TestCase):
         receipts = interaction_receipts(reopened.recovery_snapshot(capture=False))
         self.assertEqual(receipts[request.cycle.stimuli[0].knoxel_id].outcome, InteractionOutcome.Quiet)
         self.assertEqual(reopened.applied_commits[result.commit_id], result)
+        self.assertEqual(reopened.snapshot().get(result.added_ids[-1]).sub_tick_id, 1)
+
+    def test_reply_uses_the_turn_of_its_selection_after_another_turn(self) -> None:
+        source = self.submit("The letter came from my sister.")
+        selection = self.request([source])
+        group = prepare_work(selection).state.stimulus_groups[0]
+        receipt = InteractionReceipt(selection_id=selection.selection_id, source_ids=group.stimulus_ids,
+            outcome=InteractionOutcome.Reply, decision=InteractionDecision(variants=["Acknowledge her sister."]),
+            route=RouteChoice(action_type="Reply", workflow_name="dialogue_story"),
+            dispatch=ActionDispatch(action_id="answer", action_type="Reply", workflow_name="dialogue_story",
+                group=group.key, stimulus_ids=group.stimulus_ids), dependencies=selection.dependencies)
+        accepted = self.module.accept_selection(receipt)
+        action_id = accepted.added_ids[0]
+        interim = self.store.begin_batch("separate-turn", embed=False)
+        interim.start_subtick(selection.dependencies.guidance_tick)
+        thought = interim.create(Feature(content="Another matter", feature_type=FeatureType.Thought))
+        self.store.commit(interim)
+        self.assertEqual(thought.sub_tick_id, 2)
+        reply_id = commit_public_reply(self.store, "Your sister.", source.correlation_id,
+            commit_id="delivered", action_origin="interaction", action_id=action_id)
+        assert reply_id is not None
+        view = self.store.snapshot()
+        self.assertEqual(view.get(reply_id).logical_position, (selection.dependencies.guidance_tick, 1))
+        self.assertEqual(view.get(action_id).logical_position, view.get(reply_id).logical_position)
+        self.assertGreater(view.commit_order(reply_id), view.commit_order(thought.id))
+
+    def test_delivered_choice_keeps_its_classification_after_abrupt_restart(self) -> None:
+        path = Path(self.directory.name) / "abrupt.db"
+        self.store.checkpoint = path
+        self.store.save()
+        first = self.classify(self.input.submit("Who wrote it?"), "Moderate", question="The author of the note")
+        selection = self.request([first])
+        group, = prepare_work(selection).state.stimulus_groups
+        source_id, = group.stimulus_ids
+        receipt = InteractionReceipt(selection_id=selection.selection_id, source_ids=group.stimulus_ids,
+            outcome=InteractionOutcome.Reply, decision=InteractionDecision(variants=["Say who wrote it."], answer_ids=[source_id]),
+            route=RouteChoice(action_type="Reply", workflow_name="dialogue_story"),
+            dispatch=ActionDispatch(action_id="named", action_type="Reply", workflow_name="dialogue_story",
+                group=group.key, stimulus_ids=group.stimulus_ids, answer_ids=[source_id]), dependencies=selection.dependencies)
+        self.module.accept_selection(receipt)
+        action = interaction_receipts(self.store.snapshot())[source_id].action_request
+        assert action is not None and action.knoxel_id is not None
+        context = build_public_context(self.store, action)
+        reply_id = commit_public_reply(self.store, "Your sister wrote it.", first.correlation_id,
+            commit_id="delivered-before-crash", action_id=action.knoxel_id, context=context,
+            addressee_entity_id=action.partner_entity_id)
+        assert reply_id is not None
+        acknowledge_reply(self.store, reply_id)
+        pending = self.submit("An unanswered follow-up.")
+        # No clean shutdown or save after either input.
+        reopened = MemoryStore.from_checkpoint(path)
+        view = reopened.recovery_snapshot(capture=False)
+        self.assertNotIn(InputSourcePayload.model_validate(pending.payload).knoxel_id, view.revisions)
+        self.assertEqual(interaction_receipts(view)[source_id].selection_id, receipt.selection_id)
+        self.assertEqual(view.get(action.knoxel_id).metadata["public_reply_id"], reply_id)
+        self.assertEqual(view.get(reply_id).metadata["publication_status"], "published")
+        self.assertEqual(view.get(reply_id).logical_position, view.get(action.knoxel_id).logical_position)
+
+    def test_partial_answer_keeps_a_matter_without_reactivating_the_original_request(self) -> None:
+        first = self.classify(self.input.submit("Who wrote it?"), "Moderate", question="The author of the note")
+        second = self.classify(self.input.submit("What next?"), "Moderate", question="The next activity")
+        selection = self.request([first, second])
+        work = prepare_work(selection)
+        group, = work.state.stimulus_groups
+        older, newer = group.stimulus_ids
+        self.assertEqual(decision_check(work, group).eligible_answer_ids, {older, newer})
+        self.assertIn('"answer_ids"', conversation_instruction(work, group))
+        receipt = InteractionReceipt(selection_id=selection.selection_id, source_ids=group.stimulus_ids,
+            outcome=InteractionOutcome.Reply, decision=InteractionDecision(variants=["Say who wrote it."], answer_ids=[older]),
+            route=RouteChoice(action_type="Reply", workflow_name="dialogue_story"),
+            dispatch=ActionDispatch(action_id="partial", action_type="Reply", workflow_name="dialogue_story",
+                group=group.key, stimulus_ids=group.stimulus_ids, answer_ids=[older]), dependencies=selection.dependencies)
+        self.module.accept_selection(receipt)
+        action = interaction_receipts(self.store.snapshot())[older].action_request
+        assert action is not None and action.knoxel_id is not None
+        context = build_public_context(self.store, action)
+        reply_id = commit_public_reply(self.store, "Your sister wrote it.", second.correlation_id,
+            commit_id="partial-delivered", action_id=action.knoxel_id, context=context,
+            addressee_entity_id=action.partner_entity_id)
+        assert reply_id is not None
+        acknowledge_reply(self.store, reply_id)
+        view = self.store.snapshot()
+        self.assertEqual(view.get(reply_id).metadata["answered_matter_ids"], [older])
+        self.assertEqual(view.get(older).metadata["exchange_status"], "resolved")
+        self.assertEqual(view.get(newer).metadata["exchange_status"], "pending")
+        followup = self.submit("I have a few more minutes.")
+        self.assertEqual(self.module.remaining_inputs([first, second, followup]), [followup])
+        self.assertEqual(self.module.coalesce_pending([followup]), [followup])
+        work = prepare_work(self.request([followup]))
+        conversation = work.state.workspace.shard(group.key).conversation
+        assert conversation is not None
+        self.assertEqual(list(conversation.matters), [newer])
+
+    def test_reserved_question_is_neither_a_main_answer_target_nor_the_routed_exchange(self) -> None:
+        marker = self.submit("A previous cause for reconsideration.")
+        fresh = self.classify(self.input.submit("Who wrote it?"), "Moderate", question="The author of the note")
+        selection = self.request([marker, fresh])
+        earlier, reserved = selection.cycle.stimuli
+        earlier.kind = "entity.action_reconsider"
+        selection.cycle.interaction_source_ids = [reserved.knoxel_id]
+        work = prepare_work(selection)
+        group, = work.state.stimulus_groups
+        self.assertEqual(group.correlation_id, fresh.correlation_id)
+        check = decision_check(work, group)
+        self.assertNotIn(reserved.knoxel_id, check.eligible_answer_ids)
+        self.assertNotIn("author of the note", conversation_instruction(work, group))
+        with self.assertRaisesRegex(ValueError, "listed answer_ids"):
+            invalid = InteractionDecision(variants=["Answer."], answer_ids=[reserved.knoxel_id])
+            InteractionDecision.model_validate_json(invalid.model_dump_json(), context=check)  # pm-lint: allow PM007 -- verify model answer on the wire
+        decision = ActionDecision(group=group.key, stimulus_ids=[earlier.knoxel_id])
+        self.assertEqual(group_of(work, decision).correlation_id, marker.correlation_id)
 
     def test_completed_main_appraisal_does_not_steal_ordinary_selection(self) -> None:
         envelope = self.submit("New ordinary input.")

@@ -105,6 +105,24 @@ class Interaction(CognitiveWorkflow):
             if any(owners[key].selection_id != selection_id for key in receipt.source_ids):
                 raise ReplySuperseded("A newer ordinary choice superseded this selected reply.")
 
+    def unsent_reply(self, receipt: InteractionReceipt) -> bool:
+        """Only a live pending action can return its old inputs to the selector.
+
+        A reply may have deliberately left a question open. Once that action
+        commits, the matter survives as context without renewing permission
+        to act on the earlier message. The caller holds the store lock.
+        """
+        if receipt.outcome != InteractionOutcome.Reply:
+            return False
+        request = receipt.action_request
+        if request is None or request.knoxel_id is None:
+            raise ValueError("An accepted reply must identify its action.")
+        action = self.ghost.get_knoxel_by_id(request.knoxel_id)
+        if action is None:
+            raise ValueError(f"Missing action {request.knoxel_id} for accepted selection {receipt.selection_id}.")
+        state = ActionMetadata.model_validate(action.metadata)
+        return state.dispatch_status == "pending" and state.public_reply_id is None
+
     def refresh_selection(self, selection_id: str) -> None:
         """Queue unresolved original causes when their selected direction becomes stale."""
         if not selection_id:
@@ -117,6 +135,8 @@ class Interaction(CognitiveWorkflow):
                 # A newer accepted selection already owns every original cause.
                 return
             receipt = matches[0]
+            if not self.unsent_reply(receipt):
+                return
             pending = [view.get(key) for key in receipt.source_ids
                        if view.get(key).metadata.get("exchange_status") == "pending"]
         for source in pending:
@@ -143,7 +163,7 @@ class Interaction(CognitiveWorkflow):
                     continue
                 if source_id in receipts:
                     receipt = receipts[source_id]
-                    if receipt.outcome != InteractionOutcome.Reply:
+                    if not self.unsent_reply(receipt):
                         continue
                     stale = self.cognitive_control.reconsideration_required()
                     if not stale:
@@ -216,15 +236,16 @@ class Interaction(CognitiveWorkflow):
             scopes = [view.get(item.knoxel_id).scope for item in base.cycle.stimuli]
             sources = {InputSourcePayload.model_validate(item.payload).knoxel_id: item for item in batch}
             for source_id, receipt in interaction_receipts(view).items():
-                if receipt.outcome != InteractionOutcome.Reply or source_id in sources:
+                if source_id in sources or receipt.dependencies.partner_entity_id != partner_id:
                     continue
                 source = view.get(source_id)
-                if (receipt.dependencies.partner_entity_id != partner_id or source.scope not in scopes
-                        or source.metadata.get("exchange_status") != "pending"):
+                if source.scope not in scopes or source.metadata.get("exchange_status") != "pending":
+                    continue
+                if not self.unsent_reply(receipt):
                     continue
                 sources[source_id] = new_envelope(self.module_id, "data", "user.input",
                     str(source.metadata["exchange_correlation"]), {"knoxel_id": source_id})
-            return [sources[source_id] for source_id in sorted(sources)]
+            return [sources[source_id] for source_id in sorted(sources.keys(), key=view.commit_order)]
 
     def _select_batch(self, batch: list[Envelope]) -> None:
         """Retry provider output, or coalesce a source conflict with queued newer input."""
@@ -309,10 +330,14 @@ class Interaction(CognitiveWorkflow):
                 source_dependencies.update(record.record_id for record in selection.records)
             dependencies = capture_dependencies(view, sorted(source_dependencies),
                 guidance_tick=previous.tick_id, critical_epoch=self.cognitive_control.publication_epoch(),
-                partner_entity_id=partner, scopes=[view.get(key).scope for key in source_ids], selected_through_id=max(source_ids),
+                partner_entity_id=partner, scopes=[view.get(key).scope for key in source_ids],
+                selected_through_id=view.latest_committed(source_ids),
                 entity_contexts=[context for guidance in base.cycle.situational_guidance
                                  if guidance.partner is not None for context in guidance.partner.entity_contexts])
             identity_text = json.dumps(base.source_fingerprints, sort_keys=True)
+            if dependencies.conversation_frontier is None:
+                raise ValueError("An ordinary selection must capture the conversation it read.")
+            identity_text += dependencies.conversation_frontier.input_digest
             identity_text += str(dependencies.critical_epoch)
             identity_text += "".join(context.projected_meaning_fingerprint for context in dependencies.entity_contexts)
             identity_text += "".join(source.fingerprint for source in dependencies.sources)
@@ -369,6 +394,7 @@ class Interaction(CognitiveWorkflow):
                    for key in receipt.source_ids):
                 raise ReplySuperseded("Every source of this ordinary choice already has a public reply.")
             batch = self.ghost.begin_batch(receipt.selection_id, embed=False)
+            batch.start_subtick(receipt.dependencies.guidance_tick)
             batch.preserve_on_recovery()
             batch.depend_on([source.record_id for source in receipt.dependencies.sources],
                             manifest={"kind": "interaction", "dependencies": receipt.dependencies.model_dump(mode="json")})
@@ -414,7 +440,8 @@ class Interaction(CognitiveWorkflow):
                 group = prepare_work(self._request).state.stimulus_groups[0]
                 reply = ActionDispatch(action_id=receipt.selection_id + ":reply", workflow_name="dialogue_story",
                     action_type="Reply", content="Answer the partner while the proposed work awaits a decision.",
-                    group=group.key, correlation_id=request.correlation_id, stimulus_ids=receipt.source_ids, status="dispatched")
+                    group=group.key, correlation_id=request.correlation_id, stimulus_ids=receipt.source_ids,
+                    answer_ids=receipt.decision.answer_ids, status="dispatched")
                 receipt = receipt.model_copy()
                 receipt.outcome = InteractionOutcome.Reply
                 receipt.dispatch = reply
@@ -440,6 +467,8 @@ class Interaction(CognitiveWorkflow):
                     gwt_tick=receipt.dependencies.guidance_tick,
                     presentation=dispatch.presentation, workspace="\n".join((request.runtime_orientation, request.state_summary)),
                     action_origin="interaction", interaction_selection_id=receipt.selection_id,
+                    conversation_frontier=receipt.dependencies.conversation_frontier,
+                    answer_ids=dispatch.answer_ids,
                     workflow_deferred=receipt.reconsider_after_reply,
                     interaction_dependencies=receipt.dependencies, entity_contexts=list(receipt.dependencies.entity_contexts))
                 action = batch.create(ActionSchemaRecord(content=dispatch.content, action_type=ActionType(dispatch.action_type),

@@ -57,6 +57,7 @@ from workflows.main_cognition.csm_view import Embedder
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.dispatch import resolve_prerequisites, resolve_same_cycle
 from workflows.main_cognition.phases.decide import available_workflows, group_part
+from workflows.main_cognition.phases.intake import group_stimuli
 from workflows.main_cognition.phases.model import complete, phase_prompts
 from workflows.main_cognition.phases.selection_input import additional_memories
 from workflows.main_cognition.phases.triage import CATEGORIES
@@ -105,8 +106,16 @@ def stable_action_id(dispatch: ActionDispatch, index: int) -> str:
 
 
 def group_of(work: CycleWork, decision: ActionDecision) -> StimulusGroup:
-    """Return the stimulus group of a decision. A decision without its group is a bug and raises."""
-    return next(group for group in work.state.stimulus_groups if group.key == decision.group)
+    """Recompute attribution when another owner took part of the original group."""
+    group = next(group for group in work.state.stimulus_groups if group.key == decision.group)
+    if group.stimulus_ids == decision.stimulus_ids:
+        return group
+    selected = [item for item in work.request.stimuli if item.knoxel_id in decision.stimulus_ids]
+    request = work.request.model_copy(update={"stimuli": selected})  # pm-lint: allow PM005 -- Pydantic copy of a typed cycle request
+    remaining = group_stimuli(request)
+    if len(remaining) != 1 or remaining[0].key != group.key:
+        raise ValueError("A routed decision must still belong to its selected stimulus group.")
+    return remaining[0]
 
 
 def render_group_stimuli(work: CycleWork, group: StimulusGroup) -> str:
@@ -226,7 +235,7 @@ def routed_decisions(work: CycleWork, answers: list[RouteAnswer]) -> list[Routed
     routed: list[RoutedDecision] = []
     for decision, answer in zip(work.state.decisions, answers, strict=True):
         group = group_of(work, decision)
-        routed.append(RoutedDecision(group=group.key, stimulus_ids=list(decision.stimulus_ids),
+        routed.append(RoutedDecision(group=group.key, stimulus_ids=list(decision.stimulus_ids), answer_ids=decision.answer_ids,
                                      correlation_id=group.correlation_id, decision=decision.text,
                                      route=RouteChoice(action_type=answer.action_type, workflow_name=answer.workflow_name,
                                          arguments=answer.arguments, presentation=answer.presentation, reasoning=answer.reasoning)))
@@ -256,6 +265,7 @@ def action_dispatches(routes: list[RoutedDecision], decision_tick: int) -> list[
             workflow_name=answer.workflow_name, action_type=answer.action_type, content=item.decision,
             arguments=decision_goal_arguments(answer.workflow_name, answer.arguments),
             presentation=deepcopy(answer.presentation),
+            answer_ids=item.answer_ids if answer.action_type == "Reply" else None,
             group=item.group, stimulus_ids=list(item.stimulus_ids), correlation_id=item.correlation_id)
         dispatch.action_id = stable_action_id(dispatch, index)
         if dispatch.workflow_name == "memory_reconsolidation" and not dispatch.arguments.run_id:

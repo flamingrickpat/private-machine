@@ -37,7 +37,7 @@ from workflows.entity_context.schemas import EntityContextView
 from workflows.entity_context.projection import EntityContextChanged, validate_entity_context
 from workflows.main_cognition.cycle_commits import active_goal_texts
 from workflows.public_speech.dependencies import (
-    InteractionContextChanged, WorkDependencies, capture_dependencies, validate_dependencies,
+    ConversationFrontier, InteractionContextChanged, WorkDependencies, capture_dependencies, validate_dependencies,
 )
 from workflows.public_speech.situational_guidance import (
     SituationalGuidance, build_situational_guidance, render_situational_guidance,
@@ -250,6 +250,9 @@ class PublicContext(BaseModel):
         description="Meaning guards for historical guidance, without requiring it to remain current authority.")
     user_frontier: int | None = None
     stimulus_user_ids: list[int] = Field(default_factory=list[int])
+    conversation_frontier: ConversationFrontier | None = None
+    answer_ids: list[int] | None = None
+    answered_matter_ids: list[int] = Field(default_factory=list[int])
     task_receipt: TaskReceipt | None = None
     minecraft_history: MinecraftHistorySelection | None = None
 
@@ -338,9 +341,9 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
     records are the evidence. Without it, the evidence holds the stimuli,
     the startup events, and the disclosed private state only.
 
-    ``late_ids`` are partner dialogue records that arrived after the cycle
-    chose the action. They join the stimulus set, so the reply resolves them
-    and the commit guard covers them.
+    A conversational choice preserves its original partner frontier. Later
+    messages must be considered before the writer may speak. A task may still
+    carry confirmed reminders of its original request.
     """
     from workflows.main_cognition.schemas import ActionMetadata, ActionRequest
     request = request or ActionRequest()
@@ -350,6 +353,8 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         except EntityContextChanged as error:
             raise InteractionContextChanged(str(error)) from error
     view = ghost.snapshot()
+    if request.conversation_frontier is not None:
+        request.conversation_frontier.validate_current(view)
     action = view.get(request.knoxel_id) if request.knoxel_id is not None else None
     metadata = ActionMetadata.model_validate(action.metadata) if action is not None else ActionMetadata()
     if metadata.dispatch_status == "deferred":
@@ -505,6 +510,20 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
                 and record.interlocus == InterlocusType.Public and record.provenance is not None
                 and record.provenance.source_kind in {SourceKind.User, SourceKind.Agent}):
             partner_inputs.append(key)
+    answered_matter_ids: list[int] = []
+    if request.answer_ids is not None:
+        matters: set[int] = set()
+        for item in request.shards:
+            conversation = item.shard.conversation
+            if conversation is None or conversation.partner_entity_id != request.partner_entity_id:
+                continue
+            if request.conversation_frontier is None or conversation.scope not in request.conversation_frontier.scopes:
+                raise ValueError("A conversational answer must retain its original audience.")
+            matters.update(conversation.matters)
+        if not set(request.answer_ids).issubset(matters.union(partner_inputs)):
+            raise ValueError("An answer can only address this partner's selected turns or open questions.")
+        answered_matter_ids = [key for key in request.answer_ids if key in matters]
+        ids.update(request.answer_ids)
     guidance = build_situational_guidance(view, as_of_utc=vclock.utcnow(),
         companion_name=ghost.get_companion_name(), user_name=ghost.get_user_name(),
         partner_entity_id=request.partner_entity_id,
@@ -563,7 +582,11 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         input_record_ids=list(view.revisions), input_commit_ids=sorted(view.commit_ids),
         head_ids=sorted(ids & set(view.all_knoxels)),
         source_fingerprints={key: source_fingerprint(view.get(key)) for key in ids if key in view.revisions},
-        user_frontier=max(users, default=None), task_receipt=request.task_receipt.model_copy(deep=True) if request.task_receipt is not None else None,
+        user_frontier=(request.conversation_frontier.latest_partner_input_id if request.conversation_frontier is not None
+                       else view.latest_committed(users) if users else None),
+        conversation_frontier=request.conversation_frontier,
+        answer_ids=request.answer_ids, answered_matter_ids=answered_matter_ids,
+        task_receipt=request.task_receipt.model_copy(deep=True) if request.task_receipt is not None else None,
         stimulus_user_ids=partner_inputs, minecraft_history=history,
         state_tick=state.tick_id if state is not None else None,
         situational_guidance=guidance,

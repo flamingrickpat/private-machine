@@ -30,7 +30,6 @@ from workflows.main_cognition.phases.model import complete, phase_prompts
 from workflows.main_cognition.schemas import (
     ActionArguments,
     AppraisalAffect,
-    DecisionCheck,
     InhibitionVerdict,
     RouteChoice,
 )
@@ -109,7 +108,8 @@ def selection_messages(work: CycleWork, prefix: StoryPrefix, *, later_reply: str
         "This is an ordinary exchange after the accepted main context above. "
         "Choose whether to continue this conversation, stay quiet, or seek reconsideration. "
         "Earlier immediate purposes may already be fulfilled by delivered speech. "
-        "Follow the newest partner turn instead of repeating those purposes. "
+        "Consider the newest turn together with unanswered questions. A follow-up can keep a question open. "
+        "An unsent intention can be dropped, combined with a fresh answer or reconsidered. "
         "guidance_disposition is follow, decline, or suspend for this exchange. "
         "If the current situation makes prior guidance unsuitable, explain that mismatch in guidance_reason. "
         "This local choice does not rewrite durable intentions or establish a permanent wait. "
@@ -148,13 +148,13 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
     prefix = StoryPrefix(work, group=group.key, settings=role_model(context.runtime).render_settings(),
         capture_settings=role_model(context.runtime).capture_settings("interaction"))
     messages = selection_messages(work, prefix, later_reply=request.later_reply)
-    check = DecisionCheck(workflow_names=[item.name for item in decide.available_workflows(work)])
+    check = decide.decision_check(work, group)
     try:
         answer = complete(context, messages, InteractionDecision, validation_context=check)
     except AnswerAttemptsExhausted as error:
         context.kernel_data.joinpath("interaction-decision-rejected.txt").write_text(format_error(error), encoding="utf-8")
         answer = decide.retained_decision(InteractionDecision, error, check)
-        if not answer.variants and request.later_reply is None:
+        if not answer.variants and request.later_reply is None and not check.eligible_answer_ids:
             answer = InteractionDecision(variants=["Answer the partner's latest message from the available evidence."])
     original = answer
     selection = decide.review_selection(context, work, group, original, messages, InteractionDecision, check)
@@ -164,7 +164,7 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
         return quiet_receipt(request, original, selection)
     source_ids = [item.knoxel_id for item in request.cycle.stimuli]
     work.state.decisions = [ActionDecision(group=group.key, text=answer.variants[0],
-        variants=list(answer.variants), stimulus_ids=source_ids)]
+        variants=list(answer.variants), stimulus_ids=source_ids, answer_ids=answer.answer_ids)]
     work = route.select_routes(context, work)
     choice = work.routes[0].route
     classified_start = classified_minecraft_start(request.cycle, choice)

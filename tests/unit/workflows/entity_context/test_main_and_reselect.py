@@ -20,6 +20,7 @@ from pm import vclock
 from pm.bus.bus import BusSystem
 from pm.bus.envelopes import Envelope, new_envelope
 from pm.context_render.story import record_view
+from pm.context_render.window import ShardContextCandidates, ShardContextRequest
 from pm.memory.bash_view import MemoryBashEnvironment, MemoryBashTarget
 from pm.memory.dependencies import capture_source
 from pm.memory.store import MemoryStore
@@ -46,6 +47,9 @@ from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
 from workflows.main_cognition.entity_updates import EntityActionMetadata, prepare_entity_beliefs
 from workflows.main_cognition.host import MainCogLoop, MainCognitionOptions
 from workflows.main_cognition.phases.intake import start
+from workflows.main_cognition.phases.appraise import apply_needs, before_appraisal
+from workflows.main_cognition.needs_contract import NeedsAnswer
+from workflows.main_cognition.needs_evidence import build_packet
 from workflows.main_cognition.schemas import ActionDispatch, ActionRequest, BeliefUpdate, CorrectionCheck, PendingDispatch, RouteChoice, Stimulus, TriageItem, TriageResult
 from workflows.public_speech.public_context import build_public_context
 from workflows.public_speech.situational_guidance import build_situational_guidance
@@ -72,6 +76,10 @@ class MainBoundary(MainCogLoop):
                                        for key in self._stimulus_ids}
         work.request.memory_trace = self._retrieve(work.request.stimuli, environment.ghost_view,
             [environment.ghost_view.get(key) for key in self._stimulus_ids]).trace
+        audience = ShardContextRequest(companion_name=work.request.companion_name, user_name=work.request.user_name,
+            main_tick=self.ghost.current_tick_id, as_of_utc=work.request.cycle_time,
+            excluded_ids=frozenset(self._stimulus_ids))
+        work.request.shard_window = ShardContextCandidates.read(environment.ghost_view, audience).capture()
         self.invocation_id = "main-boundary-" + str(len(self.ghost.states))
         self.publish_output(work.model_dump(mode="json"), [envelope])
 
@@ -332,16 +340,20 @@ class MainAndReselectTests(unittest.TestCase):
 
     def reconsider(self, batch: list[Envelope], *, action_type: Literal["Reply", "ToolCallAndReply"] = "Reply") -> None:
         self.main.last_environment = MemoryBashTarget(self.store).open("reconsider")
-        work = start(CycleRequest.model_validate(self.main.prepare_input(batch)))
-        group, = work.state.stimulus_groups
-        work.experience.text = "Considering what Jesse asked."
-        work.experience.record_id = -2
-        work.dispatches = [ActionDispatch(action_id="reconsidered", action_type=action_type,
+        cycle = start(CycleRequest.model_validate(self.main.prepare_input(batch)))
+        # A finished cycle carries an explicit appraisal even when no axis moved.
+        current = before_appraisal(cycle)
+        packet = build_packet(cycle, current.state_needs)
+        apply_needs(cycle, cycle.appraisal, packet, NeedsAnswer(changes=[]), prestate=current)
+        group, = cycle.state.stimulus_groups
+        cycle.experience.text = "Considering what Jesse asked."
+        cycle.experience.record_id = -2
+        cycle.dispatches = [ActionDispatch(action_id="reconsidered", action_type=action_type,
             workflow_name="dialogue_story" if action_type == "Reply" else "minecraft",
             content="Answer Jesse." if action_type == "Reply" else "Check the path to the bridge.",
             group=group.key, stimulus_ids=group.stimulus_ids,
             correlation_id=group.correlation_id, status="dispatched")]
-        self.main.publish_output(work.model_dump(mode="json"), batch)
+        self.main.publish_output(cycle.model_dump(mode="json"), batch)  # pm-lint: allow PM007 -- finished-kernel wire contract
 
     def test_fresh_dialogue_keeps_old_admission_in_history_only(self) -> None:
         marker = self.defer_task_reply(TaskReceipt(workflow_name="minecraft", run_id="dig",
@@ -422,6 +434,25 @@ class MainAndReselectTests(unittest.TestCase):
         self.assertEqual(PendingDispatch.model_validate(action.metadata).dispatch_payload.gwt_tick, self.store.states[-1].tick_id)
         self.assertEqual(sum(event.topic == "entity.action_reconsider" for event in self.events), 1)
         self.assertEqual(sum(work.request.stimuli[0].knoxel_id in state.claimed_ids() for state in self.store.states), 1)
+
+    def test_overtaken_speech_wakes_only_the_newer_local_exchange(self) -> None:
+        self.main.interaction_enabled = True
+        first = self.submit("Who wrote the note?")
+        frozen = self.target.open("question")
+        cycle = self.work(first, frozen, reply=True)
+        followup = self.submit("That can wait. What next?")
+        self.events.clear()
+        self.main.accept_boundary(cycle, first, frozen)
+        self.assertFalse(any(item.topic in {"entity.action_reconsider", "action.request"} for item in self.events))
+        wake, = [item for item in self.events if item.topic == "user.input"]
+        self.assertEqual(wake.correlation_id, followup.correlation_id)
+        self.assertEqual(wake.target, "interaction")
+        self.assertFalse(self.main.accepts(wake))
+        self.assertEqual(wake.payload, followup.payload)
+        marker, = [item for item in self.store.all_features if "entity_action_reconsideration" in item.metadata]
+        saved = EntityActionMetadata.model_validate(marker.metadata).entity_action_reconsideration
+        self.assertEqual(saved.refresh_input_id, InputSourcePayload.model_validate(followup.payload).knoxel_id)
+        self.assertNotIn(saved.request.content, marker.content)
 
     def test_own_staged_entity_correction_defers_old_direction_and_updates_shard(self) -> None:
         first = self.submit("I cannot answer for now.")

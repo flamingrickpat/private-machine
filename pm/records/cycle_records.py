@@ -42,6 +42,7 @@ class ActionDecision(BaseModel):
     group: ShardKey = Field(default_factory=ShardKey)
     text: str = ""
     variants: list[str] = Field(default_factory=list)
+    answer_ids: list[int] | None = None
     stimulus_ids: list[int] = Field(default_factory=list)
 
 
