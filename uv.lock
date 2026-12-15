@@ -698,11 +698,11 @@ wheels = [
 
 [[package]]
 name = "json-repair"
-version = "0.64.1"
+version = "0.64.10"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/0b/d8/aed287ba5549e07f9688e88ba3e531cb41c966c6c44980d05e5560020b7b/json_repair-0.64.1.tar.gz", hash = "sha256:7640f80e70c15862ad262cabe91d20afc3248f3187a9811b8c8d0fddd2d62f19", size = 54226, upload-time = "2026-10-19T09:38:37.711Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a1/9c/1128b9589faeeafe8781d681b41e48cd50bec29f55be83f6ac735aa98db7/json_repair-0.64.10.tar.gz", hash = "sha256:5ecac863042edc067673a6d94f900c8f52840346107068e5f03422c84ce1666d", size = 57551, upload-time = "2026-12-01T04:36:53.051Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/14/ba/af2d648f80e4c6400c2e596a79c4fab71be8c0690d15c2c0ea3eac66df1e/json_repair-0.64.1-py3-none-any.whl", hash = "sha256:1e1022f8d9b5a24433f7e28c2ee5c4ef42256e11ff0eef8abf7cad17fc8b9e0a", size = 52649, upload-time = "2026-10-19T09:38:36.295Z" },
+    { url = "https://files.pythonhosted.org/packages/6e/11/8cc9e39ff1c5766904ae793a054690831bab32ca314bc0da6fd325e92893/json_repair-0.64.10-py3-none-any.whl", hash = "sha256:4e2bc466cae5f6846b539d6c582f1346a6328f0a4894a7a05942a56bde10a4ea", size = 55822, upload-time = "2026-12-01T04:36:51.675Z" },
 ]
 
 [[package]]
@@ -1172,10 +1172,11 @@ compiler-study = [
 
 [[package]]
 name = "pm-workflows"
-version = "0.7.5"
-source = { git = "https://github.com/flamingrickpat/pm-workflows.git?branch=main#d9fab7fbdd6da5da3cec75e72032f877de52d551" }
+version = "0.7.6"
+source = { git = "https://github.com/flamingrickpat/pm-workflows.git?branch=main#1d1b7358d2a39caac6541c4861ab2d0257cef959" }
 dependencies = [
     { name = "httpx" },
+    { name = "json-repair" },
     { name = "pm-coder" },
     { name = "pydantic-ai-slim", extra = ["mcp", "openai"] },
     { name = "pyyaml" },
