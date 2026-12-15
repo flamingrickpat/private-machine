@@ -48,7 +48,8 @@ from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.concurrency import wait_model_futures
 from pm.llm.role_model import role_model
 from pm.llm.structured import JsonOutputError, extract_json
-from pm.records.cycle_records import ActionDecision, ActionDispatchRef, StimulusGroup
+from pm.records.cycle_records import ActionDecision, ActionDispatchRef, ActionPlan, StimulusGroup
+from pm.records.media import IMAGE_TAG
 from pm.records.workspace import ShardKey
 from pm.utils.llm_validation import format_error
 from workflows.inference_settings import DECISION_WORKERS
@@ -56,7 +57,7 @@ from workflows.main_cognition import expectations
 from workflows.main_cognition.csm_view import Embedder
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.dispatch import resolve_prerequisites, resolve_same_cycle
-from workflows.main_cognition.phases.decide import available_workflows, group_part
+from workflows.main_cognition.phases.decide import available_workflows, decision_sources, group_part
 from workflows.main_cognition.phases.intake import group_stimuli
 from workflows.main_cognition.phases.model import complete, phase_prompts
 from workflows.main_cognition.phases.selection_input import additional_memories
@@ -143,9 +144,16 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
     """Return the shared story prefix and then the routing instruction for one decision as the last turn."""
     request = work.request
     group = group_of(work, decision)
+    chosen = decision.text
+    plan = decision.plan
+    if plan is not None:
+        chosen = IMAGE_TAG.sub("[picture reference]", plan.private_description())
+        originals = [f"{item.record_id}  {item.label}" for item in decision_sources(work, group)
+                     if item.original and item.record_id in plan.evidence_ids]
+        chosen += "\nOriginal sources cited for this choice\n" + ("\n".join(originals) or "(none)")
     values = RouteTemplateValues(
         part=group_part(work, prompts, prefix, group),
-        decision=decision.text,
+        decision=chosen,
         stimuli=render_group_stimuli(work, group),
         memories=render_memories(work, prefix),
         goals=render_goal_changes(work.goals) if work.goals.changes else "(none)",
@@ -169,7 +177,10 @@ def route(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix: 
                       if item.knoxel_id in decision.stimulus_ids and
                       (item.kind in {"user.input", "minecraft.world", "workflow.question", "workflow.event"}
                        or changed_goal and item.kind == "thought.created")}
+    group = group_of(work, decision)
     check = RouteCheck(workflow_names=[item.name for item in available_workflows(work)],
+        plan=decision.plan, recipient=shard_label(group.key, work.request) if group.key.kind == "entity" else "",
+        known_fact_ids=frozenset(item.record_id for item in decision_sources(work, group) if item.original),
         visible_run_ids=frozenset(run.run_id for run in runs if run.run_id),
         updatable_run_ids=frozenset(run.run_id for run in runs if run.run_id and run.updates_open
             and run.state in {"running", "accepted", "waiting_for_input"}),
@@ -235,14 +246,20 @@ def routed_decisions(work: CycleWork, answers: list[RouteAnswer]) -> list[Routed
     routed: list[RoutedDecision] = []
     for decision, answer in zip(work.state.decisions, answers, strict=True):
         group = group_of(work, decision)
+        plan = decision.plan
         routed.append(RoutedDecision(group=group.key, stimulus_ids=list(decision.stimulus_ids), answer_ids=decision.answer_ids,
-                                     correlation_id=group.correlation_id, decision=decision.text,
+                                     correlation_id=group.correlation_id, decision=decision.text, plan=plan,
                                      route=RouteChoice(action_type=answer.action_type, workflow_name=answer.workflow_name,
                                          arguments=answer.arguments, presentation=answer.presentation, reasoning=answer.reasoning)))
         if answer.parallel_inquiry:
             related = answer.arguments.related_run_id or answer.arguments.run_id
+            inquiry = None
+            if plan is not None:
+                inquiry = ActionPlan(situation=plan.situation, action=answer.parallel_inquiry,
+                    intended_effect="Obtain a private observation for the open question.",
+                    evidence_ids=plan.evidence_ids)
             routed.append(RoutedDecision(group=group.key, stimulus_ids=list(decision.stimulus_ids),
-                correlation_id=group.correlation_id, decision=answer.parallel_inquiry,
+                correlation_id=group.correlation_id, decision=answer.parallel_inquiry, plan=inquiry,
                 route=RouteChoice(action_type="ToolCall", workflow_name="assistant",
                                   arguments=ActionArguments(related_run_id=related),
                                   reasoning="Independent observation selected with the task.")))
@@ -262,7 +279,7 @@ def action_dispatches(routes: list[RoutedDecision], decision_tick: int) -> list[
         if answer.action_type in QUIET_ACTIONS:
             continue
         dispatch = ActionDispatch(
-            workflow_name=answer.workflow_name, action_type=answer.action_type, content=item.decision,
+            workflow_name=answer.workflow_name, action_type=answer.action_type, content=item.decision, plan=item.plan,
             arguments=decision_goal_arguments(answer.workflow_name, answer.arguments),
             presentation=deepcopy(answer.presentation),
             answer_ids=item.answer_ids if answer.action_type == "Reply" else None,

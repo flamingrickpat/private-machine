@@ -13,7 +13,7 @@ from pm.context_render.budget import evidence_excerpt
 from pm.context_render.turns import Turn
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.role_model import role_model
-from pm.records.cycle_records import ActionDecision
+from pm.records.cycle_records import ActionPlan
 from pm.runs.role_io import write_report
 from pm.utils import yaml_util
 from pm.utils.llm_validation import format_error
@@ -95,6 +95,7 @@ def quiet_receipt(request: InteractionRequest, original: InteractionDecision,
     if inhibition is not None and inhibition.verdict is InhibitionVerdict.SILENCE and not decision.variants:
         decision = decision.model_copy()
         decision.variants = list(original.variants)
+        decision.plans = original.plans
     outcome = InteractionOutcome.Quiet
     if decision.guidance_disposition != GuidanceDisposition.Follow:
         outcome = InteractionOutcome.Reconsider
@@ -117,13 +118,13 @@ def selection_messages(work: CycleWork, prefix: StoryPrefix, *, later_reply: str
         "the proposed task or requests status, an update, or cancellation of their existing run. "
         "Ideas, hypotheticals, questions about capability and your own initiatives do not qualify. "
         "Keep consequential task choices available for main cognition.\n"
-        "The story writer receives your chosen variant verbatim. Give only the move you want performed. "
+        "The story writer receives your chosen action verbatim. Give only the move you want performed there. "
         "For an ordinary reply write a single short imperative sentence, usually under 20 words. "
         "Keep the purpose, any requested facts and essential constraints. Omit your reasoning, "
         "recaps and incidental details, even as examples of what to avoid. "
         "Repeated background details carry no obligation to mention them again. "
-        "Example after a concert: \"variants\": [\"Admit you loved the encore, a little sheepishly.\"]. "
-        "Example when choosing silence: \"variants\": []. Never write an instruction to stay quiet as a variant. "
+        "Example action after a concert: \"Admit you loved the encore, a little sheepishly.\" "
+        "Choose silence with \"plans\": []. Never write an instruction to stay quiet as an action. "
         "Return the JSON object alone.")
     if later_reply is not None:
         # The decision template is filled after this text is appended. Keep
@@ -132,7 +133,7 @@ def selection_messages(work: CycleWork, prefix: StoryPrefix, *, later_reply: str
         quoted = excerpt.replace("{", "{{").replace("}", "}}")
         exchange_instruction += (
             "\nYou are revisiting older input. You already answered a later message from this partner. "
-            "Read your own words below. If they cover the older request, return variants=[] and stay quiet. "
+            "Read your own words below. If they cover the older request, return plans=[] and stay quiet. "
             "An unanswered part, a distinct personal question or unfinished requested work can still matter. "
             "In that case choose only what remains, without repeating your report. "
             f"\nYour later reply was {quoted!r}")
@@ -155,7 +156,11 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
         context.kernel_data.joinpath("interaction-decision-rejected.txt").write_text(format_error(error), encoding="utf-8")
         answer = decide.retained_decision(InteractionDecision, error, check)
         if not answer.variants and request.later_reply is None and not check.eligible_answer_ids:
-            answer = InteractionDecision(variants=["Answer the partner's latest message from the available evidence."])
+            answer = InteractionDecision(plans=(ActionPlan(
+                situation="There is a new message from the partner.",
+                action="Answer the partner's latest message from the available evidence.",
+                intended_effect="The partner receives a grounded response to this turn.",
+                evidence_ids=tuple(key for key in group.stimulus_ids if key in check.evidence_ids)),))
     original = answer
     selection = decide.review_selection(context, work, group, original, messages, InteractionDecision, check)
     answer = selection.proposal
@@ -163,8 +168,7 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
     if not answer.variants or (inhibition is not None and inhibition.verdict is InhibitionVerdict.SILENCE):
         return quiet_receipt(request, original, selection)
     source_ids = [item.knoxel_id for item in request.cycle.stimuli]
-    work.state.decisions = [ActionDecision(group=group.key, text=answer.variants[0],
-        variants=list(answer.variants), stimulus_ids=source_ids, answer_ids=answer.answer_ids)]
+    work.state.decisions = [answer.action_decision(group)]
     work = route.select_routes(context, work)
     choice = work.routes[0].route
     classified_start = classified_minecraft_start(request.cycle, choice)
@@ -193,7 +197,6 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
         if classified_start is not None:
             classified_source_id = source_ids[0]
             dispatch.arguments = classified_start
-            dispatch.content = classified_start.instructions
         dispatch.action_id = request.selection_id + ":workflow"
         outcome = InteractionOutcome.WorkflowAction
     elif choice.action_type in {"Idle", "Ignore"} and answer.guidance_disposition == GuidanceDisposition.Follow:

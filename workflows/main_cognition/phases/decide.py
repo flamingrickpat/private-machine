@@ -9,7 +9,7 @@ still awaiting a decision and gives the feeling, the subjective experience,
 the causal codelet percepts in the self shard and the group shard, the goals,
 and the current receipts for managed work.
 
-Each call returns zero or ``DECISION_VARIANTS`` decision texts. A decision
+Each call returns zero or ``DECISION_VARIANTS`` grounded alternatives. A decision
 is a recommendation to the character in the story, in the character's voice
 and attitude, for example "He has dodged choosing four times. Call him a
 coward for it, then admit that you like the story unfinished too." It holds
@@ -53,7 +53,8 @@ from pm.context_render.turns import Role, Turn
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from pm.llm.concurrency import wait_model_futures
-from pm.records.cycle_records import ActionDecision, StimulusGroup
+from pm.records.cycle_records import StimulusGroup
+from pm.records.media import IMAGE_TAG
 from pm.records.workspace import SELF_SHARD, ShardKey
 
 from workflows.inference_settings import DECISION_WORKERS
@@ -130,8 +131,8 @@ def group_stimuli(work: CycleWork, group: StimulusGroup, prefix: StoryPrefix | N
     """Point to this decision's events. The story can also contain events reserved for other work."""
     if prefix is not None and prefix.render_input.window is not None:
         references = new_event_references(work, prefix)
-        return "\n".join(references[key] for key in group.stimulus_ids) or "(nothing new)"
-    return render_story(work.records, group.stimulus_ids, with_id=False) or "(nothing new)"
+        return "\n".join(f"{references[key]} id={key}" for key in group.stimulus_ids) or "(nothing new)"
+    return render_story(work.records, group.stimulus_ids, with_id=True) or "(nothing new)"
 
 
 def group_percepts(work: CycleWork, group: StimulusGroup) -> str:
@@ -152,11 +153,64 @@ def group_percepts(work: CycleWork, group: StimulusGroup) -> str:
     return "\n".join(f"- {line}" for line in lines) or "(none)"
 
 
+@dataclass(frozen=True, slots=True)
+class DecisionSource:
+    """A citable input. Only original observations, receipts or earlier reports can ground a deliberate lie."""
+
+    record_id: int
+    label: str
+    original: bool = False
+
+
+def decision_sources(work: CycleWork, group: StimulusGroup) -> tuple[DecisionSource, ...]:
+    """Build the same small evidence index for choice, validation and routing."""
+    request = work.request
+    reserved = request.reserved_selection_sources()
+    sources: dict[int, DecisionSource] = {}  # pm-lint: allow PM004 -- deduplicate records shared by the current event and body
+    for event in request.stimuli:
+        key = event.knoxel_id
+        if key in group.stimulus_ids and key > 0 and key not in reserved:
+            world = work.records[key].feature_type == "WorldEvent"
+            sources[key] = DecisionSource(key, "Current event", world)
+    if request.latest_body_observation_id and request.latest_body_observation:
+        key = request.latest_body_observation_id
+        # A citation index grants no additional images. The story prefix owns the actual media.
+        observation = evidence_excerpt(IMAGE_TAG.sub("[picture reference]", request.latest_body_observation), 360)
+        sources[key] = DecisionSource(key, f"Latest body observation {observation!r}", True)
+    for run in request.managed_runs:
+        if run.state == "completed" and run.outcome_id and run.outcome:
+            key = run.outcome_id
+            sources[key] = DecisionSource(key, f"Recorded outcome of {run.run_id}", True)
+    if group.key.kind == "entity":
+        partner = int(group.key.ref)
+        if request.shard_window is not None:
+            prior = [row for row in request.shard_window.dialogue if row.partner_id == partner
+                     and row.speaker_id == partner and row.record_id not in reserved
+                     and row.record_id not in group.stimulus_ids]
+            for row in prior[-4:]:
+                # Another agent's utterance remains attributable history. Only user reports establish a
+                # known fact here, matching the public speech evidence check.
+                sources[row.record_id] = DecisionSource(row.record_id,
+                    f"Earlier words of {row.speaker} at {row.timestamp.isoformat()}", partner == request.user_entity_id)
+        for memory in work.selected_memories:
+            key = memory.knoxel_id
+            if key in reserved or key in sources or key in group.stimulus_ids or key <= 0:
+                continue
+            if memory.evidence_role == "user_report" and work.records[key].dialogue_partner_id == partner:
+                report = evidence_excerpt(IMAGE_TAG.sub("[picture reference]", memory.text), 110)
+                sources[key] = DecisionSource(key, f"Earlier report {report!r}", True)
+    return tuple(sources.values())
+
+
 def decision_check(work: CycleWork, group: StimulusGroup) -> DecisionCheck:
     """Offer the same scoped answer targets to main cognition and local selection."""
-    check = DecisionCheck(workflow_names=[item.name for item in available_workflows(work)])
+    sources = decision_sources(work, group)
+    check = DecisionCheck(workflow_names=[item.name for item in available_workflows(work)],
+        evidence_ids=frozenset(item.record_id for item in sources),
+        known_fact_ids=frozenset(item.record_id for item in sources if item.original))
     if group.key.kind != "entity":
         return check
+    check.recipient = shard_label(group.key, work.request)
     conversation = work.state.workspace.shard(group.key).conversation
     current = {item.knoxel_id for item in work.request.stimuli
                if item.knoxel_id in group.stimulus_ids and item.kind == "user.input"}
@@ -188,7 +242,7 @@ def conversation_instruction(work: CycleWork, group: StimulusGroup) -> str:
         for item in work.request.stimuli:
             if item.knoxel_id in targets and item.knoxel_id in group.stimulus_ids:
                 lines.append(f"Current turn #{item.knoxel_id} {evidence_excerpt(item.text, 240)!r}")
-        lines.append(f'Include "answer_ids" alongside "variants". Choose IDs from {sorted(targets)}. '
+        lines.append(f'Include "answer_ids" alongside "plans". Choose IDs from {sorted(targets)}. '
                      "Use only the IDs your spoken move directly addresses. For an open question use its "
                      "opening ID. Leave it out if you change subject, postpone or merely acknowledge presence. "
                      "Include the concrete point to answer in your direction to the writer. Keep IDs out of it. "
@@ -221,6 +275,10 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
         template += "\n\n" + assessment.decision_evidence()
     if exchange_instruction:
         template += "\n\n" + exchange_instruction
+    sources = decision_sources(work, group)
+    labels = "\n".join(f"{item.record_id}  {item.label}" + (" [original source]" if item.original else "")
+                       for item in sources) or "(none)"
+    template += "\n\nAvailable evidence IDs for this choice\n" + labels.replace("{", "{{").replace("}", "}}")
     conversation = conversation_instruction(work, group)
     if conversation:
         template += "\n\n" + conversation.replace("{", "{{").replace("}", "}}")
@@ -333,8 +391,7 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
             selections = wait_model_futures(futures, session.cancel)
     answers = [selection.accepted for selection in selections]
     work.state.decisions = [
-        ActionDecision(group=group.key, text=answer.variants[0], variants=list(answer.variants),
-                       stimulus_ids=list(group.stimulus_ids), answer_ids=answer.answer_ids)
+        answer.action_decision(group)
         for group, answer in zip(groups, answers, strict=True) if answer.variants]
     for group, selection in zip(groups, selections, strict=True):
         if selection.inhibition is not None:

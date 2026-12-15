@@ -25,6 +25,7 @@ from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.generation import GenerationSettings, ResponseFormat, ResponseSchema
 from pm.llm.prompt_compiler import CompilerRuntime
 from pm.records.cycle_records import StimulusGroup
+from pm.records.media import IMAGE_TAG
 from pm.runs.review import FindingSeverity
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.rendering import render_managed_runs
@@ -129,7 +130,12 @@ class MoveCase(BaseModel):
             rows.append(Candidate(key=item.key, source="event" if item.current else "history",
                 required=item.current, record_id=item.record_id, event_time=item.at,
                 turn=Turn(Role.User,f"[{item.key}] {item.kind.value} at {stamp}: {item.text}")))
-        proposed = "\n".join(self.proposal.variants)
+        if self.proposal.plans:
+            proposed = "\n".join(IMAGE_TAG.sub("[picture reference]", plan.private_description())
+                                 for plan in self.proposal.plans)
+            proposed += "\nQuote a clause only from the action. The private situation and desired effect are context."
+        else:
+            proposed = "\n".join(self.proposal.variants)
         rows.append(Candidate(key="proposal", source="proposal", required=True,
                               turn=Turn(Role.User, "Proposed move for this group\n" + proposed + "\n\nDoes this move chase an unanswered question, repeat a delivered purpose, violate a stated quiet boundary, or act on a superseded task? Judge this proposed move only.")))
         return BuildSnapshot(invocation_id=self.invocation, phase="move_review", state_revision=0, scope=self.ghost,

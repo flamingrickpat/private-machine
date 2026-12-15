@@ -24,6 +24,7 @@ from pydantic import (
 from pm.constants import CODELET_BUDGET_DEFAULT, CODELET_BUDGET_MAX, DECISION_VARIANTS, EXPECTATION_COUNT
 from pm.records.mental_state import AppraisalGeneral, AppraisalSocial, FullMentalState, StateEmotions, StateNeeds
 from pm.records.codelet_records import StructureRelation
+from pm.records.cycle_records import ActionDecision, ActionPlan, StimulusGroup
 from pm.records.global_workspace import ShardChange
 from pm.context_render.story import RecordView
 from pm.records.workspace import ShardKey, WorkspaceShard
@@ -146,6 +147,7 @@ class ActionDispatch(BaseModel):
     workflow_name: str = ""
     action_type: str = "Reply"
     content: str = ""
+    plan: ActionPlan | None = None
     arguments: ActionArguments = Field(default_factory=ActionArguments)
     depends_on: list[str] = Field(default_factory=list[str])
     requires_completed: list[str] = Field(default_factory=list[str])
@@ -214,6 +216,7 @@ class ActionRequest(BaseModel):
     action_id: str = ""
     workflow_name: str = ""
     content: str = ""
+    plan: ActionPlan | None = None
     arguments: ActionArguments = Field(default_factory=ActionArguments)
     group: ShardKey = Field(default_factory=ShardKey)
     partner_entity_id: int | None = None
@@ -975,11 +978,14 @@ class DecisionCheck(BaseModel):
 
     workflow_names: list[str] = Field(default_factory=list[str])
     eligible_answer_ids: frozenset[int] = frozenset()
+    evidence_ids: frozenset[int] = frozenset()
+    recipient: str = ""
+    known_fact_ids: frozenset[int] = frozenset()
     allow_imperfect: bool = False
 
 
 class DecisionAnswer(BaseModel):
-    """The answer of one decide call: zero or ``DECISION_VARIANTS`` decision texts.
+    """One complete plan per alternative. Old captures only contain ``variants``.
 
     An empty list means that the character does nothing about this group.
     A choice to stay silent or to wait is a decision too, and the route
@@ -990,11 +996,22 @@ class DecisionAnswer(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    plans: tuple[ActionPlan, ...] = ()
     variants: list[str] = Field(default_factory=list[str])
     answer_ids: list[int] | None = None
 
+    def action_decision(self, group: StimulusGroup) -> ActionDecision:
+        """Both selection paths choose the first complete alternative."""
+        return ActionDecision(group=group.key, text=self.variants[0], variants=self.variants,
+                              plans=self.plans, stimulus_ids=group.stimulus_ids, answer_ids=self.answer_ids)
+
     @model_validator(mode="after")
     def _story_words(self, info: ValidationInfo) -> Self:
+        if self.plans:
+            choices = [plan.action for plan in self.plans]
+            if self.variants and self.variants != choices:
+                raise ValueError("Keep each action in its own plan. Omit variants.")
+            self.variants = choices
         if info.context is None:
             # A stored decision may have been retained after generation exhausted its wording checks.
             return self
@@ -1005,12 +1022,21 @@ class DecisionAnswer(BaseModel):
             if not self.variants or not set(self.answer_ids).issubset(check.eligible_answer_ids):
                 raise ValueError("Only select listed answer_ids for a spoken move. For silence return an empty list.")
             self.answer_ids = list(dict.fromkeys(self.answer_ids))
+        if "plans" not in self.model_fields_set or (self.variants and not self.plans):
+            raise ValueError("Return plans with situation, action, intended_effect and evidence_ids.")
+        for plan in self.plans:
+            if not check.evidence_ids.issuperset(plan.evidence_ids) or (check.evidence_ids and not plan.evidence_ids):
+                raise ValueError("Cite one or more listed sources in evidence_ids, or [] when none are listed.")
+            if plan.deception is not None and not plan.permits_deception(check.recipient, check.known_fact_ids):
+                raise ValueError("Deliberate deception must name the current recipient and cite original sources "
+                                 "among this plan's evidence_ids. Otherwise omit deception.")
         if check.eligible_answer_ids and self.variants and self.answer_ids is None:
             if not check.allow_imperfect:
                 raise ValueError("Include answer_ids for the questions this move addresses, or [] if none.")
             self.answer_ids = []
         if check.allow_imperfect:
-            self.variants = [text.strip() for text in self.variants if text.strip()][:DECISION_VARIANTS]
+            self.plans = self.plans[:DECISION_VARIANTS]
+            self.variants = self.variants[:DECISION_VARIANTS]
             return self
         if len(self.variants) not in (0, DECISION_VARIANTS):
             raise ValueError(f"Write exactly {DECISION_VARIANTS} decision variants, or an empty list.")
@@ -1039,6 +1065,9 @@ class RouteCheck(BaseModel):
     player_body_requests: dict[str, int] = Field(default_factory=dict[str, int])
     partner_sources: frozenset[int] = frozenset()
     change_sources: frozenset[int] = frozenset()
+    plan: ActionPlan | None = None
+    recipient: str = ""
+    known_fact_ids: frozenset[int] = frozenset()
 
 
 class RouteChoice(BaseModel):
@@ -1079,6 +1108,21 @@ class RouteAnswer(RouteChoice):
         check = info.context if info.context is not None else RouteCheck()
         if not isinstance(check, RouteCheck):
             raise TypeError("Route validation requires RouteCheck.")
+        if self.presentation.mode == "deceive" and info.context is not None:
+            plan = check.plan
+            if (self.action_type != "Reply" or plan is None or plan.deception is None
+                    or not plan.permits_deception(check.recipient, check.known_fact_ids)):
+                raise ValueError("Deception requires an explicit decision to mislead this recipient and cited "
+                                 "original facts for this reply. Otherwise use candid or withhold.")
+            intent = plan.deception
+            self.presentation = Presentation(mode="deceive", known_fact_ids=list(intent.known_fact_ids),
+                purpose=f"{plan.intended_effect} Intended impression for {intent.recipient}: {intent.false_impression}")
+        elif info.context is not None:
+            # The router cannot inject unrelated memory IDs or decorate a candid reply with a new purpose.
+            if self.presentation.mode == "withhold":
+                self.presentation.known_fact_ids = []
+            else:
+                self.presentation = Presentation()
         args = self.arguments
         if (self.action_type == "Reply" and not self.workflow_name and not args.model_fields_set
                 and "dialogue_story" in check.workflow_names):
@@ -1173,6 +1217,7 @@ class RoutedDecision(BaseModel):
     stimulus_ids: list[int] = Field(default_factory=list[int])
     correlation_id: str = ""
     decision: str = ""
+    plan: ActionPlan | None = None
     answer_ids: list[int] | None = None
     route: RouteChoice = Field(default_factory=RouteChoice)
 
@@ -1294,6 +1339,8 @@ class ManagedRunView(BaseModel):
     revision: int = 0
     applied_revision: int = 0
     updates_open: bool = True
+    outcome: str = ""
+    outcome_id: int | None = None
 
 
 class GoalRecordView(BaseModel):

@@ -10,7 +10,7 @@ state needs to connect a dispatch to its group.
 """
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 from pm.records.workspace import ShardKey
 
@@ -31,6 +31,44 @@ class StimulusGroup(BaseModel):
     category: str = ""
 
 
+class IntendedDeception(BaseModel):
+    """The specific false impression the companion chose to give one recipient."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+
+    recipient: str = Field(min_length=1)
+    false_impression: str = Field(min_length=1)
+    known_fact_ids: tuple[PositiveInt, ...] = Field(min_length=1)
+
+
+class ActionPlan(BaseModel):
+    """One private alternative. Its intended effect is neither a prediction nor a receipt."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+
+    situation: str = Field(min_length=1)
+    action: str = Field(min_length=1)
+    intended_effect: str = Field(min_length=1)
+    evidence_ids: tuple[PositiveInt, ...]
+    deception: IntendedDeception | None = None
+
+    def private_description(self) -> str:
+        """Keep the choice and its grounds together for private review and routing."""
+        lines = [f"Situation: {self.situation}", f"Action: {self.action}", f"Intended effect: {self.intended_effect}",
+                 f"Evidence IDs: {list(self.evidence_ids)}"]
+        if self.deception is not None:
+            lines.append(f"Chosen false impression for {self.deception.recipient}: {self.deception.false_impression}")
+            lines.append(f"Known fact IDs: {list(self.deception.known_fact_ids)}")
+        return "\n".join(lines)
+
+    def permits_deception(self, recipient: str, original_ids: frozenset[int]) -> bool:
+        """A recipient or evidence change invalidates the previously chosen exception."""
+        intent = self.deception
+        return (intent is not None and intent.recipient.casefold() == recipient.casefold()
+                and original_ids.issuperset(intent.known_fact_ids)
+                and set(self.evidence_ids).issuperset(intent.known_fact_ids))
+
+
 class ActionDecision(BaseModel):
     """The in-character decision of one cycle for one stimulus group.
 
@@ -42,8 +80,18 @@ class ActionDecision(BaseModel):
     group: ShardKey = Field(default_factory=ShardKey)
     text: str = ""
     variants: list[str] = Field(default_factory=list)
+    plans: tuple[ActionPlan, ...] = ()
     answer_ids: list[int] | None = None
     stimulus_ids: list[int] = Field(default_factory=list)
+
+    @property
+    def plan(self) -> ActionPlan | None:
+        """Selection takes the first alternative. Older cycles only saved the text."""
+        if not self.plans:
+            return None
+        if self.plans[0].action != self.text:
+            raise ValueError("The chosen action no longer matches its private plan.")
+        return self.plans[0]
 
 
 class ActionDispatchRef(BaseModel):

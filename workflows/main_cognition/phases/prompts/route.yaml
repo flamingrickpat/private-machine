@@ -136,9 +136,12 @@ user_template: |
     a new question. A completed request for one teasing answer is not a lasting wish to falsify later recall. A new
     factual recall question asks for the retained fact; do not repeat an older requested joke.
   - For withhold, keep a purpose and a shareable_summary without copying the private thought.
-  - For deceive, keep a purpose and known_fact_ids from supplied original evidence. Do not choose deception to excuse
-    missing evidence or a false task-success report. A requested deliberately wrong codeword is a bounded teasing
-    presentation: choose its purpose and the original known_fact_ids now, and keep the real codeword.
+  - Infer presentation only from the chosen action. A request to lie, a past pretense and a desired effect each
+    leave the choice open. If the action says to stop pretending, use candid.
+  - Use deceive only for a Reply when the chosen action deliberately misleads this recipient and lists a chosen
+    false impression with known fact IDs. Carry forward only that impression and its original sources.
+    A question alone cannot establish its answer. If the actual fact is unavailable, preserve uncertainty.
+    Never invent a purpose to excuse a false report.
   - A fact-check question needs uncertainty when authoritative evidence is absent. Model knowledge alone cannot verify
     an external technical explanation or treatment.
 

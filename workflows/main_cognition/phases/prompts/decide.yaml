@@ -52,15 +52,29 @@ user_template: |
   Private interpretations and feelings cannot establish a new partner reaction by repeating it.
   Direct new evidence can correct an older interpretation. A timer alone supplies no new partner observation.
 
-  Write the choice as a recommendation to the character, like a director's note to an actor: address {companion_name}
+  Write the action as a recommendation to the character, like a director's note to an actor. Address {companion_name}
   as "you", in one to three sentences. Make it concrete enough to act on: what to do or say, and in which attitude.
   For example: "He has dodged choosing four times. Call him a coward for it, then admit that you like the story
   unfinished too."
   Do not write {companion_name}'s spoken words or the reply itself. A later part of the story writes the words.
   Use only the words of the story. Do not name tools, systems, or the parts of the mind.
-  If {companion_name} does nothing at all about {part}, answer with an empty list.
-
-  Return one JSON object. Give "variants" exactly {variants} entries or an empty array.
+  Return one JSON object with "plans", an array of exactly {variants} choices. Use "plans": [] if you do nothing.
+  Each choice is an object with four required fields.
+  - "situation" states in one sentence what you know and what you still haven't checked. For physical questions, use
+    the latest body observation and relevant worker outcomes before anyone's guesses. Distinguish the state
+    you observed from what caused it or who changed it. Preserve whether someone asked, guessed or reported.
+  - "action" gives only your recommendation. If you choose harm or deception, state exactly how and toward whom
+    in this private direction.
+  - "intended_effect" names the specific change or state you want to preserve. For deception include exactly
+    what you want the other person to believe. A desired effect still needs to happen.
+  - "evidence_ids" lists the relevant integer IDs from the available evidence below. Cite at least one if
+    available, otherwise use []. Include the actual observation or outcome when making a claim about it.
+    Keep IDs out of the three prose fields.
+  Only when you deliberately choose to mislead the current partner in a reply, add "deception" inside that
+  choice. Give this object "recipient" (the partner's name), "false_impression" (the precise false belief you
+  intend) and "known_fact_ids" (IDs marked original source, also in evidence_ids, establishing the true fact).
+  Otherwise omit deception. A request to lie, a joke, uncertainty, withholding or an earlier bluff alone doesn't
+  make this your choice. A question cannot establish its answer.
   Include any additional fields requested below in the same object.
 
 # How a stimulus group reads in the story, by group kind.
