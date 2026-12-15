@@ -17,6 +17,7 @@ from typing import Literal, Self, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from pm.context_render.recent_experience import RecentExperience
 from pm.memory.dependencies import SourceDependency
 from pm.records.base import RecordScope
 from pm.records.mental_state import FullMentalState
@@ -738,6 +739,8 @@ class InnerRequest(BaseModel):
     main_frame_age_ticks: int = 0
     active_goal_records: list[GoalView] = Field(default_factory=list[GoalView])
     pending_expectations: list[ExpectationView] = Field(default_factory=list[ExpectationView])
+    recent_experience: RecentExperience | None = Field(default=None,
+        description="Passive dialogue and body context for this operation. It grants no new triggers or citations.")
     recent_thoughts: list[RecentThoughtView] = Field(default_factory=list[RecentThoughtView])
     candidates: list[ThoughtCandidate] = Field(default_factory=list[ThoughtCandidate])
     trigger_candidates: list[TriggerCandidate] = Field(default_factory=list[TriggerCandidate])

@@ -26,12 +26,13 @@ from workflows.inner_thought.schemas import (
     AttentionCandidate, InnerRequest, NominationBatch, ParkedInquiryOffer, PrivateAttentionContext,
     ThoughtAttentionDecision, ThoughtCandidate, ThoughtJudgments, ThoughtNomination,
 )
-from workflows.inner_thought.stage_runner import stage_manifest
-from workflows.inner_thought.stages.nominate.steps import (
-    build_messages as nomination_messages, load_prompts as nomination_prompts, validate_nominations,
+from pm.context_render.prompt import RenderSettings
+from workflows.inner_thought.stage_runner import PrivateStage, STAGES_DIR
+from workflows.inner_thought.stages.nominate.rendering import (
+    render_nomination, load_prompts as nomination_prompts, validate_nominations,
 )
-from workflows.inner_thought.stages.trigger.steps import (
-    AttentionStageRequest, build_attention_messages, load_prompts as attention_prompts,
+from workflows.inner_thought.stages.trigger.rendering import (
+    AttentionStageRequest, render_private_attention, load_prompts as attention_prompts,
 )
 
 
@@ -41,7 +42,8 @@ class NominationAttentionTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.path = Path(directory.name) / "nominations.pickle"
+        self.settings = RenderSettings(context_window=32000, input_fraction=0.8, reserved_output_tokens=2048)
+        self.path = Path(directory.name) / "ghost.db"
         self.store = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"), checkpoint=self.path)
         batch = self.store.begin_batch("sources", embed=False)
         self.observer = batch.create(Entity(content="Spamuel", aliases=[], entity_class=EntityClass.Self))
@@ -169,12 +171,12 @@ class NominationAttentionTests(unittest.TestCase):
             resume_after_utc=None, deadline_elapsed=False, available_evidence_ids=(self.source.id,))
         context = PrivateAttentionContext(candidates=(), parked=(offer,), pending_input_ids=(self.source.id,),
             accepted_focus=None, active_intention_ids=(), attention_summary="New input competes for attention.")
-        messages = build_attention_messages(AttentionStageRequest(request=request, attention=context),
-            attention_prompts())
-        system, user = str(messages[0].content), str(messages[1].content)
-        self.assertIn("parked", system)
+        prompt = render_private_attention(AttentionStageRequest(request=request, attention=context),
+                                          attention_prompts(), self.settings)
+        user = prompt.raw_text
+        self.assertIn("parked", user)
         self.assertIn("parked_receipt_id", user)
-        self.assertIn("available_evidence_ids", user)
+        self.assertIn(f"available evidence ({self.source.id},)", user)
         self.assertIn("feasibility_check", user)
 
     def test_nomination_and_attention_prompts_keep_separate_schema_and_source_contracts(self) -> None:
@@ -185,15 +187,16 @@ class NominationAttentionTests(unittest.TestCase):
         invalid = proposals.model_copy(update={"nominations": (self.nomination.model_copy(update={"evidence_ids": (999,)}),)})
         with self.assertRaisesRegex(ValueError, "outside the frozen request"):
             validate_nominations(request, invalid)
-        self.assertTrue(stage_manifest("nominate").is_file())
-        messages = nomination_messages(request, nomination_prompts())
-        self.assertIn("separate attention stage", str(messages[0].content))
-        self.assertIn(self.source.content, str(messages[1].content))
+        self.assertTrue((STAGES_DIR / PrivateStage.Nominate / "nominate.workflow.md").is_file())
+        prompt = render_nomination(request, nomination_prompts(), self.settings)
+        self.assertIn("separate attention stage", prompt.raw_text)
+        self.assertIn(self.source.content, prompt.raw_text)
         context = PrivateAttentionContext(candidates=(), pending_input_ids=(self.source.id,),
             accepted_focus=None, active_intention_ids=(), attention_summary="New input competes for attention.")
-        attention = build_attention_messages(AttentionStageRequest(request=request, attention=context), attention_prompts())
-        self.assertIn("pending_input_ids", str(attention[1].content))
-        self.assertIn("dismiss", str(attention[1].content))
+        attention = render_private_attention(AttentionStageRequest(request=request, attention=context),
+                                             attention_prompts(), self.settings)
+        self.assertIn("Pending input IDs", attention.raw_text)
+        self.assertIn("dismiss", attention.raw_text)
 
 
 if __name__ == "__main__":

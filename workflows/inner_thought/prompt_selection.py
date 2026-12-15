@@ -217,6 +217,8 @@ def private_frame(request: InnerRequest, settings: RenderSettings) -> str:
         feeling = describe_mental_state(request.mental_state, name=request.companion_name)
         lines.append(f"Last accepted feelings ({request.mental_state_age_seconds:.0f}s ago, background only). "
                      + evidence_excerpt(feeling, field_chars))
+    if request.recent_experience is not None and request.recent_experience.text:
+        lines.append(request.recent_experience.text)
     if request.inspection and request.inspection.runtime_orientation:
         lines.append(request.inspection.runtime_orientation)
     if request.context_limits:
