@@ -154,7 +154,7 @@
     {
       "id": 12,
       "title": "Expand codelets and wire missing mental-state behavior",
-      "description": "Pathways, fresh percepts, dialogue evidence and codelet scheduling are covered in dev/work_items/cognition-integration.md and dev/work_items/codelet-momentum.md. Needs appraisal and backtesting are in dev/work_items/needs-appraisal.md with local evidence under .runtime/needs-appraisal/. Emotion formulas and matched replays are in dev/work_items/emotion-formulas.md and .runtime/emotion-formulas/. Behavior testing on fresh simulation data remains open.",
+      "description": "Pathways, fresh percepts, dialogue evidence and codelet scheduling are covered in dev/work_items/cognition-integration.md and dev/work_items/codelet-momentum.md. Needs appraisal and backtesting are in dev/work_items/needs-appraisal.md with local evidence under .runtime/needs-appraisal/. Emotion formulas and matched replays are in dev/work_items/emotion-formulas.md and .runtime/emotion-formulas/. The December 15 text and Minecraft regressions, verified fixes and eight open design questions are in dev/work_items/regression-1215.md. Local evidence is in private-machine-serious-artifacts at 092dad9 and .runtime/fixes1215/. Long-run behavior remains open.",
       "status": "doing"
     },
     {
