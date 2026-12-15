@@ -21,10 +21,20 @@ from pydantic import BaseModel
 from pm.constants import Sampler
 from pm.context_render.compiler import ResolvedSpec, TaskContract
 from pm.context_render.compiler.retrieval import ReviewedRetrieval
-from pm.context_render.compiler_deployment import BundleService, DeploymentBinding, ReviewedLayout
+from pm.context_render.compiler_deployment import (
+    BundleService,
+    DeploymentBinding,
+    ReviewedLayout,
+)
 from pm.context_render.compiler_trace import TraceStore
 from pm.llm.activation import ModelActivation
-from pm.llm.config import Connection, ModelConfig, compiler_route, load_config, resolve_connection
+from pm.llm.config import (
+    Connection,
+    ModelConfig,
+    compiler_route,
+    load_config,
+    resolve_connection,
+)
 from pm.llm.generation import GenerationSettings, ResponseFormat, ResponseSchema
 from pm.llm.prompt_compiler import CompilerRuntime, schema_digest
 from pm.llm.session import ModelSession
@@ -35,16 +45,39 @@ from simulation.studies.targets import StudyAgent
 from workflows.input_triage import inspection
 from workflows.input_triage.compiler import TRIAGE_SPEC, TriageTarget
 from workflows.input_triage.schemas import InputTriageRequest
-from workflows.main_cognition import percept_conversion, vignette
-from workflows.main_cognition.phases import event_selection, memory_selection, move_review, structure_binder
-from workflows.main_cognition.phases.selection_input import CycleDecisionInput, EVENT_TRIAGE, MEMORY_SELECTION
+from workflows.main_cognition import needs_agent, percept_conversion, vignette
+from workflows.main_cognition.needs_contract import NeedsPacket
+from workflows.main_cognition.phases import (
+    event_selection,
+    memory_selection,
+    move_review,
+    structure_binder,
+)
+from workflows.main_cognition.phases.selection_input import (
+    EVENT_TRIAGE,
+    MEMORY_SELECTION,
+    CycleDecisionInput,
+)
 from workflows.main_cognition.phases.triage import TRIAGE_CONTEXT_WINDOW_TOKENS
-from workflows.minecraft.goal_handoff import HANDOFF_RECIPE, HANDOFF_TASK, GoalHandoffRequest
+from workflows.minecraft.goal_handoff import (
+    HANDOFF_RECIPE,
+    HANDOFF_TASK,
+    GoalHandoffRequest,
+)
 from workflows.minecraft_project.acceptance import GoalDecision
 from workflows.public_speech.claim_review import (
-    CLAIM_SPEC, CLAIM_TASK, ClaimAnswer, ClaimRequest, review_generation,
+    CLAIM_SPEC,
+    CLAIM_TASK,
+    ClaimAnswer,
+    ClaimRequest,
+    review_generation,
 )
-from workflows.tool_call.terminal_report import TERMINAL_RECIPE, TERMINAL_TASK, TerminalAssessment, TerminalReportCase
+from workflows.tool_call.terminal_report import (
+    TERMINAL_RECIPE,
+    TERMINAL_TASK,
+    TerminalAssessment,
+    TerminalReportCase,
+)
 
 
 def optimizer_config(path: Path) -> ModelConfig:
@@ -128,6 +161,10 @@ class WorkflowRole:
             case StudyAgent.Vignette:
                 scene = vignette.VignetteRequest.model_validate_json(body)
                 return cls(vignette.VIGNETTE_TASK, vignette.VignetteAnswer, vignette.VIGNETTE_SPEC, instruction, scene.ghost_id)
+            case StudyAgent.Needs:
+                needs = NeedsPacket.model_validate_json(body)
+                return cls(needs_agent.NEEDS_TASK, needs_agent.GroundedNeedsAnswer, needs_agent.NEEDS_SPEC,
+                           needs_agent.NEEDS_GENERATION, needs.ghost_id)
             case _:
                 raise ValueError(f"{agent} is exported for review by its own workflow.")
 

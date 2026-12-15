@@ -1,4 +1,4 @@
-import { api, make, link, stamp, count } from "./investigation-ui.js";
+import { api, make, link, stamp, count, pretty } from "./investigation-ui.js";
 import { renderInvestigation } from "./investigations.js";
 import { renderChat } from "./chat.js";
 import { renderSavedReviews } from "./reality-check.js";
@@ -190,11 +190,11 @@ async function overview(signal) {
     const a = link(
       "",
       isStudy ? "optimization" : "agents",
-      isStudy ? { study: event.key } : { agent: "input_triage", build: event.key },
+      isStudy ? { study: event.key } : { agent: event.agent, build: event.key },
     );
     a.className = "list-row";
     a.append(
-      make("strong", isStudy ? "Optimization" : "Input triage"),
+      make("strong", isStudy ? "Optimization" : pretty(event.agent)),
       document.createTextNode(" · " + stamp(event.at)),
       make("small", event.description),
     );

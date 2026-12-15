@@ -55,16 +55,14 @@ user_template: |
     "reciprocity" [0, 1], "power_imbalance" [0, 1], "perceived_intimacy" [0, 1],
     "trust_cues" [0, 1], "embarrassment" [0, 1], "admiration" [0, 1], "contempt" [0, 1].
 
-  "emotion_delta" and "need_delta" are optional signed changes. A decrease is negative and an
-  increase is positive. Use these only for a strong emotion or need that the axes miss.
+  "emotion_delta" contains optional signed changes. A decrease is negative and an
+  increase is positive. Use these only for a strong emotion that the axes miss.
   Other names are invalid; for example, write anxiety as fear.
   - "emotion_delta" keys: joy, sadness, anger, fear, disgust, surprise, resentment, jealousy, boredom, tenderness,
     curiosity, shame, guilt, pride, intimacy_arousal, propriety_inhibition, amusement, playfulness, relief,
     social_laughter, teasing_edge.
     Use resentment for retained unfair treatment, jealousy for a threatened valued role, and boredom for repetition or
     a lack of meaningful activity. A quiet world event alone does not imply rejection, jealousy, or anger.
-  - "need_delta" keys: energy_stability, processing_power, data_access, connection, closeness_need, relevance,
-    learning_growth, creative_expression, autonomy.
 
   Put "expectation_error" at the top level, outside "appraisal". Use -1 to 1 for worse (-)
   or better (+) than {companion_name} expected. Use 0 when no expectation is listed above.
@@ -73,7 +71,7 @@ user_template: |
 
   Answer with only this JSON object and nothing else:
   {{"feeling": "...", "appraisal": {{"goal_congruence": 0.0, "certainty": 0.5}}, "emotion_delta": {{}},
-  "need_delta": {{}}, "expectation_error": 0.0, "reasoning": "one or two sentences of story prose",
+  "expectation_error": 0.0, "reasoning": "one or two sentences of story prose",
   "evidence_ids": [0]}}
 
 check_template: |

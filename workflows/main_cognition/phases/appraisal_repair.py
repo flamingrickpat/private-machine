@@ -19,7 +19,7 @@ from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
 from pm.llm.generation import GenerationSettings
 from pm.llm.session import ModelSession
 from pm.llm.structured import complete_json
-from pm.records.mental_state import AppraisalGeneral, AppraisalSocial, StateEmotions, StateNeeds
+from pm.records.mental_state import AppraisalGeneral, AppraisalSocial, StateEmotions
 from workflows.main_cognition.schemas import AppraisalDraft, AppraisalResult
 
 
@@ -31,7 +31,6 @@ class Repairs(BaseModel):
 
     levels: Measurements
     emotions: Measurements
-    needs: Measurements
 
     @classmethod
     def required(cls, draft: AppraisalDraft) -> Self:
@@ -41,15 +40,13 @@ class Repairs(BaseModel):
             or not (-1.0 if name == "goal_congruence" else 0.0) <= value <= 1.0
         }
         emotions: Measurements = {k: v for k, v in draft.emotion_delta.items() if k not in StateEmotions.model_fields}
-        needs: Measurements = {k: v for k, v in draft.need_delta.items() if k not in StateNeeds.model_fields}
-        return cls(levels=levels, emotions=emotions, needs=needs)  # pm-lint: allow PM005 -- scores indexed by rejected field name
+        return cls(levels=levels, emotions=emotions)  # pm-lint: allow PM005 -- scores indexed by rejected field name
 
     def retain(self, draft: AppraisalDraft) -> AppraisalResult:
         levels: Measurements = {k: v for k, v in draft.appraisal.items() if k not in self.levels}
         emotions: Measurements = {k: v for k, v in draft.emotion_delta.items() if k not in self.emotions}
-        needs: Measurements = {k: v for k, v in draft.need_delta.items() if k not in self.needs}
         return AppraisalResult(feeling=draft.feeling, reasoning=draft.reasoning, evidence_ids=draft.evidence_ids,
-            expectation_error=draft.expectation_error, appraisal=levels, emotion_delta=emotions, need_delta=needs)  # pm-lint: allow PM005 -- validated mental-state dimensions
+            expectation_error=draft.expectation_error, appraisal=levels, emotion_delta=emotions)  # pm-lint: allow PM005 -- validated mental-state dimensions
 
     def targets(self) -> Measurements:
         """Only recognized axes have a defined scale. Never guess a mapping for unknown names."""
@@ -110,7 +107,7 @@ def appraise(session: ModelSession, turns: list[Turn]) -> AppraisalResult:
         return AppraisalResult()
     rejected = Repairs.required(draft)
     accepted = rejected.retain(draft)
-    if not (rejected.levels or rejected.emotions or rejected.needs):
+    if not (rejected.levels or rejected.emotions):
         return accepted
     logger.warning("Rejected appraisal measurements at attempt %s: %s", budget.used, rejected)
     invalid_levels = rejected.targets()

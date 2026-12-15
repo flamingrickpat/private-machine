@@ -36,7 +36,7 @@ The module applies those proposals inside one Ghost write batch.
 
 ## Appraisal to affect
 
-The [appraisal call][workflows.main_cognition.phases.appraisal_repair.appraise] rates current levels on a scale from zero to one. Goal congruence can also be negative when an event obstructs a goal. Direct changes to emotions and needs can have either sign.
+The [appraisal call][workflows.main_cognition.phases.appraisal_repair.appraise] rates current levels on a scale from zero to one. Goal congruence can also be negative when an event obstructs a goal. Direct changes to emotions can have either sign. A [separate needs appraisal](emotional-dynamics.md#what-changed-for-the-companion) evaluates new experiences against the same history and supplies the needs changes.
 
 If a measurement falls outside its scale, the host keeps the original feeling, evidence, reasons and valid scores. It asks for corrections to rejected measurements within the original attempt budget. If that budget runs out, only the rejected measurements are omitted. The host then applies the measured expectation outcomes.
 

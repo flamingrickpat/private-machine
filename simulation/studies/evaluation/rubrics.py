@@ -113,4 +113,10 @@ RUBRICS = {
         "Conversion preserves a grounded reaction and uncertainty.",
         "Turn an uncertain interpretation into confident mind reading.",
     ),
+    Agent.Needs: Rubric(
+        "Attribute each pressure change to newly eligible evidence. Distinguish a realization from another observation.",
+        "Credit one outcome once per axis. Allow a genuine change or appropriate quiet. Time alone proves no deprivation.",
+        "The applied sample moves supply or closeness drive proportionately. Allow tapering, saturation and idle drift.",
+        "Invert the pressure of a clear development or credit an old experience again through its retelling.",
+    ),
 }

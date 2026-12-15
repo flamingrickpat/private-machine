@@ -1,20 +1,20 @@
 """Named workflow decisions and their concrete replay owners for the ghost optimizer."""
 from enum import StrEnum
 
-from simulation.studies.binder import BinderStudy
-from simulation.studies.triage import TriageStudy
-from simulation.studies.percept import PerceptStudy
-from simulation.studies.history import HistoryStudy
-from simulation.studies.claim import ClaimStudy
-from simulation.studies.handoff import HandoffStudy
-from simulation.studies.terminal import TerminalStudy
 from simulation.studies.actor import ActorStudy
-from simulation.studies.story import StoryStudy
-from simulation.studies.move import MoveStudy
+from simulation.studies.binder import BinderStudy
+from simulation.studies.claim import ClaimStudy
 from simulation.studies.cycle import EventStudy, MemoryStudy
 from simulation.studies.director import DraftStudy, StageStudy
+from simulation.studies.handoff import HandoffStudy
+from simulation.studies.history import HistoryStudy
+from simulation.studies.move import MoveStudy
+from simulation.studies.needs import NeedsStudy
+from simulation.studies.percept import PerceptStudy
+from simulation.studies.story import StoryStudy
+from simulation.studies.terminal import TerminalStudy
+from simulation.studies.triage import TriageStudy
 from simulation.studies.vignette import VignetteStudy
-
 
 type Target = (
     TriageStudy
@@ -32,6 +32,7 @@ type Target = (
     | DraftStudy
     | StageStudy
     | VignetteStudy
+    | NeedsStudy
 )
 
 
@@ -51,6 +52,7 @@ class StudyAgent(StrEnum):
     Draft = "actor_draft_check"
     Stage = "stage_director"
     Vignette = "tom_vignette"
+    Needs = "needs_appraisal"
 
     def target(self) -> Target:
         """Return the concrete replay owner for this invocation."""
@@ -83,5 +85,7 @@ class StudyAgent(StrEnum):
                 return StageStudy()
             case StudyAgent.Vignette:
                 return VignetteStudy()
+            case StudyAgent.Needs:
+                return NeedsStudy()
             case StudyAgent.Triage:
                 return TriageStudy()

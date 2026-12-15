@@ -2,22 +2,32 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections import Counter
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from operator import attrgetter
-import sqlite3
+from pathlib import Path
 from threading import Lock
 
 from pydantic import BaseModel, Field, TypeAdapter
 
 from pm.records.global_workspace import CodeletRunRef
-from pm.tools.inspector.mental_channels import MentalChannel, RecordedState, mental_channels
 from pm.tools.inspector.archived_calls import ArchivedCalls
-from pm.tools.inspector.profile_spans import EvidencePage, MeasuredSpan, ProfileDetail, ProfileQuery, ProfileSpanIndex
+from pm.tools.inspector.mental_channels import (
+    MentalChannel,
+    RecordedState,
+    mental_channels,
+)
+from pm.tools.inspector.profile_spans import (
+    EvidencePage,
+    MeasuredSpan,
+    ProfileDetail,
+    ProfileQuery,
+    ProfileSpanIndex,
+)
 
 
 class InspectorAgent(BaseModel):
@@ -73,6 +83,7 @@ class RecentActivity(BaseModel):
     category: str
     at: str
     key: str
+    agent: str = ""
 
 
 class GhostOverview(BaseModel):
@@ -88,14 +99,18 @@ def has_table(db: sqlite3.Connection, name: str) -> bool:
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
-def experimental_triage_builds(db: sqlite3.Connection) -> set[str]:
+EDITABLE_PROMPTS = ("input_triage", "needs_appraisal")
+"""Compiled roles with a typed recipe editor and an isolated sample path."""
+
+
+def experimental_builds(db: sqlite3.Connection, agent: str) -> set[str]:
     """Use the binding saved at compile time, including on each repair build."""
     rows = db.execute("""SELECT b.build_id FROM compiler_builds b
         JOIN compiler_blobs manifest ON manifest.digest=b.digest
         LEFT JOIN compiler_blobs plan ON plan.digest=manifest.body ->> '$.plan'
-        WHERE b.prompt_id='input_triage' AND coalesce(
+        WHERE b.prompt_id=? AND coalesce(
             plan.body ->> '$.binding.offline_experiment',
-            manifest.body ->> '$.plan.binding.offline_experiment', 0)=1""")
+            manifest.body ->> '$.plan.binding.offline_experiment', 0)=1""", (agent,))
     return {build_id for (build_id,) in rows}
 
 
@@ -140,13 +155,14 @@ class GhostActivity:
             if has_table(db, "compiler_builds"):
                 builds, = db.execute("SELECT count(*) FROM compiler_builds").fetchone()
                 if has_table(db, "compiler_build_overviews"):
-                    for key, stamp, excerpt in db.execute("""WITH latest AS (
+                    for key, stamp, excerpt, agent in db.execute("""WITH latest AS (
                         SELECT max(b.rowid) item FROM compiler_builds b
                         JOIN compiler_build_overviews o USING(build_id) GROUP BY coalesce(nullif(o.invocation,''),b.build_id))
-                        SELECT b.build_id,b.created_utc,o.input_excerpt FROM latest
+                        SELECT b.build_id,b.created_utc,o.input_excerpt,b.prompt_id FROM latest
                         JOIN compiler_builds b ON b.rowid=latest.item JOIN compiler_build_overviews o USING(build_id)
                         ORDER BY b.created_utc DESC LIMIT 4"""):
-                        recent.append(RecentActivity(description=excerpt or "Triage prompt", category="build", at=stamp, key=key))
+                        recent.append(RecentActivity(description=excerpt or "Compiled prompt", category="build",
+                                                     at=stamp, key=key, agent=agent))
             if has_table(db, "compiler_study_events"):
                 studies, = db.execute("SELECT count(DISTINCT run_id) FROM compiler_study_events").fetchone()
                 overview = has_table(db, "compiler_build_overviews")
@@ -180,14 +196,14 @@ class GhostActivity:
                             status="completed" if finished else "request only") for key, model, finished in rows]
             else:
                 archived = []
-            if agent == "input_triage" and has_table(db, "compiler_builds"):
+            if agent in EDITABLE_PROMPTS and has_table(db, "compiler_builds"):
                 overview = has_table(db, "compiler_build_overviews")
                 fields = "o.invocation,o.model,o.input_excerpt" if overview else "'','',''"
                 join = "LEFT JOIN compiler_build_overviews o USING(build_id)" if overview else ""
                 rows = db.execute(f"""SELECT b.build_id,b.created_utc,{fields},
                     (SELECT a.receipt ->> '$.status' FROM compiler_attempts a WHERE a.build_id=b.build_id ORDER BY a.rowid DESC LIMIT 1)
                     FROM compiler_builds b {join} WHERE b.prompt_id=? ORDER BY created_utc DESC""", (agent,))
-                experimental = experimental_triage_builds(db)
+                experimental = experimental_builds(db, agent)
                 builds = [InspectorCall(id=key, build=key, optimization=key in experimental, agent=agent, invocation=inv or "", started_at=stamp, model=model or "",
                                       status=status or "compiled only", preview=excerpt or "") for key, stamp, inv, model, excerpt, status in rows]
                 if focus and has_table(db,"model_call_instances"):
@@ -217,17 +233,21 @@ class GhostActivity:
                     SELECT request_hash FROM model_call_instances WHERE request_hash IS NOT NULL)""").fetchone()
             else:
                 unlinked, = db.execute("SELECT count(*) FROM prompts").fetchone()
-            optimization_calls = 0
+            optimization_calls: Counter[str] = Counter()
             counts["unattributed"] += unlinked
             if has_table(db, "compiler_builds"):
-                optimization_calls = len(experimental_triage_builds(db))
-                counts["input_triage"], = db.execute("SELECT count(*) FROM compiler_builds WHERE prompt_id='input_triage'").fetchone()
+                for agent in EDITABLE_PROMPTS:
+                    total, = db.execute("SELECT count(*) FROM compiler_builds WHERE prompt_id=?", (agent,)).fetchone()
+                    if total or agent == "input_triage":
+                        counts[agent] = total
+                        optimization_calls[agent] = len(experimental_builds(db, agent))
+                        groups.setdefault(agent, "Workflow")
             counts.update(row.agent for row in self.archive.read().values())
             for name in counts:
                 groups.setdefault(name, "Captured calls" if name != "unattributed" else "Archived calls")
             groups.setdefault("input_triage", "Workflow")
-            return [InspectorAgent(name=name, group=group, calls=counts[name], optimizable=name == "input_triage",
-                                   optimization_calls=optimization_calls if name == "input_triage" else 0)
+            return [InspectorAgent(name=name, group=group, calls=counts[name], optimizable=name in EDITABLE_PROMPTS,
+                                   optimization_calls=optimization_calls[name])
                     for name, group in sorted(groups.items())]
 
     def close_profile(self) -> None:

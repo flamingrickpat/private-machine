@@ -1,11 +1,12 @@
 """Direct dispatch to the production consumer for a single frozen, non-publishing trial."""
 
 from pm.context_render.budget import RequiredContextTooLarge
-from .cognition_state import MissingBoundary
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.http_client import EmptyCompletionError
 from simulation.studies.contracts import Trial
 from simulation.studies.targets import StudyAgent as Agent
+
+from .cognition_state import MissingBoundary
 from .contracts import Generated, Observation, save
 
 
@@ -15,6 +16,10 @@ def validate(agent: Agent, trial: Trial, sample: Generated, raw: str) -> None:
     if not raw.strip():
         raise ValueError("Empty product")
     match agent:
+        case Agent.Needs:
+            from . import needs
+
+            needs.validate(trial, product, raw, journal)
         case Agent.Percept | Agent.Memory | Agent.Binder:
             from . import cognition
 
@@ -48,6 +53,10 @@ def observe(agent: Agent, trial: Trial, generated: Generated) -> Observation:
         return Observation.model_validate_json(file.read_bytes())
     try:
         match agent:
+            case Agent.Needs:
+                from . import needs
+
+                effect = needs.consume(trial, product, raw, journal)
             case Agent.Percept | Agent.Memory | Agent.Binder:
                 from . import cognition
 

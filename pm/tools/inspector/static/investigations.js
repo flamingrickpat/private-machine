@@ -118,7 +118,7 @@ export async function renderInvestigation(root, section, params, signal) {
   checkbox.checked = Boolean(includeOptimization);
   const label = make("label", null, "inv-optimization-filter");
   label.append(checkbox, " Show optimization prompts");
-  label.title = "Include experimental triage prompts, their repairs, and optimizer agents.";
+  label.title = "Include isolated prompt comparisons, their repairs, and optimizer agents.";
   agentsPane.append(label);
   checkbox.onchange = () => {
     const next = new URLSearchParams(params);
@@ -126,7 +126,7 @@ export async function renderInvestigation(root, section, params, signal) {
     else {
       next.delete("optimization");
       if (optimizerAgent(active) || requested?.optimization) {
-        next.set("agent", "input_triage");
+        next.set("agent", optimizerAgent(active) ? "input_triage" : active);
         for (const key of ["call", "build", "against", "observation", "mark", "candidate", "failure"]) next.delete(key);
       }
     }
@@ -185,7 +185,7 @@ export async function renderInvestigation(root, section, params, signal) {
             : by(b.started_at, a.started_at),
     href: (c) => route("agents", { agent: active, call: c.id, build: c.build, optimization: scope }),
   });
-  if (active === "input_triage" && calls.some((c) => c.build))
+  if (calls.some((c) => c.build))
     callsPane.firstChild.after(make("p", "Accepted means the response to that call passed validation.", "inv-note"));
   if (failures.length) {
     const menu = make("div");

@@ -31,7 +31,7 @@ class AppraisalRepairTests(unittest.TestCase):
         self.assertEqual(result.general().control_self, 0.1)
         self.assertEqual(result.social().perceived_warmth, 0.8)
         self.assertEqual(result.emotion_delta, self.draft.emotion_delta)
-        self.assertEqual(result.need_delta, self.draft.need_delta)
+        self.assertFalse(result.need_delta, "Ordinary repair cannot introduce needs changes.")
         self.assertEqual(result.expectation_error, -0.4)
         self.assertEqual(result.evidence_ids, [42])
         self.assertEqual(result.feeling, self.draft.feeling)
@@ -60,7 +60,7 @@ class AppraisalRepairTests(unittest.TestCase):
         kept = errors.retain(draft)
         self.assertEqual(list(kept.appraisal.items()), [("salience", 0.9)])
         self.assertEqual(list(kept.emotion_delta.items()), [("joy", 0.4)])
-        self.assertEqual(list(kept.need_delta.items()), [("closeness_need", 0.2)])
+        self.assertFalse(kept.need_delta, "Only the needs specialist owns these changes.")
         self.assertEqual(kept.expectation_error, 0.2)
 
     def test_unsigned_social_and_general_levels_can_be_repaired_together(self) -> None:

@@ -142,7 +142,7 @@ export async function promptReader(root, id, params, signal) {
     $("title").append(bar);
     bar.append(realityCheckButton("build", b.id, b.prompt.replaceAll("_", " ") + " · build " + compact(b.id)));
     const tabs = ["Prompt", "Selection", "Attempts", "Compare", "Sources", "Wire"];
-    if (state.status.playground) tabs.push("Playground");
+    if (state.status.playground && ["input_triage", "needs_appraisal"].includes(b.prompt)) tabs.push("Playground");
     setTabs(
       tabs,
       async (name) => {
@@ -323,6 +323,21 @@ export async function promptReader(root, id, params, signal) {
       };
       search.oninput = redraw;
       order.onchange = redraw;
+      if (b.prompt === "needs_appraisal") {
+        const { events, omitted } = await readBuild("needs_events");
+        const eligible = events.filter((event) => event.axes.length);
+        const sources = make("div");
+        sources.append(make("p", omitted + " earlier window entries omitted. Links open the current record.", "inv-note"));
+        for (const event of events) {
+          const item = make("div");
+          const who = event.speaker ? " · " + event.speaker : "";
+          const meaning = event.axes.length ? "New · " + event.axes.join(", ") : "Context only";
+          item.append(knoxelLink(event.record_id), make("small", " v" + event.revision + " · " +
+            event.time.slice(0, 16).replace("T", " ") + " · " + event.kind + who + " · " + meaning));
+          sources.append(item);
+        }
+        paper.append(fold(eligible.length + " eligible of " + events.length + " experiences", sources, true));
+      }
       paper.append(search, order, list);
       redraw();
     } else if (state.tab === "Sources") {

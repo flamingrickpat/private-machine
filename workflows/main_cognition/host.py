@@ -149,6 +149,7 @@ from workflows.entity_context.schemas import EntityContextProposal, EntityProjec
 from workflows.main_cognition.expectations import SOURCE_REF as EXPECTATION_SOURCE
 from workflows.main_cognition.expectations import is_observed, offered_expectations
 from workflows.main_cognition.interval_review import build_interval_review
+from workflows.main_cognition.needs_history import capture_history, review_versions
 from pm.llm.structured import ModelFormatError
 from pm.llm.completion import AnswerAttemptsExhausted
 from workflows.main_cognition.phases.codelets import RECOMMENDATION
@@ -933,6 +934,7 @@ class MainCogLoop(CognitiveWorkflow):
             observed_stimulus_ids=observed_stimulus_ids,
             interval_review=interval_review,
         )
+        request.needs_history = capture_history(request, memory_view, sources)
         return request.model_dump(mode="json")
 
     def _speaker_entity(self, stimulus: Stimulus, source: RecordBase,
@@ -1179,6 +1181,13 @@ class MainCogLoop(CognitiveWorkflow):
         for source_id in request.shard_window.source_revisions():
             changes.expect_source(capture_source(self._memory_view, source_id, current_head=True))
         changes.expect_metadata_version("control_kind", "attention_focus", self._focus_family_revisions)
+        if request.needs_history is not None:
+            if work.needs_review is None:
+                raise ValueError("A main appraisal must return the needs specialist's receipt.")
+            changes.expect_metadata_version("needs_appraisal", True, review_versions(self._memory_view))
+            for grant in (*request.needs_history.granted, *request.needs_history.context):
+                if grant.key.record_id not in self._stimulus_dependencies:
+                    changes.expect_revision(grant.key.record_id, grant.revision)
         for dependency in self._stimulus_dependencies.values():
             changes.expect_source(dependency)
         for selection in request.minecraft_histories:
@@ -1217,6 +1226,7 @@ class MainCogLoop(CognitiveWorkflow):
             memory_trace.goal_context_ids = tuple(work.context.candidate_ids)
         appraisal_feature = apply_appraisal(
             changes, work.appraisal, work.affect,
+            needs_review=work.needs_review,
             evidence_ids=list(self._stimulus_ids),
             companion_name=self.ghost.get_companion_name(),
             memory_trace=memory_trace,

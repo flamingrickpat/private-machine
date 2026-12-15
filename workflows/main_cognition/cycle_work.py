@@ -68,6 +68,7 @@ from workflows.main_cognition.schemas import (
 from workflows.public_speech.minecraft_history import MinecraftHistorySelection
 from workflows.public_speech.public_context import PublicContext
 from workflows.main_cognition.interval_review import IntervalReview
+from workflows.main_cognition.needs_contract import NeedHistory, NeedsReview
 from pm.memory.reconsolidation.assessment import MemoryWorkAssessment
 from workflows.public_speech.situational_guidance import SituationalGuidance
 
@@ -162,6 +163,8 @@ class CycleRequest(BaseModel):
     #: or goals phase (grouping helpers, triage, the interaction fast path),
     #: and those phases raise when it is missing.
     interval_review: IntervalReview | None = None
+    needs_history: NeedHistory | None = Field(default=None,
+        description="Granted event origins and accepted appraisals. Absent on pre-specialist captures.")
     active_focus: FocusState | None = None
     focus_proposals: list[FocusProposalRef] = Field(default_factory=list[FocusProposalRef])
     mental_proposals: list[MentalProposal] = Field(default_factory=list[MentalProposal])
@@ -220,6 +223,7 @@ class CycleWork(BaseModel):
     phases: list[PhaseReceipt] = Field(default_factory=list[PhaseReceipt])
     triage: TriageResult = Field(default_factory=TriageResult)
     appraisal: AppraisalResult = Field(default_factory=AppraisalResult)
+    needs_review: NeedsReview | None = None
     affect: AppraisalAffect = Field(default_factory=AppraisalAffect)
     context: ContextResult = Field(default_factory=ContextResult)
     selected_memories: list[MemoryCandidate] = Field(default_factory=list[MemoryCandidate])

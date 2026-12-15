@@ -86,6 +86,12 @@ uv run --locked --group compiler-study python optimize.py --home HOME --agents a
 
 Inventory and dry runs inspect local history without contacting a model. Review the model names, estimated request count, available confirmation groups and unpriced work. Historical times and prices are estimates. Provider availability, context fitting, model reasoning, parallelism and retries can substantially change them.
 
+For the [needs study][simulation.studies.needs.NeedsStudy] use `--agents needs_appraisal`.
+Open **Selection** to inspect which events could justify changes, **Attempts** for repairs and
+**Playground** to preview a different instruction against the same history.
+The [immediate readout][simulation.studies.evaluation.needs.contribution] reports both the applied
+sample and the displayed needs level. Later speech and behavior require a separate observation.
+
 Use `--agents` with a space-separated list for selected roles. Omitting it studies input triage. The home lock covers the batch, including queued studies. Ctrl+C cancels the batch and waits for pending operations. Every role has its own wall-clock deadline, optional POST limit, progress and receipts. Limit simultaneous roles and case workers independently with `--max-concurrent-agent-optimizers` and `--max-concurrent-cases`. Endpoint capacity still applies.
 
 | Preset | Development and confirmation | Main cost drivers |

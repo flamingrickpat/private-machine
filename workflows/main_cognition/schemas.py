@@ -383,7 +383,6 @@ class AppraisalDraft(BaseModel):
 
     feeling: str = ""
     emotion_delta: dict[str, float] = Field(default_factory=dict[str, float])
-    need_delta: dict[str, float] = Field(default_factory=dict[str, float])
     appraisal: dict[str, float] = Field(
         default_factory=dict[str, float],
         description="Optional appraisal axes. Keys match AppraisalGeneral or AppraisalSocial fields.",
@@ -398,6 +397,9 @@ class AppraisalDraft(BaseModel):
 
 class AppraisalResult(AppraisalDraft):
     """Validated judgment accepted by the affect calculation and memory commit."""
+
+    need_delta: dict[str, float] = Field(default_factory=dict[str, float],
+        description="Signed amounts supplied by the separate needs specialist before the shared gain.")
 
     @model_validator(mode="after")
     def _known_names(self) -> Self:

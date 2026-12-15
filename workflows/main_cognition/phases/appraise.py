@@ -1,7 +1,7 @@
 """Appraise phase: check expectations, judge how the stimuli land, and update the mental state.
 
-Both model calls are story-framed (A19F step 7): they start with the shared
-story prefix and end with their instruction.
+The expectation and ordinary appraisal calls share the story prefix. The
+needs specialist reads a separate timeline from the same frozen request.
 
 1. Expectation check (port of ``_appraise_stimulus_check_expectation``).
    The open expectations that the new stimuli can affect are rated for
@@ -12,6 +12,10 @@ story prefix and end with their instruction.
 2. Appraisal. The model reads the triage ratings and expectation outcomes.
    Each rating points to its event in the story, even when an early rating
    arrived before the rest of the batch.
+
+3. Needs. Judge newly eligible experiences against accepted reviews and
+   ongoing situations. Validate their authority separately, then merge
+   signed changes before computing the single appraisal sample.
 
 Then the phase computes the affect of the cycle (D27):
 
@@ -33,19 +37,21 @@ memory.
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime
-
-from workflows.main_cognition.prompt_values import AppraisalTemplateValues
-
-from pm.llm.role_model import role_model
 
 from pm_workflows.python_role import RoleContext
 
+from pm.context_render.budget import RequiredContextTooLarge
 from pm.context_render.story import TimedStoryRecord
 from pm.context_render.turns import Turn, format_content
+from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.role_model import role_model
 from pm.records.enums import FeatureType
 from pm.records.mental_state import (
+    FullMentalState,
     MentalStateSample,
+    StateNeeds,
     alpha_clamp_delta,
     alpha_limit_state_step,
     compute_mental_state,
@@ -54,16 +60,34 @@ from pm.records.mental_state import (
     reference_half_life_seconds,
     sparse_delta,
 )
-
 from workflows.main_cognition import expectations
-from workflows.main_cognition.affect import appraise_state, describe_mental_state, regulation_mode
+from workflows.main_cognition.affect import (
+    appraise_state,
+    describe_mental_state,
+    regulation_mode,
+)
 from workflows.main_cognition.csm_view import Embedder
 from workflows.main_cognition.cycle_work import CycleWork, primary_group
 from workflows.main_cognition.interval_review import render_interval_review
-from workflows.main_cognition.prompt_config import PhasePrompts
+from workflows.main_cognition.needs_agent import appraise_needs
+from workflows.main_cognition.needs_contract import (
+    NeedCredit,
+    NeedsAnswer,
+    NeedsPacket,
+    NeedsReview,
+    validate_answer,
+)
+from workflows.main_cognition.needs_evidence import build_packet
+from workflows.main_cognition.needs_math import limit_needs
 from workflows.main_cognition.phases.appraisal_repair import appraise
 from workflows.main_cognition.phases.model import phase_prompts
-from workflows.main_cognition.schemas import AppraisalAffect, AppraisalResult, ExpectationOutcome
+from workflows.main_cognition.prompt_config import PhasePrompts
+from workflows.main_cognition.prompt_values import AppraisalTemplateValues
+from workflows.main_cognition.schemas import (
+    AppraisalAffect,
+    AppraisalResult,
+    ExpectationOutcome,
+)
 from workflows.main_cognition.story_prefix import StoryPrefix
 
 
@@ -144,7 +168,21 @@ def partner_entity(work: CycleWork) -> int | None:
     return int(group.key.ref)
 
 
-def update_affect(work: CycleWork, appraisal: AppraisalResult) -> AppraisalAffect:
+def before_appraisal(work: CycleWork) -> FullMentalState:
+    """Reconstruct the readout at the original request time, including elapsed time."""
+    request = work.request
+    half_life = reference_half_life_seconds()
+    current = compute_mental_state(request.state_history, now=request.cycle_time,
+                                   half_life_s=half_life, personality=request.personality)
+    entity = partner_entity(work)
+    if entity is not None:
+        current.state_relationship = compute_relationship_state(
+            request.state_history, entity, now=request.cycle_time, half_life_s=half_life)
+    return current
+
+
+def update_affect(work: CycleWork, appraisal: AppraisalResult, *,
+                  prestate: FullMentalState | None = None) -> AppraisalAffect:
     """Compute the appraisal affect and set the EMA mental state of the cycle.
 
     This follows the old ``ghost_codelets`` design. With ``H`` the causal
@@ -173,9 +211,7 @@ def update_affect(work: CycleWork, appraisal: AppraisalResult) -> AppraisalAffec
     history = request.state_history
     entity = partner_entity(work)
 
-    current = compute_mental_state(history, now=now, half_life_s=half_life, personality=request.personality)
-    if entity is not None:
-        current.state_relationship = compute_relationship_state(history, entity, now=now, half_life_s=half_life)
+    current = before_appraisal(work) if prestate is None else prestate
     # Recalling or reinterpreting a partner does not supply another observation.
     # Only cited dialogue in this cycle's newly claimed inputs can update the
     # relationship. Codelet interpretations have their own mood-only path.
@@ -218,6 +254,55 @@ def update_affect(work: CycleWork, appraisal: AppraisalResult) -> AppraisalAffec
     )
 
 
+def apply_needs(work: CycleWork, ordinary: AppraisalResult, packet: NeedsPacket,
+                answer: NeedsAnswer | None, *, prestate: FullMentalState | None = None,
+                over_budget: bool = False) -> AppraisalResult:
+    """Merge a specialist result once. None denotes failure, never an empty vote.
+
+    The private citations are separate from ordinary relationship evidence.
+    Record considered causes even on a quiet vote or a saturated axis. Until
+    the host accepts this cycle, the receipt is only a proposal.
+    """
+    request = work.request
+    current = before_appraisal(work) if prestate is None else prestate
+    if (packet.invocation_id != request.run_id or packet.cycle_time != request.cycle_time
+            or packet.prior != current.state_needs):
+        raise ValueError("Needs appraisal does not belong to this frozen request and prestate.")
+    if work.needs_review is not None:
+        raise ValueError("This main appraisal already has a needs review.")
+    if answer is not None and over_budget:
+        raise ValueError("A failed prompt cannot produce a needs judgment.")
+    events = {event.record_id: event for event in packet.events if event.eligible}
+    credits: list[NeedCredit] = []
+    merged = ordinary.model_copy()
+    merged.need_delta = {}
+    if answer is not None:
+        validate_answer(packet, answer)
+        merged.need_delta = limit_needs(answer, request.state_history, request.cycle_time)
+        for change in answer.changes:
+            for key in change.evidence_ids:
+                credits.extend(NeedCredit(root=root, axis=change.axis) for root in events[key].roots)
+    work.appraisal = merged
+    work.affect = update_affect(work, merged, prestate=current)
+    positions = StateNeeds.get_vector_positions()
+    applied = {axis: work.affect.delta_vec[positions[axis]] for axis in merged.need_delta}
+    considered = sorted({root for item in events.values() for root in item.roots})
+    # A previous review can explain the new one. Its original evidence
+    # may span several frames even when the StateUpdate itself is local.
+    scopes = [grant.scope for grant in (*packet.granted, *packet.context)]
+    for previous in packet.recent:
+        scopes.extend(previous.scopes)
+    work.needs_review = NeedsReview(
+        status=("over_budget" if over_budget else "exhausted" if answer is None
+                else "judged" if events else "no_candidates"),
+        time=request.cycle_time, before=packet.prior, after=work.state.mental_state.state_needs,
+        considered=considered if answer is not None else [], credits=credits, answer=answer,
+        applied=applied, gaps=packet.gaps,  # pm-lint: allow PM005 -- applied amounts keyed by axis
+        scopes=tuple(dict.fromkeys(scopes)))
+    work.state_summary = work.affect.felt
+    return merged
+
+
 def run(context: RoleContext, work: CycleWork) -> CycleWork:
     prompts = phase_prompts("appraise")
     prefix = StoryPrefix(work, settings=role_model(context.runtime).render_settings(),
@@ -226,13 +311,25 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
     work.expectations = expectations.check(context, work, prefix, prompts, relevant)
     result = appraise(role_model(context.runtime), build_messages(work, prompts, prefix))
     result = merge_expectations(result, work.expectations)
-    work.appraisal = result
-    work.affect = update_affect(work, result)
-    work.state_summary = work.affect.felt
+    current = before_appraisal(work)
+    packet = build_packet(work, current.state_needs)
+    over_budget = False
+    try:
+        answer = appraise_needs(context, packet)
+    except AnswerAttemptsExhausted as error:
+        logging.getLogger(__name__).warning("Needs appraisal exhausted for %s: %s", packet.invocation_id, error)
+        answer = None
+    except RequiredContextTooLarge as error:
+        logging.getLogger(__name__).error("Needs timeline too large for %s: %s", packet.invocation_id, error)
+        answer = None
+        over_budget = True
+    apply_needs(work, result, packet, answer, prestate=current, over_budget=over_budget)
+    assert work.needs_review is not None
     work.receipt("appraise", f"checked {len(work.expectations)} expectations; appraised "
-                             f"{len(result.evidence_ids)} evidence ids; feeling: {result.feeling}")
+                             f"{len(result.evidence_ids)} evidence ids; needs {work.needs_review.status}, "
+                             f"{len(work.appraisal.need_delta)} changes; feeling: {result.feeling}")
     return work
 
 
-__all__ = ["build_messages", "merge_expectations", "new_event_references", "partner_entity",
+__all__ = ["apply_needs", "before_appraisal", "build_messages", "merge_expectations", "new_event_references", "partner_entity",
            "render_triage", "run", "update_affect"]

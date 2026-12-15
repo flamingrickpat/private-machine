@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import datetime
 import math
+from dataclasses import dataclass
+from operator import itemgetter
 from typing import TYPE_CHECKING, Sequence, TypeVar
 from pydantic import BaseModel, Field
 
@@ -267,9 +269,10 @@ class StateCognition(ActiveMentalState):
     willpower: float = Field( default=0.0, ge=-1.0, le=1.0, description="How easy it is to decide on high-effort or delayed-gratification intents.", json_schema_extra={"vector_position": 203})
 
 class StateNeeds(ActiveMentalState):
-    """
-    AI needs model inspired by Maslow's hierarchy, adapted for AI.
-    Needs decay toward zero unless fulfilled by interaction.
+    """Eight supplies and one drive in the mental-state vector.
+
+    With no new evidence the EMA readout tends toward each field's
+    default. Supplies return to 0.5 and the closeness drive to zero.
     """
     energy_stability: float = Field(default=0.5, ge=0.0, le=1.0, description="AI's access to stable computational power.", json_schema_extra={"vector_position": 300})
     processing_power: float = Field(default=0.5, ge=0.0, le=1.0, description="Amount of CPU/GPU resources available.", json_schema_extra={"vector_position": 301})
@@ -963,6 +966,71 @@ def _naive_utc(value: datetime.datetime) -> datetime.datetime:
     return value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
 
 
+@dataclass(frozen=True, slots=True)
+class EmaDeviations:
+    """Transient distances from the moving baseline in raw vector units."""
+
+    current: list[float]
+    """Last level minus its baseline, including elapsed time after the last sample."""
+    samples: dict[int, list[float]]  # pm-lint: allow PM004 -- scale observations keyed by vector position
+    """Per-axis distances at sample times, used to estimate each axis's scale."""
+
+
+def _advance_baseline(
+    level: list[float],
+    baseline: list[float],
+    axes: list[int],
+    elapsed_seconds: float,
+    half_life_s: float,
+) -> None:
+    """Bring the baseline up to the next sample time before applying that sample."""
+    alpha = 1.0 - math.exp(-math.log(2.0) * max(0.0, elapsed_seconds) / max(EPS, half_life_s))
+    for axis in axes:
+        baseline[axis] += alpha * (level[axis] - baseline[axis])
+
+
+def ema_deviations(
+    history: list[tuple[datetime.datetime, list[float]]],
+    *,
+    axes: list[int],
+    start_level: list[float],
+    half_life_s: float,
+    now: datetime.datetime | None,
+    ignore_zero_deltas: bool = False,
+) -> EmaDeviations:
+    """Replay the supplied causal history in world time, preserving ties.
+
+    The normalizer and the needs limiter must agree on the amount that
+    has accumulated before adaptive scaling. Each can supply just the axes
+    it needs. Keep zero observations in the scale unless explicitly omitted.
+    The final catch-up to ``now`` advances the clock without creating a sample.
+    Neither the history nor the starting vector changes.
+    """
+    level = start_level.copy()
+    baseline = start_level.copy()
+    trace = EmaDeviations(
+        current=[0.0] * len(level),
+        samples={i: [] for i in axes},  # pm-lint: allow PM005 -- samples by vector position
+    )
+    if not history:
+        return trace
+
+    ordered = sorted(history, key=itemgetter(0))
+    previous = ordered[0][0]
+    for timestamp, delta in ordered:
+        _advance_baseline(level, baseline, axes, (timestamp - previous).total_seconds(), half_life_s)
+        previous = timestamp
+        for i in axes:
+            level[i] += delta[i]
+            if not ignore_zero_deltas or delta[i] != 0.0:
+                trace.samples[i].append(level[i] - baseline[i])
+    if now is not None:
+        _advance_baseline(level, baseline, axes, (now - previous).total_seconds(), half_life_s)
+    for i in axes:
+        trace.current[i] = level[i] - baseline[i]
+    return trace
+
+
 def ema_baselined_normalize(
     history: list[tuple[datetime.datetime, list[float]]],
     vec_len: int,
@@ -1009,33 +1077,15 @@ def ema_baselined_normalize(
     if not history:
         return [float(axis_defaults[i]) if i in axis_defaults else 0.0 for i in range(vec_len)]
 
-    history = sorted(history, key=lambda p: p[0])
     axes = sorted(axis_defaults)
-    level = [0.0] * vec_len if start_level is None else start_level[:]
-    ema = level[:]
-    last_t = history[0][0]
-    ln2 = math.log(2.0)
-    half_life = max(EPS, half_life_s)
-
-    def catch_up(dt: float) -> None:
-        alpha = 1.0 - math.exp(-ln2 * dt / half_life)
-        for i in axes:
-            ema[i] += alpha * (level[i] - ema[i])
-
-    dev_samples: dict[int, list[float]] = {i: [] for i in axes}
-    for t, delta in history:
-        catch_up(max(0.0, (t - last_t).total_seconds()))
-        last_t = t
-        for i in axes:
-            level[i] += delta[i]
-            if not ignore_zero_deltas or delta[i] != 0.0:
-                dev_samples[i].append(level[i] - ema[i])
-    if now is not None:
-        catch_up(max(0.0, (now - last_t).total_seconds()))
+    trace = ema_deviations(
+        history, axes=axes, start_level=[0.0] * vec_len if start_level is None else start_level,
+        half_life_s=half_life_s, now=now, ignore_zero_deltas=ignore_zero_deltas,
+    )
 
     out = [0.0] * vec_len
     for i in axes:
-        samples = dev_samples[i]
+        samples = trace.samples[i]
         if len(samples) >= 2:
             mean = sum(samples) / len(samples)
             var = sum((d - mean) ** 2 for d in samples) / (len(samples) - 1)
@@ -1045,7 +1095,7 @@ def ema_baselined_normalize(
         med = _median(samples)
         mad = _median([abs(d - med) for d in samples])
         effective_sigma = max(std, 1.4826 * mad, sigma_floor)
-        z = math.tanh((level[i] - ema[i]) / (2.0 * effective_sigma) * tanh_gain)
+        z = math.tanh(trace.current[i] / (2.0 * effective_sigma) * tanh_gain)
         ge, le = axis_bounds[i]
         default = axis_defaults[i]
         out[i] = default + z * (le - default) if z >= 0.0 else default + z * (default - ge)

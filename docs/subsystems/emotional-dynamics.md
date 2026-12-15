@@ -15,7 +15,8 @@ Committer: [`workflows.main_cognition.host.MainCogLoop.publish_output`][].
 ## Place in the system
 
 The appraise phase of the cycle runs after triage.
-The model answers with appraisal axes, optional emotion and need deltas, and an expectation error.
+The ordinary appraisal answers with appraisal axes, optional emotion changes and an expectation error.
+The [needs specialist](#what-changed-for-the-companion) supplies the needs part of the same sample.
 When the expectation check of the same phase rated open expectations, their summed valence impact replaces the expectation error, and their fear impact adds to the fear delta ([decisions, routing, and expectations](decisions-and-routing.md)).
 [`workflows.main_cognition.phases.appraise.update_affect`][] then computes the affect of the cycle.
 It sets `CycleState.mental_state` and returns an
@@ -36,6 +37,54 @@ The next cycle reads that delta from the store as part of its history.
 | Appraisal state minus current readout | New sample in the history | Delta on the appraisal Feature |
 | History with the new sample | EMA readout up to the cycle time | `CycleState.mental_state` |
 | `PersonaConfig.personality_profile` | Stable traits of the state | Personality-dependent expression and attention bias |
+
+## What changed for the companion?
+
+Imagine asking someone a question on their way to work. A few hours later the companion
+remembers the question, wishes they were here and wonders what they will say.
+The wish can be new. The question is still open. An informative reply can satisfy learning
+and bring welcome contact in the same moment. Remembering that reply later supplies context.
+
+### Evidence and time
+
+The [host captures earlier reviews and source identities][workflows.main_cognition.needs_history.capture_history]
+from the current branch. The [timeline][workflows.main_cognition.needs_evidence.build_packet] combines
+the dialogue and private thought windows, the moves since the previous accepted review, current goals,
+pending expectations and active or paused questions. The independently claimed stimulus batch
+can include events outside the interval of those moves. A message can even appear as background
+before the main cycle claims it. Each eligible line carries its own NEW label.
+
+The [specialist][workflows.main_cognition.needs_agent.assess_needs] considers what would have been
+different without those new experiences. A continuing concern can still be important even when it
+warrants no further change. A new private realization can reveal a wish for closeness.
+Only ordinary appraisal can supply evidence about a relationship.
+Time alone lets earlier fulfillment fade. Silence alone supplies no evidence of rejection.
+
+### One judgment and one commit
+
+The [answer][workflows.main_cognition.needs_contract.NeedsAnswer] can contain up to one net change
+per need. It identifies sources and reports how strongly unmet pressure rose or eased.
+The [citation check][workflows.main_cognition.needs_contract.validate_answer] tests whether each
+cause was eligible for that axis. Whether a new private thought really adds understanding still
+requires judgment. A corrected understanding can have a new cause even when the subject is familiar.
+
+The [limiter][workflows.main_cognition.needs_math.limit_needs] converts easing pressure into a
+positive change on the eight supplies and a negative one on the closeness drive. It reads the
+distance of the running level from its moving baseline using the [same clock][pm.records.mental_state.ema_deviations]
+as the normalizer. Past half the allowed distance it tapers further motion toward the limit.
+Contrary evidence can still move the state back. This keeps years of small successes from
+making a later setback almost invisible. The host can report missing sensors. Sleepy dialogue
+alone tells us nothing about available computing power.
+
+The [merge][workflows.main_cognition.phases.appraise.apply_needs] applies both judgments to the
+same prestate. Codelets, experience, goals and decisions share the resulting cycle state.
+The accepted appraisal feature stores the [review][workflows.main_cognition.needs_contract.NeedsReview],
+including considered causes, credited axes, signed amounts actually applied and before/after levels.
+An empty judgment closes the considered outcomes. An exhausted model, an oversized required packet
+and a lack of eligible evidence have separate statuses. None grants credit. A stale cycle leaves
+no new credits. A branch inherits its accepted prefix. The sample keeps the request's world time
+even when the host commits it later, so the next read uses the elapsed time since appraisal.
+The [debugger](timeline.md) retains the compiled request and attempts for inspection.
 
 ## The affect step
 
@@ -95,14 +144,14 @@ A sample concerns an entity when the Feature names it in `entity_id` or in the r
 - `ALPHA_MAX_STATE_STEP` (1/3): each axis of core affect, emotions (boredom too), and needs moves a third at most from the state of the last cycle ([`pm.records.mental_state.alpha_limit_state_step`][]).
   The relationship is limited only when the partner stays the same.
   The limit acts on the readout only, so a lasting change still arrives over some cycles.
-- `MENTAL_STATE_SIGMA_FLOOR` is 0.35 instead of 0.25 for the alpha run. One delta of 0.5 now reads as about 0.61 instead of 0.76.
+- `MENTAL_STATE_SIGMA_FLOOR` is 0.5. With minimum scale, a deviation of 0.5 reads as about 0.245 of the distance from the default to the upper bound.
 
 ## Departures from the old code
 
 - The delta is the step from the current readout to the appraised state, as in the old `cognitive_cycle`. The raw level is the running sum of all deltas and has no bound. That is intended: only the deviation of the level from its EMA baseline is read out. An earlier port derived the delta against the raw level. Its sign flips came from the old scale floor of 0.001, not from this rule. With that floor, one small delta pinned the readout at a bound.
 - The EMA sums only the parts that an appraisal changes. Old features carry deltas on appraisal axes and cognition from the replaced A07 projection. Summed, they put ego strength at 1.0 and so the half-life at 1 second. In the old generation these axes never had deltas, so they read their baseline.
 - The old EMA moved after the new delta. After a gap of several half-lives a new event then read as no change. The port moves the EMA first, so a new event always shows.
-- The old readout put every 0..1 axis at 0.5 without deviation. The port uses the field default, so a calm emotion reads 0 and a need reads 0.5.
+- The readout uses each field's default. A supply returns to 0.5 and the closeness drive returns to zero.
 - The old global state kept only the features of entity 2, which was written into the code. The port uses all causal features for the global state and filters by entity only for the relationship.
 - The ego-strength time frame is off. The current readout and the cycle state both use the 24-hour half-life.
 - The old code read no time after the newest feature. The port adds the catch-up step to the cycle time, so the time between cycles has an effect.
@@ -139,13 +188,12 @@ The appraisal Feature is causal. The next cycle therefore reads its delta in the
 
 ## Traps
 
-`AppraisalResult` rejects unknown emotion, need, and axis names, and axis values outside their bounds.
-The repair loop asks the model to fix them.
-A scripted test answer with an invalid name never becomes valid.
-The host then retries the whole cycle forever, so the test hangs.
+Ordinary appraisal retains valid fields when a measurement fails validation.
+The needs appraiser repairs its own answer against the same frozen timeline.
+Changing an earlier judgment in memory would break the link between the committed sample and its sources.
 
 The scale is the spread of the past deviations. With a short or quiet history the scale is small, so one change reads close to the axis bound.
-A change of two scales reads as about 0.9 of the range.
+A deviation of two scales reads as about 0.46 of the distance to the bound.
 
 A neutral appraisal derives no emotion, so it sets the raw emotion level to 0.
 Resentment, jealousy, boredom, and the needs keep their level until an explicit delta changes them.

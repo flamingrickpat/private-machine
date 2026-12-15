@@ -81,7 +81,7 @@ export async function recipeEditor(root, build, live, readBuild, request, report
         }),
       );
     }
-    group("Context selection", selection);
+    if (build.prompt !== "needs_appraisal") group("Context selection", selection);
     const order = make("ol", null, "inv-order");
     recipe.spec.layout.forEach((source, index) => {
       const li = make("li");
@@ -102,7 +102,7 @@ export async function recipeEditor(root, build, live, readBuild, request, report
       }
       order.append(li);
     });
-    group("Message order", order);
+    if (build.prompt !== "needs_appraisal") group("Message order", order);
     const rawGroup = (name, current, save) => {
       const wrap = make("div"),
         input = make("textarea"),
@@ -207,14 +207,12 @@ export async function recipeEditor(root, build, live, readBuild, request, report
   else pending.textContent = "The captured recipe is available to inspect and export.";
   root.append(pending, fields, fold("Presets and files", make("div")));
   const files = root.lastElementChild.lastElementChild;
-  files.append(
-    action("Load chronological recipe", async () => {
+  if (build.prompt === "input_triage")
+    files.append(action("Load chronological recipe", async () => {
       recipe = (await readBuild("chronological")).recipe;
       draw();
       report("Chronological recipe loaded.");
-    }),
-    exportRecipe,
-    label("Import recipe", file),
-  );
+    }));
+  files.append(exportRecipe, label("Import recipe", file));
   draw();
 }
