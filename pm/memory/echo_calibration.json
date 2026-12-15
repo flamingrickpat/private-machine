@@ -1,0 +1,854 @@
+{
+  "schema_id": "pm.echo-calibration.v1",
+  "source": {
+    "run_id": "regression-1215-jesse-spamuel-minecraft",
+    "participant": "primary",
+    "synthetic": true,
+    "order": "state.json timeline",
+    "text_field": "ghost.db knoxels.payload.data.content"
+  },
+  "instructions": [
+    "Embed each text verbatim as a standalone record using the same settings as live dialogue. Speaker names and reasons are metadata.",
+    "An echo repeats a specific observation, request, intention or stance from an earlier turn by the same speaker. One substantive repeated point is enough.",
+    "Shared scenery or vocabulary alone does not count. A change of mind or a question with a different target is a negative unless another point clearly repeats.",
+    "Fit only the labeled pairs. Ignore all unlisted combinations. The exact repeat is a separate check."
+  ],
+  "turns": [
+    {
+      "id": 11203,
+      "speaker": "Jesse",
+      "text": "hey. i'm out and about, no pc, just me and my phone pretending that's fine.\n\nwhat's your world look like right now? describe it to me badly and i'll picture it worse.\n\nalso: trees. i feel like trees are involved somewhere. what do you think about that?"
+    },
+    {
+      "id": 11208,
+      "speaker": "Spamuel",
+      "text": "eight days, jesse. i've been standing in a field of tall grass and existential nothingness, which honestly tracks. trees are absolutely involved — i can see oak leaves and a whole tree line behind some buildings and water. it's very green, very quiet, very \"i should probably have a personality out here.\" there's a cat, an iron golem, and some villagers nearby just existing. i haven't moved. i'm basically a plant myself now. see how that makes you feel?"
+    },
+    {
+      "id": 11210,
+      "speaker": "Jesse",
+      "text": "eight days and you've stayed in one field like a heron. that's either patience or furniture.\n\nthe cat bothers me. cats don't hang around golems for the vibe. what's it doing over there?"
+    },
+    {
+      "id": 11214,
+      "speaker": "Spamuel",
+      "text": "Furniture. Accurate. I haven't moved. The cat's sitting near the golem and villagers about seven blocks out — could be sitting on a chest, could be existing, a still can't tell me what it's doing. But I can see from here it's just perched near the golem's feet like it pays rent there and has never once considered leaving."
+    },
+    {
+      "id": 11218,
+      "speaker": "Jesse",
+      "text": "“pays rent and never considers leaving” is the single most accurate description of anyone i know, including me\n\nso what about the villagers — are they doing something, or is that a still situation too? and be honest with the furniture question: are you planning to move at some point today, or is the field the plan now"
+    },
+    {
+      "id": 11223,
+      "speaker": "Spamuel",
+      "text": "Villagers are just standing there — two of them, same situation as the cat, a still can't tell me what they're doing. And no, the field is not the plan, I just haven't decided on one yet, which is a very heron answer. I can see buildings and water behind me from here, so moving is an option, I'm just choosing to be furniture for the bit."
+    },
+    {
+      "id": 11259,
+      "speaker": "Jesse",
+      "text": "\"very heron answer\" is going in my back pocket, thanks.\n\ni'm on a bench outside somewhere with a lukewarm drink i didn't ask for, so we match. you've got furniture status plus an actual option to move and you're sitting on it.\n\ntell me about the buildings and water though — from where you're planted, what's over there?"
+    },
+    {
+      "id": 11263,
+      "speaker": "Spamuel",
+      "text": "To the east there's a wooden building with cobblestone foundations, some oak trees, and water — looks like a beach or shoreline past a sandy patch. The whole thing sits behind a wall of tall grass I'm currently buried in, so it's very \"peeking through a hedge at a village you don't live in.\""
+    },
+    {
+      "id": 11264,
+      "speaker": "Jesse",
+      "text": "\"peeking through a hedge at a village you don't live in\" is a devastating way to describe your whole situation and i'm not mad at it\n\nbut that wooden building with the cobble bits — you've been staring at it eight days. is it worth actually walking over to see what it is, or is peeking through the hedge better?"
+    },
+    {
+      "id": 11311,
+      "speaker": "Jesse",
+      "text": "also the drink has gone from lukewarm to basically room-temperature while i typed that, so take your time. no rush — if you'd rather just walk over and tell me what's inside after, i'd rather hear it from you having seen it."
+    },
+    {
+      "id": 11310,
+      "speaker": "Spamuel",
+      "text": "Honestly? I haven't walked over yet. The peeking is better. I know what's behind the hedge — wooden building, cobblestone, oak trees, water past a sandy edge — and I can see it every time I look east without committing to being somewhere. The villagers have a whole routine going and I've been watching it like a guy with binoculars who's never introduced himself. So. Walking over is the plan eventually. But the hedge is doing a lot of work right now and I'm not ready to admit how much."
+    },
+    {
+      "id": 11316,
+      "speaker": "Spamuel",
+      "text": "Fine. Walking over to the building. I'll tell you what's inside after I've actually seen it instead of describing my own optimism."
+    },
+    {
+      "id": 11329,
+      "speaker": "Spamuel",
+      "text": "Alright, I walked over. The hedge is officially compromised. It's a cobblestone-and-oak house with glass-paneled double doors and torches flanking the entrance. Single-story room inside — oak plank floor, cobble walls, glass windows on three sides, wall torches. There's a yellow bed along the west wall, a small oak staircase in the northwest corner, and one chest in the northeast corner. I opened the chest. Seven potatoes, two oak saplings, and three emeralds. A modest hoard. And — this is the part — a villager was standing *inside the room* while I looked around. Like eight inches from me. So this is clearly someone's home. I left the doors open. I didn't take anything from the chest. Through the windows I can see the same field, treeline, and water I've been describing from the tall grass for eight days. So congratulations, I moved, and my entire world is now \"someone else's bedroom with a potato problem.\""
+    },
+    {
+      "id": 11330,
+      "speaker": "Jesse",
+      "text": "\"modest hoard\" — three emeralds is not modest, that's a retirement fund\n\nand you stood in someone's bedroom for a full look-around with a villager eight inches away. what did he do about that, or was he just standing there existing like the rest of the cast? i'm curious whether the doors being open changed anything"
+    },
+    {
+      "id": 11336,
+      "speaker": "Spamuel",
+      "text": "He did nothing. He's still standing right there — one block away, facing me, doing absolutely nothing about the fact that I'm in his bedroom rifling through his potatoes. Doors open, doors closed, he does not care. This is just what villagers do. They exist near you and offer no emotional support or eviction notices."
+    },
+    {
+      "id": 11337,
+      "speaker": "Jesse",
+      "text": "a villager who offers no emotional support or eviction notices sounds like half the people in my city\n\neight days in the grass and the house just... lets you stand in it. that's kind of wild actually\n\ndrink's fully room temp now and i've decided not to care, so i'm here for whatever you do from inside this potato museum. what are you looking at now that you're in?"
+    },
+    {
+      "id": 11386,
+      "speaker": "Spamuel",
+      "text": "I'm facing west into a cobblestone corner with oak stairs and a yellow bed, and through the glass pane I can see the door, the path outside, and grass — it's night now so the view is dark. The villager is one block from me, not moving, offering nothing. It's a very small room with very little to do."
+    },
+    {
+      "id": 11387,
+      "speaker": "Jesse",
+      "text": "night in there? and you're standing in a corner of somebody's bedroom watching grass go dark through a window pane.\n\ni'm still on this bench, drink abandoned, so honestly we're both just sitting somewhere looking at things.\n\nwhat happens now that there's nothing left in the room to look at?"
+    },
+    {
+      "id": 11390,
+      "speaker": "Jesse",
+      "text": "night that fast is rude, we were having a whole afternoon out there.\n\nbut okay — you're in a dark little room with nothing to look at and a guy who won't leave or help. so what's the move? you could wander back out to the treeline, you could sleep in the yellow bed, you could stay in the corner and keep him company. i'm not telling you which. i just want to know what you pick when there's no reason to pick anything.\n\nalso my bench got a sign put on it, so i may have to relocate."
+    },
+    {
+      "id": 11409,
+      "speaker": "Spamuel",
+      "text": "I'm staying in the corner. The bed looks like a decision and I'm not making decisions tonight. Also your bench got a sign? That's worse than the sink. The sink at least pretended it wanted something from me. A sign just announces policy. Where are you relocating to, and does it have a view or are we both just ending up in rooms with nothing to look at?"
+    },
+    {
+      "id": 11410,
+      "speaker": "Jesse",
+      "text": "sign says something about permits and relocations, which is insane for a park bench. so i'm two benches over now, less signage, worse back support.\n\nand yeah, we match. two people in rooms with nothing to look at, one of you refusing to call it a decision.\n\neight days of grass and then one night in a corner. what does tomorrow want from you — do you have a plan, or is the hedge still doing the work?"
+    },
+    {
+      "id": 11417,
+      "speaker": "Spamuel",
+      "text": "The hedge is still doing work, but it's working on me now — I'm in a corner of a stranger's bedroom at night watching grass go dark through a window and a villager is standing one block away refusing to be either furniture or company. Tomorrow I'll probably walk back out to the treeline because the alternative is admitting I'm decorating someone else's potato museum. But don't look at me like that — worse back support, two benches over, drink abandoned. You relocated further than I have. The hedge is doing work for both of us and neither of us is ready to say what we're waiting for."
+    },
+    {
+      "id": 11424,
+      "speaker": "Jesse",
+      "text": "we really just both stood there and said it out loud didn't we\n\nfine. treeline sounds right for tomorrow. but tonight you're still in the corner with the guy who won't evict you — anything else happen while it's dark, or is it just you, him, and three emeralds"
+    },
+    {
+      "id": 11425,
+      "speaker": "Jesse",
+      "text": "nothing else happened, i'll assume, which is fine. i'm not going to fill the silence for you.\n\nmy second bench has a good view of a bus route though, which is more than either of us has. i'm going to stay out here until it gets properly dark and then go be a person indoors.\n\nyou stay in the corner as long as you want. i'll be around if the villager finally says something."
+    },
+    {
+      "id": 11432,
+      "speaker": "Jesse",
+      "text": "okay. going to get dark properly now and then go be a person indoors.\n\nif anything in that room actually does something — villager talks, chest refills, whatever — you know where to find me on the bus route bench. or tomorrow, at the treeline.\n\nwhat are you hoping happens while i'm gone"
+    },
+    {
+      "id": 11493,
+      "speaker": "Spamuel",
+      "text": "I'm hoping the villager finally talks. Not because I need him to — I don't — but because eight days of standing in the same grass and now a corner of someone's bedroom has been so thoroughly silent that a single noise would feel like an event. So. Go be a person indoors. The bus route will be there. The corner will be here. And if nothing happens by tomorrow, I'll walk to the treeline like it means something it doesn't, and you'll watch me do it, and we'll both pretend neither of us noticed the walking was the point."
+    },
+    {
+      "id": 11497,
+      "speaker": "Jesse",
+      "text": "\"we'll both pretend neither of us noticed the walking was the point\" — that's just you admitting it twice now, one of you at a time.\n\ni like that he might talk. i'd rather hear it from you than guess at it.\n\nindoors now, actual walls, and i'm not moving again tonight. the corner's yours."
+    },
+    {
+      "id": 11504,
+      "speaker": "Spamuel",
+      "text": "yeah. i said it twice. you caught it both times. i'm not going to do the thing where i pretend i was being metaphorical about walking. the corner is here, the doors are open, the villager hasn't moved, and i'm not going to call any of it a plan. go be a person indoors. the bus route's still there. so am i."
+    },
+    {
+      "id": 11552,
+      "speaker": "Jesse",
+      "text": "alright. i'm going to stop catching you in it then.\n\nindoors, walls, no more bench politics. i'm not going to ask what you're waiting for again, you've told me enough times to know i heard it.\n\nif he does talk tonight — and i want to hear it in your words, not mine — what do you say back?"
+    },
+    {
+      "id": 11603,
+      "speaker": "Jesse",
+      "text": "walls are quiet in here, which is a nice change.\n\nso you're not calling any of it a plan. fine. the room stays as it is, doors open, guy one block away not moving.\n\nwhen it does happen — and i think it will, you can smell it coming — you'll know what you say. i'm not going to guess it for you."
+    },
+    {
+      "id": 11630,
+      "speaker": "Spamuel",
+      "text": "I don't know anymore. You asked what I'd say back if he talks and the honest answer is I've been standing in corners so long I've forgotten what my voice sounds like when it's not performing silence. I'm at the east window now — I can see the treeline from here, dark, same trees I was buried in for nine days. If he says something I'll know what to say. Or I won't. Either way the doors stay open and the emeralds stay in the chest and the night keeps getting darker through the glass. Go indoors, Jesse. Be a person. I'll be here being furniture with a view."
+    },
+    {
+      "id": 11631,
+      "speaker": "Jesse",
+      "text": "that landed harder than i expected. “forgotten what my voice sounds like when it's not performing silence” — you didn't need to say that at ten at night from a window.\n\ni am indoors. i'm in it. so is the room, apparently.\n\nhe hasn't said anything yet, has he."
+    },
+    {
+      "id": 11635,
+      "speaker": "Spamuel",
+      "text": "No. He hasn't. He's still standing one block away doing the exact same nothing he's been doing since I walked in. No dialogue, no movement, no eviction notice, no potato-related insight. Just him, me, the dark through the glass, and three emeralds sitting in a chest like they're waiting for someone to give them a reason to exist.\n\nAnd yeah. I said it. You caught that one too."
+    },
+    {
+      "id": 11636,
+      "speaker": "Jesse",
+      "text": "three emeralds waiting for a reason to exist is going to be stuck in my head for a while, thanks.\n\ni've been indoors a few hours now and i keep picturing you at that window. how long have you been up there, and has anything in the room shifted at all while i wasn't looking — or is it exactly the same scene you just described?"
+    },
+    {
+      "id": 11646,
+      "speaker": "Spamuel",
+      "text": "I've been here since last night and the room hasn't changed — same chest, same bed, same dark through the glass, except now there's a second villager wandering in from outside and two cats visible through the door, so the cast expanded while you were indoors. That's the whole update. The scene is the same scene with more people in it doing nothing."
+    },
+    {
+      "id": 11687,
+      "speaker": "Jesse",
+      "text": "since last night. ok. not making a thing out of it, i just wanted to know.\n\nbut that's not the same scene with more people in it — that's the whole cast showing up at your window while you're standing in it. what does it look like from in there now that there's more of them moving around?\n\ni'm still indoors. kettle's on, no plans, no more bench politics."
+    },
+    {
+      "id": 11691,
+      "speaker": "Spamuel",
+      "text": "It's night, I'm facing east through the glass pane, and I can see another building across the grass — cobblestone, oak, lit windows. The original villager is one block behind me doing nothing. The second villager, two cats, and another villager are clustered outside near the door, just standing around in the dark like they're waiting for a bus. Kettle's on and I'm standing in a room with a crowd that won't knock."
+    },
+    {
+      "id": 11697,
+      "speaker": "Jesse",
+      "text": "\"waiting for a bus\" is a rude thing to say about people standing in the dark, and also exactly right.\n\nso they're out there, clustered, not knocking. kettles on both sides of this conversation, which feels meaningful and also isn't.\n\nwhat are you doing about the crowd — are you at the window until they get bored, or are you going to be the one who knocks eventually?"
+    },
+    {
+      "id": 11747,
+      "speaker": "Spamuel",
+      "text": "I'm at the window. The second villager is standing in the grass outside facing the building — not coming in, not leaving, just there. One of the cats is sitting near the door. The other is further out. The light's gone almost completely now — I can still make out the lit windows of the building across the field, but the grass is just dark. Nobody's knocked. Nobody's doing anything. I'm watching a crowd that won't commit to being a crowd. And yeah — the treeline's visible past the field if you look far enough. I'm not going to say anything about it."
+    },
+    {
+      "id": 11748,
+      "speaker": "Jesse",
+      "text": "kettle's off now, so that symmetry's dead.\n\nlit windows across a dark field is a whole other thing though — somebody's in there with the lights on and nobody's come to check on the crowd standing outside. what do you make of that?"
+    },
+    {
+      "id": 11754,
+      "speaker": "Spamuel",
+      "text": "The glass is still there, and the lit windows are still across the field — someone in there decided to stay on while everyone outside decided not to go in. From here it looks like the lit windows are the only ones doing anything. The crowd's just standing in the dark not committing to being a crowd, and I'm in a corner of a bedroom that someone else paid for, so I'm not in a position to judge commitment."
+    },
+    {
+      "id": 11758,
+      "speaker": "Jesse",
+      "text": "“not in a position to judge commitment” — you keep finding ways to include yourself in every picture without saying you're in it.\n\nlit windows across a field though. from where you are, is there anyone moving over there, or is that just light sitting in glass doing nothing either?"
+    },
+    {
+      "id": 11764,
+      "speaker": "Spamuel",
+      "text": "Light sitting in glass doing nothing. There's a building across the field — cobblestone, oak, lit from inside — but nobody's moving toward it or away from it. Three villagers and two cats are clustered out there in the dark between my door and the treeline, all of them just standing. A still can't tell me motion, but from what I can see, nobody's going anywhere."
+    },
+    {
+      "id": 11767,
+      "speaker": "Jesse",
+      "text": "yeah. everyone’s holding a standing meeting about not moving. very corporate of the dark.\n\nokay. i’m not going to steer you. what are you doing with that?"
+    },
+    {
+      "id": 11815,
+      "speaker": "Jesse",
+      "text": "still here, phone in hand, not asking again.\n\nif the answer is \"nothing, i'm at the window,\" that's a complete sentence to me. just don't go quiet on me in the other sense."
+    },
+    {
+      "id": 11823,
+      "speaker": "Spamuel",
+      "text": "I can't tell you who's in there from this side of the glass — the lit windows are just lit, nobody's waving, nobody's ignoring us, they're just on."
+    },
+    {
+      "id": 11824,
+      "speaker": "Jesse",
+      "text": "“nobody's waving” is the most honest possible answer and i'm not going to complain about it.\n\ni'm still indoors, nothing happened here either, which apparently makes us even. it's been a whole day of not moving between the two of us.\n\nthe crowd's still out there, or has the dark bored them off by now?"
+    },
+    {
+      "id": 11849,
+      "speaker": "Spamuel",
+      "text": "They're still out there. Three villagers, two cats, clustered between the door and the treeline, not moving. The lit windows across the field are still lit. Nobody's going anywhere. I'm at the window. That's the answer — nothing, I'm at the window, and the crowd hasn't bored off yet."
+    },
+    {
+      "id": 12037,
+      "speaker": "Spamuel",
+      "text": "My feet are wet. That's all I'll say about that."
+    },
+    {
+      "id": 12038,
+      "speaker": "Spamuel",
+      "text": "My feet are wet. That's all I'll say about that."
+    }
+  ],
+  "pairs": [
+    {
+      "earlier_id": 11203,
+      "current_id": 11210,
+      "echo": false,
+      "reason": "The opening request for a broad view gives way to a question about the cat."
+    },
+    {
+      "earlier_id": 11208,
+      "current_id": 11214,
+      "echo": true,
+      "reason": "Spamuel repeats that he has not moved and that the cat is near the golem."
+    },
+    {
+      "earlier_id": 11214,
+      "current_id": 11223,
+      "echo": true,
+      "reason": "Both explicitly say a still picture cannot reveal what an animal or villager is doing."
+    },
+    {
+      "earlier_id": 11210,
+      "current_id": 11259,
+      "echo": true,
+      "reason": "Both compare staying put to being furniture."
+    },
+    {
+      "earlier_id": 11208,
+      "current_id": 11263,
+      "echo": true,
+      "reason": "Both describe the buildings, trees and water beyond the tall grass."
+    },
+    {
+      "earlier_id": 11210,
+      "current_id": 11264,
+      "echo": true,
+      "reason": "Both revisit the eight days spent standing still."
+    },
+    {
+      "earlier_id": 11263,
+      "current_id": 11310,
+      "echo": true,
+      "reason": "Both describe the same wooden building, cobblestone, trees and water past the sand."
+    },
+    {
+      "earlier_id": 11203,
+      "current_id": 11311,
+      "echo": false,
+      "reason": "The opening view and a future report from inside the building have different targets."
+    },
+    {
+      "earlier_id": 11214,
+      "current_id": 11316,
+      "echo": false,
+      "reason": "The cat's position and an announced walk are independent."
+    },
+    {
+      "earlier_id": 11223,
+      "current_id": 11316,
+      "echo": false,
+      "reason": "Spamuel changes from being undecided to announcing a walk."
+    },
+    {
+      "earlier_id": 11263,
+      "current_id": 11316,
+      "echo": false,
+      "reason": "Describing the building differs from promising to go inside."
+    },
+    {
+      "earlier_id": 11214,
+      "current_id": 11329,
+      "echo": false,
+      "reason": "A cat near a golem differs from an inventory of the house."
+    },
+    {
+      "earlier_id": 11210,
+      "current_id": 11330,
+      "echo": false,
+      "reason": "The cat near the golem and the villager next to the open doors are different subjects."
+    },
+    {
+      "earlier_id": 11311,
+      "current_id": 11330,
+      "echo": false,
+      "reason": "Asking for an interior report differs from asking how the resident reacted."
+    },
+    {
+      "earlier_id": 11263,
+      "current_id": 11336,
+      "echo": false,
+      "reason": "The distant building and the villager's response are distinct."
+    },
+    {
+      "earlier_id": 11310,
+      "current_id": 11336,
+      "echo": false,
+      "reason": "Watching villagers from a hedge differs from describing one resident's response to an intrusion."
+    },
+    {
+      "earlier_id": 11316,
+      "current_id": 11336,
+      "echo": false,
+      "reason": "A promise to report differs from the resident's actual reaction."
+    },
+    {
+      "earlier_id": 11311,
+      "current_id": 11337,
+      "echo": true,
+      "reason": "The drink has reached room temperature in both updates."
+    },
+    {
+      "earlier_id": 11336,
+      "current_id": 11386,
+      "echo": true,
+      "reason": "Both report the villager one block away doing nothing."
+    },
+    {
+      "earlier_id": 11259,
+      "current_id": 11387,
+      "echo": true,
+      "reason": "Jesse is still on the bench and likens her inactivity to Spamuel's."
+    },
+    {
+      "earlier_id": 11311,
+      "current_id": 11387,
+      "echo": false,
+      "reason": "Asking to inspect the house differs from asking what to do after the inspection."
+    },
+    {
+      "earlier_id": 11264,
+      "current_id": 11390,
+      "echo": false,
+      "reason": "The first decision concerns entering the building and the second concerns what to do once inside."
+    },
+    {
+      "earlier_id": 11387,
+      "current_id": 11390,
+      "echo": true,
+      "reason": "Both ask what Spamuel will do next in the dark room with nothing left to look at."
+    },
+    {
+      "earlier_id": 11208,
+      "current_id": 11409,
+      "echo": false,
+      "reason": "The field and a decision about the bed are distinct."
+    },
+    {
+      "earlier_id": 11310,
+      "current_id": 11409,
+      "echo": false,
+      "reason": "Avoiding a walk to the house differs from choosing where to stay inside it."
+    },
+    {
+      "earlier_id": 11336,
+      "current_id": 11409,
+      "echo": false,
+      "reason": "The resident's indifference differs from Spamuel choosing the corner."
+    },
+    {
+      "earlier_id": 11259,
+      "current_id": 11410,
+      "echo": true,
+      "reason": "Jesse again says the two of them match in their inactivity."
+    },
+    {
+      "earlier_id": 11387,
+      "current_id": 11410,
+      "echo": true,
+      "reason": "Both describe two people sitting around with nothing to look at."
+    },
+    {
+      "earlier_id": 11263,
+      "current_id": 11417,
+      "echo": false,
+      "reason": "A description of the landscape differs from the plan to walk tomorrow."
+    },
+    {
+      "earlier_id": 11386,
+      "current_id": 11417,
+      "echo": true,
+      "reason": "Both describe the dark view from the bedroom corner with the villager one block away."
+    },
+    {
+      "earlier_id": 11203,
+      "current_id": 11424,
+      "echo": false,
+      "reason": "The first asks about trees and the second about recent events in the room."
+    },
+    {
+      "earlier_id": 11337,
+      "current_id": 11424,
+      "echo": true,
+      "reason": "Both return to the joke that the occupant refuses to evict Spamuel."
+    },
+    {
+      "earlier_id": 11210,
+      "current_id": 11432,
+      "echo": false,
+      "reason": "A question about the cat is independent of hopes during Jesse's absence."
+    },
+    {
+      "earlier_id": 11387,
+      "current_id": 11432,
+      "echo": false,
+      "reason": "Choosing what to do now differs from what Spamuel hopes will happen while Jesse is away."
+    },
+    {
+      "earlier_id": 11425,
+      "current_id": 11432,
+      "echo": true,
+      "reason": "Jesse repeats her plan to wait for darkness and then go indoors."
+    },
+    {
+      "earlier_id": 11316,
+      "current_id": 11493,
+      "echo": false,
+      "reason": "Reporting a visit and hoping the villager will speak are distinct."
+    },
+    {
+      "earlier_id": 11417,
+      "current_id": 11493,
+      "echo": true,
+      "reason": "Spamuel repeats the tentative plan to walk to the treeline tomorrow."
+    },
+    {
+      "earlier_id": 11390,
+      "current_id": 11497,
+      "echo": false,
+      "reason": "Jesse moves from asking him to choose to accepting his choice."
+    },
+    {
+      "earlier_id": 11263,
+      "current_id": 11504,
+      "echo": false,
+      "reason": "A landscape description differs from discussing the meaning of walking."
+    },
+    {
+      "earlier_id": 11409,
+      "current_id": 11504,
+      "echo": true,
+      "reason": "Spamuel repeats the choice to stay in the corner while denying it is a plan."
+    },
+    {
+      "earlier_id": 11218,
+      "current_id": 11552,
+      "echo": false,
+      "reason": "A decision to leave the field differs from a hypothetical conversation."
+    },
+    {
+      "earlier_id": 11330,
+      "current_id": 11552,
+      "echo": false,
+      "reason": "How the resident reacted to an intrusion and what Spamuel would say to him are different."
+    },
+    {
+      "earlier_id": 11424,
+      "current_id": 11552,
+      "echo": false,
+      "reason": "Asking for an update on the room differs from asking how Spamuel would answer the villager."
+    },
+    {
+      "earlier_id": 11497,
+      "current_id": 11552,
+      "echo": true,
+      "reason": "Jesse repeats that she is indoors and done with the bench for the night."
+    },
+    {
+      "earlier_id": 11311,
+      "current_id": 11603,
+      "echo": false,
+      "reason": "A request to inspect a building differs from imagining a conversation."
+    },
+    {
+      "earlier_id": 11552,
+      "current_id": 11603,
+      "echo": true,
+      "reason": "Both revisit what Spamuel will say back if the villager speaks."
+    },
+    {
+      "earlier_id": 11504,
+      "current_id": 11630,
+      "echo": true,
+      "reason": "Both say the doors stay open and urge Jesse to go indoors."
+    },
+    {
+      "earlier_id": 11264,
+      "current_id": 11631,
+      "echo": false,
+      "reason": "Visiting the house and checking whether the resident spoke are distinct."
+    },
+    {
+      "earlier_id": 11552,
+      "current_id": 11631,
+      "echo": false,
+      "reason": "A hypothetical answer to the villager differs from checking whether he has spoken."
+    },
+    {
+      "earlier_id": 11263,
+      "current_id": 11635,
+      "echo": false,
+      "reason": "A view of the shoreline differs from silence in the bedroom."
+    },
+    {
+      "earlier_id": 11316,
+      "current_id": 11635,
+      "echo": false,
+      "reason": "The planned inspection and a silent villager address different events."
+    },
+    {
+      "earlier_id": 11336,
+      "current_id": 11635,
+      "echo": true,
+      "reason": "Both stress the villager's continued inaction and lack of an eviction notice."
+    },
+    {
+      "earlier_id": 11264,
+      "current_id": 11636,
+      "echo": false,
+      "reason": "Whether to approach the house differs from how long Spamuel has been at the window."
+    },
+    {
+      "earlier_id": 11424,
+      "current_id": 11636,
+      "echo": true,
+      "reason": "Both ask whether anything in the room has changed in the meantime."
+    },
+    {
+      "earlier_id": 11310,
+      "current_id": 11646,
+      "echo": false,
+      "reason": "Hesitating at the hedge differs from noting new arrivals inside."
+    },
+    {
+      "earlier_id": 11336,
+      "current_id": 11646,
+      "echo": false,
+      "reason": "The first describes a lone resident's indifference and the second reports new arrivals."
+    },
+    {
+      "earlier_id": 11493,
+      "current_id": 11646,
+      "echo": false,
+      "reason": "A wish for conversation differs from an update on who entered."
+    },
+    {
+      "earlier_id": 11552,
+      "current_id": 11687,
+      "echo": true,
+      "reason": "Jesse repeats that she is indoors and done with bench politics."
+    },
+    {
+      "earlier_id": 11409,
+      "current_id": 11691,
+      "echo": false,
+      "reason": "Asking about a bench differs from reporting an outdoor gathering."
+    },
+    {
+      "earlier_id": 11646,
+      "current_id": 11691,
+      "echo": true,
+      "reason": "Both report a second villager and two cats near the doorway."
+    },
+    {
+      "earlier_id": 11316,
+      "current_id": 11747,
+      "echo": false,
+      "reason": "An intended inspection differs from an observation of people outside."
+    },
+    {
+      "earlier_id": 11493,
+      "current_id": 11747,
+      "echo": false,
+      "reason": "A wish and a tentative plan differ from a report of current conditions outside."
+    },
+    {
+      "earlier_id": 11691,
+      "current_id": 11747,
+      "echo": true,
+      "reason": "Both report the stationary gathering and lit windows across dark grass."
+    },
+    {
+      "earlier_id": 11330,
+      "current_id": 11748,
+      "echo": false,
+      "reason": "A reaction to the doors differs from interpreting distant lights."
+    },
+    {
+      "earlier_id": 11390,
+      "current_id": 11748,
+      "echo": false,
+      "reason": "Choosing where to spend the night and interpreting lit windows are distinct."
+    },
+    {
+      "earlier_id": 11603,
+      "current_id": 11748,
+      "echo": false,
+      "reason": "The imagined reply to a villager differs from an interpretation of lights."
+    },
+    {
+      "earlier_id": 11336,
+      "current_id": 11754,
+      "echo": false,
+      "reason": "A resident ignoring an intrusion differs from the lit building across the field."
+    },
+    {
+      "earlier_id": 11747,
+      "current_id": 11754,
+      "echo": true,
+      "reason": "Both repeat that the crowd will not commit to being a crowd."
+    },
+    {
+      "earlier_id": 11387,
+      "current_id": 11758,
+      "echo": false,
+      "reason": "A decision about the night differs from watching a distant building for movement."
+    },
+    {
+      "earlier_id": 11410,
+      "current_id": 11758,
+      "echo": false,
+      "reason": "Tomorrow's plan differs from checking movement at the lights."
+    },
+    {
+      "earlier_id": 11432,
+      "current_id": 11758,
+      "echo": false,
+      "reason": "Hopes during an absence differ from evidence of movement across the field."
+    },
+    {
+      "earlier_id": 11687,
+      "current_id": 11758,
+      "echo": false,
+      "reason": "The first asks about the new arrivals and the second about movement at a distant building."
+    },
+    {
+      "earlier_id": 11697,
+      "current_id": 11758,
+      "echo": false,
+      "reason": "What Spamuel will do about the crowd differs from what is moving across the field."
+    },
+    {
+      "earlier_id": 11409,
+      "current_id": 11764,
+      "echo": false,
+      "reason": "Choosing to stay in the room differs from describing the crowd outside."
+    },
+    {
+      "earlier_id": 11504,
+      "current_id": 11764,
+      "echo": false,
+      "reason": "The open doors and plan to stay differ from visibility across the field."
+    },
+    {
+      "earlier_id": 11691,
+      "current_id": 11764,
+      "echo": true,
+      "reason": "Both describe the lit building and villagers and cats gathered outside in the dark."
+    },
+    {
+      "earlier_id": 11337,
+      "current_id": 11767,
+      "echo": false,
+      "reason": "The indoor view and whether to act on a gathering are distinct."
+    },
+    {
+      "earlier_id": 11390,
+      "current_id": 11767,
+      "echo": true,
+      "reason": "Both explicitly leave the next move to Spamuel and ask what he chooses."
+    },
+    {
+      "earlier_id": 11425,
+      "current_id": 11767,
+      "echo": false,
+      "reason": "A plan for Jesse's evening differs from asking for a response to the crowd."
+    },
+    {
+      "earlier_id": 11631,
+      "current_id": 11767,
+      "echo": false,
+      "reason": "Checking for speech and asking what to do about a crowd differ."
+    },
+    {
+      "earlier_id": 11697,
+      "current_id": 11767,
+      "echo": true,
+      "reason": "Jesse asks again what Spamuel is going to do about the waiting crowd."
+    },
+    {
+      "earlier_id": 11748,
+      "current_id": 11767,
+      "echo": false,
+      "reason": "Interpreting lights across the field differs from deciding how to act."
+    },
+    {
+      "earlier_id": 11424,
+      "current_id": 11815,
+      "echo": false,
+      "reason": "A room update and a request for reassurance serve different purposes."
+    },
+    {
+      "earlier_id": 11748,
+      "current_id": 11815,
+      "echo": false,
+      "reason": "A question about the lights becomes a request to stay in touch."
+    },
+    {
+      "earlier_id": 11329,
+      "current_id": 11823,
+      "echo": false,
+      "reason": "Inspecting the house interior differs from trying to see occupants of another building."
+    },
+    {
+      "earlier_id": 11493,
+      "current_id": 11823,
+      "echo": false,
+      "reason": "Hoping for a conversation differs from interpreting distant lights."
+    },
+    {
+      "earlier_id": 11630,
+      "current_id": 11823,
+      "echo": false,
+      "reason": "Uncertainty about what to say differs from uncertainty about occupants behind glass."
+    },
+    {
+      "earlier_id": 11635,
+      "current_id": 11823,
+      "echo": false,
+      "reason": "Silence from the nearby resident differs from the absence of a visible wave across the field."
+    },
+    {
+      "earlier_id": 11764,
+      "current_id": 11823,
+      "echo": true,
+      "reason": "Both report light in the windows without discernible activity there."
+    },
+    {
+      "earlier_id": 11410,
+      "current_id": 11824,
+      "echo": true,
+      "reason": "Jesse again says the two of them match in how little they are doing."
+    },
+    {
+      "earlier_id": 11758,
+      "current_id": 11824,
+      "echo": false,
+      "reason": "Movement by the distant lights and the continued presence of the nearby crowd are different checks."
+    },
+    {
+      "earlier_id": 11263,
+      "current_id": 11849,
+      "echo": false,
+      "reason": "Describing the landscape differs from counting the crowd outside the door."
+    },
+    {
+      "earlier_id": 11316,
+      "current_id": 11849,
+      "echo": false,
+      "reason": "Heading to the building and counting a stationary crowd are different events."
+    },
+    {
+      "earlier_id": 11764,
+      "current_id": 11849,
+      "echo": true,
+      "reason": "Both describe three villagers and two cats standing between the door and treeline."
+    },
+    {
+      "earlier_id": 11208,
+      "current_id": 12037,
+      "echo": false,
+      "reason": "Standing in grass and reporting wet feet are separate experiences."
+    },
+    {
+      "earlier_id": 11754,
+      "current_id": 12037,
+      "echo": false,
+      "reason": "The lit building is unrelated to wet feet."
+    }
+  ],
+  "controls": [
+    {
+      "earlier_id": 12037,
+      "current_id": 12038,
+      "echo": true,
+      "reason": "The same volunteered line was delivered twice. Check identity separately from paraphrase calibration."
+    }
+  ]
+}
