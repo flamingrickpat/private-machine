@@ -134,7 +134,8 @@ class TraceStore:
         self.tracing_warning = ""
         renderer = Path(__file__).parent / "compiler"
         self.source_files: tuple[Path, ...] = (renderer / "plan.py", renderer / "presentation.py",
-            renderer / "display_fields.py", renderer / "preparation.py", renderer / "render_map.py")
+            renderer / "display_fields.py", renderer / "preparation.py", renderer / "render_map.py",
+            renderer.parent / "identity.py", renderer.parent.parent / "memory" / "identity_facts.py")
         if read_only:
             if not self.path.is_file():
                 raise FileNotFoundError(self.path)
@@ -251,6 +252,9 @@ class TraceStore:
             db.executemany("INSERT OR IGNORE INTO compiler_record_uses VALUES(?,?,?,?)", (
                 (item.record_id, build.built.build_id, item.key, item.key in selected)
                 for item in build.built.semantic.occurrences if item.record_id is not None))
+            db.executemany("INSERT OR IGNORE INTO compiler_record_uses VALUES(?,?,?,?)", (
+                (source_id, build.built.build_id, item.key, item.key in selected)
+                for item in build.built.semantic.occurrences for source_id in item.identity_source_ids))
 
     def record_discovery(self, model_profile: str, catalog_json: str) -> None:
         with closing(self.connect()) as db, db:

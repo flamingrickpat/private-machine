@@ -19,6 +19,7 @@ from pm.context_render.compiler.contracts import (
     ExpansionDirection, GraphExpansion, Interleave, PoolRanking, PoolRecipe, Predicate, PresentationStyle, RankCombination,
     ResolvedSpec, SelectionParameters, SharedDeclaration, SourceLayerValue, SourcePolicy,
 )
+from pm.context_render.identity import IdentityPolicy
 from pm.context_render.turns import Role
 from pm.context_render.compiler.display_fields import FieldLayout
 from pm.context_render.compiler.step_contracts import ChainRetryPolicy, StepDeclaration
@@ -309,6 +310,7 @@ class RequestParameters(CompilerRecord):
 
 class SpecFile(CompilerRecord):
     spec_version: Literal[2]
+    identity: IdentityPolicy | None = None
     prompt_id: str
     contract_version: str
     projection: str | None = None
@@ -593,6 +595,7 @@ class SpecificationLoader:
         params = params.model_copy(update={"presentation":style})  # pm-lint: allow PM005 -- validated presentation enum
         blocks = tuple(InstructionBlock(source=name,text=text) for name,text in file.blocks.items() if "{{" not in text)
         resolved = ResolvedSpec(spec_version=2,prompt_id=file.prompt_id,contract_version=file.contract_version,layout=tuple(layout),
+            identity=file.identity,
             params=params,projection=file.projection,tunables=tuple(tunables),sources=tuple(policies),oracles=tuple(oracles),frames=tuple(frames),declarations=declarations,instructions=blocks,
             input_cap=values.integer(file.budget.input_max_tokens),output_cap=values.integer(file.request.max_output_tokens) if file.request.max_output_tokens is not None else None,
             source_layers=layers,combine=combine,rank_constant=constant,steps=file.steps,retry=file.retry,

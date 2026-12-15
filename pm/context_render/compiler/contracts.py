@@ -19,6 +19,7 @@ from pm.context_render.compiler.records import CommittedRecordKey, ReadGrant, Re
 from pm.context_render.provenance import CodeSite
 from pm.context_render.compiler.display_fields import DisplayFields, DisplayGroupReceipt, FieldLayout, PresentationStyle as PresentationStyle
 from pm.context_render.compiler.citation_paths import Detail
+from pm.context_render.identity import IdentityContext, IdentityPolicy
 from pm.context_render.prompt import RenderSettings
 from pm.context_render.compiler.step_contracts import ChainRetryPolicy, StepDeclaration, StepIdentity
 from pm.context_render.turns import Role, Turn
@@ -386,6 +387,7 @@ def unspecified_projection(value: str | None) -> bool:
 
 class ResolvedSpec(CompilerRecord):
     spec_version: Literal[2] = 2
+    identity: IdentityPolicy | None = None
     prompt_id: str = Field(min_length=1)
     contract_version: str = Field(min_length=1)
     projection: str | None = Field(default=None, exclude_if=unspecified_projection,  # pm-lint: allow PM003 -- Pydantic serialization predicate preserves older recipe identities
@@ -476,6 +478,8 @@ class Candidate(CompilerRecord):
     source: str = Field(min_length=1)
     turn: Turn
     required: bool = False
+    identity: IdentityContext | None = None
+    identity_source_ids: tuple[int, ...] = ()
     record_id: int | None = None
     claim_id: str | None = None
     revision: str = Field(default="1", min_length=1)
@@ -546,6 +550,10 @@ class BuildSnapshot(CompilerRecord):
             elif key.invocation_id != grant.invocation_id:
                 raise ValueError("A pending record belongs to a different invocation.")
         for candidate in self.candidates:
+            if candidate.identity is not None:
+                missing = candidate.identity.source_ids() - by_id.keys()
+                if missing:
+                    raise ValueError(f"{candidate.key}: identity outside the captured grant: {sorted(missing)}.")
             if candidate.record_id is None:
                 continue
             envelope = by_id.get(candidate.record_id)

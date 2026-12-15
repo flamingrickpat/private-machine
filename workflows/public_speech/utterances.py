@@ -28,7 +28,8 @@ def public_utterance(view: Snapshot, record: Feature) -> DialogueTurn | None:
         return None
     entity = view.get_knoxel_by_id(record.entity_id) if record.entity_id else None
     if isinstance(entity, Entity):
-        if record.override_source and record.override_source != entity.content:
+        if (record.override_source and record.override_source != entity.content
+                and view.entity_id_for_content(record.override_source, include_aliases=True) != entity.id):
             return None
         speaker = entity.content
     else:

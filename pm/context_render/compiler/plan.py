@@ -164,6 +164,8 @@ class Plan(CompilerRecord):
         if feature_keys != tuple(row.key for row in snapshot.candidates):
             raise ReplayCoverageError("Prepared feature keys and captured candidate identities differ.")
         projected = available_briefs(project_pools(self.spec,snapshot), prepared, self.spec)
+        if any(row.identity is not None for row in projected.candidates):
+            projected = self.with_identity(projected)
         paths: list[ExpansionPath] = []
         for expansion in self.spec.expansions:
             eligible_keys = frozenset(c.key for c in projected.candidates if c.pool_eligible and eligible_source(c, self.spec.sources, snapshot))
@@ -186,6 +188,24 @@ class Plan(CompilerRecord):
                             and candidate.cluster_id is None and candidate.key not in membership):
                         raise ReplayCoverageError(f"{candidate.key}: no cluster membership for source {policy.source}.")
         return BuiltParts(self, snapshot, prepared, priorities, tuple(paths), membership,projected.candidates)  # pm-lint: allow PM005 -- membership indexed by candidate ID
+
+    def with_identity(self, snapshot: BuildSnapshot) -> BuildSnapshot:
+        """Bind one frozen audience to its mandatory frame before fitting and tracing.
+
+        A saved request without a capture stays exactly as recorded. A new
+        capture cannot silently lose its frame through a recipe change.
+        """
+        frames = [row for row in snapshot.candidates if row.identity is not None]
+        if len(frames) != 1 or not frames[0].required or self.spec.identity is None:
+            raise ValueError(f"{self.contract.prompt_id}: expected one mandatory identity frame and an identity policy.")
+        frame = frames[0]
+        assert frame.identity is not None
+        identity = frame.identity.render(self.spec.identity)
+        turn = replace(frame.turn, content=identity.text + "\n\n" + frame.turn.content)
+        bound = frame.model_copy(update={"turn": turn, "identity": None,  # pm-lint: allow PM005 -- bind the selected identity text to the required turn
+                                         "identity_source_ids": identity.source_ids})
+        rows = tuple(bound if row.key == frame.key else row for row in snapshot.candidates)
+        return snapshot.model_copy(update={"candidates": rows})  # pm-lint: allow PM005 -- leave the captured evidence unchanged for future builds
 
     def rank_candidates(self, snapshot: BuildSnapshot, prepared: PreparedInputs,
                         expansion_paths: tuple[ExpansionPath,...] = ()) -> tuple[RankedCandidate, ...]:

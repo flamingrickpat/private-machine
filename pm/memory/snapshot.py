@@ -123,13 +123,21 @@ class Snapshot:
             if isinstance(record, Feature):
                 yield record
 
-    def entity_id_for_content(self, name: str) -> int | None:
+    def entity_id_for_content(self, name: str, *, include_aliases: bool = False) -> int | None:
+        """Resolve dialogue names only when the visible people agree on a single ID."""
         keys = self.entity_ids if self.entity_ids is not None else self._records
+        match = None
         for key in keys:
             record = self._records[key]
-            if isinstance(record, Entity) and record.content == name:
+            if not isinstance(record, Entity) or record.tombstone:
+                continue
+            if not include_aliases and record.content == name:
                 return key
-        return None
+            if include_aliases and (record.content == name or name in record.aliases):
+                if match is not None:
+                    return None
+                match = key
+        return match
 
     @property
     def all_knoxels(self) -> Mapping[int, RecordBase]:

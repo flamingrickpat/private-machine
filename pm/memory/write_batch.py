@@ -16,6 +16,7 @@ from pm.memory.membership import RecordMembership
 from typing import TYPE_CHECKING, Any
 
 from pm.records.cycle_state import CycleState
+from pm.records.enums import FeatureType
 from pm.records.global_workspace import GwtTurnRecord
 from pm.records.memory_records import Entity, Feature
 from pm.records.base import RecordBase
@@ -169,7 +170,8 @@ class WriteBatch:
         if record.tick_id == -1:
             record.tick_id = self.tick_id
         if isinstance(record, Feature) and not record.entity_id and record.override_source:
-            entity_id = self._snapshot.entity_id_for_content(record.override_source)
+            entity_id = self._snapshot.entity_id_for_content(
+                record.override_source, include_aliases=record.feature_type == FeatureType.Dialogue)
             if entity_id is not None:
                 record.entity_id = entity_id
         record._owner = self._ghost

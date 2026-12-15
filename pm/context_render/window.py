@@ -171,7 +171,8 @@ def public_line(view: WindowSnapshot, record: Feature, request: ShardContextRequ
             return None
     else:
         identity = identities.entities.get(speaker_id)
-        if identity is None or record.override_source and record.override_source != identity.content:
+        if identity is None or (record.override_source and record.override_source != identity.content
+                                and identities.names.get(record.override_source) != speaker_id):
             return None
         speaker = identity.content
 
