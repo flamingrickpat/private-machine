@@ -19,6 +19,13 @@ RECENT_INNER_THOUGHT_TOKENS = 1_000  # Includes private labels, dates and candid
 ENABLE_RECENT_PUBLIC_DIALOGUE = True
 RECENT_PUBLIC_DIALOGUE_TOKENS = 2_000  # Includes heading, dates, speakers and listeners.
 
+# Small cross-activity updates between decisions. One slot per available
+# activity comes first. The remaining slots go to the newest events.
+# The budget includes timestamps, attribution and private disclosure labels.
+# Images and each activity's own native history keep their separate limits.
+RECENT_EXPERIENCE_ITEMS = 4
+RECENT_EXPERIENCE_TOKENS = 512
+
 # Each window keeps complete recent records. A single oversized newest record
 # gets a marked excerpt. A budget too small for even a labeled excerpt fails.
 WORKSPACE_SHARD_TOKENS = 12_000  # Items admitted by attention, per shard.
@@ -29,6 +36,7 @@ DIALOGUE_THOUGHT_LIMIT = 12  # Ordinary self-tail thoughts in a historical reply
 # Read once from the permitted snapshot. The body capture retains its own world
 # time. A later capture cannot update a prompt already sent to a writer.
 BODY_VISION_MINUTES = 5
+FAST_VIEW_MAX_EDGE = 384  # Longest image edge in pixels for fast choice and routing previews.
 STORY_VISUAL_FRACTION = 0.05  # Unused visual allowance remains available to text.
 STORY_OBSERVATION_LIMIT = 4  # Includes the most recent view or a pinned task result.
 VISUAL_CLUSTER_CANDIDATES = 48  # Bound the cosine matrix after ranking by query.

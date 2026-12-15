@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 from pm.context_render.budget import RequiredContextTooLarge
+from pm.context_render.recent_experience import recent_experience
 from pm.context_render.tokens import text_tokens
 from pm.context_render.window import (
     ShardContextCandidates, ShardContextRequest, ShardContextWindow,
@@ -75,6 +76,54 @@ class ShardWindowTests(unittest.TestCase):
         unresolved = ShardContextRequest(companion_name="Spamuel", user_name="Jesse", as_of_utc=NOW, main_tick=None,
                                          partner_name="Visitor")
         self.assertFalse(capture_shard_context(view, unresolved).dialogue)
+
+    def test_passive_activity_shares_four_places_and_keeps_disclosure_under_pressure(self) -> None:
+        batch = self.store.begin_batch("private", embed=False)
+        thought = batch.create(Feature(
+            content="I keep wondering. " * 900, feature_type=FeatureType.InnerMonologue,
+            entity_id=self.spamuel, provenance=Provenance(source_kind=SourceKind.Self),
+            timestamp_world_begin=NOW - timedelta(minutes=1),
+            metadata={"loop": "inquiry", "disclosure": {"mode": "withhold"}},  # pm-lint: allow PM005 -- saved disclosure
+        ))
+        self.store.commit(batch)
+        self.spoken(self.jesse, "Old line")
+        self.spoken(self.frank, "Older remark")
+        winners = [self.spoken(self.jesse, "How are you? " * 900),
+                   self.spoken(self.spamuel, "At the lake.", listener=self.frank),
+                   self.spoken(self.frank, "Thanks!")]
+        self.spoken(self.frank, "Still in the future", when=NOW + timedelta(seconds=1))
+        view = self.store.snapshot()
+        update = recent_experience(view, self.shared)
+        self.assertEqual(update.record_ids, (thought.id, *winners))
+        self.assertLessEqual(text_tokens(update.text), 512)
+        self.assertIn("would not want to say it out loud", update.text)
+        self.assertIn("omitted", update.text)
+        self.assertIn("Jesse to Spamuel", update.text)
+        self.assertIn("Spamuel to Frank", update.text)
+        self.assertNotIn("Still in the future", update.text)
+        self.assertEqual(recent_experience(view, self.shared, excluded_ids=update.record_ids).text, "")
+
+    def test_inner_activity_excludes_its_own_thoughts_and_respects_the_grant(self) -> None:
+        batch = self.store.begin_batch("reflection", embed=False)
+        body = batch.create(Feature(content="At the lake.", feature_type=FeatureType.WorldEvent,
+                                    timestamp_world_begin=NOW - timedelta(seconds=2)))
+        batch.create(Feature(content="My own thought.", feature_type=FeatureType.InnerMonologue,
+            entity_id=self.spamuel, provenance=Provenance(source_kind=SourceKind.Self),
+            timestamp_world_begin=NOW, metadata={"loop": "inner"}))  # pm-lint: allow PM005 -- saved operation
+        self.store.commit(batch)
+        heard = self.spoken(self.jesse, "Tell me about the afternoon.")
+        self.spoken(self.frank, "In another chat.")
+        duplicate = self.spoken(self.jesse, "Already in focus.")
+        frozen = self.store.snapshot()
+        self.spoken(self.jesse, "Outside the snapshot.")
+        update = recent_experience(frozen, self.direct, include_thoughts=False,
+            body_summary=body.content, body_record_id=body.id, excluded_ids=(duplicate,))
+        self.assertEqual(update.record_ids, (body.id, heard))
+        self.assertIn("At the lake.", update.text)
+        self.assertNotIn("My own thought.", update.text)
+        self.assertNotIn("In another chat.", update.text)
+        self.assertNotIn("Already in focus.", update.text)
+        self.assertNotIn("Outside the snapshot.", update.text)
 
     def test_listener_only_change_and_imported_history(self) -> None:
         legacy = self.spoken(self.spamuel, "an old reply", origin=SourceKind.Migration)
