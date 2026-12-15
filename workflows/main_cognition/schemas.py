@@ -1341,6 +1341,8 @@ class ManagedRunView(BaseModel):
     updates_open: bool = True
     outcome: str = ""
     outcome_id: int | None = None
+    audience_id: int | None = None
+    authority_scope: RecordScope | None = None
 
 
 class GoalRecordView(BaseModel):

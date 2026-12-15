@@ -48,7 +48,12 @@ from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.concurrency import wait_model_futures
 from pm.llm.role_model import role_model
 from pm.llm.structured import JsonOutputError, extract_json
-from pm.records.cycle_records import ActionDecision, ActionDispatchRef, ActionPlan, StimulusGroup
+from pm.records.cycle_records import (
+    ActionDecision,
+    ActionDispatchRef,
+    ActionPlan,
+    StimulusGroup,
+)
 from pm.records.media import IMAGE_TAG
 from pm.records.workspace import ShardKey
 from pm.utils.llm_validation import format_error
@@ -57,7 +62,11 @@ from workflows.main_cognition import expectations
 from workflows.main_cognition.csm_view import Embedder
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.dispatch import resolve_prerequisites, resolve_same_cycle
-from workflows.main_cognition.phases.decide import available_workflows, decision_sources, group_part
+from workflows.main_cognition.phases.decide import (
+    available_workflows,
+    decision_sources,
+    group_part,
+)
 from workflows.main_cognition.phases.intake import group_stimuli
 from workflows.main_cognition.phases.model import complete, phase_prompts
 from workflows.main_cognition.phases.selection_input import additional_memories
@@ -157,7 +166,7 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
         stimuli=render_group_stimuli(work, group),
         memories=render_memories(work, prefix),
         goals=render_goal_changes(work.goals) if work.goals.changes else "(none)",
-        managed_runs=render_managed_runs(request.managed_runs) if request.managed_runs else "(none)",
+        managed_runs=render_managed_runs(request.runs_for(group)),
         capabilities="\n".join(f"- {item}" for item in request.capabilities) or "(none)",
         workflows="\n".join(f"- {item.name}: {item.description}" for item in available_workflows(work)),
         wait_default_seconds=request.wait_default_seconds)
@@ -170,7 +179,6 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
 def route(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix,
           decision: ActionDecision) -> RouteAnswer:
     """Run the routing call of one decision. Runs in a worker thread and does not change ``work``."""
-    runs = work.request.managed_runs
     changed_goal = any(item.change in {"add", "complete", "defer", "refuse", "reprioritize"}
                        for item in work.goals.changes)
     change_sources = {item.knoxel_id for item in work.request.stimuli
@@ -178,6 +186,7 @@ def route(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix: 
                       (item.kind in {"user.input", "minecraft.world", "workflow.question", "workflow.event"}
                        or changed_goal and item.kind == "thought.created")}
     group = group_of(work, decision)
+    runs = work.request.runs_for(group)
     check = RouteCheck(workflow_names=[item.name for item in available_workflows(work)],
         plan=decision.plan, recipient=shard_label(group.key, work.request) if group.key.kind == "entity" else "",
         known_fact_ids=frozenset(item.record_id for item in decision_sources(work, group) if item.original),

@@ -177,7 +177,11 @@ def decision_sources(work: CycleWork, group: StimulusGroup) -> tuple[DecisionSou
         # A citation index grants no additional images. The story prefix owns the actual media.
         observation = evidence_excerpt(IMAGE_TAG.sub("[picture reference]", request.latest_body_observation), 360)
         sources[key] = DecisionSource(key, f"Latest body observation {observation!r}", True)
-    for run in request.managed_runs:
+    if request.choice_view is not None:
+        frame = request.choice_view
+        sources[frame.record_id] = DecisionSource(frame.record_id,
+            f"Camera frame at {frame.captured_at.isoformat()} (visible details only)", True)
+    for run in request.runs_for(group):
         if run.state == "completed" and run.outcome_id and run.outcome:
             key = run.outcome_id
             sources[key] = DecisionSource(key, f"Recorded outcome of {run.run_id}", True)
@@ -267,7 +271,7 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
         experience=work.experience.text_for(group.key) or "(nothing)",
         impulses=group_percepts(work, group),
         goals=render_goals(work),
-        managed_runs=render_managed_runs(work.request.managed_runs),
+        managed_runs=render_managed_runs(work.request.runs_for(group)),
         variants=DECISION_VARIANTS)
     template = prefix.fill(prompts.user_template)
     assessment = work.request.memory_work

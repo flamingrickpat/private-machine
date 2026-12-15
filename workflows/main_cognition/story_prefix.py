@@ -232,14 +232,21 @@ class StoryPrefix:
             if len(partners) > 1 or any(line.addressed for line in window.dialogue):
                 window = window.addressed()
                 records = {key: addressed_record(record, request) for key, record in records.items()}
+        events = render_story(records, new_ids, with_id=False) or "(nothing new happens)"  # pm-lint: allow PM005 -- views keyed by knoxel ID
+        images = request.images
+        if request.choice_view is not None:
+            frame = request.choice_view
+            events += (f"\nLatest view captured at {frame.captured_at.isoformat()} (world time). "
+                       f"This still shows only what was in view. {frame.preview.tag}")
+            if all(image.id != frame.preview.id for image in images):
+                images = (*images, frame.preview)
         self.render_input = CognitionStoryInput("main cognition story", self.companion, system,
             self.fill(self.prompts.story_template), self.fill(self.prompts.story_ack).strip(),
             self.prompts.shard_template, self.prompts.shard_labels,
             request.character_card.strip() or "(no character card)",
             work.affect.felt or work.state_summary or "(no feeling recorded)",
             f"Runtime world time: {request.cycle_time.isoformat()} UTC. Partner receptivity is unknown without evidence.",
-            render_story(records, new_ids, with_id=False) or "(nothing new happens)",  # pm-lint: allow PM005 -- views keyed by knoxel ID
-            frozenset(new_ids), records, shard_inputs, situations=tuple(situations), images=request.images,  # pm-lint: allow PM005 -- same knoxel index
+            events, frozenset(new_ids), records, shard_inputs, situations=tuple(situations), images=images,  # pm-lint: allow PM005 -- same knoxel index
             window=window)
         self.select_context = select_context
         self.settings = settings

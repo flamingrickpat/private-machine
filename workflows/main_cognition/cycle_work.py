@@ -25,6 +25,7 @@ from pm.llm.session import ModelSession
 from pm.context_render.window import ShardContextWindow
 
 from pm.memory.retrieval import RetrievalTrace
+from pm.memory.observations import ChoiceView
 
 from pm import vclock
 from pm.records.media import RecordImage
@@ -131,6 +132,7 @@ class CycleRequest(BaseModel):
     minecraft_histories: tuple[MinecraftHistorySelection, ...] = ()
     latest_body_observation: str = ""
     latest_body_observation_id: int | None = None
+    choice_view: ChoiceView | None = None
     runtime_orientation: str = ""
     capabilities: list[str] = Field(default_factory=list[str])
     available_workflows: list[WorkflowOption] = Field(default_factory=list[WorkflowOption])
@@ -178,6 +180,16 @@ class CycleRequest(BaseModel):
     interaction_source_ids: list[int] = Field(default_factory=list[int])
     #: Explicit partner requests whose task dispatch was committed by early triage.
     workflow_request_source_ids: list[int] = Field(default_factory=list[int])
+
+    def runs_for(self, group: StimulusGroup) -> list[ManagedRunView]:
+        """Keep a partner's task evidence and control grants within their own scope."""
+        if group.key.kind != "entity":
+            return self.managed_runs
+        partner_id = int(group.key.ref)
+        scopes = [item.scope for item in self.stimuli if item.knoxel_id in group.stimulus_ids and item.scope]
+        return [run for run in self.managed_runs if
+                (run.audience_id == partner_id and (not scopes or run.authority_scope in scopes))
+                or (run.authority_scope is None and not run.outcome_id and run.audience_id is None)]
 
     def reserved_selection_sources(self) -> set[int]:
         """Return sources main cognition can appraise without selecting another action."""

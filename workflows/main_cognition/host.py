@@ -118,6 +118,7 @@ from pm.memory.dependencies import SourceDependency, capture_source
 from pm.llm.http_client import ModelError
 from pm.llm.prompt_encoding import TurnInput
 from pm.memory.snapshot import GhostCancelled, Snapshot
+from workflows.main_cognition.run_outcomes import include_outcomes, managed_history, partner_runs, recent_runs
 from pm.memory.read_scope import ReadScope
 from pm.memory.store import MemoryStore
 from pm.memory.write_batch import WriteBatch
@@ -154,6 +155,7 @@ from workflows.entity_context.schemas import EntityContextProposal, EntityProjec
 from workflows.main_cognition.expectations import SOURCE_REF as EXPECTATION_SOURCE
 from workflows.main_cognition.expectations import is_observed, offered_expectations
 from workflows.main_cognition.interval_review import build_interval_review
+from workflows.public_speech.speech_slip import STIMULUS_KIND as SLIP_STIMULUS, pending_slips
 from workflows.main_cognition.needs_history import capture_history, review_versions
 from pm.llm.structured import ModelFormatError
 from pm.llm.completion import AnswerAttemptsExhausted
@@ -170,7 +172,6 @@ from workflows.main_cognition.schemas import (
     MemoryCandidate,
     MentalProposal,
     OpenExpectation,
-    PendingDispatch,
     RecordView,
     ShardStream,
     Stimulus,
@@ -538,24 +539,11 @@ class MainCogLoop(CognitiveWorkflow):
             return list(self.workflow_catalogue)
         return self.workflow_catalogue_owner.options()
 
-    def partner_managed_runs(self, partner_entity_id: int | None, scope: RecordScope) -> list[ManagedRunView]:
+    def partner_managed_runs(self, partner_entity_id: int | None, scope: RecordScope,
+                             view: Snapshot | None = None) -> list[ManagedRunView]:
         """Project recent runs whose original dispatch names this partner."""
-        if partner_entity_id is None:
-            return []
-        runs: list[ManagedRunView] = []
-        for row in self.ghost.read_run_receipts().values():
-            authority_id = row["arguments"].get("_public_action_schema_id")
-            if not isinstance(authority_id, int):
-                continue
-            authority = self.ghost.get_knoxel_by_id(authority_id)
-            if not isinstance(authority, ActionSchemaRecord) or authority.scope != scope:
-                continue
-            request = PendingDispatch.model_validate(authority.metadata).dispatch_payload
-            if request.partner_entity_id == partner_entity_id:
-                runs.append(ManagedRunView.model_validate(row))
-        recent = runs[-16:]
-        active = [run for run in runs[:-16] if run.state in {"accepted", "running", "waiting_for_input"}]
-        return [*active, *recent]
+        selected = recent_runs(partner_runs(self.ghost, partner_entity_id, scope, view or self.ghost.snapshot(capture=False)))
+        return include_outcomes(view, selected, scope) if view is not None else selected
 
     def can_admit_routine_workflow(self, dispatch: ActionDispatch, partner_entity_id: int | None,
                                    scope: RecordScope) -> bool:
@@ -671,7 +659,6 @@ class MainCogLoop(CognitiveWorkflow):
             self._stimulus_dependencies[knoxel_id] = capture_source(source_view, knoxel_id, current_head=True)
             if not correlation:
                 correlation = envelope.correlation_id
-        self._stimulus_ids = [item.knoxel_id for item in stimuli]
         # A queued task event cannot take the cause of a newer user request.
         # Individual stimuli retain their own correlation for attribution.
         user_correlations = [item.correlation_id for item in stimuli if item.source == "user_input"]
@@ -688,6 +675,15 @@ class MainCogLoop(CognitiveWorkflow):
         for stimulus, source in zip(stimuli, sources, strict=True):
             stimulus.entity_id = self._speaker_entity(stimulus, source, self_entity_id)
             stimulus.scope = source.scope
+        # A delivered slip can ride an ordinary cycle. It never wakes a worker,
+        # borrows an exchange correlation or asks anyone to answer a user again.
+        for cue, details in pending_slips(memory_view, {item.scope for item in sources} or {RecordScope()}):
+            stimuli.append(Stimulus(knoxel_id=cue.id, source="self", kind=SLIP_STIMULUS, text=cue.content,
+                                    entity_id=details.partner_entity_id, scope=cue.scope))
+            sources.append(cue)
+            self._stimulus_revisions[cue.id] = memory_view.revisions[cue.id]
+            self._stimulus_dependencies[cue.id] = capture_source(memory_view, cue.id, current_head=True)
+        self._stimulus_ids = [item.knoxel_id for item in stimuli]
         retrieved = self._retrieve(stimuli, memory_view, sources)
         matches = list(retrieved.matches)
         trace = retrieved.trace
@@ -894,10 +890,13 @@ class MainCogLoop(CognitiveWorkflow):
         memory_work = None
         if any(option.name == "memory_reconsolidation" for option in available_workflows):
             memory_work = self.memory_work_reader.assess(memory_view, source_scopes, cycle_time)
+        runs = managed_history(self.ghost, memory_view)
         histories: list[MinecraftHistorySelection] = []
         for stimulus in stimuli:
             if stimulus.source == "user_input" and stimulus.knoxel_id in memory_view.revisions:
-                history_selection = select_minecraft_history(memory_view, stimulus.knoxel_id)
+                allowed_runs = frozenset(run.run_id for run in runs if run.run_id and run.audience_id is not None
+                                         and run.audience_id == stimulus.entity_id and run.authority_scope == stimulus.scope)
+                history_selection = select_minecraft_history(memory_view, stimulus.knoxel_id, allowed_runs)
                 if history_selection is not None:
                     histories.append(history_selection)
         request = CycleRequest(
@@ -923,7 +922,7 @@ class MainCogLoop(CognitiveWorkflow):
                 and memory_view.gwt_turns[state.tick_id].slot_id == "main"
                 for source_id in state.claimed_ids()} & {item.knoxel_id for item in stimuli}),
             personality=PersonalityProfile.init_from_vector(self.ghost.ghost_config.personality_profile),
-            active_goals=active_goal_texts(self.ghost)[:8],
+            active_goals=active_goal_texts(memory_view)[:8],
             stimuli=stimuli,
             early_triage=control.triage_result([item.knoxel_id for item in stimuli if item.source == "user_input"])
                          if control is not None else None,
@@ -943,8 +942,7 @@ class MainCogLoop(CognitiveWorkflow):
             available_workflows=available_workflows,
             public_context=public,
             situational_guidance=situational_guidance,
-            managed_runs=[ManagedRunView.model_validate(run)
-                          for run in list(self.ghost.read_run_receipts().values())[-16:]],
+            managed_runs=include_outcomes(memory_view, recent_runs(runs)),
             stimulus_revisions=dict(self._stimulus_revisions),
             active_goal_records=[
                 GoalRecordView(knoxel_id=int(item.id), text=str(item.content),
@@ -1393,6 +1391,12 @@ class MainCogLoop(CognitiveWorkflow):
                 rejected.append(dispatch.model_copy(update={"status": "rejected", "rejection_reason": terminal_context.rejection_reason}))
                 continue
             action_stimuli = [stimuli[key] for key in dispatch.stimulus_ids]
+            if dispatch.action_type != "Reply" and any(item.kind == SLIP_STIMULUS for item in action_stimuli):
+                action_stimuli = [item for item in action_stimuli if item.kind != SLIP_STIMULUS]
+                if not action_stimuli:
+                    rejected.append(dispatch.model_copy(update={"status": "rejected", "rejection_reason":
+                        "A doubt about an earlier line can prompt a correction or stay private. It grants no task."}))
+                    continue
             terminal_reply = terminal_context.request
             if terminal_reply is not None and not terminal_context.only_terminal_cause:
                 action_stimuli = [item for item in action_stimuli if item.kind != "entity.action_reconsider"]
@@ -1438,7 +1442,8 @@ class MainCogLoop(CognitiveWorkflow):
                 shards=request_shards(work.state.workspace, dispatch.group, partner,
                                       {key: shard_label(key, request) for key in (SELF_SHARD, dispatch.group, partner) if key is not None},
                                       hidden=experience.hidden_for(dispatch.group)),
-                presentation=presentation, workspace="\n".join((request.runtime_orientation, experience.text_for(dispatch.group))),
+                plan=dispatch.plan, presentation=presentation,
+                workspace="\n".join((request.runtime_orientation, experience.text_for(dispatch.group))),
                 affect=work.affect.felt, regulation=work.affect.regulation,
                 task_receipt=terminal_reply.task_receipt if terminal_reply is not None else None,
                 action_origin="task_reply" if terminal_reply is not None else "main",
@@ -1580,6 +1585,8 @@ class MainCogLoop(CognitiveWorkflow):
                     turn.knoxel_ids.append(outcome.staged_receipt_id)
             for source_id in self._stimulus_ids:
                 source = stimulus_record(self._memory_view, self.ghost, source_id)
+                if "speech_slip" in source.metadata:
+                    changes.set_lifecycle(source_id, speech_slip_status="appraised")
                 if "entity_action_reconsideration" in source.metadata:
                     payload = EntityActionMetadata.model_validate(source.metadata).entity_action_reconsideration
                     changes.set_lifecycle(source_id, entity_reconsideration_status="accepted", accepted_by=changes.commit_id)

@@ -111,9 +111,9 @@ class MoveCase(BaseModel):
             spoken[record_id] = MoveSource(key=f"R{record_id}", record_id=record_id, kind=kind,
                 text=event.content, at=event.timestamp, current=True)
         sources = list(spoken.values())
-        for index, run in enumerate(req.managed_runs):
-            # A different correlated job is not evidence that this group's operation happened.
-            if (group.correlation_id and run.parent_correlation and run.parent_correlation != group.correlation_id
+        for index, run in enumerate(req.runs_for(group)):
+            # A prior report retains its own date. Unrelated requests grant no current progress.
+            if (not run.outcome_id and group.correlation_id and run.parent_correlation and run.parent_correlation != group.correlation_id
                     and run.original_player_input_id not in group.stimulus_ids and run.run_id != group.key.ref):
                 continue
             sources.append(MoveSource(key=f"T{index+1}", kind=SourceKind.Task,

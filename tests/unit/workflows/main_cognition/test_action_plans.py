@@ -3,13 +3,28 @@ import unittest
 
 from pydantic import ValidationError
 
-from pm.records.cycle_records import ActionDecision, ActionPlan, IntendedDeception, StimulusGroup
+from pm.records.cycle_records import (
+    ActionDecision,
+    ActionPlan,
+    IntendedDeception,
+    StimulusGroup,
+)
 from pm.records.workspace import ShardKey
 from workflows.interaction.schemas import InteractionDecision
 from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
 from workflows.main_cognition.phases.decide import decision_check, decision_sources
-from workflows.main_cognition.phases.route import action_dispatches, retained_route, routed_decisions
-from workflows.main_cognition.schemas import DecisionAnswer, DecisionCheck, ManagedRunView, RouteAnswer, RouteCheck
+from workflows.main_cognition.phases.route import (
+    action_dispatches,
+    retained_route,
+    routed_decisions,
+)
+from workflows.main_cognition.schemas import (
+    DecisionAnswer,
+    DecisionCheck,
+    ManagedRunView,
+    RouteAnswer,
+    RouteCheck,
+)
 
 
 class ActionPlanTests(unittest.TestCase):
@@ -26,10 +41,10 @@ class ActionPlanTests(unittest.TestCase):
         for schema in (DecisionAnswer, InteractionDecision):
             for plan in (self.candid, self.bluff):
                 choice = schema(plans=(plan,))
-                answer = schema.model_validate_json(choice.model_dump_json(), context=self.check)
+                answer = schema.model_validate_json(choice.model_dump_json(), context=self.check)  # pm-lint: allow PM007 -- verify the encoded decision contract
                 saved = answer.action_decision(self.group)
                 self.assertEqual(saved.text, plan.action)
-                self.assertEqual(ActionDecision.model_validate_json(saved.model_dump_json()).plan, plan)
+                self.assertEqual(ActionDecision.model_validate_json(saved.model_dump_json()).plan, plan)  # pm-lint: allow PM007 -- verify the encoded decision contract
             self.assertFalse(schema.model_validate_json('{"plans":[]}', context=self.check).variants)
 
     def test_legacy_text_is_readable_but_cannot_supply_a_new_move(self) -> None:
@@ -40,7 +55,7 @@ class ActionPlanTests(unittest.TestCase):
                 DecisionAnswer.model_validate_json(incomplete, context=self.check)
 
     def test_even_a_retained_proposal_needs_original_scoped_evidence(self) -> None:
-        proposal = InteractionDecision(plans=(self.bluff,)).model_dump_json()
+        proposal = InteractionDecision(plans=(self.bluff,)).model_dump_json()  # pm-lint: allow PM007 -- verify the encoded decision contract
         for bad in (DecisionCheck(recipient="Frank", evidence_ids=frozenset({7, 12}), known_fact_ids=frozenset({7})),
                     DecisionCheck(recipient="Jesse", evidence_ids=frozenset({12}), known_fact_ids=frozenset({7})),
                     DecisionCheck(recipient="Jesse", evidence_ids=frozenset({7, 12}), known_fact_ids=frozenset({12}))):

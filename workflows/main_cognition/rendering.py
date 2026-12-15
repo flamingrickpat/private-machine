@@ -109,7 +109,9 @@ def render_managed_runs(runs: list[ManagedRunView]) -> str:
     for run in runs:
         if run.state == "completed":
             completed.append(f"[{run.run_id}; {run.workflow_name}; completed]")
-            if run.original_instructions:
+            if run.outcome:
+                completed.append(f"  Worker report #{run.outcome_id}. {run.outcome}")
+            elif run.original_instructions:
                 completed.append("  Historical assignment for this completed run:")
                 for instruction_line in run.original_instructions.splitlines():
                     completed.append(f"    {instruction_line}")
