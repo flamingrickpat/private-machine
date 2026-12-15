@@ -47,7 +47,7 @@ from pm.records.base import RecordBase
 from pm.records.memory_records import ActionSchemaRecord, Feature
 from pm.memory.context_plan import Focus, PlanSpec, WeightedFocusText, WeightedFocusVector, plan_context
 from pm.memory.temporal_context import TemporalHistoryInput, TemporalHistoryItem
-from pm.memory.observations import VisualQuery, plan_observations
+from pm.memory.observations import CameraContinuity, VisualQuery, plan_observations
 from pm.memory.cluster_membership import ClusterMembership, is_episode_cluster
 from pm.records.memory_records import MemoryClusterRecord
 from pm.records.enums import FeatureType, ClusterType
@@ -79,6 +79,9 @@ class FocusInput(BaseModel):
     current_ids: tuple[int, ...] = ()
     selected_action_id: int | None = None
     audience: ShardContextRequest | None = None
+    camera: CameraContinuity | None = None
+    permitted_runs: frozenset[str] | None = None
+    outcome_ids: tuple[int, ...] = ()
 
 
 class PlannedContext(BaseModel):
@@ -256,8 +259,11 @@ async def plan_reply_context(view: Snapshot, plan_name: str, focus: FocusInput,
         # The lifetime catalog and the ranked lanes must honor the same
         # addressee boundary as the transcript, including mixed summaries.
         identities = WindowIdentities.from_view(view, focus.audience)
-        hidden: set[int] = set()
+        hidden: set[int] = set(focus.outcome_ids)
+        from workflows.main_cognition.run_outcomes import hidden_report
         for key, record in records.items():
+            if hidden_report(record, focus.permitted_runs):
+                hidden.add(key)
             if not isinstance(record, Feature):
                 continue
             if record.feature_type == FeatureType.Dialogue:
@@ -324,7 +330,7 @@ async def plan_reply_context(view: Snapshot, plan_name: str, focus: FocusInput,
         vector = embedded_focus.vectors[vector_index].vector if embedded_focus.vectors else []
         result.observations = plan_observations(view, VisualQuery(
             permitted=records.keys(), audience=focus.audience, text=focus.current_message, vector=vector,
-            selected=frozenset(item.knoxel_id for item in evidence)))
+            selected=frozenset(item.knoxel_id for item in evidence), camera=focus.camera))
     return result
 
 

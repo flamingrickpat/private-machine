@@ -75,7 +75,9 @@ class StoryGuidance(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     tick_id: int
-    through_record_id: int = Field(description="Last record in the main cycle's frozen input view.")
+    through_record_id: int = Field(description="Highest allocated record in the main cycle's frozen input view.")
+    later_ids: frozenset[int] | None = Field(default=None,
+        description="Sources committed after that view and visible at selection. Older captures omit this field.")
     observed_at_utc: datetime
     shard_story: str
     shard_story_ids: tuple[int, ...] = ()
@@ -89,7 +91,7 @@ class StoryGuidance(BaseModel):
 
     def with_workspace_lines(self, lines: tuple[ShardStoryLine, ...]) -> StoryGuidance:
         """Fit only background from this frame, never transplanting a more recent workspace."""
-        return StoryGuidance(tick_id=self.tick_id, through_record_id=self.through_record_id,
+        return StoryGuidance(tick_id=self.tick_id, through_record_id=self.through_record_id, later_ids=self.later_ids,
             observed_at_utc=self.observed_at_utc, workspace=self.workspace,
             shard_story="\n".join(line.text for line in lines), shard_lines=lines,
             shard_story_ids=tuple(line.record_id for line in lines),

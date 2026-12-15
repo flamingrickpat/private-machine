@@ -38,6 +38,7 @@ from pm.context_render.turns import Turn
 from pm.context_render.prompt import RenderSettings, RenderedPrompt, EvidenceDecision, TemporalHistoryMeasurement, require_rendered_prompt
 
 from workflows.dialogue_story.steps import story_artifact_lines, visible_background_ids
+from workflows.public_speech.story_rendering import after_guidance
 from workflows.dialogue_story.schemas import StoryGuidance, StoryPrompts, StoryRequest, StorySituation
 
 if TYPE_CHECKING:
@@ -148,7 +149,7 @@ def select_story_prompt(
     if request.guidance is not None:
         for turn in speech_history:
             if (turn.speaker == request.companion_name and turn.knoxel_id is not None
-                    and turn.knoxel_id > request.guidance.through_record_id):
+                    and after_guidance(turn.knoxel_id, request.guidance.through_record_id, request.guidance.later_ids)):
                 if turn not in required_dialogue:
                     required_dialogue = [turn, *required_dialogue]
                 break
@@ -281,7 +282,7 @@ def select_story_prompt(
             selected.capability_notes = []
             if selected.guidance is not None and request.guidance is not None:
                 guidance = request.guidance
-                selected.guidance = StoryGuidance(tick_id=guidance.tick_id,
+                selected.guidance = StoryGuidance(tick_id=guidance.tick_id, later_ids=guidance.later_ids,
                     through_record_id=guidance.through_record_id, observed_at_utc=guidance.observed_at_utc,
                     shard_story="", workspace="", feelings="", regulation=guidance.regulation, goals=(),
                     selected_action=evidence_excerpt(guidance.selected_action, retained_characters), sources=guidance.sources)
@@ -445,7 +446,7 @@ def without_story_background(request: StoryRequest) -> StoryRequest:
     selected.goals = []
     guidance = request.guidance
     if guidance is not None:
-        selected.guidance = StoryGuidance(tick_id=guidance.tick_id,
+        selected.guidance = StoryGuidance(tick_id=guidance.tick_id, later_ids=guidance.later_ids,
             through_record_id=guidance.through_record_id, observed_at_utc=guidance.observed_at_utc,
             shard_story="", workspace="", feelings="", regulation=guidance.regulation, goals=(),
             selected_action=guidance.selected_action, sources=guidance.sources)

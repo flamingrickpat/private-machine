@@ -141,6 +141,7 @@ def build_story_messages(request: StoryRequest, prompts: StoryPrompts) -> list[T
         artifacts=artifacts,
         directive_text=directive,
         guidance_frontier=request.guidance.through_record_id if request.guidance is not None else None,
+        later_ids=request.guidance.later_ids if request.guidance is not None else None,
     )
 
 
@@ -325,8 +326,12 @@ def story_artifact_lines(request: StoryRequest, prompts: StoryPrompts) -> list[A
             raise ValueError(f"Undated visual record {observation.knoxel_id}.")
         captured = utc_time(observation.timestamp)
         caption = observation.text.removeprefix(f"Observation recorded at {observation.timestamp} (world time).\n")
-        reading = ("An earlier picture from this report" if observation.lane == "archived_observation"
-                   else f"{request.companion_name} sees this")
+        if observation.lane == "current_observation":
+            reading = f"{request.companion_name}'s latest view"
+        elif observation.lane == "archived_observation":
+            reading = "An earlier picture from this report"
+        else:
+            reading = "Earlier observation"
         lines.append(ArtifactLine(timestamp=captured, record_id=observation.knoxel_id, lane="observation",
                                   text=f"{captured:%H:%M:%S} {reading}: {caption}"))
         shown.add(observation.knoxel_id)

@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from pm.context_render.window import ShardContextWindow
-from pm.memory.snapshot import Snapshot
+from pm.memory.snapshot import CommitOrder, Snapshot
 from pm.memory.store import MemoryStore
 from pm.memory.dependencies import capture_source
 from pm.records.base import RecordBase
@@ -56,24 +56,26 @@ class MinecraftLifeTransition(BaseModel):
     observed_deaths: int | None = Field(default=None, validation_alias=AliasPath("evidence", "death_count"))
 
 
-def death_after_guidance(ghost: MemoryStore, frontier: int, scope_source_id: int) -> int | None:
-    with ghost.lock:
-        scope = ghost.snapshot({scope_source_id}).get(scope_source_id).scope
-        for record_id in range(ghost.current_knoxel_id, frontier, -1):
-            record = ghost.get_knoxel_by_id(record_id)
-            if not isinstance(record, Feature) or record.feature_type != FeatureType.WorldEvent or record.scope != scope:
-                continue
-            if record.metadata.get("origin") != "minecraft.world":
-                continue
-            life = MinecraftLifeTransition.model_validate(record.metadata)
-            if (life.previous_session and life.previous_session == life.observed_session
-                    and life.previous_deaths is not None and life.observed_deaths is not None
-                    and life.observed_deaths > life.previous_deaths):
-                return record.id
+def death_after_guidance(view: Snapshot, later_ids: frozenset[int], scope_source_id: int) -> int | None:
+    """Check only life changes already visible to this reply, including delayed producers."""
+    scope = view.get(scope_source_id).scope
+    for record_id in sorted(later_ids, key=view.commit_order, reverse=True):
+        record = view.get(record_id)
+        if not isinstance(record, Feature) or record.feature_type != FeatureType.WorldEvent or record.scope != scope:
+            continue
+        if record.metadata.get("origin") != "minecraft.world":
+            continue
+        life = MinecraftLifeTransition.model_validate(record.metadata)
+        if (life.previous_session and life.previous_session == life.observed_session
+                and life.previous_deaths is not None and life.observed_deaths is not None
+                and life.observed_deaths > life.previous_deaths):
+            return record.id
     return None
 
 
-def accepted_story_guidance(ghost: MemoryStore, request: ActionRequest, window: ShardContextWindow) -> StoryGuidance | None:
+def accepted_story_guidance(ghost: MemoryStore, request: ActionRequest, window: ShardContextWindow,
+                            view: Snapshot, permitted_runs: frozenset[str],
+                            outcome_ids: tuple[int, ...]) -> StoryGuidance | None:
     """Project this reply's main frame, with only its still-valid speech choice.
 
     Task receipts and standalone situations keep their existing current
@@ -83,7 +85,6 @@ def accepted_story_guidance(ghost: MemoryStore, request: ActionRequest, window: 
     if request.action_origin == "task_reply" or request.gwt_tick is None:
         return None
     with ghost.lock:
-        view = ghost.snapshot()
         state = ghost.main_state_at(view, request.gwt_tick)
         frontier = state.interval_reviewed_through
         if frontier is None:
@@ -134,7 +135,8 @@ def accepted_story_guidance(ghost: MemoryStore, request: ActionRequest, window: 
                                        and not _subjective_experience(view.get(key))]
             historical_request = request.model_copy(update={"shards": shards, "entity_contexts": [], "workspace": ""})
         planned = shard_context(view, historical_request, ghost.get_companion_name(),
-                                window=window, historical_frame=True)
+                                window=window, historical_frame=True, permitted_runs=permitted_runs,
+                                outcome_ids=outcome_ids)
         goals: list[str] = []
         source_ids = {frontier}
         for item in historical_request.shards:
@@ -148,7 +150,12 @@ def accepted_story_guidance(ghost: MemoryStore, request: ActionRequest, window: 
                     raise TypeError("A governing intention must name an Intention record.")
                 goals.append(intention.content)
                 source_ids.add(intention_id)
-        return StoryGuidance(tick_id=state.tick_id, through_record_id=frontier,
+        sequence = state.interval_reviewed_sequence
+        if sequence is None:
+            sequence = view.commit_order(frontier).sequence
+        boundary = CommitOrder(sequence, frontier)
+        later_ids = frozenset(key for key in view.revisions if view.commit_order(key) > boundary)
+        return StoryGuidance(tick_id=state.tick_id, through_record_id=frontier, later_ids=later_ids,
             observed_at_utc=view.get(frontier).timestamp_world_begin,
             shard_story=planned.story, shard_story_ids=planned.story_ids, shard_lines=planned.shard_lines,
             workspace=historical_request.workspace,

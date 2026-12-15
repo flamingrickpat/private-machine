@@ -39,6 +39,8 @@ from pm.memory.bash_view import MemoryBashEnvironment
 from pm.memory.checkpoint import CommitReceipt
 from pm.memory.read_scope import ReadScope
 from pm.memory.snapshot import GhostConflict
+from pm.memory.observations import ChoiceView
+from workflows.main_cognition.run_outcomes import include_outcomes, partner_runs, recent_runs
 from pm.memory.store import MemoryStore
 from pm.records.base import Provenance, RecordScope
 from pm.records.enums import ActionType, FeatureType, InterlocusType, SourceKind
@@ -56,6 +58,7 @@ from workflows.main_cognition.schemas import ActionDispatch, ActionMetadata, Act
 from workflows.main_cognition.story_prefix import shard_label
 from workflows.public_speech.minecraft_history import select_minecraft_history
 from workflows.public_speech.dependencies import (
+    FastTurn,
     InteractionContextChanged, PartnerFrontierChanged, capture_dependencies, is_public_player_dialogue,
     validate_dependencies,
 )
@@ -307,11 +310,11 @@ class Interaction(CognitiveWorkflow):
         view = self.last_environment.ghost_view
         assert view is not None, "Ordinary interaction requires its frozen memory view."
         owner = self.main_cognition.capability_owner
-        orientation = owner.snapshot().runtime_orientation if owner else ""
+        capabilities = owner.snapshot() if owner else None
         available = self.main_cognition.available_workflow_options()
         with self.ghost.lock:
             base = build_input_request(self.ghost, view, batch, run_id=self.invocation_id or "")
-            base.cycle.runtime_orientation = orientation
+            base.cycle.runtime_orientation = capabilities.runtime_orientation if capabilities else ""
             previous = base.cycle.previous_state
             if previous is None:
                 raise ValueError("Ordinary interaction requires an accepted main cycle.")
@@ -322,13 +325,27 @@ class Interaction(CognitiveWorkflow):
             base.cycle.available_workflows = available
             base.cycle.capabilities = list(self.ghost.ghost_config.supported_capabilities)
             partner = base.cycle.stimuli[0].entity_id
-            base.cycle.managed_runs = self.main_cognition.partner_managed_runs(partner, view.get(source_ids[0]).scope)
-            selection = select_minecraft_history(view, max(source_ids))
+            scope = view.get(source_ids[0]).scope
+            runs = partner_runs(self.ghost, partner, scope, view)
+            permitted_runs = frozenset(run.run_id for run in runs if run.run_id)
+            base.cycle.managed_runs = include_outcomes(view, recent_runs(runs), scope)
+            selection = select_minecraft_history(view, view.latest_committed(source_ids), permitted_runs)
             source_dependencies = set(base.evidence.record_fingerprints)
+            if base.cycle.shard_window is None:
+                raise ValueError("An ordinary choice needs an authorized shard window.")
+            frame = ChoiceView.capture(view, base.cycle.shard_window.request,
+                                       capabilities.camera if capabilities else None)
+            if frame is not None:
+                base.cycle.choice_view = frame
+                source_dependencies.add(frame.record_id)
+            outcomes = tuple(run.outcome_id for run in base.cycle.managed_runs if run.outcome_id is not None)
+            source_dependencies.update(outcomes)
             if selection is not None:
                 base.cycle.minecraft_histories = (selection,)
                 source_dependencies.update(record.record_id for record in selection.records)
             dependencies = capture_dependencies(view, sorted(source_dependencies),
+                turn=FastTurn(as_of_utc=base.cycle.cycle_time, capabilities=capabilities, outcome_ids=outcomes,
+                              permitted_runs=permitted_runs),
                 guidance_tick=previous.tick_id, critical_epoch=self.cognitive_control.publication_epoch(),
                 partner_entity_id=partner, scopes=[view.get(key).scope for key in source_ids],
                 selected_through_id=view.latest_committed(source_ids),
@@ -465,7 +482,8 @@ class Interaction(CognitiveWorkflow):
                     shards=request_shards(workspace, dispatch.group, partner,
                                           {key: shard_label(key, request) for key in (SELF_SHARD, dispatch.group, partner) if key is not None}),
                     gwt_tick=receipt.dependencies.guidance_tick,
-                    presentation=dispatch.presentation, workspace="\n".join((request.runtime_orientation, request.state_summary)),
+                    plan=dispatch.plan, presentation=dispatch.presentation,
+                    workspace="\n".join((request.runtime_orientation, request.state_summary)),
                     action_origin="interaction", interaction_selection_id=receipt.selection_id,
                     conversation_frontier=receipt.dependencies.conversation_frontier,
                     answer_ids=dispatch.answer_ids,

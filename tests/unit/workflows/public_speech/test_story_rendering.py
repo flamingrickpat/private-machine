@@ -25,6 +25,18 @@ class InterleavedRenderingTests(unittest.TestCase):
             (Role.User, "Spamuel feels pleased.\n*(22 May 2026)*"), (Role.Assistant, 'Alex says: "whose turn?"'),
             (Role.User, "Speak as Spamuel.")])
 
+    def test_delayed_lower_id_line_stays_after_the_main_frame(self) -> None:
+        dialogue = dialogue_lines([
+            DialogueTurn(speaker="Jesse", text="The door opened.", timestamp="2026-05-21T20:01:00", knoxel_id=2),
+            DialogueTurn(speaker="Spamuel", text="It's shut.", timestamp="2026-05-21T20:02:00", knoxel_id=3),
+        ])
+        frame = ArtifactLine(datetime(2026, 5, 21, 20, 2), 3, "main_guidance", "I thought it was shut.")
+        turns = render_interleaved_story(system_text="Writer", opening_text="Character", dialogue=dialogue,
+            artifacts=[frame], directive_text="Answer.", guidance_frontier=3, later_ids=frozenset({2}))
+        transcript = "\n".join(turn.content.text for turn in turns)
+        self.assertLess(transcript.index("It's shut."), transcript.index(frame.text))
+        self.assertLess(transcript.index(frame.text), transcript.index("The door opened."))
+
     def test_thoughts_cannot_enter_transcript_even_when_attributed(self) -> None:
         with self.assertRaisesRegex(ValueError, 'actual speech'):
             dialogue_lines([DialogueTurn(speaker="Spamuel", text="I like cats", kind="thought")])

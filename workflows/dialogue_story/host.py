@@ -31,7 +31,7 @@ from workflows.dialogue_story.schemas import StoryGuidance, StoryReport, StoryRe
 from workflows.dialogue_story.guidance import accepted_story_guidance, death_after_guidance, opening_reference_ids
 from workflows.public_speech.context_planning import PlannedContext
 from workflows.main_cognition.schemas import ActionRequest
-from workflows.public_speech.public_dialogue import PublicDialogue
+from workflows.public_speech.public_dialogue import PublicDialogue, ReplyEvidence
 from workflows.public_speech.utterances import public_utterance
 
 class StoryDialogue(PublicDialogue):
@@ -40,15 +40,25 @@ class StoryDialogue(PublicDialogue):
     DATA_TOPICS = frozenset({"action.request"})
     WORKFLOW_NAME = "dialogue_story"
     _story_guidance: StoryGuidance | None = None
+    _death_record_id: int | None = None
     memory_work_reader: MemoryWorkReader | None = None
 
-    def reply_context(self, request: ActionRequest, late_ids: Sequence[int] = ()) -> PlannedContext:
+    def reply_context(self, request: ActionRequest, evidence: ReplyEvidence,
+                      late_ids: Sequence[int] = ()) -> PlannedContext:
         """Keep the original main frame and all speech that followed its snapshot."""
         assert self.ghost is not None
-        planned = super().reply_context(request, list(late_ids))
+        planned = super().reply_context(request, evidence, late_ids)
         if planned.shard_window is None:
             raise ValueError(f"Story reply at main tick {request.gwt_tick} requires a live context window.")
-        self._story_guidance = accepted_story_guidance(self.ghost, request, planned.shard_window)
+        self._story_guidance = accepted_story_guidance(self.ghost, request, planned.shard_window, evidence.view,
+                                                       evidence.permitted_runs, evidence.outcome_ids)
+        self._death_record_id = None
+        if (self._story_guidance is not None and self._story_guidance.later_ids
+                and evidence.capabilities is not None and evidence.capabilities.minecraft.status == "connected"):
+            scope_source = request.stimuli[-1].knoxel_id if request.stimuli else request.knoxel_id
+            if scope_source is None or scope_source not in evidence.view.revisions:
+                scope_source = self._story_guidance.through_record_id
+            self._death_record_id = death_after_guidance(evidence.view, self._story_guidance.later_ids, scope_source)
         return planned
 
     def accepts(self, envelope: Envelope) -> bool:
@@ -71,17 +81,8 @@ class StoryDialogue(PublicDialogue):
                   if action_request.knoxel_id is not None else None)
         intent = str(action.content) if action is not None else action_request.content
         spoken, planned, public = self.prepare_reply(action_request)
-        death_record_id: int | None = None
         if self._story_guidance is not None:
             public.historical_sources = list(self._story_guidance.sources)
-            if public.capabilities.minecraft.status == "connected":
-                frontier = self._story_guidance.through_record_id
-                scope_source_id = frontier
-                if spoken:
-                    scope_source_id = spoken[-1].knoxel_id
-                elif action is not None:
-                    scope_source_id = action.id
-                death_record_id = death_after_guidance(self.ghost, frontier, scope_source_id)
         spoken_ids = {item.knoxel_id for item in spoken}
         prior_dialogue = [turn for turn in planned.dialogue if turn.knoxel_id not in spoken_ids]
         # Coalesced inputs keep their own identities and timestamps. Joining
@@ -121,7 +122,7 @@ class StoryDialogue(PublicDialogue):
             supported_capabilities=[str(item) for item in self.ghost.ghost_config.supported_capabilities],
             unsupported_capabilities=[str(item) for item in self.ghost.ghost_config.unsupported_capabilities],
             capability_notes=[str(item) for item in self.ghost.ghost_config.capability_notes],
-            now=vclock.utcnow().isoformat(),
+            now=planned.shard_window.request.as_of_utc.isoformat() if planned.shard_window else vclock.utcnow().isoformat(),
             prior_dialogue=prior_dialogue,
             current_user_message=current_message,
             current_message_id=spoken[-1].knoxel_id if spoken else None,
@@ -136,7 +137,7 @@ class StoryDialogue(PublicDialogue):
             selected_action=intent,
             workflow_deferred=action_request.workflow_deferred,
             guidance=self._story_guidance,
-            minecraft_death_record_id=death_record_id,
+            minecraft_death_record_id=self._death_record_id,
             public_context=public,
             input_budget_tokens=self.context_budget,
         )
@@ -168,4 +169,5 @@ class StoryDialogue(PublicDialogue):
             return
         self.accept_reply(story.candidate, batch,
                           review_reason=story.review_reason,
+                          possible_slip=review.possible_slip if review is not None else None,
                           review_judgment=review.judgment if review is not None else "")

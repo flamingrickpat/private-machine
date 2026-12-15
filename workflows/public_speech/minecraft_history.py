@@ -288,11 +288,12 @@ class MinecraftHistoryInput(BaseModel):
         question = HistoryQuestion.read(source.content, source.timestamp_world_begin)
         if question is None:
             return None
-        # The source ID is the causal frontier. Reading a finished ghost for replay cannot
+        # The input commit is the causal frontier. Reading a finished ghost for replay cannot
         # introduce a later observation, even if its simulation timestamp was backdated.
         candidates: list[MinecraftHistoryRecord] = []
         for record in view.all_knoxels.values():
-            if record.id >= source_id or record.scope != source.scope or record.timestamp_world_end > question.period_end:
+            if (record.scope != source.scope or record.timestamp_world_end > question.period_end
+                    or view.commit_order(record.id) >= view.commit_order(source_id)):
                 continue
             if question.period_start is not None and record.timestamp_world_end < question.period_start:
                 continue
@@ -398,9 +399,15 @@ class MinecraftHistoryInput(BaseModel):
             returns=calls, omitted_returns=len(record.returns) - len(calls))
 
 
-def select_minecraft_history(view: Snapshot, source_id: int) -> MinecraftHistorySelection | None:
+def select_minecraft_history(view: Snapshot, source_id: int,
+                             permitted_runs: frozenset[str] | None = None) -> MinecraftHistorySelection | None:
     captured = MinecraftHistoryInput.capture(view, source_id)
     if captured is None or not captured.records:
         return None
+    if permitted_runs is not None:
+        rows = tuple(row for row in captured.records if row.run_id in permitted_runs)
+        if not rows:
+            return None
+        captured.records = rows
     selected = captured.select(load_yaml(RECIPE, MinecraftHistoryRecipe))
     return selected if selected.records else None

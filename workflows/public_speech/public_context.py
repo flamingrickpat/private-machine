@@ -5,42 +5,67 @@ but does not grant disclosure or establish an external event.
 """
 from __future__ import annotations
 
-from workflows.public_speech.minecraft_history import MinecraftHistorySelection, select_minecraft_history
-from workflows.minecraft_body.capabilities import CapabilitySnapshot, CapabilityEvidenceLimit
-from workflows.public_speech.task_receipts import TaskReceipt, render_task_receipt, read_optional_task_receipt
-
 import re
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Literal, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasPath, BaseModel, ConfigDict, Field, field_validator
 
 from pm import vclock
-from pm.context_render.window import ShardContextWindow, private_thought_text
+from pm.context_render import ContextKind
 from pm.context_render.budget import TokenEstimator
+from pm.context_render.turns import Content
+from pm.context_render.window import ShardContextWindow, private_thought_text
 from pm.memory.dependencies import SourceDependency, source_fingerprint
-from pm.records.base import RecordScope, RecordBase
-from pm.memory.evidence import EvidenceItem as EvidenceItem, EvidenceScoreComponents as EvidenceScoreComponents
-from pm.memory.temporal_context import TemporalHistoryInput
+from pm.memory.evidence import EvidenceItem as EvidenceItem
+from pm.memory.evidence import EvidenceScoreComponents as EvidenceScoreComponents
 from pm.memory.observations import recall_observations, task_observation
+from pm.memory.snapshot import Snapshot
+from pm.memory.temporal_context import TemporalHistoryInput
+from pm.records.base import RecordBase, RecordScope
+from pm.records.cognitive_records import OntologyBindingRecord, OntologyTermRecord
+from pm.records.cycle_records import ActionPlan
 from pm.records.enums import FeatureType, InterlocusType, SourceKind
 from pm.records.memory_records import Feature
 from pm.records.qualia_records import QualeRecord
-from pm.records.cognitive_records import OntologyBindingRecord, OntologyTermRecord
-from workflows.public_speech.context_trace import ContextPlanningTrace
-from workflows.public_speech.ontology_context import PublicOntologyEntry, PublicOntologyTerm, PublicOntologyBinding
-from pm.context_render import ContextKind
-from pm.context_render.turns import Content
+from workflows.entity_context.projection import (
+    EntityContextChanged,
+    validate_entity_context,
+)
 from workflows.entity_context.schemas import EntityContextView
-from workflows.entity_context.projection import EntityContextChanged, validate_entity_context
 from workflows.main_cognition.cycle_commits import active_goal_texts
+from workflows.minecraft_body.capabilities import (
+    CapabilityEvidenceLimit,
+    CapabilitySnapshot,
+)
+from workflows.public_speech.context_trace import ContextPlanningTrace
 from workflows.public_speech.dependencies import (
-    ConversationFrontier, InteractionContextChanged, WorkDependencies, capture_dependencies, validate_dependencies,
+    ConversationFrontier,
+    InteractionContextChanged,
+    WorkDependencies,
+    capture_dependencies,
+    validate_dependencies,
+)
+from workflows.public_speech.minecraft_history import (
+    MinecraftHistorySelection,
+    select_minecraft_history,
+)
+from workflows.public_speech.ontology_context import (
+    PublicOntologyBinding,
+    PublicOntologyEntry,
+    PublicOntologyTerm,
 )
 from workflows.public_speech.situational_guidance import (
-    SituationalGuidance, build_situational_guidance, render_situational_guidance,
+    SituationalGuidance,
+    build_situational_guidance,
+    render_situational_guidance,
+)
+from workflows.public_speech.task_receipts import (
+    TaskReceipt,
+    read_optional_task_receipt,
+    render_task_receipt,
 )
 
 if TYPE_CHECKING:
@@ -68,6 +93,16 @@ class DialogueTurn(BaseModel):
     # "speech" is public dialogue; "thought" is the companion's own earlier
     # private thought. Only the Story transcript renders thoughts.
     kind: Literal["speech", "thought"] = "speech"
+
+
+class StoredChoice(BaseModel):
+    """Read the original grants without requiring older dispatches to parse as fresh requests."""
+
+    plan: ActionPlan | None = Field(default=None, validation_alias=AliasPath("dispatch_payload", "plan"))
+    dependencies: WorkDependencies | None = Field(
+        default=None, validation_alias=AliasPath("dispatch_payload", "interaction_dependencies"))
+    partner_id: int | None = Field(default=None, validation_alias=AliasPath("dispatch_payload", "partner_entity_id"))
+    partner_name: str = Field(default="", validation_alias=AliasPath("dispatch_payload", "partner_name"))
 
 
 class Presentation(BaseModel):
@@ -228,6 +263,8 @@ class PublicContext(BaseModel):
     memories: list[str] = Field(default_factory=list)
     evidence: list[EvidenceItem] = Field(default_factory=list[EvidenceItem])
     observations: tuple[EvidenceItem, ...] = ()
+    recent_outcomes: tuple[EvidenceItem, ...] = ()
+    action_plan: ActionPlan | None = None
     shard_story: str = ""
     shard_story_ids: tuple[int, ...] = ()
     shard_lines: tuple[ShardStoryLine, ...] = ()
@@ -324,6 +361,9 @@ def render_public_context(context: PublicContext,
 
 
 def build_public_context(ghost: MemoryStore, request: ActionRequest | None = None, *,
+                         evidence_view: Snapshot | None = None,
+                         permitted_runs: frozenset[str] | None = None,
+                         pinned_outcome_ids: tuple[int, ...] | None = None,
                          capabilities: CapabilitySnapshot | None = None,
                          planned: PlannedContext | None = None,
                          late_ids: Sequence[int] = ()) -> PublicContext:
@@ -345,6 +385,12 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
     messages must be considered before the writer may speak. A task may still
     carry confirmed reminders of its original request.
     """
+    from workflows.main_cognition.run_outcomes import (
+        include_outcomes,
+        partner_runs,
+        recent_runs,
+        report_excerpt,
+    )
     from workflows.main_cognition.schemas import ActionMetadata, ActionRequest
     request = request or ActionRequest()
     for entity_context in request.entity_contexts:
@@ -352,11 +398,20 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
             validate_entity_context(ghost, entity_context, as_of_utc=vclock.utcnow())
         except EntityContextChanged as error:
             raise InteractionContextChanged(str(error)) from error
-    view = ghost.snapshot()
+    live = ghost.snapshot()
+    view = evidence_view or live
     if request.conversation_frontier is not None:
-        request.conversation_frontier.validate_current(view)
-    action = view.get(request.knoxel_id) if request.knoxel_id is not None else None
+        request.conversation_frontier.validate_current(live)
+    action = live.get(request.knoxel_id) if request.knoxel_id is not None else None
     metadata = ActionMetadata.model_validate(action.metadata) if action is not None else ActionMetadata()
+    stored = StoredChoice.model_validate(action.metadata) if action is not None else StoredChoice()
+    action_plan = stored.plan
+    if action is not None:
+        if stored.plan != request.plan or stored.dependencies != request.interaction_dependencies:
+            raise InteractionContextChanged("The requested action differs from the original private choice.")
+        directed = stored.plan is not None or stored.dependencies is not None or metadata.presentation.mode == "deceive"
+        if directed and (stored.partner_id != request.partner_entity_id or stored.partner_name != request.partner_name):
+            raise InteractionContextChanged("The chosen action belongs to a different listener.")
     if metadata.dispatch_status == "deferred":
         raise InteractionContextChanged("The selected public action already awaits reconsideration.")
     action_id = action.id if action is not None else None
@@ -367,6 +422,11 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
     from pm.memory.retrieval import candidate, evidence_role
     if presentation.mode == "deceive" and (
         not presentation.purpose or not presentation.known_fact_ids
+        or (action_plan is not None and (
+            action_plan.deception is None
+            or set(action_plan.deception.known_fact_ids) != set(presentation.known_fact_ids)
+            or not action_plan.permits_deception(request.partner_name or ghost.get_user_name(),
+                                                 frozenset(presentation.known_fact_ids))))
         or any(key not in view.revisions for key in presentation.known_fact_ids)
         or any(evidence_role(view, view.get(key)) in {"companion_utterance", "intent", "imagined", "interpretation"}
                for key in presentation.known_fact_ids if key in view.revisions)
@@ -448,8 +508,10 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         private_state.append(item)
         ids.add(key)
     originals.extend(private_state)
-    states = ghost.read_cycles()
-    state = states[-1] if states else None
+    state = ghost.latest_main_state(view)
+    if state is None:
+        # Seeded feelings can predate the first accepted main turn.
+        state = next((cycle for cycle in reversed(ghost.read_cycles()) if cycle.tick_id not in ghost.gwt_turns), None)
     affect = metadata.affect_summary or request.affect
     feelings = ""
     regulation = metadata.regulation or request.regulation
@@ -524,7 +586,8 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
             raise ValueError("An answer can only address this partner's selected turns or open questions.")
         answered_matter_ids = [key for key in request.answer_ids if key in matters]
         ids.update(request.answer_ids)
-    guidance = build_situational_guidance(view, as_of_utc=vclock.utcnow(),
+    now = window.request.as_of_utc if window is not None else vclock.utcnow()
+    guidance = build_situational_guidance(view, as_of_utc=now,
         companion_name=ghost.get_companion_name(), user_name=ghost.get_user_name(),
         partner_entity_id=request.partner_entity_id,
         dialogue_before_id=min(partner_inputs, default=None) if request.action_origin == "task_reply" else None,
@@ -537,14 +600,17 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         for entity_context in guidance.partner.entity_contexts:
             if entity_context not in entity_contexts:
                 entity_contexts.append(entity_context)
-    history = select_minecraft_history(view, max(partner_inputs)) if partner_inputs else None
+    if permitted_runs is None and request.interaction_dependencies and request.interaction_dependencies.turn:
+        permitted_runs = request.interaction_dependencies.turn.permitted_runs
+    history = (select_minecraft_history(view, view.latest_committed(partner_inputs), permitted_runs)
+               if partner_inputs else None)
     observations: tuple[EvidenceItem, ...] = ()
     if request.task_receipt is not None:
         task = request.task_receipt
         if task.observation_ids:
             if action is None and not partner_inputs:
                 raise ValueError("A task observation needs a reply action or its original request.")
-            scope = action.scope if action is not None else view.get(max(partner_inputs)).scope
+            scope = action.scope if action is not None else view.get(view.latest_committed(partner_inputs)).scope
             observations = tuple(task_observation(view, key, scope, task.run_id, task.observation_revision,
                                                   task.execution_epoch)
                                  for key in task.observation_ids)
@@ -554,17 +620,49 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
             if item.knoxel_id not in view.all_knoxels or view.revisions[item.knoxel_id] != item.revision:
                 raise InteractionContextChanged(f"Visual source {item.knoxel_id} changed during retrieval.")
     elif partner_inputs:
-        observations = recall_observations(view, max(partner_inputs), selected_ids, window.request if window else None)
+        observations = recall_observations(view, view.latest_committed(partner_inputs), selected_ids, window.request if window else None)
     ids.update(item.knoxel_id for item in observations)
     if history is not None:
         ids.update(record.record_id for record in history.records)
     interaction_dependencies: WorkDependencies | None = None
-    if request.interaction_dependencies is not None:
-        prior = request.interaction_dependencies
+    outcomes: list[EvidenceItem] = []
+    prior = request.interaction_dependencies
+    outcome_ids: tuple[int, ...] = ()
+    if prior is not None:
         validate_dependencies(ghost, prior, current_partner_input=True)
-        # The speech owner freezes current evidence, including later partner
-        # lines. It does not reuse the older selection frontier as a new draft.
-        interaction_dependencies = capture_dependencies(view, sorted(ids),
+        if prior.turn is not None:
+            outcome_ids = prior.turn.outcome_ids
+            if not set(outcome_ids).issubset(prior.source_ids):
+                raise InteractionContextChanged("A task report is outside the choice's grant.")
+    elif pinned_outcome_ids is not None:
+        outcome_ids = pinned_outcome_ids
+    elif action is not None and request.task_receipt is None and request.partner_entity_id is not None:
+        # A main action starts a new execution step. Check its assumptions against
+        # reports already visible when this execution began.
+        runs = partner_runs(ghost, request.partner_entity_id, action.scope, view)
+        outcome_ids = tuple(run.outcome_id for run in include_outcomes(view, recent_runs(runs), action.scope)
+                            if run.outcome_id is not None)
+    for key in outcome_ids:
+        record = view.get(key)
+        if not isinstance(record, Feature) or (prior is not None and record.scope not in prior.scopes):
+            raise InteractionContextChanged(f"Task report {key} is outside the choice's scope.")
+        outcome = candidate(view, key, record)
+        outcome.text = report_excerpt(record)
+        outcome.timestamp = record.timestamp_world_end.isoformat()
+        outcomes.append(outcome)
+        ids.add(key)
+    originals = [item for item in originals if item.knoxel_id not in outcome_ids]
+    # A fast action was committed after selection. Every execution must still
+    # compare the sources it rendered with their current meanings and heads.
+    if evidence_view is not None:
+        for key in ids - {action_id}:
+            if (key not in view.revisions or key not in live.revisions
+                    or (key in view.all_knoxels and key not in live.all_knoxels)
+                    or (view.get(key) is not live.get(key)
+                        and source_fingerprint(view.get(key)) != source_fingerprint(live.get(key)))):
+                raise InteractionContextChanged(f"Source {key} changed since the choice.")
+    if prior is not None:
+        interaction_dependencies = capture_dependencies(live, sorted(ids),
             guidance_tick=prior.guidance_tick, critical_epoch=prior.critical_epoch,
             partner_entity_id=request.partner_entity_id, scopes=prior.scopes,
             selected_through_id=prior.selected_through_id, entity_contexts=entity_contexts)
@@ -573,21 +671,23 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         partner_name=request.partner_name or ghost.get_user_name(),
         character=ghost.get_simple_character_story_block(), affect=str(affect), feelings=feelings,
         regulation=regulation,
-        goals=active_goal_texts(ghost)[:12],
+        goals=active_goal_texts(view)[:12], action_plan=action_plan,
         memories=[item.text for item in originals],
-        evidence=originals, observations=observations, shard_story=planned.story if planned is not None else "",
+        evidence=originals, observations=observations, recent_outcomes=tuple(outcomes),
+        shard_story=planned.story if planned is not None else "",
         shard_story_ids=planned.story_ids if planned is not None else (), shard_window=window,
         shard_lines=planned.shard_lines if planned is not None else (),
         workspace=request.workspace,
         selected_action=str(action.content) if action is not None else request.content,
-        temporal_context=ghost.build_body_and_situation_addendum(),
+        temporal_context=ghost.build_body_and_situation_addendum(now),
         temporal_history=planned.temporal_history if planned is not None else None,
         capabilities=domain_capabilities, ontology=ontology, presentation=presentation,
         action_schema_id=action_id,
-        revisions={key: view.revisions[key] for key in ids if key in view.revisions},
-        input_record_ids=list(view.revisions), input_commit_ids=sorted(view.commit_ids),
-        head_ids=sorted(ids & set(view.all_knoxels)),
-        source_fingerprints={key: source_fingerprint(view.get(key)) for key in ids if key in view.revisions},
+        revisions={key: live.revisions[key] for key in ids if key in live.revisions},
+        input_record_ids=list(view.revisions) + ([action.id] if action and action.id not in view.revisions else []),
+        input_commit_ids=sorted(view.commit_ids),
+        head_ids=sorted(ids & set(live.all_knoxels)),
+        source_fingerprints={key: source_fingerprint(live.get(key)) for key in ids if key in live.revisions},
         user_frontier=(request.conversation_frontier.latest_partner_input_id if request.conversation_frontier is not None
                        else view.latest_committed(users) if users else None),
         conversation_frontier=request.conversation_frontier,
@@ -610,7 +710,10 @@ def feelings_in_words(state: FullMentalState) -> str:
     Core affect and emotions only. Need and appraisal axes read like
     technical labels in prose, so public prompts leave them out.
     """
-    from workflows.main_cognition.verbalization import verbalize_core_state, verbalize_emotional_state
+    from workflows.main_cognition.verbalization import (
+        verbalize_core_state,
+        verbalize_emotional_state,
+    )
     parts = [verbalize_emotional_state(state.state_emotions), verbalize_core_state(state.state_core)]
     return "; ".join(part for part in parts if part)
 
@@ -780,6 +883,11 @@ def ability_lines(context: PublicContext) -> list[str]:
     if capabilities.runtime_orientation:
         lines.append(capabilities.runtime_orientation)
     lines.extend(capabilities.body_abilities(context.companion_name))
+    for item in context.recent_outcomes:
+        lines.append(f"Earlier task report ({item.timestamp}). {item.text}")
+    if context.action_plan is not None:
+        lines.append("Private reason for this move. Check its assumptions against direct observations. "
+                     f"{context.action_plan.situation}\nIntended effect. {context.action_plan.intended_effect}")
     return lines
 
 
@@ -819,7 +927,9 @@ def task_lines(context: PublicContext, receipts: Sequence[ToolEvidence] = (), *,
             lines.append(render_task_receipt(task, include_instructions=instructions))
     if include_history and include_observations and context.observations:
         lines.append("Each observation describes its own time.")
-        lines.extend(item.text for item in context.observations)
+        for item in context.observations:
+            label = "Latest view" if item.lane == "current_observation" else "Earlier observation"
+            lines.append(f"{label}. {item.text}")
     lines.extend(tool_lines(receipts))
     return lines
 

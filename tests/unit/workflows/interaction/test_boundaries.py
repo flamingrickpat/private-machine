@@ -26,12 +26,13 @@ from pm.memory.dependencies import source_fingerprint
 from pm.memory.snapshot import GhostConflict
 from pm.memory.store import MemoryStore
 from pm.records.conversation import ConversationChange
-from pm.records.cycle_records import ActionDecision, StimulusGroup
+from pm.records.base import Provenance
+from pm.records.cycle_records import ActionDecision, ActionPlan, StimulusGroup
 from pm.records.cycle_state import CycleState, PersonaConfig
-from pm.records.enums import EntityClass, FeatureType
+from pm.records.enums import ActionType, EntityClass, FeatureType, InterlocusType, SourceKind
 from pm.records.global_workspace import GwtTurnRecord
 from pm.records.media import RecordImage, image_from_bytes
-from pm.records.memory_records import Entity, Feature
+from pm.records.memory_records import ActionSchemaRecord, Entity, Feature
 from pm.records.mental_state import StateRelationship
 from tests.unit.pm.records.test_media import png
 from workflows.cognitive_control.host import CognitiveControl
@@ -43,10 +44,12 @@ from workflows.interaction.steps import prepare_work, selection_messages
 from workflows.main_cognition.host import MainCogLoop, MainCognitionOptions
 from workflows.main_cognition.phases.decide import conversation_instruction, decision_check
 from workflows.main_cognition.phases.route import group_of
-from workflows.main_cognition.schemas import ActionDispatch, RouteChoice, TriageItem, TriageResult
+from workflows.main_cognition.schemas import ActionDispatch, ActionRequest, PendingDispatch, RouteChoice, TriageItem, TriageResult
+from workflows.dialogue_story.host import StoryDialogue
+from workflows.dialogue_story.schemas import StoryRequest
 from workflows.main_cognition.story_prefix import StoryPrefix
 from workflows.memory_consolidation.artifact_consolidation import Consolidator
-from workflows.public_speech.dependencies import PartnerFrontierChanged
+from workflows.public_speech.dependencies import InteractionContextChanged, PartnerFrontierChanged
 from workflows.public_speech.public_context import build_public_context
 from workflows.public_speech.publication import acknowledge_reply, commit_public_reply
 from workflows.public_speech.publication_control import ReplySuperseded
@@ -94,7 +97,8 @@ class InteractionBoundaryTests(unittest.TestCase):
         batch.depend_on(self.store.revisions)
         decision = batch.create(Feature(content="Boundary input ownership", feature_type=FeatureType.StateUpdate,
                                        metadata={"interaction_source_ids": interaction_ids}))
-        state = CycleState(tick_id=batch.tick_id, stimulus_groups=[StimulusGroup(stimulus_ids=source_ids)])
+        state = CycleState(tick_id=batch.tick_id, interval_reviewed_through=decision.id,
+                           stimulus_groups=[StimulusGroup(stimulus_ids=source_ids)])
         batch.set_gwt(GwtTurnRecord(tick_id=batch.tick_id, stimulus_ids=source_ids,
                                    decision_id=decision.id), state)
         self.store.commit(batch)
@@ -149,6 +153,74 @@ class InteractionBoundaryTests(unittest.TestCase):
         self.assertEqual(receipts[request.cycle.stimuli[0].knoxel_id].outcome, InteractionOutcome.Quiet)
         self.assertEqual(reopened.applied_commits[result.commit_id], result)
         self.assertEqual(reopened.snapshot().get(result.added_ids[-1]).sub_tick_id, 1)
+
+    def test_a_replaced_source_cannot_pass_as_current_during_preparation(self) -> None:
+        selected = self.request([self.submit("Did the door open?")])
+        request = ActionRequest(stimuli=selected.cycle.stimuli)
+        frozen = self.store.snapshot()
+        source = frozen.get(request.stimuli[0].knoxel_id)
+        revised = source.model_copy(deep=True)
+        revised.content = "Did the door close?"
+        batch = self.store.begin_batch("corrected", embed=False)
+        batch.replace(revised)
+        self.store.commit(batch)
+        with self.assertRaises(InteractionContextChanged):
+            build_public_context(self.store, request, evidence_view=frozen)
+
+    def test_story_uses_the_selected_thought_and_excludes_other_peoples_reports(self) -> None:
+        batch = self.store.begin_batch("before", embed=False)
+        batch.preserve_on_recovery()
+        other = batch.create(Entity(content="Frank", aliases=[], entity_class=EntityClass.Human))
+        authority = batch.create(ActionSchemaRecord(action_type=ActionType.Reply, content="Tell Frank.",
+            metadata=PendingDispatch(dispatch_payload=ActionRequest(partner_entity_id=other.id)).model_dump(mode="json")))  # pm-lint: allow PM007 -- stored dispatch serialization
+        report = batch.create(Feature(content="Only Frank asked about the orange.", feature_type=FeatureType.WorldEvent,
+            interlocus=InterlocusType.PrivateInternal, causal=True,
+            provenance=Provenance(source_kind=SourceKind.Workflow, source_ref="oranges"),
+            metadata={"run_id": "oranges", "memory_kind": "artifact_report", "kind": "outcome"}))
+        earlier = batch.create(Feature(content="I was thinking about autumn.", feature_type=FeatureType.InnerMonologue,
+            interlocus=InterlocusType.PrivateInternal, causal=True, override_source="Spamuel",
+            provenance=Provenance(source_kind=SourceKind.Self, source_ref="inner"), metadata={"loop": "inner"}))  # pm-lint: allow PM005 -- legacy thought metadata
+        self.store.commit(batch)
+        self.store.managed_runs["oranges"] = {"run_id": "oranges", "workflow_name": "local_task",
+            "state": "completed", "arguments": {"_public_action_schema_id": authority.id}}
+        selection = self.request([self.submit("What are you thinking about?")])
+        self.assertFalse(selection.cycle.managed_runs)
+        group = prepare_work(selection).state.stimulus_groups[0]
+        plan = ActionPlan(situation=earlier.content, action="Tell her about autumn.",
+                          intended_effect="Jesse knows what I was thinking of.", evidence_ids=())
+        receipt = InteractionReceipt(selection_id=selection.selection_id, source_ids=group.stimulus_ids,
+            outcome=InteractionOutcome.Reply, decision=InteractionDecision(plans=(plan,)),
+            route=RouteChoice(action_type="Reply", workflow_name="dialogue_story"),
+            dispatch=ActionDispatch(action_id="answer", action_type="Reply", workflow_name="dialogue_story",
+                plan=plan, group=group.key, stimulus_ids=group.stimulus_ids), dependencies=selection.dependencies)
+        accepted = self.module.accept_selection(receipt)
+        action = self.store.snapshot().get(accepted.added_ids[0])
+        dispatch = PendingDispatch.model_validate(action.metadata).dispatch_payload
+        later = self.store.begin_batch("later", embed=False)
+        later.preserve_on_recovery()
+        winter = later.create(Feature(content="Winter now.", feature_type=FeatureType.InnerMonologue,
+            interlocus=InterlocusType.PrivateInternal, causal=True, override_source="Spamuel",
+            provenance=Provenance(source_kind=SourceKind.Self, source_ref="inner"), metadata={"loop": "inner"}))  # pm-lint: allow PM005 -- legacy thought metadata
+        self.store.commit(later)
+        writer = StoryDialogue("story", Application(BusSystem(), []), None, working_target=self.target,
+            workflow=ROOT / "workflows/dialogue_story/dialogue_story.workflow.md",
+            runtime_root=Path(self.directory.name), tools_factory=None, ghost=self.store)
+        writer.context_budget = 49152
+        envelope = new_envelope("interaction", "data", "action.request", "answer", dispatch.payload())
+        public = StoryRequest.model_validate(writer.prepare_input([envelope])).public_context
+        assert public and public.shard_window and public.temporal_history
+        self.assertEqual(public.action_plan, plan)
+        self.assertIn(earlier.id, public.shard_window.source_ids)
+        self.assertNotIn(winter.id, public.input_record_ids)
+        self.assertNotIn(report.id, public.revisions)
+        self.assertFalse(public.recent_outcomes)
+        self.assertNotIn(report.id, [row.record_id for row in public.temporal_history.items])
+        with self.assertRaises(InteractionContextChanged):
+            build_public_context(self.store, ActionRequest(knoxel_id=action.id, partner_entity_id=other.id))
+        altered = dispatch.model_copy()
+        altered.plan = None
+        with self.assertRaises(InteractionContextChanged):
+            build_public_context(self.store, altered)
 
     def test_reply_uses_the_turn_of_its_selection_after_another_turn(self) -> None:
         source = self.submit("The letter came from my sister.")

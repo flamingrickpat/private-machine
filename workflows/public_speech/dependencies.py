@@ -8,6 +8,7 @@ tick without owning intentions or treating every later event as cancellation.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime
 from hashlib import sha256
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -24,6 +25,7 @@ from workflows.entity_context.projection import (
     validate_entity_context,
 )
 from workflows.entity_context.schemas import EntityContextView
+from workflows.minecraft_body.capabilities import CapabilitySnapshot
 
 
 class InteractionContextChanged(GhostConflict):
@@ -71,6 +73,17 @@ class ConversationFrontier(BaseModel):
             raise PartnerFrontierChanged(f"Partner input advanced from {self.latest_partner_input_id} to {late_ids[-1]}.")
 
 
+class FastTurn(BaseModel):
+    """Non-ledger observations accompanying the selection's exact commit grant."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    as_of_utc: datetime
+    capabilities: CapabilitySnapshot | None
+    outcome_ids: tuple[int, ...] = ()
+    permitted_runs: frozenset[str] = frozenset()
+
+
 class WorkDependencies(BaseModel):
     """Evidence observed by one local choice, including its partner frontier."""
 
@@ -78,6 +91,7 @@ class WorkDependencies(BaseModel):
 
     sources: list[SourceDependency]
     input_commit_ids: list[str]
+    turn: FastTurn | None = None
     guidance_tick: int = Field(description="Accepted main tick used as guidance, not a global freshness veto.")
     critical_epoch: int = Field(ge=0, description="Critical assessment epoch at capture time.")
     partner_entity_id: int | None
@@ -186,6 +200,7 @@ def later_exchange_reply(view: Snapshot, *, selected_through_id: int | None,
 def capture_dependencies(view: Snapshot, source_ids: Sequence[int], *, guidance_tick: int,
                          critical_epoch: int, partner_entity_id: int | None,
                          scopes: Sequence[RecordScope],
+                         turn: FastTurn | None = None,
                          selected_through_id: int | None = None,
                          entity_contexts: Sequence[EntityContextView] = ()) -> WorkDependencies:
     """Keep supplied source meanings and the observed partner frontier.
@@ -218,6 +233,7 @@ def capture_dependencies(view: Snapshot, source_ids: Sequence[int], *, guidance_
     if later_reply_id is not None and later_reply_id not in selected_ids:
         selected_ids.append(later_reply_id)
     return WorkDependencies(
+        turn=turn,
         sources=[capture_source(view, key, current_head=key in view.all_knoxels) for key in selected_ids],
         input_commit_ids=sorted(view.commit_ids), guidance_tick=guidance_tick,
         critical_epoch=critical_epoch, partner_entity_id=partner_entity_id, partner_name=partner_name,

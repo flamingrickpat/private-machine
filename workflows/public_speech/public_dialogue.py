@@ -10,18 +10,24 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from pm import vclock
 from pm.bus.envelopes import Envelope, new_envelope, new_id
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.concurrency import InferenceRole, inference_role
+from pm.memory.snapshot import Snapshot
 from pm.records.memory_records import Feature
 from pm.records.world_records import BodyEpisodeRecord
 from pm.runs.workflow_module import CognitiveWorkflow
 from pm.utils.llm_validation import format_error
 from workflows.main_cognition.schemas import ActionMetadata, ActionRequest, Stimulus
-from workflows.minecraft_body.capabilities import CapabilitySnapshotOwner
+from workflows.minecraft_body.capabilities import (
+    CapabilitySnapshot,
+    CapabilitySnapshotOwner,
+)
 from workflows.public_speech.dependencies import (
     InteractionContextChanged,
     PartnerFrontierChanged,
@@ -45,6 +51,18 @@ if TYPE_CHECKING:
 
     from workflows.public_speech.context_planning import PlannedContext
     from workflows.public_speech.public_context import PublicContext
+    from workflows.public_speech.speech_slip import PossibleSlip
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyEvidence:
+    """One grant across retrieval, story, review and repair. Never serialize the store."""
+
+    view: Snapshot
+    captured_at: datetime
+    capabilities: CapabilitySnapshot | None
+    permitted_runs: frozenset[str]
+    outcome_ids: tuple[int, ...]
 
 
 class PublicDialogue(CognitiveWorkflow):
@@ -118,29 +136,52 @@ class PublicDialogue(CognitiveWorkflow):
                     result.append(confirmed)
         return result
 
-    def public_context(self, request: ActionRequest, planned: PlannedContext | None = None,
-                       late_ids: Sequence[int] = ()) -> PublicContext:
-        """Freeze the public context of one reply and keep it for the publication guard.
-
-        Only confirmed task reminders may join a selected exchange. Ordinary
-        conversation changes go through selection again.
-        """
-        # Refresh the durable private ontology before the snapshot. The review
-        # reads the terms and bindings from the frozen public context.
+    def freeze_reply(self, request: ActionRequest) -> ReplyEvidence:
+        """Resume the original fast choice or start a fresh execution of a main action."""
         from workflows.public_speech.ontology import observe_ontology
         assert self.ghost is not None
         if request.action_origin != "task_reply":
+            # A new binding can inform a later choice. It cannot change a choice already made.
             observe_ontology(self.ghost, authority_id=request.knoxel_id)
+        prior = request.interaction_dependencies
+        if prior is not None and prior.turn is not None:
+            view = self.ghost.recovery_snapshot(through_commits=frozenset(prior.input_commit_ids))
+            return ReplyEvidence(view, prior.turn.as_of_utc, prior.turn.capabilities,
+                                 prior.turn.permitted_runs, prior.turn.outcome_ids)
         capabilities = self.capability_owner.snapshot() if self.capability_owner is not None else None
         with self.ghost.lock:
-            self._public_context = build_public_context(self.ghost, request, capabilities=capabilities,
+            from workflows.main_cognition.run_outcomes import (
+                include_outcomes,
+                partner_runs,
+                recent_runs,
+            )
+            view = self.ghost.snapshot()
+            captured_at = vclock.utcnow()
+            if request.knoxel_id is None or request.task_receipt is not None:
+                return ReplyEvidence(view, captured_at, capabilities, frozenset(), ())
+            scope = view.get(request.knoxel_id).scope
+            runs = partner_runs(self.ghost, request.partner_entity_id, scope, view)
+            recent = include_outcomes(view, recent_runs(runs), scope)
+            return ReplyEvidence(view, captured_at, capabilities, frozenset(run.run_id for run in runs if run.run_id),
+                                 tuple(run.outcome_id for run in recent if run.outcome_id is not None))
+
+    def public_context(self, request: ActionRequest, planned: PlannedContext | None = None,
+                       late_ids: Sequence[int] = (), evidence: ReplyEvidence | None = None) -> PublicContext:
+        """Freeze one reply's sources for the publication guard."""
+        assert self.ghost is not None
+        frozen = evidence or self.freeze_reply(request)
+        with self.ghost.lock:
+            self._public_context = build_public_context(self.ghost, request, capabilities=frozen.capabilities,
+                                                        evidence_view=frozen.view, permitted_runs=frozen.permitted_runs,
+                                                        pinned_outcome_ids=frozen.outcome_ids,
                                                         planned=planned, late_ids=list(late_ids))
             if self.cognitive_control is not None:
                 self._public_context.reconsideration_epoch = self.cognitive_control.publication_epoch(
                     request.task_receipt.report_source_id if request.task_receipt else None)
         return self._public_context
 
-    def reply_context(self, request: ActionRequest, late_ids: Sequence[int] = ()) -> PlannedContext:
+    def reply_context(self, request: ActionRequest, evidence: ReplyEvidence,
+                      late_ids: Sequence[int] = ()) -> PlannedContext:
         """Return the reply context: shard dialogue plus planned retrieval from memory.
 
         The shard tail provides the verbatim transcript with the partner.
@@ -157,14 +198,15 @@ class PublicDialogue(CognitiveWorkflow):
         import asyncio
         assert self.ghost is not None
         with self.ghost.lock:
-            view = self.ghost.snapshot()
+            view = evidence.view
             state = self.ghost.latest_main_state(view)
             companion = self.ghost.get_companion_name()
             user = self.ghost.get_user_name()
-            captured_at = vclock.utcnow()
+            captured_at = evidence.captured_at
         window = capture_reply_window(view, request, companion, user, captured_at,
                                       state.tick_id if state is not None else None, late_ids)
-        shard = shard_context(view, request, companion, window=window, late_ids=late_ids)
+        shard = shard_context(view, request, companion, window=window, late_ids=late_ids,
+                              permitted_runs=evidence.permitted_runs, outcome_ids=evidence.outcome_ids)
         if request.action_origin == "task_reply":
             return shard
         # Build the focus from the workspace, stimuli, and goals.
@@ -179,6 +221,8 @@ class PublicDialogue(CognitiveWorkflow):
             selected_action_id=request.knoxel_id,
             current_ids=tuple(window.request.excluded_ids),
             audience=window.request,
+            permitted_runs=evidence.permitted_runs, outcome_ids=evidence.outcome_ids,
+            camera=evidence.capabilities.camera if evidence.capabilities is not None else None,
             attention_texts=[request.content] if request.content else [],
             exclude_ids=[s.knoxel_id for s in request.stimuli if s.knoxel_id],
         )
@@ -187,7 +231,7 @@ class PublicDialogue(CognitiveWorkflow):
         focus.exclude_ids = sorted(window.request.excluded_ids.union(window.source_ids, shard_ids))
         planned = asyncio.run(plan_reply_context(
             view, "story", focus, self.context_embeddings,
-            total_tokens=self.context_budget,
+            total_tokens=self.context_budget, now=evidence.captured_at,
         ))
         # Merge: shard dialogue stays, planned evidence fills the rest.
         existing_ids = {item.knoxel_id for item in shard.evidence if item.knoxel_id}
@@ -226,8 +270,9 @@ class PublicDialogue(CognitiveWorkflow):
         if late and request.action_origin != "task_reply":
             raise PartnerFrontierChanged(f"New partner inputs {late} arrived after selection.")
         spoken = self.partner_stimuli(request) + self.late_stimuli(request, late)
-        planned = self.reply_context(request, late)
-        public = self.public_context(request, planned, late_ids=late)
+        evidence = self.freeze_reply(request)
+        planned = self.reply_context(request, evidence, late)
+        public = self.public_context(request, planned, late_ids=late, evidence=evidence)
         return spoken, planned, public
 
     def late_stimuli(self, request: ActionRequest, late_ids: list[int]) -> list[Stimulus]:
@@ -469,7 +514,8 @@ class PublicDialogue(CognitiveWorkflow):
     def accept_reply(self, text: str, batch: list[Envelope], *,
                      observation: BodyEpisodeRecord | None = None,
                      tool_receipts: list[dict[str, JsonValue]] | None = None, recovery_outcome: str = "",
-                     review_reason: str = "", review_judgment: str = "") -> None:
+                     review_reason: str = "", review_judgment: str = "",
+                     possible_slip: PossibleSlip | None = None) -> None:
         """Commit an evidence-guarded reply, or raise with its rejection evidence.
 
         ``tool_receipts`` are already JSON-shaped receipt mappings; they cross
@@ -488,13 +534,12 @@ class PublicDialogue(CognitiveWorkflow):
                 return
         try:
             if self.capability_owner is not None:
-                current = self.capability_owner.snapshot().minecraft
-                prior = self._public_context.capabilities.minecraft
-                if (current.status, current.tools) != (prior.status, prior.tools):
+                current = self.capability_owner.snapshot()
+                if current.public_authority() != self._public_context.capabilities.public_authority():
                     receipt = self._public_context.task_receipt
                     if receipt is not None and receipt.report_source_id is not None:
                         raise InteractionContextChanged("The body connection changed. Refresh the pending report.")
-                    raise GhostConflict("Minecraft capability changed during public generation.")
+                    raise InteractionContextChanged("The body connection, life or capabilities changed during generation.")
             task_receipt = self._public_context.task_receipt
             if task_receipt is not None and (task_receipt.task_verified or task_receipt.file_checks):
                 from workflows.public_speech.reply_recovery import task_evidence
@@ -510,6 +555,7 @@ class PublicDialogue(CognitiveWorkflow):
                     action_id=None if recovery_outcome else request.knoxel_id, context=self._public_context,
                     addressee_entity_id=request.partner_entity_id,
                     recovery=recovery_outcome, review_reason=review_reason, review_judgment=review_judgment,
+                    possible_slip=possible_slip,
                     cognitive_control=self.cognitive_control,
                     action_guidance_tick=request.gwt_tick,
                     observation=observation,

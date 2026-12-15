@@ -185,7 +185,8 @@ class AssistantDialogue(PublicDialogue):
             partner_name=public.partner_name,
             character_card=self.ghost.get_simple_character_story_block(),
             abilities="\n".join(ability_lines(public)),
-            time="\n".join(time_lines(vclock.utcnow().isoformat(), history, load_prompts(), names)),
+            time="\n".join(time_lines((public.shard_window.request.as_of_utc if public.shard_window else vclock.utcnow()).isoformat(),
+                                      history, load_prompts(), names)),
             feelings=public.feelings,
             prior_dialogue=self._prior_dialogue(history, public),
             current_user_message=current, acknowledged_task=acknowledged,
@@ -246,4 +247,5 @@ class AssistantDialogue(PublicDialogue):
                           observation=episode,
                           tool_receipts=[item.model_dump(mode="json", exclude={"observation"}) for item in parsed.tool_receipts],
                           review_reason=parsed.review_reason,
+                          possible_slip=review.possible_slip if review is not None else None,
                           review_judgment=review.judgment if review is not None else "")

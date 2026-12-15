@@ -165,7 +165,8 @@ def shard_story(view: Snapshot, request: ActionRequest, companion_name: str) -> 
 
 def shard_context(view: Snapshot, request: ActionRequest, companion_name: str, *,
                   window: ShardContextWindow, late_ids: Sequence[int] = (),
-                  historical_frame: bool = False) -> PlannedContext:
+                  historical_frame: bool = False, permitted_runs: frozenset[str] | None = None,
+                  outcome_ids: tuple[int, ...] = ()) -> PlannedContext:
     """Use current speech exactly once and keep older guidance at the original frame.
 
     A historical frame consumes only its dispatch items. The same fresh IDs
@@ -184,7 +185,8 @@ def shard_context(view: Snapshot, request: ActionRequest, companion_name: str, *
             prior_speech.append(record)
             dialogue.append(DialogueTurn(speaker=line.speaker, text=line.text, knoxel_id=line.record_id,
                                         timestamp=line.timestamp.isoformat()))
-    hidden = set(window.source_ids) | set(window.request.excluded_ids)
+    from workflows.main_cognition.run_outcomes import hidden_report
+    hidden = set(window.source_ids) | set(window.request.excluded_ids) | set(outcome_ids)
     empty: set[int] = set()
     thoughts: list[Feature] = []
     native_items = {key for item in request.shards for key in item.shard.item_ids()}
@@ -192,7 +194,7 @@ def shard_context(view: Snapshot, request: ActionRequest, companion_name: str, *
     for item in request.shards:
         for record_id in [*item.shard.item_ids(), *item.shard.tail_ids]:
             record = view.get(record_id)
-            if not window.request.visible(record):
+            if not window.request.visible(record) or hidden_report(record, permitted_runs):
                 hidden.add(record_id)
             if not isinstance(record, Feature):
                 continue

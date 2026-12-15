@@ -93,6 +93,13 @@ def dialogue_lines(turns: Sequence[DialogueTurn], *, current: bool = False) -> l
     return lines
 
 
+def after_guidance(record_id: int, frontier: int | None, later_ids: frozenset[int] | None) -> bool:
+    """Use the frozen commit boundary. Only legacy packets lack membership information."""
+    if later_ids is not None:
+        return record_id in later_ids
+    return frontier is not None and record_id > frontier
+
+
 def render_interleaved_story(
     *,
     system_text: str,
@@ -101,6 +108,7 @@ def render_interleaved_story(
     artifacts: Sequence[ArtifactLine],
     directive_text: str,
     guidance_frontier: int | None = None,
+    later_ids: frozenset[int] | None = None,
 ) -> list[Turn]:
     """Render the opening, time-ordered stream, and current private direction."""
     if not directive_text.strip():
@@ -111,7 +119,7 @@ def render_interleaved_story(
     items: list[StoryItem] = []
     for line in dialogue:
         section: Literal[0, 1, 2] = 0
-        if guidance_frontier is not None and line.record_id > guidance_frontier:
+        if after_guidance(line.record_id, guidance_frontier, later_ids):
             section = 2
         # Undated speech from older captures precedes dated events. A current
         # stimulus without a recorded clock follows the rest of that section.
@@ -125,7 +133,7 @@ def render_interleaved_story(
         if guidance_frontier is not None:
             if line.lane == "main_guidance":
                 section = 1
-            elif line.record_id > guidance_frontier:
+            elif after_guidance(line.record_id, guidance_frontier, later_ids):
                 section = 2
         items.append(StoryItem(Role.User, line.timestamp, line.record_id, line.text, section))
     ordered = [StorySequencePosition(item.section, item.timestamp is None, utc_time(item.timestamp) if item.timestamp else _UNDATED,
