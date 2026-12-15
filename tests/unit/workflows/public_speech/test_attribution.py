@@ -70,17 +70,16 @@ class AttributionTests(unittest.TestCase):
         self.assertIsNotNone(new_id)
         self.assertEqual(self.ghost.get_knoxel_by_id(new_id).content, "another follow-up")
 
-    def test_narrator_extraction_cannot_rewrite_speech(self):
+    def test_narrator_extraction_cannot_rewrite_speech(self) -> None:
         draft = "Jesse asks the worst kind of question: an honest one.\n\nRight now I can actually talk to you."
         speech = "Right now I can actually talk to you."
         self.assertEqual(select_spoken_text(draft, SpeechReview(spoken_text=speech)), speech)
         self.assertEqual(strip_narrator_setup(draft, "Jesse"), speech)
         joke = "Jesse asks the worst kind of question, so I charge extra for honesty."
         self.assertEqual(strip_narrator_setup(joke, "Jesse"), joke)
-        with self.assertRaises(ValueError):
-            select_spoken_text(draft, SpeechReview(spoken_text="I checked Minecraft and it works."))
-        with self.assertRaises(ValueError):
-            select_spoken_text(draft, SpeechReview(spoken_text=""))
+        invented = SpeechReview(spoken_text="I checked Minecraft and it works.")
+        self.assertEqual(select_spoken_text(draft, invented), draft)
+        self.assertEqual(select_spoken_text(draft, SpeechReview(spoken_text="")), draft)
 
     def test_two_actions_can_follow_up_without_duplicate_replay(self):
         from pm.records.memory_records import ActionSchemaRecord
@@ -130,7 +129,7 @@ class AttributionTests(unittest.TestCase):
             app.run()
             try:
                 self.assertTrue(app.shutdown_event.wait(2))
-                with self.assertRaisesRegex(KeyError, "does not exist"):
+                with self.assertRaisesRegex(KeyError, "999"):
                     app.raise_if_error()
                 self.assertEqual(self.ghost.all_features, [])
             finally:
