@@ -1014,7 +1014,7 @@ def run_graph_opportunity(request: InnerRequest, *, owner: PrivateInquiryOwner,
     accepted = owner.accept_step(parent, step, grant=execution_grant,
         commit_id=f"inquiry-step:{parent.record.id}", active_seconds=active_seconds,
         now_utc=vclock.utcnow(), mental_state=mental_state, control_generation=control_generation,
-        outcome=outcome, activity=activity)
+        outcome=outcome, activity=activity, main_basis_tick=request.main_frame.tick)
     boundary = step.outcome != "continue" or step.operation in METACOGNITION_OPERATIONS
     return PrivateGraphResult(summary=accepted.receipt.state.stop_reason or step.reason,
         receipt_id=accepted.record.id, finding_id=accepted.receipt.operation_record_id if boundary else None)

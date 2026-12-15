@@ -6,7 +6,7 @@ action can add results only when its inputs belong to accepted history.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -24,6 +24,18 @@ class PublishedReply:
     reply_id: int
     publication_commit_id: str
     acknowledgement_commit_id: str
+
+
+class SubTick(BaseModel):
+    """One accepted auxiliary turn on the main workspace it actually read.
+
+    An inner GWT turn still needs a unique physical tick. Its main basis
+    and turn number here survive subsequent projections and checkpointing.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    basis_tick: int = Field(ge=0, description="Frozen main guidance tick, or zero before the first main turn.")
+    number: int = Field(ge=1, description="Accepted auxiliary turn number shared by all loops on this basis.")
 
 
 class Transaction(BaseModel):
@@ -46,12 +58,15 @@ class Transaction(BaseModel):
     runs: dict[str, dict] = Field(default_factory=dict)
     consolidations: dict[str, dict] = Field(default_factory=dict)
     tick_id: int
+    subtick: SubTick | None = Field(default=None, description="Auxiliary turn, including its derived output commits.")
     main: bool = False
     recovery_root: bool = Field(default=False, description="Retain an append-only input or control receipt independently of a main cycle.")
     authority: str | None = None
     authority_record_id: int | None = None
     baseline_authority: bool = False
-    manifest: dict = Field(default_factory=dict)
+    manifest: dict[  # pm-lint: allow PM004 -- checkpoint metadata by workflow-defined field name
+        str, object  # pm-lint: allow PM002 -- each workflow owns its wire values, including native ID maps before serialization
+    ] = Field(default_factory=dict[str, object])
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         """Restore Pydantic's pickle payload and absent legacy admission fields.
@@ -59,11 +74,37 @@ class Transaction(BaseModel):
         The opaque mapping is the external Pydantic serialization contract.
         Old transactions remain ordinary branches without a recovery marker.
         """
+        fields = state["__dict__"]
+        fields.setdefault("thread_name", "main_cognition")
+        fields.setdefault("authority_record_id", None)
+        fields.setdefault("baseline_authority", False)
+        fields.setdefault("recovery_root", False)
+        fields.setdefault("subtick", None)
         super().__setstate__(state)
-        self.__dict__.setdefault("thread_name", "main_cognition")
-        self.__dict__.setdefault("authority_record_id", None)
-        self.__dict__.setdefault("baseline_authority", False)
-        self.__dict__.setdefault("recovery_root", False)
+
+
+@dataclass(slots=True)
+class SubTickIndex:
+    """Track visible auxiliary turns without scanning the journal on every write.
+
+    The store rebuilds this index when installing a projection. An accepted
+    step and its derived output can occur in different physical GWT ticks.
+    """
+
+    by_basis: dict[int, int] = field(default_factory=dict[int, int])  # pm-lint: allow PM004 -- highest turn per main basis tick
+    current_basis: int | None = None
+    by_source: dict[int, SubTick] = field(default_factory=dict[int, SubTick])  # pm-lint: allow PM004 -- auxiliary turn by knoxel ID
+
+    def observe(self, transaction: Transaction) -> None:
+        """Advance only when a whole transaction becomes visible."""
+        if transaction.main:
+            self.current_basis = max(self.current_basis or 0, transaction.tick_id)
+        step = transaction.subtick
+        if step is None:
+            return
+        self.by_basis[step.basis_tick] = max(step.number, self.by_basis.get(step.basis_tick, 0))
+        for source_id in transaction.created_ids:
+            self.by_source[source_id] = step
 
 
 @dataclass(slots=True)
@@ -173,9 +214,15 @@ class CausalHistory(BaseModel):
                 admit(transaction.commit_id)
         # Public delivery proves the utterance happened. It does not admit
         # the unfinished private work that the original draft could see.
+        delivered_selection_inputs: set[str] = set()
         for publication in publications:
             accepted.add(publication.acknowledgement_commit_id)
             accepted.add(publication.publication_commit_id)
+            authority = self.transactions[publication.publication_commit_id].authority
+            if authority is not None:
+                choice = self.transactions[authority]
+                if choice.recovery_root and choice.manifest.get("kind") == "interaction":
+                    delivered_selection_inputs.update(choice.dependencies)
         # Main admission can release an older result. The ordered pass then
         # releases its descendants without recursion or a fixed depth limit.
         provisional_inputs: set[str] = set()
@@ -184,6 +231,13 @@ class CausalHistory(BaseModel):
             if transaction.authority is not None:
                 parents.add(transaction.authority)
             missing = parents - accepted
+            # Acknowledgment persists the answered user input. A crash before
+            # the next main turn can still leave its triage provisional. Keep
+            # the decision's classification only once every parent is already
+            # durable. Never pull in unanswered inboxes or the draft's reads.
+            if (not missing and transaction.commit_id in delivered_selection_inputs
+                    and transaction.manifest.get("kind") == "input_triage"):
+                accepted.add(transaction.commit_id)
             if transaction.commit_id not in accepted:
                 unanswered = (not transaction.recovery_root and
                               transaction.manifest.get("kind") in {"stimulus_delivery", "input_triage"})

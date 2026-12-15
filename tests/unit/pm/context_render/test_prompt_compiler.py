@@ -280,7 +280,12 @@ class CompilerTests(unittest.TestCase):
     def test_shared_prefix_is_stable_across_suffix_and_preserves_per_field_authority(self) -> None:
         plan = PromptCompiler().compile(self.contract,self.spec,self.binding)
         prepared = PromptInputs().capture(plan,self.snapshot)
-        shared = plan.build_parts(self.snapshot,prepared).freeze_prefix((MessageNode(source="input"),),"shared",2048)
+        parts = plan.build_parts(self.snapshot, prepared)
+        leading = (MessageNode(source="input"),)
+        # An image with unknown dimensions reserves the conservative vision allowance.
+        with self.assertRaises(RequiredContextTooLarge):
+            parts.freeze_prefix(leading, "shared", 2048)
+        shared = parts.freeze_prefix(leading, "shared", self.binding.render_settings.input_ceiling)
         first = plan.build(self.snapshot,prepared,frozen_prefix=shared)
         self.assertEqual(first.rendered.turns[:len(shared.turns)],shared.turns)
         read_only = Candidate(key="current", source="input", required=True, record_id=51,turn=self.stimulus.turn)

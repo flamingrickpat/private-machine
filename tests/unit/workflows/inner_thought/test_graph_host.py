@@ -249,6 +249,12 @@ class GraphHostTests(unittest.TestCase):
         restored_owner.ensure_inner_turn(accepted)
         self.assertEqual(self.path.read_bytes(), after_repair)
         self.assertEqual(restored.snapshot(capture=False).get(operation_id).model_dump_json(), original_operation)
+        self.assertEqual(restored.snapshot(capture=False).get(operation_id).sub_tick_id, 1)
+        history = restored.causal_history
+        assert history is not None
+        projection = history.transactions[f"inquiry-gwt:{accepted.record.id}"]
+        self.assertIsNotNone(projection.subtick)
+        self.assertEqual(projection.subtick, history.transactions["generation"].subtick)
         self.assertEqual(restored.gwt_turns_of("inner", limit=1)[0].knoxel_ids, [operation_id])
         self.assertEqual(len(inquiry_history(restored.snapshot(capture=False), "private-sketch")), 2)
 

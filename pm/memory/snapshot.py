@@ -1,15 +1,15 @@
 """Typed membership and revisions over shared memory records."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from collections.abc import Iterable, Iterator, Mapping
-from typing import Any, Protocol
+from dataclasses import dataclass, field
+from typing import Any, NamedTuple, Protocol
 
-from pm.records.memory_records import Entity, Feature
 from pm.memory.membership import RecordMembership
+from pm.memory.vector_index import RecordVectors, VectorIndex
 from pm.records.base import RecordBase
 from pm.records.global_workspace import GwtTurnRecord
-from pm.memory.vector_index import RecordVectors, VectorIndex
+from pm.records.memory_records import Entity, Feature
 
 
 class RecordView(Protocol):
@@ -55,6 +55,13 @@ class RecordPayloads(Mapping[int, dict[str, Any]]):
         return len(self.records)
 
 
+class CommitOrder(NamedTuple):
+    """Compare committed records by producer, then by allocation within that atomic write."""
+
+    sequence: int
+    record_id: int
+
+
 @dataclass(slots=True)
 class Snapshot:
     """Keep record references and captured revisions. Record values stay shared."""
@@ -68,6 +75,24 @@ class Snapshot:
 
     entity_ids: tuple[int, ...] | None = None
     feature_ids: tuple[int, ...] | None = None
+    _producer_sequences: Mapping[int, int] = field(  # pm-lint: allow PM004 -- record IDs to creating transaction sequences
+        default_factory=dict[int, int], repr=False, compare=False)
+
+    def commit_order(self, record_id: int) -> CommitOrder:
+        """Return insertion order inside this grant, independent of work started in parallel.
+
+        A batch allocates IDs before it commits. Only its eventual journal sequence
+        orders it against other batches. Baseline records precede the journal in
+        their original ID order. A lifecycle update never moves its source.
+        """
+        if record_id not in self.revisions:
+            raise KeyError(f"No committed record {record_id} in this snapshot.")
+        return CommitOrder(self._producer_sequences.get(record_id, 0), record_id)
+
+    def latest_committed(self, record_ids: Iterable[int]) -> int:
+        """Return the last committed record in a nonempty selection."""
+        latest = max(self.commit_order(record_id) for record_id in record_ids)
+        return latest.record_id
 
     def features(self) -> Iterator[Feature]:
         """Read visible features in one database visit on a cold checkpoint.

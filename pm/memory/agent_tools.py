@@ -163,7 +163,7 @@ def _snapshot(config: MemoryToolConfig, grant: MemoryView) -> Snapshot:
     for key, record in original.all_knoxels.items():
         if (record.scope.reality_id, record.scope.frame.value) not in grant.scopes:
             continue
-        if grant.frontier is not None and (record.tick_id, record.sub_tick_id) > grant.frontier:
+        if grant.frontier is not None and record.is_beyond_frontier(grant.frontier[0], grant.frontier[1]):
             continue
         if record.type.value in MEMORY_TYPES | GRAPH_TYPES:
             if grant.categories is not None and memory_kind(record) not in grant.categories:

@@ -98,14 +98,17 @@ def record_text(raw: RecordBase) -> str:
     return "\n".join(dict.fromkeys(text for text in fields if text))
 
 
-def episode_search_text(view: Snapshot, cluster: MemoryClusterRecord, frontier: tuple[int, int] | None) -> str:
+def episode_search_text(view: Snapshot, cluster: MemoryClusterRecord, frontier: tuple[int, int] | None,
+                        *, through_sequence: int | None = None) -> str:
     """Index a shared episode under visible participant identities, including their aliases."""
     terms = [record_text(cluster)]
     for participant_id in episode_participant_ids(cluster):
         participant = view.get_knoxel_by_id(participant_id)
         if not isinstance(participant, Entity) or participant.scope != cluster.scope:
             continue
-        if frontier is not None and (participant.tick_id, participant.sub_tick_id) > frontier:
+        if through_sequence is not None and view.commit_order(participant.id).sequence > through_sequence:
+            continue
+        if frontier is not None and participant.is_beyond_frontier(frontier[0], frontier[1]):
             continue
         terms.append(participant.content)
         terms.extend(participant.aliases)
@@ -120,12 +123,15 @@ class ScopedRecords(NamedTuple):
 
 
 def scoped_records(view: Snapshot, *, frontier: tuple[int, int] | None = None,
+                   through_sequence: int | None = None,
                    scopes: set[tuple[int, str]] | None = None,
                    record_types: Iterable[str] = MEMORY_TYPES) -> ScopedRecords:
     """Filter before indexing. A scope contains a reality ID and a frame name.
 
     Linked summaries are eligible only when every original record is visible
     and within the frontier. This prevents a summary from exposing hidden data.
+    Main recall ends at the entire transaction containing the newest stimulus.
+    Logical tick limits remain available for explicit tool grants.
     """
     # A current claim cites prior occurrences. Their canonical back-pointers
     # still name the exact version published with each occurrence. Historical
@@ -135,9 +141,9 @@ def scoped_records(view: Snapshot, *, frontier: tuple[int, int] | None = None,
     eligible: dict[int, RecordBase] = {}  # pm-lint: allow PM004 -- visible source records keyed by knoxel ID
     rejected: dict[int, str] = {}  # pm-lint: allow PM004 -- exclusion reason by knoxel ID
     for key, raw in chain(view.all_knoxels.items(), view.historical_records.items()):
-        position = (raw.tick_id, raw.sub_tick_id)
         scope = raw.scope
-        if frontier is not None and position > frontier:
+        if ((through_sequence is not None and view.commit_order(key).sequence > through_sequence)
+                or (frontier is not None and raw.is_beyond_frontier(frontier[0], frontier[1]))):
             rejected[key] = "beyond_frontier"
         elif scopes is not None and (scope.reality_id, scope.frame.value) not in scopes:
             rejected[key] = "different_scope"
@@ -314,6 +320,7 @@ class RetrievalTrace(BaseModel):
     effective_method: str
     query: str
     frontier: tuple[int, int] | None
+    through_sequence: int | None = None
     scopes: tuple[tuple[int, str], ...] | None
     coverage: RetrievalCoverage
     semantic: RetrievalSemantic
@@ -346,6 +353,7 @@ class RecallPolicy:
     current_event_ids: frozenset[int]
     observer_entity_id: int | None
     event_evidence: bool
+    through_sequence: int | None = None
 
 
 @dataclass(slots=True)
@@ -447,7 +455,9 @@ async def retrieve(view: Snapshot, query: str, embeddings: EmbeddingService | No
         raise ValueError("The retrieval limit must be between 1 and 64.")
     if method not in {"lexical", "semantic", "combined"}:
         raise ValueError("Search method must be lexical, semantic, or combined.")
-    scoped = scoped_records(view, frontier=frontier, scopes=scopes, record_types=record_types)
+    through_sequence = recall.through_sequence if recall is not None else None
+    scoped = scoped_records(view, frontier=frontier, through_sequence=through_sequence,
+                            scopes=scopes, record_types=record_types)
     sources = RecallSources()
     if recall is not None:
         sources.filter(view, scoped, recall)
@@ -461,7 +471,7 @@ async def retrieve(view: Snapshot, query: str, embeddings: EmbeddingService | No
     texts: dict[int, str] = {}  # pm-lint: allow PM004 -- indexed search text by visible knoxel ID
     for key, raw in records.items():
         if isinstance(raw, MemoryClusterRecord) and is_episode_cluster(raw):
-            texts[key] = episode_search_text(view, raw, frontier)
+            texts[key] = episode_search_text(view, raw, frontier, through_sequence=through_sequence)
         else:
             texts[key] = record_text(raw)
     # Inverse document frequency over the visible set, so a term that appears
@@ -546,7 +556,8 @@ async def retrieve(view: Snapshot, query: str, embeddings: EmbeddingService | No
         match.score_components = EvidenceScoreComponents(lexical=lexical[key] / lex_max, semantic=semantic.get(key))
     trace = RetrievalTrace(requested_method=method,
         effective_method=method if semantic_ready or method == "lexical" else "lexical",
-        query=query, frontier=frontier, scopes=tuple(sorted(scopes)) if scopes is not None else None,
+        query=query, frontier=frontier, through_sequence=through_sequence,
+        scopes=tuple(sorted(scopes)) if scopes is not None else None,
         coverage=coverage, semantic=semantic_status, selected_ids=tuple(selected),
         speech_only_excluded_ids=tuple(sorted(sources.speech_only, reverse=True)[:40]),
         current_event_ids=tuple(sorted(recall.current_event_ids)) if recall is not None else (),

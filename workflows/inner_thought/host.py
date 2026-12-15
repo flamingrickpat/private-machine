@@ -557,6 +557,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
         for candidate in request.candidates:
             self._read_revisions[int(candidate.knoxel_id)] = int(candidate.revision)
         self._mental_state = mental_state
+        self._main_basis_tick = main_frame.tick
         self._active_goal_ids = [item.knoxel_id for item in goal_records]
         return request.model_dump(mode="json")
 
@@ -620,6 +621,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
         ghost = self.ghost
         view = getattr(self.last_environment, "ghost_view", None) or ghost.snapshot()
         changes = ghost.begin_batch(self.invocation_id or new_id(), thread_name="inner_thought", new_tick=True, cancel=self.run_stop)
+        changes.start_subtick(self._main_basis_tick)
         tick = changes.tick_id
         for record_id, revision in self._read_revisions.items():
             if record_id in view.all_knoxels:

@@ -26,12 +26,15 @@ class ChronologicalLayoutTests(unittest.TestCase):
         records: list[RecordEnvelope] = []
         late = datetime(2026, 6, 3, 10)
         yesterday = datetime(2026, 6, 2, 19)
-        for record_id, source, body, event_end, known in (
-            (11, "dialogue", "Jesse: Good morning", late, True),
-            (12, "workspace", "Memory of last evening", yesterday, True),
-            (13, "guidance", "Undated intention", late, False),
+        for record_id, source, body, event_end, known, basis, step in (
+            (11, "dialogue", "Jesse: Good morning", late, True, None, 1),
+            (12, "workspace", "Memory of last evening", yesterday, True, None, 0),
+            (13, "guidance", "Undated intention", late, False, None, 0),
+            (14, "workspace", "Delayed thought", late, True, 10, 4),
+            (15, "dialogue", "Spamuel: Morning", late, True, None, 2),
         ):
             feature = Feature(id=record_id, feature_type=FeatureType.Dialogue, content=body,
+                              tick_id=11, basis_tick_id=basis, sub_tick_id=step,
                               timestamp_creation=late, timestamp_world_begin=yesterday, timestamp_world_end=event_end)
             identity = GrantedRecord(key=CommittedRecordKey(ghost_id="g", record_id=record_id), revision=1,
                                      scope=feature.scope, fingerprint=source_fingerprint(feature))
@@ -46,11 +49,13 @@ class ChronologicalLayoutTests(unittest.TestCase):
         turns = prompt.rendered.turns
         history = turns[-3].content.text
         self.assertLess(history.index("Undated intention"), history.index("Memory of last evening"))
-        self.assertLess(history.index("Memory of last evening"), history.index("Jesse: Good morning"))
+        self.assertLess(history.index("Memory of last evening"), history.index("Delayed thought"))
+        self.assertLess(history.index("Delayed thought"), history.index("Jesse: Good morning"))
+        self.assertLess(history.index("Jesse: Good morning"), history.index("Spamuel: Morning"))
         self.assertIn("2026-06-02 UTC", history)
         self.assertIn("Allowed references by output field", turns[-2].content.text)
         self.assertEqual(turns[-1].content.text, "stimuli")
-        self.assertEqual({entry.record_id for entry in prompt.citations.targets(EVIDENCE)}, {11, 12, 13})
+        self.assertEqual({entry.record_id for entry in prompt.citations.targets(EVIDENCE)}, {11, 12, 13, 14, 15})
         for span in prompt.spans:
             if span.keys and span.rule == "print_view" and span.keys[0].isdigit():
                 original = next(row for row in projected if row.key == span.keys[0])

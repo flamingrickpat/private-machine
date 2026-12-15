@@ -38,7 +38,7 @@ from pm.memory.write_batch import WriteBatch
 from pm.memory.record_index import RecordIndex
 from pm.memory.references import check_references
 from pm.memory.references import referenced_ids
-from pm.memory.causal import CausalHistory, Transaction
+from pm.memory.causal import CausalHistory, SubTickIndex, Transaction
 from copy import deepcopy
 from pm.memory.read_scope import current as current_reads
 from pm.records.immutable import freeze_record
@@ -260,6 +260,10 @@ class MemoryStore(RecordIndex):
         self._baseline_needs_save = False
         self._restart_commit_id: str | None = None
         self._live_transactions: set[str] = set()
+        self._subticks = SubTickIndex()
+        # Snapshots share this append-only index. Their frozen revisions bound
+        # lookups, and a new projection installs a separate index.
+        self._producer_sequences: dict[int, int] = {}  # pm-lint: allow PM004 -- record IDs to creating transaction sequences
         super().__init__(None, config)
         self.embedding_index = VectorIndex()
         self.embeddings: EmbeddingService | None = None
@@ -417,6 +421,9 @@ class MemoryStore(RecordIndex):
             # A fresh import baseline no longer has the old transactions.
             # Snapshots must not advertise those commit IDs as dependencies.
             self._live_transactions = set()
+            self._subticks = SubTickIndex(current_basis=max(
+                (key for key, turn in self.gwt_turns.items() if turn.slot_id == "main"), default=None))
+            self._producer_sequences = {}
 
     def accept_import(self) -> None:
         """Make an explicit persona import the recovery baseline and save it.
@@ -509,13 +516,20 @@ class MemoryStore(RecordIndex):
     def _project(self, *, raw: bool = False) -> None:
         """Install a recovery view while retaining raw records and maximum counters."""
         history = self.causal_history
+        assert history is not None
         accepted = set(history.transactions) if raw else history.accepted()
         projection = self._recovery_records(accepted)
         self._live_transactions = accepted
+        self._subticks = SubTickIndex(current_basis=max(
+            (key for key in history.baseline_ticks if key in self._raw_gwt and self._raw_gwt[key].slot_id == "main"),
+            default=None))
+        self._producer_sequences = {key: item.sequence for item in history.transactions.values()
+                                    for key in item.created_ids}
         runs = deepcopy(history.baseline_runs)
         consolidations = deepcopy(history.baseline_consolidations)
         for transaction in history.transactions.values():
             if transaction.commit_id in accepted:
+                self._subticks.observe(transaction)
                 runs.update(deepcopy(transaction.runs))
                 consolidations.update(deepcopy(transaction.consolidations))
         self._visible_history = projection.records
@@ -528,8 +542,11 @@ class MemoryStore(RecordIndex):
         self.applied_commits = {key: self._raw_commits[key] for key in history.baseline_commit_ids}
         for item in sorted(history.transactions.values(), key=lambda row: row.sequence):
             if item.commit_id in accepted:
-                key = item.manifest.get("logical_commit_id", item.commit_id)
-                self.applied_commits[key] = self._raw_commits[item.commit_id].model_copy(update={"commit_id": key})
+                logical_id = item.manifest.get("logical_commit_id", item.commit_id)
+                if not isinstance(logical_id, str):
+                    raise ValueError(f"Invalid logical commit ID on {item.commit_id!r}.")
+                self.applied_commits[logical_id] = self._raw_commits[item.commit_id].model_copy(
+                    update={"commit_id": logical_id})  # pm-lint: allow PM005 -- restore the original receipt identity
         if isinstance(self._all_knoxels, RecordMembership):
             from pm.memory.yaml_codec import KNOXEL_TYPE_REGISTRY
             with closing(sqlite3.connect(self._all_knoxels.path)) as db:
@@ -579,7 +596,8 @@ class MemoryStore(RecordIndex):
                 reads.observe(self, records, accepted)
             return Snapshot(records, gwt, {key: self.revisions[key] for key in allowed},
                             embedding_index=self.embedding_index if self.embedding_index.path else None,
-                            commit_ids=frozenset(accepted), historical_records=historical)
+                            commit_ids=frozenset(accepted), historical_records=historical,
+                            _producer_sequences=self._producer_sequences)
 
     def state(self, records: Mapping[int, RecordBase] | None = None, cycles: list[CycleState] | None = None) -> CycleStateModel:
         """Return typed state with shared records. This method copies no record values."""
@@ -638,7 +656,8 @@ class MemoryStore(RecordIndex):
             gwt = {tick: turn for tick, turn in view.gwt_turns.items()
                    if tick in projection.ticks and set(turn.knoxel_ids).issubset(allowed)}
             return Snapshot(records, gwt, {key: view.revisions[key] for key in allowed},
-                self.embedding_index if self.embedding_index.path else None, frozenset(accepted), historical)
+                self.embedding_index if self.embedding_index.path else None, frozenset(accepted), historical,  # pm-lint: allow PM005 -- historical versions by record ID
+                _producer_sequences=self._producer_sequences)
 
     def snapshot(self, visible_ids: Iterable[int] | None = None, *, capture: bool = True) -> Snapshot:
         """Capture membership and revisions while sharing the central record instances.
@@ -670,7 +689,8 @@ class MemoryStore(RecordIndex):
             snapshot = Snapshot(records, gwt, {key: self.revisions[key] for key in allowed}, self.embedding_index,
                                 frozenset(self._live_transactions), historical,
                                 tuple(key for key in self._knoxels_by_class[Entity] if key in records),
-                                tuple(key for key in self._knoxels_by_class[Feature] if key in records))
+                                tuple(key for key in self._knoxels_by_class[Feature] if key in records),
+                                _producer_sequences=self._producer_sequences)
             logging.getLogger(__name__).info(
                 "Memory snapshot knoxels=%s historical=%s gwt=%s seconds=%.3f",
                 len(records), len(historical), len(gwt), _time.monotonic() - _started)
@@ -966,6 +986,12 @@ class MemoryStore(RecordIndex):
                 reads.observe(self, [], commits)
             return any(record_id in turn.trace.causal_percept_ids for turn in self.gwt_turns.values())
 
+    @property
+    def current_main_tick_id(self) -> int | None:
+        """Return the active main basis independently of private workspace ticks."""
+        with self.lock:
+            return self._subticks.current_basis
+
     def begin_batch(self, commit_id: str, *, visible_ids: Iterable[int] | None = None,
                     new_tick: bool = False, cancel: Event | None = None,
                     embed: bool = True, thread_name: str = "main_cognition") -> WriteBatch:
@@ -1049,6 +1075,8 @@ class MemoryStore(RecordIndex):
                 check_references(batch._cycle, allowed_ids)
 
             self._ensure_history()
+            assert self.causal_history is not None
+            subtick = batch.assign_subtick(self._subticks)
             for record in batch._new.values():
                 if record.supersedes_id is not None:
                     merge_alt_text(record.metadata, self.get_knoxel_by_id(record.supersedes_id).metadata)
@@ -1117,6 +1145,7 @@ class MemoryStore(RecordIndex):
                 transaction_id = f"{transaction_id}:branch:{uuid4().hex}"
             transaction = Transaction(
                 commit_id=transaction_id, thread_name=batch.thread_name, sequence=max((item.sequence for item in self.causal_history.transactions.values()), default=0) + 1,
+                subtick=subtick,
                 input_ids=tuple(sorted(inputs)), dependencies=tuple(sorted(dependencies)),
                 created_ids=tuple(batch._new), superseded_ids=tuple(batch._superseded),
                 tombstone_ids=tuple(key for key, record in batch._new.items() if record.tombstone),
@@ -1197,6 +1226,9 @@ class MemoryStore(RecordIndex):
             self._raw_cycles = raw_cycles
             self._raw_commits = raw_commits
             self._live_transactions.add(transaction_id)
+            self._subticks.observe(transaction)
+            for record_id in transaction.created_ids:
+                self._producer_sequences[record_id] = transaction.sequence
             if not isinstance(self._visible_history, RecordMembership):
                 self._visible_history = {**self._visible_history, **batch._new, **{key: records[key] for key in batch._lifecycle}}
             self.applied_commits = {**self.applied_commits, batch.commit_id: receipt}

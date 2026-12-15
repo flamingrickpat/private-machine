@@ -589,6 +589,7 @@ class PrivateInquiryOwner:
     def accept_step(self, parent: InquiryRecord, step: InquiryStep, *, grant: InquiryGrant,
                     commit_id: str, active_seconds: float, now_utc: datetime,
                     mental_state: FullMentalState, control_generation: int,
+                    main_basis_tick: int = 0,
                     outcome: GraphOutcomePayload | None = None,
                     activity: ThoughtActivityView | None = None) -> InquiryRecord:
         """Commit the graph atomically, then derive its inner GWT projection.
@@ -607,6 +608,7 @@ class PrivateInquiryOwner:
         with self.store.lock:
             deliberate = deliberate_admission(self.store.snapshot(capture=False), parent.receipt.state)
             batch = self.store.begin_batch(commit_id, thread_name="inner_thought", new_tick=True, embed=False, cancel=self.cancel)
+            batch.start_subtick(main_basis_tick)
             accepted = stage_inquiry_step(batch, parent_receipt_id=parent.record.id, step=step, grant=grant,
                 active_seconds=active_seconds, now_utc=now_utc, limits=self.limits)
             operation_id = accepted.receipt.operation_record_id
@@ -661,6 +663,7 @@ class PrivateInquiryOwner:
                 return
             batch = self.store.begin_batch("inquiry-gwt:" + str(accepted.record.id),
                                             new_tick=True, embed=False, cancel=self.cancel)
+            batch.continue_subtick(operation_id)
             batch.depend_on([accepted.record.id, operation_id])
             operation = batch.view().get(operation_id)
             if not isinstance(operation, Feature):

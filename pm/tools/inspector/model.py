@@ -34,8 +34,8 @@ from pm.records.memory_records import MemoryClusterRecord
 from pm.records.workspace import ShardKey, WorkspaceShard
 
 #: Fields that hold a number that is not a record id. ``id`` is the record's
-#: own id, and the two tick fields name a cycle, not a record.
-NOT_RECORD_IDS = {"id", "tick_id", "sub_tick_id"}
+#: own id. The tick fields identify time and auxiliary turns.
+NOT_RECORD_IDS = {"id", "tick_id", "basis_tick_id", "sub_tick_id"}
 
 #: Fields that hold record ids as one comma-separated string.
 CSV_ID_FIELDS = {"included_event_ids", "included_cluster_ids"}

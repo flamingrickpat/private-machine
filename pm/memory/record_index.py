@@ -464,7 +464,7 @@ class RecordIndex(RecordOwner):
         *type_filters: object,
         needs_causal: bool = True,
     ) -> list[RecordBase]:
-        """Return matching records sorted by world time, then sub-tick, then ID.
+        """Return matching records sorted by world time, tick, sub-tick and ID.
 
         An empty filter selects every live record. A kind filter also selects
         the derived kinds registered in ``_KNOXEL_TYPE_EXPANSIONS``.
@@ -503,7 +503,7 @@ class RecordIndex(RecordOwner):
             candidates = selected
 
         result = [knoxel for knoxel in candidates if self._passes_causal_filter(knoxel, needs_causal)]
-        result.sort(key=lambda item: (item.timestamp_world_begin, item.sub_tick_id, item.id))
+        result.sort(key=RecordBase.chronological_key)
         return result
 
     @staticmethod

@@ -13,7 +13,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 from pm.memory.dependencies import source_fingerprint
 from pm.records import enums, taxonomy
-from pm.records.base import Provenance, RecordBase, RecordKind, RecordScope
+from pm.records.base import Provenance, RecordBase, RecordKind, RecordScope, uses_physical_tick
 from pm.records.lineage import RecordLineage
 from pm.records.codelet_records import CodeletPercept, ModuleOutput, Structure
 from pm.records.cognitive_records import (
@@ -371,6 +371,7 @@ class RecordEnvelope(Projection):
     subtype: str
     content: str
     tick_id: int
+    basis_tick_id: int | None = Field(default=None, ge=0, exclude_if=uses_physical_tick)
     sub_tick_id: int
     supersedes_id: int | None
     tombstone: bool
@@ -459,6 +460,7 @@ class RecordEnvelope(Projection):
             subtype=record.subtype.value,
             content=record.content,
             tick_id=record.tick_id,
+            basis_tick_id=record.basis_tick_id,
             sub_tick_id=record.sub_tick_id,
             supersedes_id=record.supersedes_id,
             tombstone=record.tombstone,

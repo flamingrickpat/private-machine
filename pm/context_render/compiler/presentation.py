@@ -229,8 +229,11 @@ def print_layout(contract: TaskContract, spec: ResolvedSpec, layout: tuple[Messa
                 if instant is not None:
                     instant = instant.replace(tzinfo=timezone.utc) if instant.tzinfo is None else instant.astimezone(timezone.utc)
                 scope = record.identity.scope if record else None
+                tick = 0
+                if record is not None:
+                    tick = record.tick_id if record.basis_tick_id is None else record.basis_tick_id
                 timeline_rows.append(ChronologicalTurn(candidate, turn, index, instant, scope,
-                                                       record.tick_id if record else 0, record.sub_tick_id if record else 0))
+                                                       tick, record.sub_tick_id if record else 0))
                 printed.turns.append(turn)
                 printed.row_counts.append(1)
                 printed.groups.extend(single.groups)
