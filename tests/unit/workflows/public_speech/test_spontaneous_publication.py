@@ -84,6 +84,20 @@ class SpontaneousPublicationTests(unittest.TestCase):
         self.context.action_origin = "task_reply"
         self.assertIsNotNone(self.speak(second, self.jesse))
 
+    def test_prior_task_reply_does_not_consume_a_volunteered_line(self) -> None:
+        first, second = self.actions
+        self.context.action_origin = "task_reply"
+        self.assertIsNotNone(self.speak(first, self.jesse))
+        self.context.action_origin = "main"
+        self.assertIsNotNone(self.speak(second, self.jesse))
+
+    def test_recovery_is_not_a_volunteered_line(self) -> None:
+        first, second = self.actions
+        recovered = commit_public_reply(self.store, LINE, "", commit_id="recovery", recovery="replayed",
+                                        action_id=first, addressee_entity_id=self.jesse, context=self.context)
+        self.assertIsNotNone(recovered)
+        self.assertIsNotNone(self.speak(second, self.jesse))
+
     def test_new_frontier_keeps_both_replies(self) -> None:
         first, second = self.actions
         # A partner spoke after the first draft was frozen but before delivery.

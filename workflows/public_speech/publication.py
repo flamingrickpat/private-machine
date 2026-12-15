@@ -51,9 +51,8 @@ class _PublicActionLifecycle(BaseModel):
 class _SpokenLine(BaseModel):
     """Evidence linking an unsolicited line to the main action that proposed it."""
 
-    action_schema_id: int | None = None
+    volunteered_at_tick: int | None = None
     generation_user_frontier: int | None = None
-    responding_to_ids: tuple[int, ...] = ()
 
 
 def _repeated_initiative(ghost: MemoryStore, action: ActionSchemaRecord, text: str,
@@ -64,8 +63,6 @@ def _repeated_initiative(ghost: MemoryStore, action: ActionSchemaRecord, text: s
     Compare the selecting actions' ticks because private work can advance the
     clock between drafts. A new exchange or a different line ends the match.
     """
-    if not _PublicActionLifecycle.model_validate(action.metadata).self_origin:
-        return None
     # Do not make the entire feature history a dependency of this speech.
     # Both siblings are committed together before either one can be spoken.
     view = ghost.snapshot(capture=False)
@@ -88,14 +85,7 @@ def _repeated_initiative(ghost: MemoryStore, action: ActionSchemaRecord, text: s
         if line.content.split() != text.split():
             return None
         previous = _SpokenLine.model_validate(line.metadata)
-        if previous.responding_to_ids or previous.generation_user_frontier != user_frontier:
-            return None
-        if previous.action_schema_id is None:
-            return None
-        sibling = view.get_knoxel_by_id(previous.action_schema_id)
-        if not isinstance(sibling, ActionSchemaRecord) or sibling.tick_id != action.tick_id:
-            return None
-        if not _PublicActionLifecycle.model_validate(sibling.metadata).self_origin:
+        if previous.volunteered_at_tick != action.tick_id or previous.generation_user_frontier != user_frontier:
             return None
         return line.id
     return None
@@ -205,8 +195,10 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
                 context.task_receipt.report_source_id if context and context.task_receipt else None)
         exchange = exchange_record(ghost, correlation) if correlation else None
         action = ghost.snapshot({action_id}).get(action_id) if action_id is not None else None
+        self_origin = False
         if action is not None:
             lifecycle = _PublicActionLifecycle.model_validate(action.metadata)
+            self_origin = lifecycle.self_origin
             if lifecycle.public_reply_id is not None or lifecycle.dispatch_status == "cancelled":
                 return None
             if lifecycle.dispatch_status == "deferred":
@@ -240,9 +232,11 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
                 return None
         reject_classifier_report(text)
         validate_public_speech(text)
-        if (origin == "main" and not covered_ids and not recovery and context is not None
+        volunteered_at_tick: int | None = None
+        if (self_origin and origin == "main" and not covered_ids and not recovery and context is not None
                 and context.task_receipt is None and isinstance(action, ActionSchemaRecord)
                 and action.action_type == ActionType.Reply):
+            volunteered_at_tick = action.tick_id
             previous = _repeated_initiative(ghost, action, text, addressee_entity_id or 0, context.user_frontier)
             if previous is not None:
                 retire_answered_action(ghost, action, {previous})
@@ -306,6 +300,7 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
                       "reply_correlation": correlation, "publication_status": "pending",
                       "recovery_outcome": recovery, "review_reason": review_reason,
                       "review_judgment": review_judgment,
+                      "volunteered_at_tick": volunteered_at_tick,
                       "generation_user_frontier": context.user_frontier if context is not None else None,
                       "generation_state_tick": context.state_tick if context is not None else None,
                       "generation_source_revisions": dict(context.revisions) if context is not None else {},
