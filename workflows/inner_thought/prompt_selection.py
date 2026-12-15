@@ -9,6 +9,7 @@ from pm.context_render.prompt import EvidenceDecision, RenderedPrompt, RenderSet
 from pm.context_render.records import RecordEvidence, render_record
 from pm.context_render.turns import Role, Turn
 from workflows.inner_thought.schemas import GraphOutcomeRules, InnerRequest
+from workflows.main_cognition.affect import describe_mental_state
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +211,12 @@ def private_frame(request: InnerRequest, settings: RenderSettings) -> str:
         "Character:\n" + evidence_excerpt(request.character, field_chars),
         f"Current accepted frame [{frame.frame_id}]: {evidence_excerpt(frame.summary, field_chars)}",
         "Current internal state: " + evidence_excerpt(request.state_summary, field_chars)]
+    if request.mental_state is not None:
+        # The frozen state has no verified partner name. Give the private
+        # loop the felt context without granting a new source to cite.
+        feeling = describe_mental_state(request.mental_state, name=request.companion_name)
+        lines.append(f"Last accepted feelings ({request.mental_state_age_seconds:.0f}s ago, background only). "
+                     + evidence_excerpt(feeling, field_chars))
     if request.inspection and request.inspection.runtime_orientation:
         lines.append(request.inspection.runtime_orientation)
     if request.context_limits:

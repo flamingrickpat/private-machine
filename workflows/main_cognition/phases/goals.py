@@ -68,7 +68,6 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix) 
         raise ValueError("The goals phase requires the cycle's interval review.")
     user = format_content(prefix.fill(prompts.user_template), GoalsTemplateValues(
         interval_review=render_interval_review(review, companion_name=request.companion_name),
-        affect=work.affect.felt or work.state_summary or "(no feeling recorded)",
         regulation_words=prompts.regulation_words[work.affect.regulation],
         current_goals=render_goals(request.active_goals),
         appraisal=work.appraisal.feeling or "(no judgement recorded)",

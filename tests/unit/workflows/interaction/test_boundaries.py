@@ -14,6 +14,7 @@ import unittest
 from pm.bus.bus import BusSystem
 from pm.bus.envelopes import Envelope, new_envelope
 from pm.context_render.images import ImageCatalog
+from pm.context_render.prompt import RenderSettings
 from pm.context_render.turns import Role, Turn
 from pm.host.application import Application
 from pm.llm.activation import ModelActivation
@@ -30,15 +31,17 @@ from pm.records.enums import EntityClass, FeatureType
 from pm.records.global_workspace import GwtTurnRecord
 from pm.records.media import RecordImage, image_from_bytes
 from pm.records.memory_records import Entity, Feature
+from pm.records.mental_state import StateRelationship
 from tests.unit.pm.records.test_media import png
 from workflows.cognitive_control.host import CognitiveControl
 from workflows.input_triage.schemas import EarlyTriageAssessment, InputSourcePayload, TriageEvidence
 from workflows.interaction.host import Interaction
 from workflows.interaction.records import interaction_owned_sources, interaction_receipts
 from workflows.interaction.schemas import InteractionDecision, InteractionOutcome, InteractionReceipt, InteractionRequest
-from workflows.interaction.steps import prepare_work
+from workflows.interaction.steps import prepare_work, selection_messages
 from workflows.main_cognition.host import MainCogLoop, MainCognitionOptions
 from workflows.main_cognition.schemas import ActionDispatch, RouteChoice, TriageItem, TriageResult
+from workflows.main_cognition.story_prefix import StoryPrefix
 from workflows.memory_consolidation.artifact_consolidation import Consolidator
 from workflows.public_speech.dependencies import PartnerFrontierChanged
 from workflows.public_speech.publication import acknowledge_reply, commit_public_reply
@@ -267,6 +270,37 @@ class InteractionBoundaryTests(unittest.TestCase):
         self.assertEqual(work.goals.changes, [])
         self.assertEqual(work.phases, [])
         self.assertEqual(work.request.stimuli[0].text, "Current actual event.")
+
+    def test_selection_names_only_the_matching_relationship_and_shows_current_affect_once(self) -> None:
+        batch = self.store.begin_batch("second-partner", embed=False)
+        frank = batch.create(Entity(content="Frank", aliases=[], entity_class=EntityClass.Agent)).id
+        self.store.commit(batch)
+        selection_request = self.request([self.submit("How did it go?")])
+        previous = selection_request.cycle.previous_state
+        assert previous is not None
+        jesse = selection_request.cycle.user_entity_id
+        assert jesse is not None
+        previous.mental_state.state_emotions.anger = 0.9
+        settings = RenderSettings(context_window=32000, reserved_output_tokens=4096, input_fraction=0.8)
+        for partner in (jesse, frank):
+            with self.subTest(partner=partner):
+                previous.mental_state.state_relationship = StateRelationship(
+                    entity_id=partner, trust=0.9, affection=0.0, reliability_belief=0.0,
+                    romantic_affection=0.0, privacy_trust=0.0, attachment_strength=0.0,
+                    conflict_tension=0.0, communication_warmth=0.0, aversive_association=0.0)
+                work = prepare_work(selection_request)
+                group, = work.state.stimulus_groups
+                prefix = StoryPrefix(work, group=group.key, settings=settings)
+                turns = selection_messages(work, prefix, later_reply="We already picked the green one.")
+                body = "\n".join(turn.content.text for turn in turns)
+                self.assertEqual(body.count("Spamuel feels strong anger"), 1)
+                self.assertIn(work.affect.felt, turns[1].content.text)
+                if partner == jesse:
+                    self.assertIn("Toward Jesse there is strong trust.", body)
+                else:
+                    self.assertNotIn("strong trust", body)
+                self.assertIn("Spamuel is reactive:", turns[-1].content.text)
+                self.assertEqual(body.count("We already picked the green one."), 1)
 
     def test_pending_work_keeps_one_speech_action_and_one_reconsideration_record(self) -> None:
         source = self.submit("Build a bench later. What colour cushion would you choose?")

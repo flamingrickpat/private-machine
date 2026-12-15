@@ -164,7 +164,6 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
     values = DecisionTemplateValues(
         part=group_part(work, prompts, prefix, group),
         stimuli=group_stimuli(work, group, prefix),
-        affect=work.affect.felt or work.state_summary or "(no feeling recorded)",
         regulation_words=prompts.regulation_words[work.affect.regulation],
         experience=work.experience.text_for(group.key) or "(nothing)",
         impulses=group_percepts(work, group),
@@ -178,7 +177,7 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
     if exchange_instruction:
         template += "\n\n" + exchange_instruction
     instruction = fit_shard_instruction(template, values,
-        frozenset({"stimuli", "affect", "experience", "impulses", "goals", "managed_runs"}),
+        frozenset({"stimuli", "experience", "impulses", "goals", "managed_runs"}),
         work.request.images, prefix.settings)
     for selection in reversed(work.request.minecraft_histories):
         if selection.source_id in group.stimulus_ids:

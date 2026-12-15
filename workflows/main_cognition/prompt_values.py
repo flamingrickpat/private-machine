@@ -143,7 +143,6 @@ class CodeletSelectionTemplateValues:
 class DecisionTemplateValues:
     part: Content | str
     stimuli: Content | str
-    affect: Content | str
     regulation_words: Content | str
     experience: Content | str
     impulses: Content | str
@@ -157,8 +156,6 @@ class DecisionTemplateValues:
                 return self.part
             case "stimuli":
                 return self.stimuli
-            case "affect":
-                return self.affect
             case "regulation_words":
                 return self.regulation_words
             case "experience":
@@ -190,7 +187,6 @@ class ExperienceTemplateValues:
 @dataclass(frozen=True, slots=True)
 class GoalsTemplateValues:
     interval_review: Content | str
-    affect: Content | str
     regulation_words: Content | str
     current_goals: Content | str
     appraisal: Content | str
@@ -203,8 +199,6 @@ class GoalsTemplateValues:
         match name:
             case "interval_review":
                 return self.interval_review
-            case "affect":
-                return self.affect
             case "regulation_words":
                 return self.regulation_words
             case "current_goals":

@@ -109,6 +109,56 @@ The [debugger](timeline.md) retains the compiled request and attempts for inspec
 The partner is the entity of the primary stimulus group.
 A self group or a workflow group has no partner, so a world event cannot change a relationship.
 
+## What makes a feeling change?
+
+### Learning and curiosity
+
+Imagine finally hearing the answer to an old question. The answer can satisfy a need
+and still open up an interesting line of thought. The [calculation][pm.records.mental_state.compute_state_delta]
+reads the learning supply from **before** the event. The specialist's change takes effect
+in the same accepted sample and influences the next appraisal.
+
+- A discovery supplies novelty. A familiar topic can also contain a salient gap,
+  measured as `salience × max(0, 1 − 2 × certainty)`.
+- The stronger cue sets the opportunity. Threat attenuates it. Perceived control and
+  the existing dopamine term modulate the response.
+- Learning supply scales that response by `1.5 − learning_growth`. The gain is one at
+  neutral supply and ranges from 0.5 to 1.5. The same gain applies once to a positive
+  explicit correction for interest the cues missed. Loss of interest keeps its signed size.
+
+An unfilled need alone supplies no discovery. An expression refresh or prompt render
+cannot apply the gain again. The resulting curiosity enters the existing emotion
+history, attention calculation and codelet competition.
+
+### Company, attraction and excitement
+
+The [needs readout][pm.records.mental_state.StateNeeds] measures pressure for company as
+`max(closeness_need, 1 − 2 × connection)`. It has no separate history. A wish for company
+can persist while the companion feels well connected. A shortage of contact can also
+arise without a specific wish. The stronger signal competes for one place in the
+needs sentence. At the current threshold, connection below 0.4 or closeness drive
+above 0.2 qualifies. Silence lets positive connection approach 0.5 from above.
+
+An observed partner message can support trust, affection or emotional openness.
+For romantic affection, the [appraisal][workflows.main_cognition.affect.appraise_state]
+requires a separate signed `romantic_interest` level and a newly observed, cited
+message from that partner. The level describes the companion's feelings. Omitting
+it preserves the previous appraisal. An explicit zero can express a return to neutral.
+Attraction says nothing about the other person's wishes.
+
+Intimate excitement and relief are brief responses. Only ordinary appraisal can
+report a fresh one. Relief calls for a specific tension that lifted. At least one
+citation must refer to a current stimulus or a move or utterance in the interval.
+The host checks membership. Understanding what happened still depends on the judge.
+On such a review, half the previous intensity carries over and half the signed
+response is added within bounds. An omitted response lets the feeling subside.
+Without that evidence, elapsed time can still let it fade. Mini-appraisals cannot
+renew either feeling. A prior attraction, general safety and the wish for company
+are insufficient to establish a new response.
+
+These rules apply to new judgments. Existing saved vectors still contribute at
+their original times. Changing a formula does not reinterpret an old checkpoint.
+
 ## The EMA readout
 
 [`pm.records.mental_state.ema_baselined_normalize`][] computes the readout for each axis:
@@ -126,6 +176,10 @@ A self group or a workflow group has no partner, so a world event cannot change 
 [`pm.records.mental_state.features_to_history`][] makes the history.
 Only causal features count, because only they entered the story.
 A feature without a delta also counts, because its deviation sample changes the scale.
+When both a codelet recommendation and a constituent enter the workspace, the
+recommendation already carries the sum. The history reader keeps the constituent's
+timestamp with a zero delta. If only the constituent entered, its own delta counts.
+The stored audit vectors remain intact.
 [`pm.records.mental_state.compute_relationship_state`][] reads only the samples of one entity.
 A sample concerns an entity when the Feature names it in `entity_id` or in the relationship slot of its appraisal vector.
 
@@ -172,12 +226,15 @@ The threat axes come from the appraisal state, because the EMA does not sum appr
 [`workflows.main_cognition.affect.describe_mental_state`][] writes the accepted state as short story text.
 It names the strongest emotions, the mood, the relationship toward the partner, the strongest urge to act (from `StateExpressionExt`), where attention drifts (from [`pm.records.mental_state.compute_attention_bias`][]), and the pressing needs.
 It uses words, not numbers.
-The text goes into the triage-to-decide prompts, the appraisal Feature metadata (`affect_summary`), and the action request.
+The shared story carries the accepted feeling once for goals and decisions.
+The private thought frame reads the last accepted feeling with its age as background.
+It supplies no new evidence about the partner. The appraisal Feature metadata
+(`affect_summary`) and action request also retain the text.
 The public speech context computes the same text from the newest accepted cycle state.
 
 The codelets phase reads the typed state directly.
 [`family_state_match`][workflows.main_cognition.codelet_registry.family_state_match] matches it to the codelet families, and [`percept_affect`][workflows.main_cognition.affect.percept_affect] mini-appraises each codelet percept.
-A percept does not change the mental state. See [codelets](codelets.md#mini-appraisal).
+Percepts can affect the next readout after entering the workspace. See [codelets](codelets.md#mini-appraisal).
 
 ## State and side effects
 
@@ -195,8 +252,8 @@ Changing an earlier judgment in memory would break the link between the committe
 The scale is the spread of the past deviations. With a short or quiet history the scale is small, so one change reads close to the axis bound.
 A deviation of two scales reads as about 0.46 of the distance to the bound.
 
-A neutral appraisal derives no emotion, so it sets the raw emotion level to 0.
-Resentment, jealousy, boredom, and the needs keep their level until an explicit delta changes them.
+An empty appraisal produces no fresh excitement, relief or learning opportunity.
+Resentment, jealousy, boredom and the needs keep their raw level until an explicit delta changes them.
 Their readout still fades with time, because the EMA baseline catches up.
 
 A level that stays the same for several half-lives reads as the default.

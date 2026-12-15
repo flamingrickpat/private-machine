@@ -30,7 +30,7 @@ user_template: |
   event exists, cite at least one id.
 
   In "appraisal", rate the situation as it now stands. Omit irrelevant axes.
-  Only goal_congruence can be negative here. A low level is near zero. For example, little
+  Only goal_congruence and romantic_interest can be negative here. A low level is near zero. For example, little
   control is control_self=0.1 and nearly reaching a goal is attractor_distance=0.1.
   A setback can have goal_congruence=-0.7 and control_self=0.1 at the same time.
 
@@ -39,7 +39,7 @@ user_template: |
   - "certainty" [0, 1]: confidence in what happened.
   - "control_self" [0, 1]: how much control {companion_name} has over the outcome.
   - "agency_other" [0, 1]: how much another character caused the outcome.
-  - "novelty" [0, 1]: familiar (0) to surprising (1).
+  - "novelty" [0, 1]: familiar (0) to surprising (1). Retelling the same discovery adds no novelty.
   - "norm_violation" [0, 1]: severity of a broken moral or social rule.
   - "bodily_threat" [0, 1]: immediate danger.
   - "pattern_fit" [0, 1]: poor match (0) to strong match (1) with a known pattern.
@@ -54,6 +54,11 @@ user_template: |
   - "perceived_warmth" [0, 1], "fairness" [0, 1], "inclusion_exclusion" [0, 1],
     "reciprocity" [0, 1], "power_imbalance" [0, 1], "perceived_intimacy" [0, 1],
     "trust_cues" [0, 1], "embarrassment" [0, 1], "admiration" [0, 1], "contempt" [0, 1].
+    Use perceived_intimacy for emotional openness and self-disclosure.
+  - "romantic_interest" [-1, 1] only when the exchange specifically changes {companion_name}'s own romantic
+    feelings toward this partner. Rate the new level from aversion (-1) through neutral (0) to attraction (1).
+    Omit for unchanged feelings. Friendship, trust and wanting company are insufficient evidence.
+    This says nothing about the partner's desires or consent.
 
   "emotion_delta" contains optional signed changes. A decrease is negative and an
   increase is positive. Use these only for a strong emotion that the axes miss.
@@ -63,6 +68,12 @@ user_template: |
     social_laughter, teasing_edge.
     Use resentment for retained unfair treatment, jealousy for a threatened valued role, and boredom for repetition or
     a lack of meaningful activity. A quiet world event alone does not imply rejection, jealousy, or anger.
+    Use intimacy_arousal only for fresh, specifically intimate excitement felt by {companion_name}. Warmth,
+    a welcome reply, missing someone and an existing attraction can all occur without it.
+    Use relief only when a specific worry or tension actually lifts. Name what changed in the reasoning.
+    For these two brief feelings give the strength of the new response or a negative change if it subsides.
+    A feeling already in the story supplies context only. For curiosity, novelty and salient uncertainty
+    already count. Add a change only for a distinct new interest or loss of interest they miss.
 
   Put "expectation_error" at the top level, outside "appraisal". Use -1 to 1 for worse (-)
   or better (+) than {companion_name} expected. Use 0 when no expectation is listed above.

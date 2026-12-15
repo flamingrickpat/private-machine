@@ -78,14 +78,16 @@ def _bounded(container: StateCore | StateEmotions | StateNeeds, name: str, value
 
 
 def appraise_state(base: FullMentalState, appraisal: AppraisalResult, *, entity_id: int | None,
-                   relationship_evidence: bool = True) -> tuple[FullMentalState, list[float]]:
+                   relationship_evidence: bool = True,
+                   event_evidence: bool = True) -> tuple[FullMentalState, list[float]]:
     """Return the appraisal state and its delta vector for one appraisal answer.
 
     ``base`` is the EMA readout at the start of the cycle
     (:func:`~pm.records.mental_state.compute_mental_state`), with the
     relationship toward ``entity_id`` when there is one. The caller supplies
     ``relationship_evidence=False`` unless this appraisal cites a newly
-    observed partner message; private reinterpretation can change mood only.
+    observed partner message. The separate ``event_evidence`` flag checks
+    whether a cited event belongs to this batch or interval.
 
     Steps:
 
@@ -93,9 +95,10 @@ def appraise_state(base: FullMentalState, appraisal: AppraisalResult, *, entity_
        social cues do not update the corresponding relationship axes.
     2. ``compute_state_delta`` derives core affect, emotions, expression,
        and (with ``entity_id``) the relationship from the axes.
-    3. The explicit ``emotion_delta`` and ``need_delta`` add to the derived
-       values. The expectation error moves valence, and joy or sadness.
-       Every value stays inside its field bounds.
+    3. Refresh brief feelings on a new appraised event. Apply the explicit
+       corrections, using the same pre-event learning supply for curiosity
+       as the derived opportunity. Then apply the specialist's need changes
+       once. The expectation error moves valence, and joy or sadness.
     4. The delta is the result minus the copy of step 1, on the axes that
        the EMA sums (``EMA_STATE_MODELS``). Other positions are 0. So the
        appraisal axes, cognition, and the relationship entity id never add
@@ -107,7 +110,18 @@ def appraise_state(base: FullMentalState, appraisal: AppraisalResult, *, entity_
     partner = entity_id if relationship_evidence else None
     derived, _ = compute_state_delta(probe, relationship_entity_id=partner)
     emotions = derived.state_emotions
+    refresh = event_evidence and bool(appraisal.evidence_ids)
+    if refresh:
+        # A brief response to a new event approaches its reported intensity
+        # instead of accumulating with each retelling. Private percepts and
+        # empty cycles leave its time decay to the EMA.
+        emotions.intimacy_arousal *= 1.0 - AFFECT_DIRECT_DELTA_GAIN
+        emotions.relief *= 1.0 - AFFECT_DIRECT_DELTA_GAIN
     for name, value in appraisal.emotion_delta.items():
+        if not refresh and name in {"intimacy_arousal", "relief"}:
+            continue
+        if name == "curiosity" and value > 0.0:
+            value *= base.state_needs.learning_gain
         setattr(emotions, name, _bounded(emotions, name, getattr(emotions, name) + AFFECT_DIRECT_DELTA_GAIN * value))
     needs = derived.state_needs
     for name, value in appraisal.need_delta.items():
@@ -185,11 +199,10 @@ EMOTION_WORDS = {
     "teasing_edge": "teasing urges",
 }
 
-# What each need asks for when it is short. ``closeness_need`` is a drive:
-# a high value is the need. The other needs are supplies: a low value is the need.
+# Supplies outside the two social axes. The stronger social signal gets one place.
 NEED_WORDS = {
     "energy_stability": "steady energy", "processing_power": "room to think", "data_access": "information",
-    "connection": "connection", "closeness_need": "closeness", "relevance": "feeling useful",
+    "relevance": "feeling useful",
     "learning_growth": "something new to learn", "creative_expression": "creative expression",
     "autonomy": "autonomy",
 }
@@ -266,6 +279,7 @@ def _relationship_sentence(state: FullMentalState, partner_name: str) -> str:
         return ""
     signed = [
         (relationship.affection, "affection", "dislike"),
+        (relationship.romantic_affection, "romantic interest", "romantic aversion"),
         (relationship.trust, "trust", "distrust"),
         (relationship.communication_warmth, "warmth", "coldness"),
         (relationship.conflict_tension, "friction", "friction"),
@@ -299,13 +313,15 @@ def _attention_sentence(name: str, state: FullMentalState) -> str:
 
 
 def _need_sentence(name: str, needs: StateNeeds) -> str:
-    """Name the most pressing needs."""
-    pressure = []
+    """Rank shortages on the same scale, distinguishing little contact from a wish."""
+    pressure: list[tuple[float, str]] = []
+    if (1.0 - needs.loneliness) * 0.5 < NEED_PRESSING:
+        word = "closeness" if needs.closeness_need >= needs.loneliness else "connection"
+        pressure.append((needs.loneliness, word))
     for field, word in NEED_WORDS.items():
         value = getattr(needs, field)
-        short = value - (1.0 - NEED_PRESSING) if field == "closeness_need" else NEED_PRESSING - value
-        if short > 0:
-            pressure.append((short, word))
+        if value < NEED_PRESSING:
+            pressure.append((1.0 - 2.0 * value, word))
     pressure.sort(reverse=True)
     if not pressure:
         return ""

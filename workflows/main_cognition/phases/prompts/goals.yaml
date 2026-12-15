@@ -7,7 +7,6 @@
 # wants to pursue. No capability or routing rules belong here. The interval
 # review (B07) shows what the character did under which goal version.
 user_template: |
-  {companion_name} feels: {affect}
   {companion_name} is {regulation_words}.
 
   What {companion_name} pursues now:

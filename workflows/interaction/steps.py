@@ -10,6 +10,7 @@ from copy import deepcopy
 from pm_workflows.python_role import RoleContext
 
 from pm.context_render.budget import evidence_excerpt
+from pm.context_render.turns import Turn
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.role_model import role_model
 from pm.records.cycle_records import ActionDecision
@@ -33,7 +34,7 @@ from workflows.main_cognition.schemas import (
     InhibitionVerdict,
     RouteChoice,
 )
-from workflows.main_cognition.story_prefix import StoryPrefix
+from workflows.main_cognition.story_prefix import StoryPrefix, shard_label
 from workflows.public_speech.situational_guidance import GuidanceDisposition
 
 
@@ -44,10 +45,12 @@ def prepare_work(request: InteractionRequest) -> CycleWork:
         raise ValueError("Ordinary interaction requires accepted main guidance.")
     state = deepcopy(previous)
     state.stimulus_groups = intake.group_stimuli(request.cycle)
+    if len(state.stimulus_groups) != 1:
+        raise ValueError("An ordinary selection must cover exactly one partner group.")
+    group = state.stimulus_groups[0]
     state.decisions = []
     state.dispatches = []
-    for group in state.stimulus_groups:
-        state.workspace.ensure_shard(group.key)
+    state.workspace.ensure_shard(group.key)
     work = CycleWork(request=request.cycle, state=state, records=dict(request.cycle.records),
                      state_summary=request.cycle.state_summary)
     intake.set_tails(work)
@@ -55,9 +58,13 @@ def prepare_work(request: InteractionRequest) -> CycleWork:
         raise ValueError("Ordinary interaction requires accepted early triage.")
     work.triage = request.cycle.early_triage
     triage.rate_groups(work)
+    relationship = state.mental_state.state_relationship
+    partner_name = ""
+    if relationship is not None and group.key.kind == "entity" and group.key.ref == str(relationship.entity_id):
+        partner_name = shard_label(group.key, request.cycle)
     work.affect = AppraisalAffect(
         felt=describe_mental_state(state.mental_state, name=request.cycle.companion_name,
-                                  partner_name=request.cycle.user_name),
+                                  partner_name=partner_name),
         regulation=regulation_mode(state.mental_state, state.mental_state),
     )
     return work
@@ -96,15 +103,8 @@ def quiet_receipt(request: InteractionRequest, original: InteractionDecision,
         outcome=outcome, decision=decision, inhibition=inhibition, dependencies=request.dependencies)
 
 
-def select_interaction(context: RoleContext, request: InteractionRequest) -> InteractionReceipt:
-    """Choose one local reply, quiet outcome, or consequential reconsideration."""
-    work = prepare_work(request)
-    work.prepare_stimulus_summaries(role_model(context.runtime))
-    if len(work.state.stimulus_groups) != 1:
-        raise ValueError("An ordinary selection must cover exactly one partner group.")
-    group = work.state.stimulus_groups[0]
-    prefix = StoryPrefix(work, group=group.key, settings=role_model(context.runtime).render_settings(),
-        capture_settings=role_model(context.runtime).capture_settings("interaction"))
+def selection_messages(work: CycleWork, prefix: StoryPrefix, *, later_reply: str | None) -> list[Turn]:
+    """Render the ordinary choice with the same accepted-state prefix as main decisions."""
     exchange_instruction = (
         "This is an ordinary exchange after the accepted main context above. "
         "Choose whether to continue this conversation, stay quiet, or seek reconsideration. "
@@ -125,10 +125,10 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
         "Example after a concert: \"variants\": [\"Admit you loved the encore, a little sheepishly.\"]. "
         "Example when choosing silence: \"variants\": []. Never write an instruction to stay quiet as a variant. "
         "Return the JSON object alone.")
-    if request.later_reply is not None:
+    if later_reply is not None:
         # The decision template is filled after this text is appended. Keep
         # braces in quoted dialogue literal and leave room for the original ask.
-        excerpt = evidence_excerpt(request.later_reply, prefix.settings.input_ceiling // 4)
+        excerpt = evidence_excerpt(later_reply, prefix.settings.input_ceiling // 4)
         quoted = excerpt.replace("{", "{{").replace("}", "}}")
         exchange_instruction += (
             "\nYou are revisiting older input. You already answered a later message from this partner. "
@@ -136,8 +136,18 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
             "An unanswered part, a distinct personal question or unfinished requested work can still matter. "
             "In that case choose only what remains, without repeating your report. "
             f"\nYour later reply was {quoted!r}")
-    messages = decide.build_messages(work, phase_prompts("decide"), prefix, group,
-                                     exchange_instruction=exchange_instruction)
+    return decide.build_messages(work, phase_prompts("decide"), prefix, work.state.stimulus_groups[0],
+                                 exchange_instruction=exchange_instruction)
+
+
+def select_interaction(context: RoleContext, request: InteractionRequest) -> InteractionReceipt:
+    """Choose one local reply, quiet outcome, or consequential reconsideration."""
+    work = prepare_work(request)
+    work.prepare_stimulus_summaries(role_model(context.runtime))
+    group = work.state.stimulus_groups[0]
+    prefix = StoryPrefix(work, group=group.key, settings=role_model(context.runtime).render_settings(),
+        capture_settings=role_model(context.runtime).capture_settings("interaction"))
+    messages = selection_messages(work, prefix, later_reply=request.later_reply)
     check = DecisionCheck(workflow_names=[item.name for item in decide.available_workflows(work)])
     try:
         answer = complete(context, messages, InteractionDecision, validation_context=check)

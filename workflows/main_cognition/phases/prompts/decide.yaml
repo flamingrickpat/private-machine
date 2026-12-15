@@ -11,7 +11,6 @@ user_template: |
   This choice is about {part}. The new events of this part of the story:
   {stimuli}
 
-  {companion_name} feels: {affect}
   {companion_name} is {regulation_words}.
 
   What {companion_name} just lived through, in {companion_name}'s own inner voice:

@@ -78,5 +78,6 @@ class AppraisalRepairTests(unittest.TestCase):
     def test_prompt_lists_the_bounds_of_each_allowed_level(self) -> None:
         template = phase_prompts("appraise").user_template
         self.assertIn('"goal_congruence" [-1, 1]', template)
+        self.assertIn('"romantic_interest" [-1, 1]', template)
         for key in ("control_self", "pattern_fit", "attractor_distance", "repulsor_distance", "fairness"):
             self.assertIn(f'"{key}" [0, 1]', template)

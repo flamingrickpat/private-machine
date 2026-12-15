@@ -226,8 +226,18 @@ def update_affect(work: CycleWork, appraisal: AppraisalResult, *,
                 and work.records[stimulus.knoxel_id].feature_type == FeatureType.Dialogue.value):
             relationship_evidence = True
             break
+    # A private realization or one of our own moves can affect us without
+    # being evidence about a partner. A citation to older context cannot
+    # re-trigger a brief feeling on the strength of the old feeling alone.
+    event_ids = {stimulus.knoxel_id for stimulus in request.stimuli}
+    if request.interval_review is not None:
+        for item in request.interval_review.moves:
+            event_ids.add(item.move.action.record_id)
+            if item.move.utterance is not None:
+                event_ids.add(item.move.utterance.record_id)
     appraisal_state, delta = appraise_state(current, appraisal, entity_id=entity,
-                                           relationship_evidence=relationship_evidence)
+                                           relationship_evidence=relationship_evidence,
+                                           event_evidence=not cited_ids.isdisjoint(event_ids))
     # !!! ALPHA RUN ONLY: TEMPORARY FAILSAFE. FIX PROPERLY LATER. !!!
     # One stimulus moves one axis by a third at most. The commit stores the
     # clamped delta, so the next cycle reads the same sample.

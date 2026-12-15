@@ -87,7 +87,8 @@ class PerceptRequest(BaseModel):
             "The outer target and about describe the whole recommendation, once. Set target to one shard. Set about to the relevant displayed M labels. "
             "A percept may include sparse appraisal_general or appraisal_social. "
             "General axes (0..1 except goal_congruence -1..1): " + ", ".join(AppraisalGeneral.model_fields)
-            + ". Social axes (0..1): " + ", ".join(AppraisalSocial.model_fields) + "."
+            + ". Social axes (0..1): " + ", ".join(
+                name for name in AppraisalSocial.model_fields if name != "romantic_interest") + "."
         )
         candidates = [Candidate(key="contract", source="contract", required=True, turn=Turn(Role.User, contract))]
         for index, row in enumerate(self.evidence, start=1):

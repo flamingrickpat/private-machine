@@ -154,7 +154,7 @@
     {
       "id": 12,
       "title": "Expand codelets and wire missing mental-state behavior",
-      "description": "Pathways, fresh percepts, dialogue evidence and codelet scheduling are covered in dev/work_items/cognition-integration.md and dev/work_items/codelet-momentum.md. Next investigate needs appraisal and mental-state calculation, then test the effects on behavior with fresh simulation data.",
+      "description": "Pathways, fresh percepts, dialogue evidence and codelet scheduling are covered in dev/work_items/cognition-integration.md and dev/work_items/codelet-momentum.md. Needs appraisal and backtesting are in dev/work_items/needs-appraisal.md with local evidence under .runtime/needs-appraisal/. Emotion formulas and matched replays are in dev/work_items/emotion-formulas.md and .runtime/emotion-formulas/. Behavior testing on fresh simulation data remains open.",
       "status": "doing"
     },
     {
