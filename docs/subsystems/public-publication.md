@@ -70,6 +70,11 @@ One action can address several pending user messages.
 The commit resolves those stimulus records together.
 Each action retains `public_reply_id`, which prevents repeated action delivery from publishing duplicate speech.
 Covered exchange IDs also prevent competing ordinary actions from answering already resolved input twice.
+Two groups in one main cycle can independently decide to speak without a new input.
+Before saving the second line, the publisher checks the previous public turn with that partner in the same scope.
+If both actions volunteered the same words at the same input frontier, the second action closes as `already_answered`.
+The cancellation depends on the first utterance, including while its delivery acknowledgment is pending.
+New input, a different partner or a new decision cycle allows the same words again.
 An explicit terminal-task reply can follow an interim answer because the completed outcome is new evidence.
 Generic recovery text alone does not grant that exception.
 

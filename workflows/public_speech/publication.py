@@ -45,6 +45,60 @@ class _PublicActionLifecycle(BaseModel):
     model_config = ConfigDict(extra="ignore")
     dispatch_status: str = ""
     public_reply_id: int | None = None
+    self_origin: bool = False
+
+
+class _SpokenLine(BaseModel):
+    """Evidence linking an unsolicited line to the main action that proposed it."""
+
+    action_schema_id: int | None = None
+    generation_user_frontier: int | None = None
+    responding_to_ids: tuple[int, ...] = ()
+
+
+def _repeated_initiative(ghost: MemoryStore, action: ActionSchemaRecord, text: str,
+                         partner_id: int, user_frontier: int | None) -> int | None:
+    """Find a sibling action's identical public line under the publication lock.
+
+    A main decision can release separate replies from different stimulus groups.
+    Compare the selecting actions' ticks because private work can advance the
+    clock between drafts. A new exchange or a different line ends the match.
+    """
+    if not _PublicActionLifecycle.model_validate(action.metadata).self_origin:
+        return None
+    # Do not make the entire feature history a dependency of this speech.
+    # Both siblings are committed together before either one can be spoken.
+    view = ghost.snapshot(capture=False)
+    assert view.feature_ids is not None
+    for record_id in reversed(view.feature_ids):
+        if record_id <= action.id:
+            break
+        line = view.get(record_id)
+        assert isinstance(line, Feature)
+        if line.feature_type != FeatureType.Dialogue or line.interlocus != InterlocusType.Public:
+            continue
+        if line.scope != action.scope or line.provenance is None:
+            continue
+        if line.provenance.source_kind != SourceKind.Self:
+            if not partner_id or line.entity_id in (0, partner_id):
+                return None
+            continue
+        if line.addressee_entity_id != partner_id:
+            continue
+        if line.content.split() != text.split():
+            return None
+        previous = _SpokenLine.model_validate(line.metadata)
+        if previous.responding_to_ids or previous.generation_user_frontier != user_frontier:
+            return None
+        if previous.action_schema_id is None:
+            return None
+        sibling = view.get_knoxel_by_id(previous.action_schema_id)
+        if not isinstance(sibling, ActionSchemaRecord) or sibling.tick_id != action.tick_id:
+            return None
+        if not _PublicActionLifecycle.model_validate(sibling.metadata).self_origin:
+            return None
+        return line.id
+    return None
 
 
 def exchange_record(ghost: MemoryStore, correlation: str) -> RecordBase | None:
@@ -186,6 +240,13 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
                 return None
         reject_classifier_report(text)
         validate_public_speech(text)
+        if (origin == "main" and not covered_ids and not recovery and context is not None
+                and context.task_receipt is None and isinstance(action, ActionSchemaRecord)
+                and action.action_type == ActionType.Reply):
+            previous = _repeated_initiative(ghost, action, text, addressee_entity_id or 0, context.user_frontier)
+            if previous is not None:
+                retire_answered_action(ghost, action, {previous})
+                return None
         batch = ghost.begin_batch(commit_id, cancel=cancel)
         if addressee_entity_id is not None:
             batch.thread_name = f"dialogue:{addressee_entity_id}"
