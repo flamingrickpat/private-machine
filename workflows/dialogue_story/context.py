@@ -14,6 +14,7 @@ Runtime ownership is described in [the Story host overview][workflows.dialogue_s
 """
 from __future__ import annotations
 
+from workflows.public_speech.images import resolve_public_images
 from workflows.public_speech.public_context import DialogueTurn, fit_workspace_lines, order_dialogue, rank_public_evidence, rank_memory_texts
 
 from pm import vclock
@@ -32,6 +33,7 @@ from pm.context_render.budget import evidence_excerpt, PromptSelection, StoryTok
 from pm.context_render.images import ImageBudget
 from workflows.public_speech.visual_guidance import SPEECH_VISION
 from pm.records.media import image_ids
+from pm.shard_constants import STORY_OBSERVATION_LIMIT, STORY_VISUAL_FRACTION
 from pm.context_render.turns import Turn
 from pm.context_render.prompt import RenderSettings, RenderedPrompt, EvidenceDecision, TemporalHistoryMeasurement, require_rendered_prompt
 
@@ -121,10 +123,16 @@ def select_story_prompt(
     estimator = StoryTokenEstimator(estimate_factor=settings.estimate_factor if settings is not None else 1.5)
     context = request.public_context
     priority = image_ids(request.current_user_message)
+    # Keep the normal shared allowance when the partner supplied pictures.
+    # Automatic visual memories alone use a smaller part of the input.
+    allowance = 4096 if priority else int(request.input_budget_tokens * STORY_VISUAL_FRACTION)
     if context is not None:
         for item in context.observations:
             priority.extend(reversed(image_ids(item.text)))
-    images = ImageBudget(request.images, estimator, request.input_budget_tokens, tuple(priority), guidance=SPEECH_VISION)
+    images = ImageBudget(request.images, estimator, request.input_budget_tokens, tuple(priority),
+                         max_tool_images=STORY_OBSERVATION_LIMIT,
+                         max_visual_tokens=allowance, share_tool_allowance=True,
+                         guidance=SPEECH_VISION)
     evidence = list(context.evidence) if context is not None else []
     requested_pins = set(request.required_evidence_ids)
     required_ids = set(requested_pins)
@@ -501,21 +509,12 @@ async def plan_story_request(
         capabilities=capabilities, planned=planned)
     prior = planned.dialogue or prior
 
-    from pm.records.media import IMAGE_TAG, RecordImage
     image_texts = [current, public.workspace, public.selected_action, *public.memories]
-    image_texts.extend(item.text for item in public.observations)
     image_texts.extend(turn.text for turn in prior)
     if public.temporal_history is not None:
         image_texts.extend(item.content for item in public.temporal_history.items)
-    images: list[RecordImage] = []
-    image_ids = {match.group(1) for text in image_texts for match in IMAGE_TAG.finditer(text)}
-    for image_id in sorted(image_ids):
-        image = ghost.find_image(image_id)
-        if image is None:
-            raise ValueError(f"Story lifetime history references missing image {image_id}.")
-        images.append(image.model_copy(deep=True))
     return StoryRequest(
-        images=tuple(images),
+        images=resolve_public_images(ghost, public, image_texts),
         companion_name=companion,
         partner_name=user,
         character_card_story=ghost.get_simple_character_story_block(),

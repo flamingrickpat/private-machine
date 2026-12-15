@@ -197,6 +197,7 @@ class PublicDialogue(CognitiveWorkflow):
                 merged_evidence.append(item)
                 existing_ids.add(item.knoxel_id)
         shard.evidence = merged_evidence
+        shard.observations = planned.observations
         shard.temporal_history = planned.temporal_history
         # Merge planned utterances into the spoken transcript. The shard tail
         # holds the recent window; the planner adds older real utterances. Keep

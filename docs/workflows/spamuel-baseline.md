@@ -97,6 +97,9 @@ Enter your OpenRouter key in the copied YAML. Set
 `model_config_path: .runtime/spamuel-baseline/model-config.yaml` in the simulation configuration.
 The baseline used DeepSeek V4.1 Flash, a 32,000-token chat context override, and
 `perplexity/pplx-embed-v1-0.6b` with 1,024 dimensions.
+The current example uses `perplexity/pplx-embed-v2-context-0.6b` for text and images.
+When using an older copy of the YAML, update both the request model and the response alias.
+New simulations prepare a separate [calibrated seed](../subsystems/experienced-memory.md#similarity-across-model-changes) for this profile.
 
 When the new run completes, keep the baseline on port 8095. Open the new run
 in a second workspace on port 8096.

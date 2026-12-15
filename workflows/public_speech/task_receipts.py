@@ -346,6 +346,7 @@ class TaskReceipt(BaseModel):
     evidence: tuple[str, ...] = ()
     observation_ids: tuple[int, ...] = Field(default=(), description="Committed sensory records for this task result.")
     observation_revision: int = Field(default=0, ge=0, description="Instruction that produced these observations.")
+    execution_epoch: int = Field(default=1, ge=1, description="Execution of this task, incremented on explicit resume.")
     report: TaskReportEvidence | ToolCallReport | None = None
     file_checks: tuple[FileCheck, ...] = ()
     actual_hex: str | None = None
@@ -383,6 +384,7 @@ class TaskReceipt(BaseModel):
             latest_event=evidence_excerpt(self.latest_event, characters), blocked_by_run_id=self.blocked_by_run_id,
             instructions=evidence_excerpt(self.instructions, characters), task_verified=self.task_verified,
             observation_ids=self.observation_ids, observation_revision=self.observation_revision,
+            execution_epoch=self.execution_epoch,
             admission_only=self.admission_only, evidence=tuple(evidence), stop_observation=self.stop_observation,
             stop_source_id=self.stop_source_id, status_source_id=self.status_source_id,
             awaiting_stop_observation=self.awaiting_stop_observation,

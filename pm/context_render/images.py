@@ -134,6 +134,7 @@ class ImageBudget:
     max_tool_images: int = 2
     max_visual_tokens: int = 4096
     guidance: ImageGuidance | None = None
+    share_tool_allowance: bool = False
     _costs: dict[str, int | None] = field(default_factory=dict[str, int | None], init=False, repr=False, compare=False)
     _previews: dict[tuple[str, int], RecordImage] = field(
         default_factory=dict[tuple[str, int], RecordImage], init=False, repr=False, compare=False)
@@ -193,6 +194,11 @@ class ImageBudget:
             if key in uploads:
                 allowance = max(minimum, remaining // min(len(uploads), PROMPT_MAX_IMAGES - len(chosen)))
                 uploads.remove(key)
+            elif tool and self.share_tool_allowance:
+                remaining_tools = sum(item.id in candidates and item.id in self.priority_ids
+                                      and item.provenance.source == "tool" for item in self.records)
+                share = min(remaining_tools + 1, self.max_tool_images - tool_count)
+                allowance = max(minimum, remaining // share)
             for edge in edges:
                 preview = self._preview(image, edge)
                 cost = self._cost(preview)

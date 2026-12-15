@@ -545,8 +545,14 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
             if action is None and not partner_inputs:
                 raise ValueError("A task observation needs a reply action or its original request.")
             scope = action.scope if action is not None else view.get(max(partner_inputs)).scope
-            observations = tuple(task_observation(view, key, scope, task.run_id, task.observation_revision)
+            observations = tuple(task_observation(view, key, scope, task.run_id, task.observation_revision,
+                                                  task.execution_epoch)
                                  for key in task.observation_ids)
+    elif planned is not None and planned.observations is not None:
+        observations = planned.observations
+        for item in observations:
+            if item.knoxel_id not in view.all_knoxels or view.revisions[item.knoxel_id] != item.revision:
+                raise InteractionContextChanged(f"Visual source {item.knoxel_id} changed during retrieval.")
     elif partner_inputs:
         observations = recall_observations(view, max(partner_inputs), selected_ids, window.request if window else None)
     ids.update(item.knoxel_id for item in observations)
@@ -788,7 +794,7 @@ class ToolEvidence:
 
 
 def task_lines(context: PublicContext, receipts: Sequence[ToolEvidence] = (), *, include_history: bool = True,
-               shown_request: str = "") -> list[str]:
+               shown_request: str = "", include_observations: bool = True) -> list[str]:
     """Render task and tool results without removing their verification facts.
 
     The review receives the same result as the generator. A clipped result
@@ -811,7 +817,7 @@ def task_lines(context: PublicContext, receipts: Sequence[ToolEvidence] = (), *,
             lines.append(reading)
         else:
             lines.append(render_task_receipt(task, include_instructions=instructions))
-    if include_history and context.observations:
+    if include_history and include_observations and context.observations:
         lines.append("Each observation describes its own time.")
         lines.extend(item.text for item in context.observations)
     lines.extend(tool_lines(receipts))

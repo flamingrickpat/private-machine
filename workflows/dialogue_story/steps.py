@@ -205,7 +205,7 @@ def build_directive_text(request: StoryRequest, prompts: StoryPrompts) -> str:
         from workflows.public_speech.ontology import term_lines
         abilities = ability_lines(context)
         directive.append(_section(prompts["ontology_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), term_lines(context)))
-        directive.append(_section(prompts["tasks_title"], task_lines(context)))
+        directive.append(_section(prompts["tasks_title"], task_lines(context, include_observations=False)))
     directive.append(_section(prompts["abilities_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), abilities))
     if context is not None:
         directive.extend(context.capabilities.body_status(life_changed=request.minecraft_death_record_id is not None))
@@ -320,6 +320,16 @@ def story_artifact_lines(request: StoryRequest, prompts: StoryPrompts) -> list[A
     lines: list[ArtifactLine] = []
     shown.update(request.opening_reference_ids)
     shown.update(visible_background_ids(request))
+    for observation in context.observations:
+        if observation.timestamp is None:
+            raise ValueError(f"Undated visual record {observation.knoxel_id}.")
+        captured = utc_time(observation.timestamp)
+        caption = observation.text.removeprefix(f"Observation recorded at {observation.timestamp} (world time).\n")
+        reading = ("An earlier picture from this report" if observation.lane == "archived_observation"
+                   else f"{request.companion_name} sees this")
+        lines.append(ArtifactLine(timestamp=captured, record_id=observation.knoxel_id, lane="observation",
+                                  text=f"{captured:%H:%M:%S} {reading}: {caption}"))
+        shown.add(observation.knoxel_id)
     for item in context.evidence:
         if item.knoxel_id in shown or item.evidence_role in {"user_report", "companion_utterance"}:
             continue

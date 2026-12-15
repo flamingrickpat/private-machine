@@ -38,6 +38,7 @@ from workflows.dialogue_assistant.steps import (
 )
 from workflows.dialogue_assistant.tools import reply_tools
 from workflows.main_cognition.schemas import ActionRequest
+from workflows.public_speech.images import resolve_public_images
 from workflows.public_speech.public_context import (
     DialogueTurn,
     PromptNames,
@@ -197,7 +198,6 @@ class AssistantDialogue(PublicDialogue):
             public_context=public,
             initial_observation=initial,
         )
-        from pm.records.media import IMAGE_TAG, RecordImage
         texts = [request.current_user_message, request.workspace, request.selected_action,
                  public.shard_window.render_thoughts(), public.shard_story]
         texts.extend(item.text for item in public.evidence)
@@ -206,15 +206,7 @@ class AssistantDialogue(PublicDialogue):
             texts.extend(item.content for item in public.temporal_history.items)
         texts.extend(public.goals)
         texts.extend(item.text for item in history)
-        images: list[RecordImage] = []
-        image_ids = {match.group(1) for text in texts for match in IMAGE_TAG.finditer(text)}
-        image_ids.update(match.group(1) for item in public.observations for match in IMAGE_TAG.finditer(item.text))
-        for image_id in sorted(image_ids):
-            image = self.ghost.find_image(image_id)
-            if image is None:
-                raise ValueError(f"Prompt references missing image {image_id}.")
-            images.append(image.model_copy(deep=True))
-        request.images = tuple(images)
+        request.images = resolve_public_images(self.ghost, public, texts)
         return request.model_dump(mode="json")
 
     @staticmethod

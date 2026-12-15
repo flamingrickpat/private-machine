@@ -4,10 +4,11 @@
 
 A record can contain images.
 The record text holds a tag, `[image:<id>]`, at the position of the image.
-The record metadata holds the image bytes as base64, together with an alt text.
+Record metadata carries the image, its provenance and an optional written description.
+SQLite stores the bytes once per content ID in `media`.
 In a prompt, the tag becomes the real image or its alt text.
 The real image is the normal case. The alt text is the fallback.
-Memory consolidation, reconsolidation, and embeddings always read the alt text.
+Memory can search the pixels and the surrounding words separately.
 
 Parent: [experienced memory](experienced-memory.md).
 Related: [web chat](web-chat.md), [character import and reconsolidation](character-import.md), [Minecraft actor](minecraft-actor.md), and [Python chat and agent context](llm-context.md).
@@ -76,14 +77,26 @@ Open write batches stay valid. A later replacement from an older view keeps the 
 
 ### Where it runs
 
-Records are embedded lazily on several paths: retrieval, context planning, search, reconsolidation, and the index preparation of the CLI.
-All of them call [`EmbeddingService.embed`][pm.memory.embeddings.EmbeddingService.embed].
-When the text holds tags, `embed` first asks the installed lookup to complete the missing alt texts.
-Then it embeds [`embedding_text`][pm.memory.embeddings.embedding_text]: the text with each tag replaced by `[image: <alt text>]`.
-`inspect_index` and `search` use the same text form, so the cache key matches.
-The base64 data is never embedded and never enters a text prompt.
+Ordinary text embedding can ask the installed media lookup to complete a missing description.
+[`embedding_text`][pm.memory.embeddings.embedding_text] substitutes descriptions for tags.
+A live camera record uses its direction or a neutral label for the text vector.
+It can enter memory without waiting for a model to describe it.
 
-For a web chat image, the first main-cognition retrieval embeds the user message, so the alt text exists before the reply is written.
+## Finding a picture from words
+
+The configured encoder must accept both text and pictures in one vector space.
+On first use of a profile, PM checks text quality and sends two different color swatches to check image support.
+The original picture stays in memory. An embedding request uses a preview up to 1,024 pixels on its longer edge.
+`media_embeddings` stores a separate FP16 vector per encoder profile and content ID.
+Each occurrence retains its own clock, scope and record ID, even when two occurrences share a vector.
+
+The companion indexes committed pictures in the background. Restarting discovers any missing vectors.
+The latest eligible body picture can already appear while its embedding is pending.
+Historical search uses the reply planner's existing text query and measures cosine similarity against the permitted pictures.
+The planner ranks up to 48 candidates for average-linkage clustering. It scores cuts of the cosine distance matrix by silhouette.
+When the current picture and the best historical match are farther apart than a typical pair, the cut must keep them separate.
+One representative per group normally suffices. A comparison can retain an extra nearly identical view when a small region has changed substantially.
+This catches some movement that a whole-image vector misses. It cannot identify what moved.
 
 ## Prompt encoding
 
@@ -98,8 +111,11 @@ The final [`encode_messages`][pm.llm.multimodal.encode_messages] step rejects un
 Each writer fits its actual turns with `ImageBudget` in `pm/context_render/images.py`.
 It prioritizes current uploads, then fresh observations, then older evidence.
 Current uploads share the allowance so that a large first picture leaves room for the others.
-The whole request can include up to eight distinct pictures, including up to two tool pictures.
-The visual allowance is the smaller of 4,096 tokens and a quarter of the input available after reserves.
+The whole request can include up to eight distinct pictures.
+Story normally shares five percent of its input allowance across up to four tool pictures.
+The unused space remains available to text. When the partner supplies pictures, Story prioritizes them and uses the larger upload allowance.
+That allowance and the Assistant allowance are the smaller of 4,096 tokens and a quarter of the input after reserves.
+Assistant accepts up to two tool pictures.
 
 Pillow keeps the aspect ratio and limits the longer edge to 768 pixels.
 The writer can try 512, 384 and 256 pixels when context is tight.
@@ -151,23 +167,28 @@ The producer attaches the image, puts the tag next to its caption and records wh
 The speaker needs no knowledge of the producer's service or file format.
 A camera connected to a robot and an uploaded picture use the same tag resolver.
 
-A completed task pins a record from its own run, instruction revision and scope.
-A follow-up question can use an observation selected by memory or, for a visual question, a matching view from the preceding 24 hours of world time.
-The record must precede the question and be visible in the relevant scope.
+A completed task pins a record from its own run, instruction revision, execution epoch and scope.
+Ordinary replies freeze the latest permitted body reading at reply planning, within five minutes of the captured world clock.
+They keep that selection across retries. The shard has no live pointer to a camera.
+An older frame can still answer a question through semantic retrieval.
+Older callers without a visual plan can use a selected record or a matching view from the preceding 24 hours.
+Story places the picture in a dated user turn with the source record ID. A later report cannot renew the time of a capture.
 A still establishes what was visible then. Motion requires additional evidence.
 
 A live observation service is optional. Its read-only tool returns the proposed knoxel privately.
 The writer can use its tags immediately. Publication stores the latest successful observation with the utterance and publishes only the speech.
 A companion with no connected body can still discuss uploaded pictures and eligible memories.
 
-The [Minecraft actor](minecraft-actor.md) is one producer. It interprets its own tool journal and supplies the selected file paths, times and labels in `outbox/world.yaml`.
-The shared consolidator attaches all saved images to the episode and tags only the selected ones.
-It needs no server connection or knowledge of the journal.
+The [Minecraft actor](minecraft-actor.md) is one producer. It records camera receipts in its tool journal.
+The managed workflow publishes each authorized capture through `pm/runs/visual_observation.py` during the task.
+The publisher checks the run, file path, hash and dispatch authority.
+Final consolidation can attach older archived pictures that were never published during execution.
+Dialogue only reads ordinary memory records.
 
 ## Limits
 
 - One process holds one media lookup. A second `build_app` in the same process replaces it.
 - `find_image` scans the records that hold media. It runs only for tags, but a store with many images makes it slower.
-- The alt text of a new image costs one model call, at its first embedding. A provider failure there makes retrieval fall back to lexical ranking for that call.
+- A consumer that needs a missing description can incur an additional model call.
 - The local estimate depends on resolution. Provider usage after inference is authoritative.
 - Audio and video are not record media yet.

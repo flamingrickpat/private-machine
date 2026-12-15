@@ -398,6 +398,9 @@ class ReplyRecovery(BusModule):
         else:
             evidence = task_evidence(evidence)
             identity = f"task-reply:{evidence.run_id}:{routing.revision}:{source.id}"
+            if evidence.execution_epoch > 1:
+                # Resuming without amending the task must not replay the old dispatch payload.
+                identity += f":epoch-{evidence.execution_epoch}"
             instruction = "Answer the original request using this terminal task receipt. Explain verified work, failure, or uncertainty accurately."
             workspace = "The selected task reached a terminal boundary. Its receipt does not imply unverified instruction execution."
             if evidence.workflow_name == "minecraft":
@@ -411,7 +414,8 @@ class ReplyRecovery(BusModule):
                 changes = self.ghost.begin_batch(identity)
                 changes.depend_on([source.id, exchange.id], authority=source.id)
                 if not admission and routing.operation_result is None and evidence.state in TERMINAL:
-                    evidence.observation_ids = task_observation_ids(changes.view(), source.scope, evidence.run_id, routing.revision)
+                    evidence.observation_ids = task_observation_ids(
+                        changes.view(), source.scope, evidence.run_id, routing.revision, evidence.execution_epoch)
                     if evidence.observation_ids:
                         evidence.observation_revision = routing.revision
                         changes.depend_on(evidence.observation_ids)

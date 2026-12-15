@@ -1,19 +1,25 @@
 """Pass ordinary sensory knoxels through speech without a game connection."""
 from __future__ import annotations
 
+import struct
 import unittest
+from datetime import datetime, timedelta
 
 from pm.context_render.images import rendered_image_ids
 from pm.context_render.prompt import RenderSettings
 from pm.context_render.turns import Text
-from pm.memory.observations import recall_observations, task_observation_ids
+from pm.context_render.window import ShardContextRequest
+from pm.llm.config import EmbeddingConfig
+from pm.memory.embeddings import EmbeddingService
+from pm.memory.observations import VisualQuery, plan_observations, recall_observations, task_observation_ids
 from pm.memory.store import MemoryStore
 from pm.records.base import Provenance, RecordScope
 from pm.records.cycle_state import PersonaConfig
 from pm.records.enums import FeatureType, InterlocusType, SourceKind
-from pm.records.media import attach_images, with_tags
+from pm.records.media import RecordImage, attach_images, with_tags
 from pm.records.memory_records import Feature
 from pm.records.world_records import BodyEpisodeRecord
+from pm.shard_constants import BODY_VISION_MINUTES
 from tests.unit.workflows.public_speech.test_dialogue_image_budget import picture
 from workflows.dialogue_story.context import StoryRenderInput, render_story
 from workflows.dialogue_story.schemas import StoryRequest
@@ -42,6 +48,122 @@ class ObservationRecords(unittest.TestCase):
             provenance=Provenance(source_kind=SourceKind.User, source_ref="desk")))
         self.store.commit(batch)
         return question
+
+    def open_visual_index(self) -> None:
+        """Use the store's real index. These tests cover selection without invoking an encoder."""
+        service = EmbeddingService(EmbeddingConfig(base_url="http://localhost:8080/v1", model="index-test", dimensions=2))
+        self.store.embedding_index.visual.initialize(service, self.store.all_knoxels)
+
+    def store_orthogonal_vectors(self, best: RecordImage, other: RecordImage) -> None:
+        """Supply deterministic inputs to the SQLite ranking and clustering logic."""
+        index = self.store.embedding_index
+        assert index.anchor is not None
+        with index.anchor:
+            index.anchor.executemany("insert into media_embeddings(profile, media_id, embedding) values (?, ?, ?)", (
+                (index.visual.profile, best.id, struct.pack("<ee", 1, 0)),
+                (index.visual.profile, other.id, struct.pack("<ee", 0, 1)),
+            ))
+
+    def capture(self, image: RecordImage, when: datetime, *, epoch: int = 1) -> int:
+        batch = self.store.begin_batch(f"capture-{len(self.store.all_knoxels)}", embed=False)
+        frame = BodyEpisodeRecord(content=image.tag, body_id="desk-probe",
+                                  timestamp_world_begin=when, timestamp_world_end=when)
+        frame.metadata = {"run_id": "desk", "kind": "visual_observation", "instruction_revision": 2,
+                          "execution_epoch": epoch}
+        attach_images(frame.metadata, [image])
+        batch.create(frame)
+        self.store.commit(batch)
+        return frame.id
+
+    def test_explicit_resume_requires_new_observation_even_without_an_instruction_change(self) -> None:
+        batch = self.store.begin_batch("inspection")
+        batch.create(self.episode)
+        self.store.commit(batch)
+        question = self.ask()
+        old = self.store.snapshot()
+        self.assertEqual(task_observation_ids(old, question.scope, "desk", 2, 1), (self.episode.id,))
+        self.assertEqual(task_observation_ids(old, question.scope, "desk", 2, 2), ())
+        stale = TaskReceipt(workflow_name="inspection", run_id="desk", state="completed", execution_epoch=2,
+                            observation_ids=(self.episode.id,), observation_revision=2)
+        with self.assertRaisesRegex(ValueError, "does not belong"):
+            build_public_context(self.store, ActionRequest(task_receipt=stale.prompt_excerpt(120), partner_name="Rae",
+                stimuli=[Stimulus(knoxel_id=question.id, text=question.content, source="user_input")]))
+
+        self.open_visual_index()
+        fresh = self.capture(self.image, question.timestamp_world_end, epoch=2)
+        view = self.store.snapshot()
+        self.assertEqual(task_observation_ids(view, question.scope, "desk", 2, 1), (self.episode.id,))
+        self.assertEqual(task_observation_ids(view, question.scope, "desk", 2, 2), (fresh,))
+        self.assertEqual(task_observation_ids(view, question.scope, "desk", 2, 3), ())
+        self.assertEqual(task_observation_ids(old, question.scope, "desk", 2, 2), ())
+
+    def test_camera_uses_only_the_frozen_snapshot_grant_and_audience(self) -> None:
+        self.open_visual_index()
+        now = self.episode.timestamp_world_end
+        first = self.capture(self.image, now)
+        frozen = self.store.snapshot()
+        # A simultaneous second capture adds an owner of the very same pixels.
+        second = self.capture(self.image, now)
+        future = self.capture(picture(80, tool=True), now + timedelta(seconds=1))
+        live = self.store.snapshot()
+        audience = ShardContextRequest(companion_name="Lin", user_name="Rae", main_tick=7, as_of_utc=now)
+        all_ids = (first, second, future)
+        query = VisualQuery(all_ids, audience, "Hello!", (), frozenset())
+        self.assertEqual([item.knoxel_id for item in plan_observations(frozen, query)], [first])
+        self.assertEqual([item.knoxel_id for item in plan_observations(live, query)], [second])
+        restricted = VisualQuery((first,), audience, "Hello!", (), frozenset())
+        self.assertEqual([item.knoxel_id for item in plan_observations(live, restricted)], [first])
+        excluded = ShardContextRequest(companion_name="Lin", user_name="Rae", main_tick=7, as_of_utc=now,
+                                       excluded_ids=frozenset({first, second}))
+        self.assertEqual(plan_observations(live, VisualQuery(all_ids, excluded, "Hello!", (), frozenset())), ())
+
+    def test_latest_pending_capture_expires_by_world_time_even_with_a_new_terminal_report(self) -> None:
+        self.open_visual_index()
+        now = self.episode.timestamp_world_end
+        frame = self.capture(self.image, now - timedelta(minutes=BODY_VISION_MINUTES))
+        batch = self.store.begin_batch("inspection")
+        batch.create(self.episode)
+        self.store.commit(batch)
+        view = self.store.snapshot()
+        for delay, expected in ((timedelta(), [frame]), (timedelta(microseconds=1), [])):
+            audience = ShardContextRequest(companion_name="Lin", user_name="Rae", main_tick=8, as_of_utc=now + delay)
+            query = VisualQuery((frame, self.episode.id), audience, "Hello!", (), frozenset())
+            self.assertEqual([item.knoxel_id for item in plan_observations(view, query)], expected)
+
+    def test_historical_match_and_latest_camera_survive_an_ordinary_question(self) -> None:
+        self.open_visual_index()
+        now = self.episode.timestamp_world_end
+        older = self.capture(self.image, now - timedelta(hours=1))
+        latest = picture(63, tool=True)
+        current = self.capture(latest, now)
+        self.store_orthogonal_vectors(self.image, latest)
+        audience = ShardContextRequest(companion_name="Lin", user_name="Rae", main_tick=7, as_of_utc=now)
+        query = VisualQuery((older, current), audience, "Where did I leave the keys?", (1.0, 0.0), frozenset())
+        self.assertEqual([item.knoxel_id for item in plan_observations(self.store.snapshot(), query)], [current, older])
+
+    def test_archived_report_excludes_earlier_execution_even_when_its_pixels_rank_highest(self) -> None:
+        self.open_visual_index()
+        previous = picture(52, tool=True)
+        previous.provenance.artifact_path = "screenshots/first.png"
+        self.image.provenance.artifact_path = "screenshots/resumed.png"
+        report = BodyEpisodeRecord(body_id="desk-probe", content=self.image.tag)
+        report.metadata = {"run_id": "desk", "instruction_revision": 2, "execution_epoch": 2}
+        report.evidence["captures"] = {
+            previous.provenance.artifact_path: {"revision": 2, "execution_epoch": 1},
+            self.image.provenance.artifact_path: {"revision": 2, "execution_epoch": 2},
+        }
+        attach_images(report.metadata, (previous, self.image))
+        batch = self.store.begin_batch("archived-inspection", embed=False)
+        batch.create(report)
+        self.store.commit(batch)
+        self.store_orthogonal_vectors(previous, self.image)
+        audience = ShardContextRequest(companion_name="Lin", user_name="Rae", main_tick=8,
+                                       as_of_utc=report.timestamp_world_end)
+        query = VisualQuery((report.id,), audience, "What did you see?", (1.0, 0.0), frozenset())
+        reading, = plan_observations(self.store.snapshot(), query)
+        self.assertEqual(reading.lane, "archived_observation")
+        self.assertIn(self.image.tag, reading.text)
+        self.assertNotIn(previous.tag, reading.text)
 
     def test_receipt_and_later_question_supply_the_same_pixels(self) -> None:
         batch = self.store.begin_batch("inspection")

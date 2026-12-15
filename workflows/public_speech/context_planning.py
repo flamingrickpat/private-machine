@@ -47,6 +47,7 @@ from pm.records.base import RecordBase
 from pm.records.memory_records import ActionSchemaRecord, Feature
 from pm.memory.context_plan import Focus, PlanSpec, WeightedFocusText, WeightedFocusVector, plan_context
 from pm.memory.temporal_context import TemporalHistoryInput, TemporalHistoryItem
+from pm.memory.observations import VisualQuery, plan_observations
 from pm.memory.cluster_membership import ClusterMembership, is_episode_cluster
 from pm.records.memory_records import MemoryClusterRecord
 from pm.records.enums import FeatureType, ClusterType
@@ -92,6 +93,7 @@ class PlannedContext(BaseModel):
 
     dialogue: list[DialogueTurn] = Field(default_factory=list[DialogueTurn])
     evidence: list[EvidenceItem] = Field(default_factory=list[EvidenceItem])
+    observations: tuple[EvidenceItem, ...] | None = None
     story: str = ""
     story_ids: tuple[int, ...] = ()
     shard_lines: tuple[ShardStoryLine, ...] = ()
@@ -143,7 +145,7 @@ async def _embed_focus(
         return EmbeddedFocus([], SemanticContextTrace(status="disabled"))
     vectors: list[WeightedFocusVector] = []
     for query in queries:
-        vector = await embeddings.embed(query.text, cancel=cancel)
+        vector = await embeddings.query_vector(query.text, cancel=cancel)
         vectors.append(WeightedFocusVector(weight=query.weight, vector=vector))
     return EmbeddedFocus(vectors, SemanticContextTrace(status="ready", model=embeddings.config.model))
 
@@ -314,7 +316,16 @@ async def plan_reply_context(view: Snapshot, plan_name: str, focus: FocusInput,
         rounds=tuple(plan.rounds), lanes=tuple(ContextLaneTrace(name=lane.name, budget=lane.budget,
             used=lane.used, selected=len(lane.ids), candidates=lane.candidates, exhausted=lane.exhausted,
             competing=tuple(lane.competing[:4])) for lane in plan.lanes))
-    return PlannedContext(dialogue=dialogue, evidence=evidence, trace=trace, temporal_history=temporal_history)
+    result = PlannedContext(dialogue=dialogue, evidence=evidence, trace=trace, temporal_history=temporal_history)
+    if focus.audience is not None and view.embedding_index is not None and view.embedding_index.visual.profile:
+        # Reuse the planner's existing current-message vector. The writer
+        # and its reviewer receive this fixed selection across retries.
+        vector_index = 1 if focus.workspace.strip() and focus.current_message.strip() else 0
+        vector = embedded_focus.vectors[vector_index].vector if embedded_focus.vectors else []
+        result.observations = plan_observations(view, VisualQuery(
+            permitted=records.keys(), audience=focus.audience, text=focus.current_message, vector=vector,
+            selected=frozenset(item.knoxel_id for item in evidence)))
+    return result
 
 
 __all__ = ["FocusInput", "PlannedContext", "focus_queries", "load_plan", "plan_reply_context"]
