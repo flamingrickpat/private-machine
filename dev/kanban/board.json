@@ -1,6 +1,12 @@
 {
-  "next_id": 32,
+  "next_id": 33,
   "cards": [
+    {
+      "id": 32,
+      "title": "Delta · Let the companion discover what it likes doing",
+      "description": "Keep needs broad. Explore private attractors and repulsors, progress through different activities, and how a shared game can become a habit or hobby. See dev/work_items/delta/attractors-and-repulsors.md and the learning examples in dev/work_items/regression-1215.md.",
+      "status": "backlog"
+    },
     {
       "id": 31,
       "title": "Delta · Keep a revisable subjective world model across sessions",
