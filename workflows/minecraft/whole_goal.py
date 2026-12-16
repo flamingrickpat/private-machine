@@ -10,6 +10,7 @@ from typing import Literal
 from fastmcp.tools import Tool
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from pm_workflows.drivers import PmCoderDriver
+from workflows.shared_skills.skill_library import LibraryId, skill_library
 from pm_workflows.python_role import RoleContext
 
 from pm.utils.llm_validation import format_error
@@ -81,7 +82,7 @@ class GoalSession:
 
     @staticmethod
     def guidance(topic: Literal["navigator", "miner", "builder", "recovery", "gatherer"]) -> str:
-        """Read the complete survival reference for a topic. For short skills use actor_list_skills."""
+        """Read the complete survival reference for a topic. For short skills use list_skills."""
         return (Path(__file__).with_name("resources") / f"{topic}.md").read_text(encoding="utf-8")
 
     def milestone(self, update: GoalProgress) -> str:
@@ -214,7 +215,6 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                 config = context.kernel_data / "actor-mcp.json"
                 config.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
                 actor_runtime = replace(runtime, agent_model=replace(model, enable_thinking=True), mcp_servers=servers)
-                driver = PmCoderDriver(log_root=log_directory() / "agents")
                 attempt = 1
                 while True:
                     runtime.check_cancelled()
@@ -232,8 +232,10 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                     persona = request.persona_context
                     environment.write_text(f"scratch/goal-persona-{attempt}.json", persona.model_dump_json())  # pm-lint: allow PM007 -- archived request on disk
                     plan = advice.plan
-                    selected = advice.planner.catalog.selected(plan.brief.skills)
-                    prompt = (selected + "\n" + worker_guidance + "\n" + persona.orientation() + "\n"
+                    library = skill_library(LibraryId.GAMEPLAY, gameplay=advice.planner.catalog.entries,
+                                            selected=plan.brief.skills)
+                    driver = PmCoderDriver(log_root=log_directory() / "agents", skill_library=library)
+                    prompt = (worker_guidance + "\n" + persona.orientation() + "\n"
                               + render_goal(request.goal, gateway.revision, request.original_request)
                               + "\nObserved world\n" + render_world_observation(current)
                               + "\n" + plan.instructions() + feedback)

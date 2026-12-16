@@ -221,8 +221,34 @@ The cited memory records enter the CSM with an endorsement from the codelet.
 
 The session runs inside the codelets phase. A separate pm-coder phase was not needed: the Python phase can open a pm-coder session.
 Sessions of one run take turns, because they share the in-memory Bash machine of the run.
-An invalid answer starts a fresh session, up to `CODELET_AGENT_ATTEMPTS` sessions.
-Then the phase raises `ModelFormatError`, and the host retries the whole cycle.
+An invalid answer uses the remaining model validation budget. A fresh attempt receives the
+last failure and a fresh read grant. The validator checks citations against that attempt.
+
+## Companion skill libraries
+
+The host chooses guides in `workflows/shared_skills/skill_library.py`. Each native companion
+role has a stable library ID. The first request includes a host-generated `list_skills`
+call and its result alongside the task. This costs input tokens and no extra completion.
+Default guides appear in full. Agents can call `load_skill(name)` to read another guide.
+The host keeps the original catalog across compaction.
+
+| Session | Starting guidance | Where to read more |
+| --- | --- | --- |
+| Analogous episode, identity and abandonment codelets | Memory investigation | Their own specialty, retrieval, graph and timeline guides in the read-only virtual `/work/.agents/skills` tree |
+| Private assistant | Private observation | Native skill tools only, including a guide for ambiguous effects |
+| General tool operator | Tool execution | Effect checks and artifact delivery in the task folder |
+| [Minecraft](minecraft-actor.md#gameplay-skills) | Selected techniques, specialist or project planning | Gameplay catalog in the task folder and optional memory guides for the project planner |
+
+For example, start from a graph node for a specific object when a person has hundreds of links.
+Follow an incoming relation, then check its date and original source. Cite an ID only if the
+current numbered view or the current memory tools exposed it. An ID in a previous attempt
+or a file is a lead. Open the record again before relying on it.
+
+The session directory holds `skill-library.json` with guide versions as content hashes.
+`skill-loads.jsonl` records explicit successful loads. Defaults, shell commands and direct
+file reads do not count as loads. A different catalog needs a new session ID. A caller can
+supply a role-matched learned library to replace or add guides for that invocation.
+PM does not generate or install learned overrides on its own. Simulation roles keep their own setup.
 
 ## Output and percepts
 

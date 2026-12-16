@@ -18,6 +18,8 @@ from typing import Any, Literal
 
 from pm_workflows.python_role import RoleContext
 from pm_workflows.drivers import PmCoderDriver
+from workflows.minecraft.skill_catalog import SkillCatalog
+from workflows.shared_skills.skill_library import LibraryId, skill_library
 
 from workflows.minecraft_body.gateway import BodyGateway, READ_TOOLS
 from workflows.minecraft_body.episode_artifact import write_episode_world
@@ -159,7 +161,7 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
             environment.write_text("inbox/persona.yaml", yaml_util.safe_dump(persona_payload, allow_unicode=True))
             resources = [RESOURCES / "shared.md", RESOURCES / "navigator.md", RESOURCES / f"{request.specialist}.md"]
             skill = ("Before acting, read inbox/request.yaml, the task acceptance criteria, inbox/server-rules.md "
-                     "and inbox/reconciliation.md. Read the attached navigation and specialist guides. Use actor_list_skills and actor_load_skill for specific techniques. "
+                     "and inbox/reconciliation.md. Read the attached navigation and specialist guides. Use list_skills and load_skill for specific techniques. "
                      "Use the current task's coordinates and the live tool schemas. Check observed results "
                      "against the actual acceptance criteria before returning.\n\n")
             skill += "\n\n".join(path.read_text(encoding="utf-8") for path in dict.fromkeys(resources))
@@ -285,7 +287,9 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
                 config.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
                 agent_runtime = replace(runtime, agent_model=model, mcp_servers=servers)
                 from pm.llm.prompt_log import log_directory
-                driver = PmCoderDriver(log_root=log_directory() / "agents")
+                library = skill_library(LibraryId.SPECIALIST, gameplay=SkillCatalog.discover().entries,
+                                        selected=(request.specialist,))
+                driver = PmCoderDriver(log_root=log_directory() / "agents", skill_library=library)
                 recovery = gateway.gameplay.recovery_guidance()
                 actor_input = SpecialistRenderInput(skill, current_leaf, request.acceptance, initial["result"],
                     server_info["result"].get("server_rules", ""),

@@ -44,6 +44,8 @@ from workflows.minecraft_body.world_text import MinecraftToolResult, WorldObserv
 
 import httpx
 from pm_workflows.drivers import PmCoderDriver
+from pm_coder import skill_instructions
+from workflows.shared_skills.skill_library import LibraryId, skill_library
 from pm_workflows.inputs import InputError
 from pm_workflows.runtime import WorkflowTerminated
 
@@ -185,6 +187,8 @@ def split_tool_name(name: str, servers: list[str]) -> ToolName:
     stay distinct. A name without a server prefix is a built-in tool of the
     session and gets an empty server.
     """
+    if name in ("list_skills", "load_skill"):
+        return ToolName("", name)
     for server in sorted(servers, key=len, reverse=True):
         if name.startswith(server + "_"):
             return ToolName(server, name[len(server) + 1:])
@@ -434,27 +438,32 @@ def _execute(context: RoleContext, report: ToolCallReport, *, private: bool) -> 
                 reserved_output_tokens=connection.completion_token_limit)
             from workflows.assistant.session import PRIVATE_INSTRUCTIONS, private_session
             session_instructions = PRIVATE_INSTRUCTIONS if private else SKILL.read_text(encoding="utf-8")
-            session_instructions += "\nMCP suite status: " + ", ".join(suite_status)
+            library = skill_library(LibraryId.PRIVATE if private else LibraryId.TOOLS)
+            # Fit the instructions and seeded catalog here. The native session sends them once.
+            guidance = "\n\n".join((session_instructions, skill_instructions(library), library.listing()))
+            status = "MCP suite status: " + ", ".join(suite_status)
             if interrupted_at is not None:
-                session_instructions += ("\nResume the remaining body task from the retained world. "
-                    "Read current state before acting. Do not repeat a command with an uncertain outcome. "
-                    "Previous command receipts: " + str(environment.root / "scratch" / "actor-journal.jsonl"))
-                session_instructions += " Confirmed stop: " + interrupted_at.reading.summary()
+                status += ("\nResume the remaining body task from the retained world. "
+                    "Read current state before acting. Do not repeat a command with an uncertain outcome.")
+                if not private:
+                    status += "\nPrevious command receipts: " + str(environment.root / "scratch" / "actor-journal.jsonl")
+                status += "\nConfirmed stop: " + interrupted_at.reading.summary()
                 for effect in interrupted_at.uncertain_effects:
-                    session_instructions += "\n" + effect
+                    status += "\n" + effect
             if dead:
-                session_instructions += "\nUnavailable MCP services in this session: " + ", ".join(dead) + "."
+                status += "\nUnavailable MCP services in this session: " + ", ".join(dead) + "."
             render_input = ToolSessionRenderInput(request, report.instruction, tuple(servers),
-                "" if private else str(environment.root.resolve()), session_instructions)
+                "" if private else str(environment.root.resolve()), guidance, status)
             rendered = render_tool_session(render_input, settings)
             native_prompt = encode_native_tool_prompt(rendered)
             prompt = native_prompt.prompt
             if private:
                 session_result = asyncio.run(private_session(model, mcp_file, log_root, session_name + "_1",
-                    native_prompt, runtime, config.timeout_seconds))
+                    native_prompt, runtime, config.timeout_seconds, library))
             else:
                 agent_runtime = replace(runtime, agent_model=replace(model, enable_thinking=True))
-                driver = PmCoderDriver(log_root=log_root, timeout_seconds=config.timeout_seconds)
+                driver = PmCoderDriver(log_root=log_root, timeout_seconds=config.timeout_seconds,
+                                       skill_library=library)
                 session_result = driver.run_session(
                     run_id=session_name, attempt=1, skill=str(SKILL), prompt=prompt,
                     images=native_prompt.images,

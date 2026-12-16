@@ -78,8 +78,17 @@ This deadline is independent of the number of tools or actions.
 
 [`workflows.minecraft.skill_catalog.SkillCatalog`][] discovers `workflows/minecraft/skills/<name>/SKILL.md`.
 It uses pm-coder's skill parser on files supplied by PM. Managed sessions disable general workspace discovery.
-Both ordinary play and audited specialists can call `actor_list_skills` and `actor_load_skill` by name.
-An actor cannot pass a file path to the loader. No personal skill directory is required at runtime.
+Ordinary operators and audited specialists get a native pm-coder catalog before the first model call.
+The operator gets the planner's choices as full default guides. A specialist gets its specialty.
+Both can call `list_skills()` and `load_skill(name)`. The loader accepts exact catalog names only.
+Each task folder also contains ordinary UTF-8 files at `.agents/skills/<name>/SKILL.md`.
+Use `read` or the shell to inspect them. Edit the workflow source to change future sessions.
+The next session refreshes managed copies, removes retired copies and preserves independent files.
+If someone edited a managed copy directly, the conflict identifies the path to reconcile.
+
+The [shared library](codelets.md#companion-skill-libraries) also gives the project planner
+draft guidance and, when a memory service is present, the memory investigation guides.
+Selecting a guide never grants an extra world operation.
 
 To add a technique, create a directory whose lowercase name matches the skill name.
 Describe when to choose it, give actionable instructions, and include a check for success.

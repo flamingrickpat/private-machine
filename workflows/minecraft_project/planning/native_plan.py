@@ -15,6 +15,8 @@ from workflows.minecraft_project.planning.context_contracts import PlanningConte
 import json
 
 from pm.runs.draft_session import run_draft_session
+from workflows.minecraft.skill_catalog import SkillCatalog
+from workflows.shared_skills.skill_library import LibraryId, skill_library
 from pm.runs.role_runtime import PMWorkflowRuntime
 from pm.memory.agent_tools import MemoryReadSession, MemoryTraceFile
 from pm.memory.dependencies import SourceDependency
@@ -184,7 +186,10 @@ def plan_session(context: RoleContext, store: TreeStore, payload: PlanningContex
     # Each group receives a fresh grant. Native child processes receive only
     # its read listener. Cleanup revokes access before another group starts.
     with (memory if memory is not None else nullcontext()), session as model, inference_role(InferenceRole.Planner):
+        library = skill_library(LibraryId.PROJECT, gameplay=SkillCatalog.discover().entries,
+                                memory_available=memory is not None)
         result = run_draft_session(replace(runtime, agent_model=replace(model, enable_thinking=True)),
+            skill_library=library,
             run_id=context.task_id + "-" + name.replace("/", "-"), prompt=prompt, servers={"project_plan": server},
             validator=draft, artifact_dir=store.path_for(name + "/native"), memory=memory, budget=budget)
         dependencies = memory.inspected_sources() if memory is not None else ()

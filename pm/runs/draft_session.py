@@ -33,7 +33,7 @@ from pm.memory.agent_tools import MemoryReadSession
 from pm.memory.snapshot import GhostConflict
 
 if TYPE_CHECKING:
-    from pm_coder import SessionStore, Settings
+    from pm_coder import SessionStore, Settings, SkillLibrary
     from pydantic_ai import Agent
 
 T = TypeVar("T")
@@ -88,6 +88,7 @@ def run_draft_session(
     timeout_seconds: float = 7200,
     enable_write: bool = False,
     memory: MemoryReadSession | None = None,
+    skill_library: SkillLibrary | None = None,
     budget: SampleBudget | None = None,
 ) -> DraftSessionResult[T]:
     """Run scoped MCP tools and validate each completed native turn.
@@ -124,7 +125,7 @@ def run_draft_session(
         config = artifact_dir / "draft-mcp.json"
         config.write_text(json.dumps({"mcpServers": descriptors}, indent=2), encoding="utf-8")
         return asyncio.run(_run(runtime, runtime.agent_model, target, run_id, prompt, guarded_validator, config,
-                                artifact_dir, timeout_seconds, enable_write, budget))
+                                artifact_dir, timeout_seconds, enable_write, budget, skill_library))
 
 
 async def close_native_model(agent: Agent[None, str]) -> None:
@@ -141,7 +142,8 @@ async def close_native_model(agent: Agent[None, str]) -> None:
 
 async def _run(runtime: WorkflowRuntime, connection: AgentModel, target: AgentTarget, run_id: str, prompt: str,
                validator: DraftValidator[T], config: Path, artifact_dir: Path,
-               timeout_seconds: float, enable_write: bool, budget: SampleBudget | None) -> DraftSessionResult[T]:
+               timeout_seconds: float, enable_write: bool, budget: SampleBudget | None,
+               skill_library: SkillLibrary | None) -> DraftSessionResult[T]:
     """Watch cancellation and the deadline even while MCP is reconnecting."""
     from pm_coder import ModelRequestPolicy, SessionStore, build_agent, build_settings, discover_workspace
 
@@ -156,7 +158,8 @@ async def _run(runtime: WorkflowRuntime, connection: AgentModel, target: AgentTa
     settings = build_settings(cwd=target.cwd, base_url=connection.base_url,
         api_key=connection.api_key, model=connection.model, context_window=connection.context_window,
         enable_thinking=connection.enable_thinking, live_test=connection.live_test,
-        enable_write=enable_write, workspace_discovery=False, mcp_config=config, request_policy=policy)
+        enable_write=enable_write, workspace_discovery=False, mcp_config=config, request_policy=policy,
+        skill_library=skill_library)
     discovery = discover_workspace(settings)
     session = SessionStore.open(settings.cwd, run_id, log_root=log_directory() / "agents")
     session.context_window = settings.context_window

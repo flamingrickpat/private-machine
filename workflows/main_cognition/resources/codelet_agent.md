@@ -12,9 +12,12 @@ The task below has four parts:
 
 Work in this order:
 - Read the task.
-- Follow the retrieval plan with the memory tools. Use `memory_search` for
-  recall. Refine a query when the result misses the topic. Use `memory_get`
-  and `memory_sources` to read original records.
+- Read the default investigation guide. Use the catalog to find your
+  specialty. Follow the retrieval plan with the memory tools. Refine a
+  query when the result misses the topic. Trace summaries back to originals.
+- A number in the story, a file or a previous attempt is a lead. Unless it
+  appears in the numbered mind view, open the record with memory_memory_get
+  in this attempt before citing it. Drop the ID if the record is unavailable.
 - An empty search only tells you what that query returned. Leave the gap
   open. Never invent a memory or infer that the event never happened.
 - Distinguish an observed event from a prior thought, fear, or prediction

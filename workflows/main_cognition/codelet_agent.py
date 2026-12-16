@@ -36,6 +36,8 @@ from typing import TYPE_CHECKING
 
 from fastmcp import FastMCP
 from pm_workflows.drivers import PmCoderDriver
+from pm_coder import skill_instructions
+from workflows.shared_skills.skill_library import codelet_library
 from pm_workflows.python_role import RoleContext
 
 from pm.constants import CODELET_AGENT_TIMEOUT_SECONDS
@@ -185,7 +187,9 @@ class CodeletAgent:
                 with memory, session as model, serve_services({"memory": memory.server(), "mind": mind}) as servers:
                     config = context.kernel_data / f"codelet-{job.codelet}-mcp.json"
                     config.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+                    library = codelet_library(job.codelet)
                     driver = PmCoderDriver(log_root=log_directory() / "agents",
+                                           skill_library=library,
                                            timeout_seconds=CODELET_AGENT_TIMEOUT_SECONDS)
                     images: list[RecordImage] = []
                     texts = f"{job.story}\n{job.view}\n{job.instruction}"
@@ -195,7 +199,10 @@ class CodeletAgent:
                             raise ValueError(f"Native codelet references missing image {image_id}.")
                         images.append(image.model_copy(deep=True))
                     settings = model_session.render_settings()
-                    render_input = CodeletAgentRenderInput(job, SKILL.read_text(encoding="utf-8"), tuple(problems), tuple(images))
+                    # The driver sends the role and pm-coder supplies the defaults and first tool result.
+                    instructions = "\n\n".join((SKILL.read_text(encoding="utf-8"), skill_instructions(library),
+                                                library.listing()))
+                    render_input = CodeletAgentRenderInput(job, instructions, tuple(problems), tuple(images))
                     rendered = render_codelet_agent(render_input, settings)
                     try:
                         result = driver.run_session(

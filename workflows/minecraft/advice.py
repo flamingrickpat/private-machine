@@ -131,7 +131,6 @@ class AreaSurvey:
 
 def add_planning_tools(server: FastMCP, gateway: BodyGateway, allowed_tools: list[str]) -> None:
     """FastMCP registers local read-only helpers alongside the actor's current grant."""
-    SkillCatalog.discover().register(server)
     server.add_tool(Tool.from_function(RouteCheck(gateway).check, name="actor_check_route", output_schema=None))
     if not allowed_tools or "minecraft_analyze_area" in allowed_tools:
         server.add_tool(Tool.from_function(AreaSurvey(gateway).survey, name="actor_survey", output_schema=None))
@@ -190,9 +189,6 @@ class GameplayAdvice(Middleware):
         """Deliver the short PM instructions once when play crosses into a new specialty."""
         action = message.name
         arguments = message.arguments or {}
-        if action == "actor_load_skill":
-            self._shown.add(str(arguments.get("name")))
-            return ""
         if action == "actor_guidance":
             self._shown.add(str(arguments.get("topic")))
             return ""

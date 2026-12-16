@@ -18,6 +18,7 @@ class ToolSessionRenderInput:
     server_names: tuple[str, ...]
     work_root: str
     skill_text: str
+    service_status: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +78,8 @@ def render_tool_session(input: ToolSessionRenderInput, settings: RenderSettings)
             decisions.extend(EvidenceDecision(record_id, 100, record_id in seen, "captured conversation or thought"
                 if record_id in seen else "outside the fitted recent window") for record_id in context.shard_window.source_ids)
         lines.append("MCP servers: " + ", ".join(input.server_names) + ". Tool names use server_name prefixes.")
+        if input.service_status:
+            lines.append(input.service_status)
         lines.append("Ground external work in actual tool returns. Resolve a named site or object against its "
                      "original task and check it before acting. If its identity is ambiguous, inspect or report "
                      "the ambiguity. Keep the quantity collected separate from the total held. Report the "

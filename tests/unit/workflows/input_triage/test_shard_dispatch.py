@@ -275,8 +275,11 @@ class ShardDispatchTests(unittest.TestCase):
         self.speak(self.jesse, "A new subject.", "later")
         dispatch = owner.capture(self.ghost, {"_public_action_schema_id": action.id})  # pm-lint: allow PM005 -- supervisor launch arguments
         session = ToolCallRequest(run_id="worker", instruction=action.content, tool_call_context=dispatch.tool_call_context)
-        prompt = render_tool_session(ToolSessionRenderInput(session, action.content, ("notes",), "folder", "tool"),
+        prompt = render_tool_session(ToolSessionRenderInput(session, action.content, ("notes",), "folder", "tool",
+                                                           "Unavailable MCP services in this session: images."),
             RenderSettings(context_window=32000, reserved_output_tokens=4096, input_fraction=.8))
+        from workflows.tool_call.steps import encode_native_tool_prompt
+        self.assertIn("Unavailable MCP services in this session: images.", encode_native_tool_prompt(prompt).prompt)
         self.assertNotIn("A new subject.", prompt.raw_text)
         self.assertEqual(prompt.raw_text.count("Jesse: The notes are on the top shelf."), 1)
         self.assertEqual(prompt.raw_text.count("Can you check the notes?"), 1)

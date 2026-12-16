@@ -1,6 +1,12 @@
 {
-  "next_id": 35,
+  "next_id": 36,
   "cards": [
+    {
+      "id": 35,
+      "title": "Give each companion pm-coder session a scoped skill library",
+      "description": "See dev/work_items/companion-skills.md. Native tools, preloaded catalogs, file copies, memory graph guides and role-specific defaults.",
+      "status": "done"
+    },
     {
       "id": 34,
       "title": "Give ordinary Minecraft play a skill catalog and a choice of planning effort",

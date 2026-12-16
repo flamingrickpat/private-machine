@@ -3,12 +3,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from fastmcp import Client, FastMCP
 from pydantic import ValidationError
 
 from workflows.minecraft.advice import repair_feedback
 from workflows.minecraft.planning import PlayBrief, PlayPlan, Strategy
 from workflows.minecraft.skill_catalog import SkillCatalog
+from workflows.shared_skills.skill_library import LibraryId, skill_library
 from workflows.minecraft_project.acceptance import GoalEvidence
 
 
@@ -29,7 +29,7 @@ class GameplaySkillTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("'y': 65", instructions)
         self.assertIn(": air", instructions)
 
-    async def test_real_mcp_lists_and_loads_a_new_skill_without_host_discovery(self) -> None:
+    def test_native_library_lists_and_loads_a_new_skill_without_host_discovery(self) -> None:
         with TemporaryDirectory() as tmp:
             directory = Path(tmp) / "skills" / "gardens"
             directory.mkdir(parents=True)
@@ -38,17 +38,11 @@ class GameplaySkillTests(unittest.IsolatedAsyncioTestCase):
             outside = Path(tmp) / "SKILL.md"
             outside.write_text("Outside the catalog", encoding="utf-8")
             catalog = SkillCatalog.discover(directory.parent)
-            server = FastMCP("scoped-gameplay")
-            catalog.register(server)
-            async with Client(server) as client:
-                listing = await client.call_tool("actor_list_skills")
-                self.assertIn("gardens: Grow flowers.", str(listing.content))
-                result = await client.call_tool("actor_load_skill", {"name": "gardens"})  # pm-lint: allow PM005 -- MCP arguments
-                self.assertIn("Plant blue orchids.", str(result.content))
-                rejected = await client.call_tool("actor_load_skill", {"name": str(outside)},  # pm-lint: allow PM005 -- MCP arguments
-                                                  raise_on_error=False)
-                self.assertTrue(rejected.is_error)
-                self.assertNotIn("Outside the catalog", str(rejected.content))
+            library = skill_library(LibraryId.GAMEPLAY, gameplay=catalog.entries)
+            self.assertIn("gardens: Grow flowers.", library.listing())
+            self.assertIn("Plant blue orchids.", library.load("gardens"))
+            with self.assertRaises(ValueError):
+                library.load(str(outside))
 
     def test_planner_gets_default_and_every_description_but_only_requested_bodies(self) -> None:
         catalog = SkillCatalog.discover()
