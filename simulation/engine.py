@@ -448,7 +448,7 @@ class RunEngine:
         atomic_json(intent_path, {**intent, "status": "completed"})
 
     def pause(self, *, stop: bool = False) -> None:
-        """Request a boundary after current work finishes. Stop also permits resume.
+        """Pause drains admitted work. Stop interrupts it. Both permit resume.
 
         Any dashboard may read any run, but only the process that runs an
         attempt may pause it. When this process owns no live attempt, the
@@ -878,7 +878,7 @@ class RunEngine:
                     outcome = "incomplete"
                 if outcome == "completed" and set(self.state["facts"]) != {item.id for item in self.plan.facts}:
                     raise RuntimeError("The scenario ended without every mandatory fact.")
-                self._checkpoint(attempt)
+                self._checkpoint(attempt, stop=outcome == "stopped")
             except BaseException as error:
                 outcome = "failed"
                 self.state["failures"].append({"attempt": self.state["attempt"], "error": repr(error)})
@@ -907,15 +907,18 @@ class RunEngine:
                         atomic_json(self.root / "analysis-failure.json", {
                             "error": repr(error), "traceback": traceback.format_exc()})
 
-    def _checkpoint(self, attempt: Path) -> None:
+    def _checkpoint(self, attempt: Path, *, stop: bool = False) -> None:
         """Freeze every participant and the transit ledger at one clock barrier.
 
         Every participant is frozen and settled before any snapshot is taken, so
         the stored ghosts, clocks, and controller document describe one instant
         and a restore can resume the whole world without replaying speech.
+        Explicit stop fences and cancels all participants before waiting on
+        any of them. A pause or natural completion keeps its ordinary drain.
         """
+        path = "/control/stop-for-snapshot" if stop else "/control/freeze"
         for process in self.processes.values():
-            process.post("/control/freeze", {})
+            process.post(path, {})  # pm-lint: allow PM005 -- participant HTTP control request
         self.settle()
         snapshots: dict[str, dict[str, JsonValue]] = {}
         for participant in self.state["participants"]:

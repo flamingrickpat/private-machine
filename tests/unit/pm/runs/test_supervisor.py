@@ -88,7 +88,7 @@ class ManagedRunTests(unittest.TestCase):
             "                return (await client.call_tool('memory_search', {'query': 'copper lantern'})).data\n"
             "        with serve_services({'memory': memory.server()}) as endpoints:\n"
             "            result = asyncio.run(read(endpoints['memory']['url']))\n"
-            "        with context.runtime.managed_boundary.memory_guard(memory.accessed):\n"
+            "        with context.runtime.managed_boundary.memory_guard(memory.inspected_sources()):\n"
             "            report = {'search_text': result, 'read_ids': list(memory.accessed)}\n"
             "            context.runtime.environment.write_text('outbox/report.yaml', yaml.safe_dump(report))\n"
             "    return {'status': 'done', 'summary': 'Read the accepted owner.'}\n", encoding="utf-8")

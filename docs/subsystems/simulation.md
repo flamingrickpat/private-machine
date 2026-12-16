@@ -18,6 +18,16 @@ use the virtual clock while Minecraft runs on wall time. A coordinated
 checkpoint records the participants and the controller at a shared boundary.
 Frozen source files and model configuration hashes identify each attempt.
 
+**Pause** lets participants finish queued work before taking the checkpoint.
+**Stop** tells every participant to close intake, clear its in-memory queues and
+interrupt active work, including any Minecraft command. Workers release their
+resources before the controller saves the final clock and memory together.
+Stopping can still take time while an external request returns or memory is saved.
+The [run engine][simulation.engine.RunEngine] can resume either checkpoint.
+Accepted inputs and task receipts remain in memory. When a fresh attempt opens
+that history, PM cancels unfinished work, including parked tasks. It does not
+replay the interruption itself as a new event.
+
 The user actor writes one spoken message from the scene, its speaker’s public
 history and the latest exchange. The controller wraps the text and reviews its
 voice, identity and grounding before assigning a delivery ID. Reply timing is a
@@ -81,6 +91,19 @@ A scenario can also give it a goal and evidence to judge. The harness checks
 the agent's supporting quote against the candidate evidence. PM's own receipts
 establish the process exit, checkpoint integrity, and memory retention.
 [Run observer][simulation.observer.RunObserver]
+
+## A controller that stops advancing
+
+The participant checks the duration of a single control request independently of the launcher and the game.
+After ten minutes the [stall monitor][simulation.control_stall.ControlStall] writes thread locations beside the
+attempt's failure receipt. It takes another sample after a minute. A long model call alone can never cause
+automatic termination.
+
+If the same control waits on memory, a publisher waits on embedding and a caption worker waits for the store
+in both samples, the participant records the lock cycle and exits. This releases the held HTTP request so the
+controller can mark the attempt failed. Other waits leave diagnostic evidence for inspection. The monitor
+never starts a second owner. A supervising launcher or operator can resume a failed attempt through the
+normal run lock after checking the cause.
 
 ## Participant archives
 

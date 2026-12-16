@@ -224,7 +224,8 @@ class RuntimeControl:
                 return DeliveryState(present=record is not None, accepted=accepted,
                                      record_id=record.id if record is not None else None)
             if path in {"/control/advance", "/control/advance-step", "/control/send", "/control/snapshot"}:
-                if app.draining.is_set() or app.shutdown_event.is_set():
+                stopped_snapshot = path == "/control/snapshot" and app.frozen.is_set() and app.drained.is_set()
+                if app.shutdown_event.is_set() or (app.draining.is_set() and not stopped_snapshot):
                     raise ValueError("PM is shutting down.")
 
             if path in {"/control/advance", "/control/advance-step"}:

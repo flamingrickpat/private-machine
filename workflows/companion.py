@@ -601,7 +601,7 @@ def build_app(
         probe_timeout_seconds = loaded.minecraft.probe_timeout_seconds if loaded.minecraft is not None else None
         minecraft_config = loaded.minecraft
     specs = _managed_workflows(stage_model, context_embeddings, tool_call,
-                               enable_minecraft=enable_minecraft, shutdown=app.shutdown_event, minecraft_config=minecraft_config,
+                               enable_minecraft=enable_minecraft, shutdown=app.worker_stop, minecraft_config=minecraft_config,
                                memory_work=app.memory_work)
     body_transport = None
     if "minecraft" in specs:
@@ -621,6 +621,7 @@ def build_app(
         profiler=app.profiler,
         admission_closed=app.draining,
         checkpoint=app.frozen,
+        worker_stop=app.worker_stop,
         runtime_root=runtime_root,
         workflows=specs,
         clock=app.clock.monotonic,

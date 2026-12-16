@@ -217,6 +217,8 @@ class Application:
         self.modules = modules
         self.clock: vclock.SystemClock = clock if clock is not None else vclock.current_clock()
         self.shutdown_event = threading.Event()
+        # Workers can stop while the participant still serves a final snapshot.
+        self.worker_stop = threading.Event()
         self.error: BaseException | None = None
         self._error_lock = threading.Lock()
         self.stop_workers: Callable[[], None] | None = None
@@ -227,6 +229,7 @@ class Application:
         self._join_started = False
         self.drained = threading.Event()
         self.frozen = threading.Event()
+        self._checkpoint_hold = False
         self._drain_thread: threading.Thread | None = None
 
     def idle(self) -> bool:
@@ -235,6 +238,8 @@ class Application:
         Parked workflows do not count as runnable work. A due timer prevents
         virtual time advancement unless graceful shutdown already fenced it.
         """
+        if self._checkpoint_hold and not self.drained.is_set():
+            return False
         for module in self.modules:
             if module.working or module.mailbox.pending():
                 return False
@@ -247,22 +252,41 @@ class Application:
         """Whether owned work outside the bus can make progress."""
         return True
 
-    def request_shutdown(self) -> None:
+    def request_shutdown(self, *, stop_for_checkpoint: bool = False) -> None:
         """Close intake and finish admitted work in a separate thread.
 
         A normal stop has no elapsed-time limit. A runtime failure still uses
         immediate cancellation. Parked workflows retain their durable journals.
+
+        An explicit simulation stop cancels active work and discards volatile
+        queues at the admission boundary. Keep control available until the
+        controller collects the final snapshot and requests process shutdown.
         """
         with self.shutdown_request_lock:
             if self.draining.is_set() or self.shutdown_event.is_set():
+                if self._checkpoint_hold and not stop_for_checkpoint:
+                    self._checkpoint_hold = False
+                    if self.drained.is_set():
+                        self.shutdown_event.set()
                 return
             self.close_shutdown_intake()
             with self.admission_lock:
+                self._checkpoint_hold = stop_for_checkpoint
                 self.draining.set()
+                if stop_for_checkpoint:
+                    self.frozen.set()
+                    self.worker_stop.set()
+                    self.bus.disconnect()
                 self.capture_shutdown_admissions()
                 for module in self.modules:
                     module.draining = True
-                    module.mailbox.wake()
+                    if stop_for_checkpoint:
+                        module.stop()
+                        module.mailbox.close()
+                    else:
+                        module.mailbox.wake()
+            if stop_for_checkpoint:
+                self.cancel_workers()
             self._drain_thread = threading.Thread(target=self._drain, name="shutdown-drain", daemon=False)
             self._drain_thread.start()
 
@@ -325,8 +349,10 @@ class Application:
                 print(f"PM shutdown complete: checkpoint {ghost.checkpoint} ({time.monotonic() - started:.1f}s)", flush=True)
             else:
                 print("PM shutdown complete", flush=True)
-            self.drained.set()
-            self.shutdown_event.set()
+            with self.shutdown_request_lock:
+                self.drained.set()
+                if not self._checkpoint_hold:
+                    self.shutdown_event.set()
         except BaseException as error:
             self.on_error(error)
 
@@ -341,6 +367,7 @@ class Application:
         """Signal every module and owned worker without joining their threads."""
         if not self.shutdown_event.is_set():
             logger.info("Application shutdown requested")
+        self.worker_stop.set()
         self.shutdown_event.set()
         for module in self.modules:
             module.stop()
