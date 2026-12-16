@@ -63,6 +63,47 @@ class StoryContextBudgetTests(unittest.TestCase):
         self.assertIn("Observed inventory: one sand.", turns[-1].content.text)
         self.assertIn("Player request (running): Build a hut.", turns[-1].content.text)
 
+    def test_pending_action_survives_fitting_as_private_direction_and_review_context(self) -> None:
+        story = self.request([])
+        story.current_user_message = "Do you ever go out to look at the rain?"
+        story.prior_dialogue = [DialogueTurn(speaker="Spamuel", text="I came inside before it rained.", knoxel_id=19)]
+        story.selected_action = "Answer while the proposed work awaits a decision."
+        story.workflow_deferred = True
+        proposal = "Walk outside to answer from the field."
+        assert story.public_context is not None
+        story.public_context.deferred_action = proposal
+        story.input_budget_tokens = 4096
+        prompts = load_prompts()
+        fitted = select_story_prompt(story, prompts)
+        turns = build_story_messages(fitted.request, prompts)
+        self.assertEqual(turns[-1].role, Role.User)
+        self.assertIn(proposal, turns[-1].content.text)
+        self.assertIn("has not been carried out", turns[-1].content.text)
+        self.assertFalse(any(proposal in turn.content.text for turn in turns[:-1]))
+        context = fitted.request.public_context
+        assert context is not None
+        review = capture_claim_request("I stepped out. Rain on my face.", context, review_conversation(fitted.request), (), None)
+        assert review is not None
+        self.assertEqual(review.deferred_action, proposal)
+        self.assertFalse(review.selected_action)
+        self.assertFalse(any(proposal in fact.text for fact in review.facts))
+        draft = review.snapshot().candidates[-1]
+        self.assertTrue(draft.required)
+        self.assertIn(proposal, draft.turn.content.text)
+        self.assertIn("unsupported", draft.turn.content.text)
+        with self.assertRaisesRegex(ValueError, "deferred action"):
+            review.captured_snapshot("5")
+
+    def test_old_deferred_story_keeps_pending_status_without_inventing_a_specific_action(self) -> None:
+        story = self.request([])
+        story.workflow_deferred = True
+        prompts = load_prompts()
+        directive = build_story_messages(story, prompts)[-1].content.text
+        self.assertIn("awaiting a decision", directive)
+        story.workflow_deferred = False
+        ordinary = build_story_messages(story, prompts)
+        self.assertNotIn("awaiting a decision", ordinary[-1].content.text)
+
     def test_every_recipe_keeps_all_speakers_and_only_real_words_in_assistant_turns(self) -> None:
         request = self.request([])
         request.prior_dialogue = [

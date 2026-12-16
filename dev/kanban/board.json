@@ -28,7 +28,7 @@
     {
       "id": 29,
       "title": "Carry visual observations into speech and review through shared record media",
-      "description": "Optional bodies publish image-bearing knoxels. Writers and reviewers share bounded previews. Jesse stays in phone chat. Verified on the archived water incident, a real body, an unrelated camera and a browser paste. See dev/work_items/visual-observations.md.",
+      "description": "Optional bodies publish image-bearing knoxels. Writers and reviewers share bounded previews. Jesse stays in phone chat. Verified on the archived water incident, a real body, an unrelated camera and a browser paste. The December 16 replay also checks direct camera captures against the cycle picture. See dev/work_items/visual-observations.md.",
       "status": "done"
     },
     {
@@ -40,7 +40,7 @@
     {
       "id": 27,
       "title": "Harden the public speech reviewer against missed material claims",
-      "description": "Reviewed 560 requests with three matched Qwen draws per policy. The v5 critic caught more material errors overall. Reserved archive detection stayed flat and the blind writer comparison was nearly even. See dev/work_items/speech-reliability.md and local artifacts commit 83d1209.",
+      "description": "Reviewed 560 requests with three matched Qwen draws per policy. The v5 critic caught more material errors overall. Reserved archive detection stayed flat and the blind writer comparison was nearly even. The December 16 follow-up carries pending work to Story and both reviewers. See dev/work_items/speech-reliability.md and local artifacts commit 83d1209.",
       "status": "done"
     },
     {

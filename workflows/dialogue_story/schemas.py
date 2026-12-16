@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal, NotRequired
 
-from pm.records.media import RecordImage
+from pm.records.media import IMAGE_TAG, RecordImage
 from pm.llm.generation import GenerationSettings
 from pydantic import BaseModel, ConfigDict, Field, with_config
 from pm.context_render.budget import SelectionReceipt
@@ -139,6 +139,16 @@ class StoryRequest(BaseModel):
     public_context: PublicContext | None = None
     input_budget_tokens: int | None = Field(default=None, gt=0, description="Conservative ceiling for the complete rendered prompt, when supplied by the runtime.")
     required_evidence_ids: tuple[int, ...] = Field(default=(), description="Evidence the reviewer must retain because it was supplied to speech generation.")
+
+    @property
+    def pending_work(self) -> str:
+        """Recover the private proposal without turning its words into a media grant."""
+        if self.public_context is not None and self.public_context.deferred_action:
+            return IMAGE_TAG.sub("[picture reference]", self.public_context.deferred_action)
+        if self.workflow_deferred:
+            # Earlier Story captures saved only the split between work and speech.
+            return "The proposed work in this exchange"
+        return ""
 
 
 def _unseeded(value: int | None) -> bool:

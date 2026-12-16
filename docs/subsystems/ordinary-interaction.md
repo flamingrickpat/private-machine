@@ -43,6 +43,10 @@ Each managed workflow can opt into routine admission.
 When a partner directly requests an opted-in task, main cognition can check and accept the selected route at the ordinary interaction commit.
 The acceptance retains the source exchange, chosen workflow, and action identity.
 For a combined work-and-reply route that needs reconsideration, the same commit creates a Story reply and records the pending work. Story can answer the partner while main cognition considers the work. An admitted task can answer an independent question in its admission reply and report verified results later.
+The [interaction host][workflows.interaction.host.Interaction.accept_selection] retains the exact proposed
+move in the speech dispatch. The [public context][workflows.public_speech.public_context.build_public_context]
+checks it against the stored choice on delivery. The proposal stays separate from both the chosen reply and
+any evidence that a worker acted. [Story and its reviewers](story-speech.md) see the same distinction.
 Quiet selection creates no permanent silence rule or replacement intention.
 Partner availability remains an inference from evidence, without a conversational permission agent.
 

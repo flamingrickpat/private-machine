@@ -46,6 +46,20 @@ class GradedClaimReviewTests(unittest.TestCase):
         answer = ClaimAnswer.model_validate_json(raw, context=self.grant)
         return ClaimReading(build_id, answer, 1)
 
+    def test_confirmed_pending_action_gets_private_repair_without_repeating_the_proposal(self) -> None:
+        self.request.deferred_action = "Build the watchtower and report the view."
+        first = self.reading("unsupported", 3)
+        alone = ClaimDecision(self.request, first)
+        self.assertFalse(alone.confirmed)
+        accepted = ClaimDecision(self.request, first, self.reading("clear", 0, build_id="second"))
+        self.assertFalse(accepted.confirmed)
+        both = ClaimDecision(self.request, first, self.reading("unsupported", 3, build_id="second"))
+        review = publication_review(both)
+        self.assertEqual(review.judgment, "block")
+        self.assertIn("still undecided", review.director_notes[0])
+        self.assertNotIn(self.request.deferred_action, review.director_notes[0])
+        self.assertNotIn("I built a tower", review.director_notes[0])
+
     def test_latest_question_is_required_and_no_thought_counts_as_dialogue(self) -> None:
         context = PublicContext(companion_name="Spamuel", partner_name="Jesse", user_name="Jesse")
         request = capture_claim_request("I chose west.", context, (

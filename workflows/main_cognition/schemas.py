@@ -14,6 +14,7 @@ from pm.context_render.window import ShardContextWindow, WindowReceipt
 from pm.memory.reconsolidation.coordination import ReconsolidationMode
 
 from enum import StrEnum
+from operator import not_
 from typing import Annotated, Literal, Self
 from workflows.public_speech.task_receipts import TaskReceipt, read_optional_task_receipt
 
@@ -244,6 +245,8 @@ class ActionRequest(BaseModel):
     recovery_outcome: str = ""
     action_origin: ActionOrigin = "main"
     workflow_deferred: bool = False
+    deferred_action: str = Field(default="", exclude_if=not_,
+        description="Proposed work left to main cognition. Only the conversational reply was dispatched.")
     interaction_selection_id: str = ""
     interaction_dependencies: WorkDependencies | None = None
     conversation_frontier: ConversationFrontier | None = None

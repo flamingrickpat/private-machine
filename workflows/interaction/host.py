@@ -490,6 +490,8 @@ class Interaction(CognitiveWorkflow):
                                                          "classified_minecraft_source_id": None})
             if (receipt.outcome == InteractionOutcome.Reconsider and receipt.route is not None
                     and receipt.route.action_type == "ToolCallAndReply"):
+                if not receipt.decision.variants or not receipt.decision.variants[0].strip():
+                    raise ValueError("A combined reply awaiting reconsideration needs its proposed action.")
                 group = prepare_work(self._request).state.stimulus_groups[0]
                 reply = ActionDispatch(action_id=receipt.selection_id + ":reply", workflow_name="dialogue_story",
                     action_type="Reply", content="Answer the partner while the proposed work awaits a decision.",
@@ -524,6 +526,7 @@ class Interaction(CognitiveWorkflow):
                     conversation_frontier=receipt.dependencies.conversation_frontier,
                     answer_ids=dispatch.answer_ids,
                     workflow_deferred=receipt.reconsider_after_reply,
+                    deferred_action=receipt.decision.variants[0] if receipt.reconsider_after_reply else "",
                     interaction_dependencies=receipt.dependencies, entity_contexts=list(receipt.dependencies.entity_contexts))
                 action = batch.create(ActionSchemaRecord(content=dispatch.content, action_type=ActionType(dispatch.action_type),
                     scope=scope, intention_ids=list(self._request.intention_ids),

@@ -397,7 +397,13 @@ def publication_review(decision: ClaimDecision) -> SpeechReview:
     cited_body = decision.request.body_snapshot and any(
         reading.kind == FindingKind.Contradiction and reading.source == "E1" for reading in (answer, second.answer)
     )
-    if result.false_task_result and (decision.request.measured_reply or cited_body):
+    if result.false_task_result and decision.request.deferred_action:
+        direction = (
+            "Answer the conversational question in your own voice. The proposed work is still undecided. "
+            "Keep any new action in the future. Speak from the last confirmed situation without inventing "
+            "a result, a new observation or a promise to act."
+        )
+    elif result.false_task_result and (decision.request.measured_reply or cited_body):
         direction = (
             "Answer only the newest question as a friend in ONE short spoken sentence. Your answer must still "
             "be true if nothing else happened and no further inspection was possible. Do not narrate a new "

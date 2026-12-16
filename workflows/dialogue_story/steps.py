@@ -197,8 +197,6 @@ def build_directive_text(request: StoryRequest, prompts: StoryPrompts) -> str:
     names = PromptNames(request.companion_name, request.partner_name)
     context = request.public_context
     directive = [_section(prompts["time_title"], time_lines(request.now, request.prior_dialogue, prompts, names))]
-    if request.workflow_deferred:
-        directive.append("The requested work is pending a decision. Answer the conversational part of the latest message.")
     if context is None:
         abilities = [*request.supported_capabilities, *request.capability_notes]
         abilities.extend(f"Cannot: {ability}" for ability in request.unsupported_capabilities)
@@ -231,6 +229,13 @@ def build_directive_text(request: StoryRequest, prompts: StoryPrompts) -> str:
     if context is not None and context.shard_window is not None and context.shard_window.thoughts:
         directive.append(context.shard_window.render_thoughts())
         directive.append(thought_direction(context))
+    if request.pending_work:
+        directive.append(
+            f"Private proposal awaiting a decision: {request.pending_work!r}\n"
+            "The new work in this proposal has not been carried out. This turn is for speaking only. "
+            "Answer from where you already are. You can say what you usually do, what happened earlier, "
+            "or what you might do. Do not narrate a new action or describe the view or result it would give you."
+        )
     directive.append(prompts["continue_directive"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip())
     return "\n\n".join(part for part in directive if part)
 
@@ -534,6 +539,9 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
     planned = select_story_prompt(packet, prompts, settings=generate.settings)
     original = render_story_selection(packet, planned, generate.settings)
     context = review_deps.context or planned.request.public_context or review_context(request)
+    if request.pending_work and not context.deferred_action:
+        context = context.model_copy()
+        context.deferred_action = request.pending_work
     conversation = list(review_deps.conversation) if review_deps.conversation else review_conversation(planned.request)
     director_notes: tuple[str, ...] = ()
     prefill = ""  # The interleaved layout has no assistant prefill.

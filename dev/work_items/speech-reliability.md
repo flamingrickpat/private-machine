@@ -1,5 +1,25 @@
 # K027 · Public speech reliability
 
+## Pending work on 16 December
+
+The proposed outdoor walk in the vision run (#11983) did not start. The earlier walk to inspect
+the saplings was real. Story said the new walk had happened (#11987) and the original review
+cleared it. The interaction receipt retained the proposed move, while the speech dispatch had
+only a generic pending flag. The dispatch now carries the first selected action separately
+from the speech instruction. It survives the stored-choice check, Story fitting and both
+claim readings. Repair remains a private instruction. The veto still needs two readings.
+
+The three archived deferred exchanges fit at both 32K and 64K. All 114 saved claim and
+confirmation snapshots checked against their original inputs. On 18 matched live OpenRouter
+Qwen4 35B A3B reviews with the original drafts and evidence, the old context caught the invented
+walk once in three draws. With the proposal it was blocked three times, on line one each time.
+All six harmless draws passed under both conditions. This tests one failure and two controls,
+not the general accuracy of the reviewer. Two fresh Story draws with the corrected camera pair
+and proposal distinguished the dry outing from staying in during the rain. Both passed on the first attempt.
+
+See `.runtime/vision1216/fixes/`, including `deferred-replay.json`, `historical-claims/summary.json`
+and `historical-writer/`. These targeted replays did not start a new simulation or evaluate a local model.
+
 ## Design and verification plan
 
 In the [December audit](minecraft-shard-audit.md), the live gate intercepted 7 of 39 material drafts. The first reading missed 20. The published reply can still fail after a correct veto.

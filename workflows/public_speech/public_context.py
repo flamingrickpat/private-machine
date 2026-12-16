@@ -105,6 +105,8 @@ class StoredChoice(BaseModel):
     """Read the original grants without requiring older dispatches to parse as fresh requests."""
 
     plan: ActionPlan | None = Field(default=None, validation_alias=AliasPath("dispatch_payload", "plan"))
+    workflow_deferred: bool = Field(default=False, validation_alias=AliasPath("dispatch_payload", "workflow_deferred"))
+    deferred_action: str = Field(default="", validation_alias=AliasPath("dispatch_payload", "deferred_action"))
     dependencies: WorkDependencies | None = Field(
         default=None, validation_alias=AliasPath("dispatch_payload", "interaction_dependencies"))
     partner_id: int | None = Field(default=None, validation_alias=AliasPath("dispatch_payload", "partner_entity_id"))
@@ -277,6 +279,8 @@ class PublicContext(BaseModel):
         description="Similar tool pictures including additional tags carried by the transcript or shard.")
     recent_outcomes: tuple[EvidenceItem, ...] = ()
     action_plan: ActionPlan | None = None
+    deferred_action: str = Field(default="", exclude_if=not_,
+        description="Private proposal for this exchange, separate from the selected speech and all worker reports.")
     shard_story: str = ""
     shard_story_ids: tuple[int, ...] = ()
     shard_lines: tuple[ShardStoryLine, ...] = ()
@@ -425,7 +429,8 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
     stored = StoredChoice.model_validate(action.metadata) if action is not None else StoredChoice()
     action_plan = stored.plan
     if action is not None:
-        if stored.plan != request.plan or stored.dependencies != request.interaction_dependencies:
+        if (stored.plan != request.plan or stored.dependencies != request.interaction_dependencies
+                or stored.workflow_deferred != request.workflow_deferred or stored.deferred_action != request.deferred_action):
             raise InteractionContextChanged("The requested action differs from the original private choice.")
         directed = stored.plan is not None or stored.dependencies is not None or metadata.presentation.mode == "deceive"
         if directed and (stored.partner_id != request.partner_entity_id or stored.partner_name != request.partner_name):
@@ -726,6 +731,7 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         character=ghost.get_simple_character_story_block(), affect=str(affect), feelings=feelings,
         regulation=regulation,
         goals=active_goal_texts(view)[:12], action_plan=action_plan,
+        deferred_action=stored.deferred_action,
         memories=[item.text for item in originals],
         evidence=originals, observations=observations, recent_outcomes=tuple(outcomes),
         camera_checked_at=camera_checked_at if reserved else None,

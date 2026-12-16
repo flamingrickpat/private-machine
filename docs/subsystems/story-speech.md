@@ -108,6 +108,15 @@ an unknown capture time. A historical picture can support a memory of the view. 
 the scene needs fresh evidence. A repeated frame may reuse a model caption while retaining its own provenance.
 The reviewer reads the same time distinctions. A failed or busy camera yields no new observation.
 
+An ordinary conversation can prompt the companion to consider doing something while it answers.
+For example, someone might ask whether the companion ever walks outside in the rain.
+An earlier walk in clear weather supports a memory of that walk. Reporting a new trip into the rain
+requires evidence of the new action. When [ordinary interaction](ordinary-interaction.md) defers the work,
+[Story's final private direction][workflows.dialogue_story.steps.build_directive_text] names the proposal
+and keeps the speaker at the last confirmed situation. Both reviewers see the proposal beside the draft.
+It supplies no factual citation or permission to deceive. A habit, a possible plan or an earlier confirmed
+result can still be described. The normal agreement rule applies to any requested rewrite.
+
 Story and Assistant share a [publication decision][workflows.public_speech.speech_review.publication_review]. A greeting can pass immediately. For other drafts the host numbers the speaker's words, labels the observations and receipts with E, and labels public speech with D.
 Review requires the current question and offers the writer's fitted spoken history with source IDs. Recent lines have priority when the review budget is tight. Private thoughts stay out of that conversation. [ClaimRequest][workflows.public_speech.claim_review.ClaimRequest] verifies older captures with their original renderer before replay.
 
