@@ -10,7 +10,6 @@ from typing import Literal
 from fastmcp.tools import Tool
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from pm_workflows.drivers import PmCoderDriver
-from workflows.shared_skills.skill_library import LibraryId, skill_library
 from pm_workflows.python_role import RoleContext
 
 from pm.utils.llm_validation import format_error
@@ -232,16 +231,13 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                     persona = request.persona_context
                     environment.write_text(f"scratch/goal-persona-{attempt}.json", persona.model_dump_json())  # pm-lint: allow PM007 -- archived request on disk
                     plan = advice.plan
-                    library = skill_library(LibraryId.GAMEPLAY, gameplay=advice.planner.catalog.entries,
-                                            selected=plan.brief.skills)
-                    driver = PmCoderDriver(log_root=log_directory() / "agents", skill_library=library)
+                    driver = PmCoderDriver(log_root=log_directory() / "agents", skill_library=advice.start_turns())
                     prompt = (worker_guidance + "\n" + persona.orientation() + "\n"
                               + render_goal(request.goal, gateway.revision, request.original_request)
                               + "\nObserved world\n" + render_world_observation(current)
                               + "\n" + plan.instructions() + feedback)
                     turn_revision = gateway.revision
                     gateway.worker_frames.clear()
-                    advice.start_turns()
                     result = driver.run_session(run_id=context.task_id + "-body", attempt=attempt,
                         skill=str(operator.with_name("play.md")), prompt=prompt, work_dir=context.workspace,
                         runtime=actor_runtime,

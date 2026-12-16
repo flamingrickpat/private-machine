@@ -6,7 +6,7 @@ the character, written for the story writer.
 The task below has four parts:
 1. The story so far, with the character card and the character's feeling.
 2. The thoughts that are active in the character's mind now. Each line has
-   an id. The `mind_view` tool returns the same lines.
+   an id. The `mind_mind_view` tool returns the same lines.
 3. Your mechanism: its name, description, and instructions.
 4. A retrieval plan. It says what to look for in the character's memory.
 

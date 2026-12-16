@@ -19,7 +19,7 @@ from typing import Any, Literal
 from pm_workflows.python_role import RoleContext
 from pm_workflows.drivers import PmCoderDriver
 from workflows.minecraft.skill_catalog import SkillCatalog
-from workflows.shared_skills.skill_library import LibraryId, skill_library
+from workflows.shared_skills.skill_library import LibraryId, reserve_skill_context, skill_library
 
 from workflows.minecraft_body.gateway import BodyGateway, READ_TOOLS
 from workflows.minecraft_body.episode_artifact import write_episode_world
@@ -295,7 +295,7 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
                     server_info["result"].get("server_rules", ""),
                     RecoveryFacts.model_validate(recovery) if recovery is not None else None, reconciliation_input,
                     request.persona_context)
-                actor_prompt = render_specialist(actor_input, settings)
+                actor_prompt = render_specialist(actor_input, reserve_skill_context(settings, library))
                 result = driver.run_session(run_id=context.task_id + "-actor", attempt=1,
                     skill=str(skill_path), prompt=actor_prompt.turns[1].content.text,
                     work_dir=context.workspace, runtime=agent_runtime, mcp_config=config,

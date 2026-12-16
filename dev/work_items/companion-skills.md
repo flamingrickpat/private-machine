@@ -20,3 +20,17 @@ The pm-coder suite passed 160 offline tests. The pm-workflows suite passed 208 t
 Two live local Basalt codelet probes answered the same question about an earlier creative disagreement. Both cited accessible evidence on the first attempt. Only the explicit graph request led to an incoming edge traversal and a source read. The other run found the original record through lexical search. The native private assistant used its effect guide, inspected the record and distinguished a possible delivery from a confirmed one. It created no task-folder skill tree.
 
 The probes demonstrate access and evidence handling on these examples. They do not measure an improvement in retry rate or gameplay quality.
+
+## Local Minecraft check on 89ad32df
+
+The fresh `skills-1216-jesse-spamuel-minecraft` run used the canon checkpoint, four local Basalt slots and five times the normal clock rate. Only the frozen triage copy used high reasoning effort. The first operator opened a 16-guide catalog. The planner picked forestry, architecture and builder. All deployed physical files matched the sources. The transcript contained the seeded catalog, three defaults and automatic field notes. The operator made no explicit native load in that session.
+
+In task `84c6f33c619d4b3b8078166cfc20631d`, harvest receipt 14 reported a route failure together with six logs collected. The next walk ended at Y=59 under the village. The worker spent all its timber climbing, confused two adjacent columns at negative Z and tried jumping with a solid ceiling above its head. It eventually reported the block honestly. The public dialogue confused pigs with pink sheep and later claimed to be above ground while still in the shaft. Two images were present in that story attempt. Contact with solid ground, biome, daylight and nearby entity measurements did not establish a surface view.
+
+On the next public answer the companion correctly reported remaining in the shaft. At that point the server still measured full health, five dirt and the same position.
+
+PM 1.3.1 updates the navigation and forestry guides, clarifies the observation labels at the body boundary and gives more precise diagnosis instructions. It also accounts for skill tokens in the specialist and planner budgets, tracks explicit native guide loads in operator advice and includes pm-coder 0.11.1 for interrupted deployments. These changes followed the frozen simulation. A new play session must establish whether they help the avatar get out.
+
+On the follow-up, 164 pm-coder checks passed, as did 204 offline pm-workflows checks and 60 focused PM checks.
+
+The simulation stopped after 15 minutes, nine messages and zero controller failures. The server saved all dimensions and shut down. A read-only local Basalt replay on the installed patch explicitly requested the navigator guide. The answer floored Z to -3, identified the jump obstruction, suggested looking for a level passage and cited the fresh observation. That example appears in the guide. It verifies delivery and application on a known case. No live escape was attempted with the patch.

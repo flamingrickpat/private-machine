@@ -16,7 +16,7 @@ import json
 
 from pm.runs.draft_session import run_draft_session
 from workflows.minecraft.skill_catalog import SkillCatalog
-from workflows.shared_skills.skill_library import LibraryId, skill_library
+from workflows.shared_skills.skill_library import LibraryId, reserve_skill_context, skill_library
 from pm.runs.role_runtime import PMWorkflowRuntime
 from pm.memory.agent_tools import MemoryReadSession, MemoryTraceFile
 from pm.memory.dependencies import SourceDependency
@@ -124,7 +124,9 @@ def plan_session(context: RoleContext, store: TreeStore, payload: PlanningContex
     selected_context.context_archive = ArchiveReference(original_receipt=archive, catalog_source=archive)
 
     session_model = role_model(runtime)
-    render_settings = session_model.render_settings()
+    library = skill_library(LibraryId.PROJECT, gameplay=SkillCatalog.discover().entries,
+                            memory_available=isinstance(runtime, PMWorkflowRuntime) and runtime.memory_context is not None)
+    render_settings = reserve_skill_context(session_model.render_settings(), library)
     context_input = ProjectDecisionRenderInput("Minecraft native context",
         "Read these original task facts and technical operands.", (), context=selected_context, native=True)
     tools = NativePlanningTools(boundary, session_model, render_settings, context_input, sources)
@@ -186,8 +188,6 @@ def plan_session(context: RoleContext, store: TreeStore, payload: PlanningContex
     # Each group receives a fresh grant. Native child processes receive only
     # its read listener. Cleanup revokes access before another group starts.
     with (memory if memory is not None else nullcontext()), session as model, inference_role(InferenceRole.Planner):
-        library = skill_library(LibraryId.PROJECT, gameplay=SkillCatalog.discover().entries,
-                                memory_available=memory is not None)
         result = run_draft_session(replace(runtime, agent_model=replace(model, enable_thinking=True)),
             skill_library=library,
             run_id=context.task_id + "-" + name.replace("/", "-"), prompt=prompt, servers={"project_plan": server},

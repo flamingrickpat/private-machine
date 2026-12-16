@@ -15,6 +15,7 @@ from workflows.minecraft_body.world_text import (
     BodyReading,
     InspectedBlock,
     NearbyBlock,
+    NearbyEntity,
     StopObservation,
     WorldCamera,
     WorldObservation,
@@ -68,6 +69,17 @@ class StopSpeechTests(unittest.TestCase):
         ground = InspectedBlock(position=Point(x=-20, y=60, z=18), block_name="sand")
         self.stop.ground = ground
         self.assertIn("Block directly below the body cell: sand at (-20, 60, 18)", self.stop.description())
+
+    def test_support_and_nearby_entities_do_not_establish_a_surface_view(self) -> None:
+        reading = self.stop.reading
+        reading.observation.nearby_entities = (
+            NearbyEntity(entity_id=39, entity_type="horse", position=WorldPosition(x=-19, y=65, z=18), distance=4.1),
+        )
+        text = render_world_observation(reading.observation)
+        self.assertIn("foot contact with support=True", text)
+        self.assertIn("also apply underground", text)
+        self.assertIn("1 horse", reading.summary())
+        self.assertIn("behind walls", reading.summary())
 
     def test_numeric_claims_allow_rounded_feet_and_the_actual_cell(self) -> None:
         for line in ("Stopped at (-19.5, 61, 18.86).", "Coordinates minus-19.5, y-level 61, z 18.86.",

@@ -11,7 +11,11 @@ from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
 
-from pm_coder import SkillLibrary, SkillText, find_skill
+from pm_coder import SkillLibrary, SkillText, find_skill, skill_instructions
+
+from pm.context_render.budget import TokenEstimator
+from pm.context_render.prompt import RenderSettings
+from pm.context_render.turns import Role, Turn
 
 
 class LibraryId(StrEnum):
@@ -58,6 +62,18 @@ def shared(name: str) -> SkillText:
 def codelet_library(name: str) -> SkillLibrary:
     """Any new agentic codelet starts with the shared memory investigation guides."""
     return skill_library(CODELETS.get(name, LibraryId.MEMORY))
+
+
+def reserve_skill_context(settings: RenderSettings, library: SkillLibrary) -> RenderSettings:
+    """Reserve the native instructions and opening catalog before fitting task evidence."""
+    estimator = TokenEstimator(estimate_factor=settings.estimate_factor)
+    catalog = (Turn(Role.System, skill_instructions(library)),
+               Turn(Role.Assistant, "list_skills()"),
+               Turn(Role.Tool, library.listing(), tool_call_id="pmcatalog", name="list_skills"))
+    allowance = estimator.estimate(catalog) - estimator.estimate(()) + 1
+    return RenderSettings(context_window=settings.context_window, input_fraction=settings.input_fraction,
+        reserved_output_tokens=settings.reserved_output_tokens, protocol_tokens=settings.protocol_tokens + allowance,
+        correction_tokens=settings.correction_tokens, estimate_factor=settings.estimate_factor)
 
 
 def skill_library(role: LibraryId, *, gameplay: Sequence[SkillText] = (), selected: Sequence[str] = (),

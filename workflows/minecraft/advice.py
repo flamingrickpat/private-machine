@@ -7,16 +7,19 @@ The operator can always use the underlying gameplay tools directly.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 
 from fastmcp import FastMCP
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import Tool, ToolResult
 from mcp.types import CallToolRequestParams, TextContent
+from pm_coder import SkillLibrary
 from pydantic import BaseModel, JsonValue
 
 from pm.llm.concurrency import InferenceRole, inference_role
 from workflows.minecraft.host import MinecraftContextOwner
 from workflows.minecraft.skill_catalog import SkillCatalog
+from workflows.shared_skills.skill_library import LibraryId, skill_library
 from workflows.minecraft_project.acceptance import GoalEvidence
 from workflows.minecraft.planning import PLAN_PATH, PlayPlan, PlayPlanner
 from workflows.minecraft_body.gateway import BodyGateway, READ_TOOLS
@@ -138,6 +141,18 @@ def add_planning_tools(server: FastMCP, gateway: BodyGateway, allowed_tools: lis
         server.add_tool(Tool.from_function(house_layout, name="actor_house_layout", output_schema=None))
 
 
+@dataclass(frozen=True)
+class OperatorLibrary(SkillLibrary):
+    """Share the guides shown in one turn sequence with its MCP advice."""
+
+    shown: set[str] = field(compare=False, repr=False)
+
+    def load(self, name: str) -> str:
+        content = super().load(name)
+        self.shown.add(name)
+        return content
+
+
 class GameplayAdvice(Middleware):
     """Keep guide selection and an operator-initiated revision of the plan in one session."""
 
@@ -148,9 +163,12 @@ class GameplayAdvice(Middleware):
         self._serial = asyncio.Lock()
         self._shown: set[str] = set()
 
-    def start_turns(self) -> None:
-        """A new native session sees only the guide explicitly prepended on its first turn."""
-        self._shown = set(self.plan.brief.skills)
+    def start_turns(self) -> OperatorLibrary:
+        """Only offer new field notes after defaults and explicit native loads."""
+        library = skill_library(LibraryId.GAMEPLAY, gameplay=self.planner.catalog.entries,
+                                selected=self.plan.brief.skills)
+        self._shown = {guide.name for guide in library.skills if guide.default}
+        return OperatorLibrary(library.identifier, library.skills, self._shown)
 
     def refresh(self, world: WorldObservation, discovery: str = "") -> bool:
         """Discard superseded advice before the actor sees or uses it."""

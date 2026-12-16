@@ -405,6 +405,12 @@ class BodyGateway:
                  recovery_action: bool = False) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- diagnostic tool response
         """Bind fresh diagnostic evidence to one concrete next action.
 
+        After the latest failure call minecraft_observe and copy its
+        journal_sequence into evidence_sequences. A turn, jump, build or
+        failed walk is an action and cannot supply a read sequence. Make
+        any preparations first. After approval, immediately call next_tool
+        with exactly next_arguments.
+
         This private tool sends no world command. Recovery actions require an
         explicit safety reason. The journal retains both failures and diagnosis.
         """

@@ -35,7 +35,9 @@ Keep private context private. Do not search unrelated files or past chat logs or
   If stock runs short, simplify or move away from the village to find natural resources.
 - After a failed route or death, check position, inventory and hazards. Choose a reachable
   alternative. Move to new terrain before repeating an empty resource search.
-  Use actor_diagnose when requested. A refused action did not happen. Don't retry it for a report.
+  If stuck below ground, follow the navigator guide before spending blocks. Use actor_diagnose
+  when requested. Cite the journal_sequence of a fresh minecraft_observe after the failure.
+  Make the permitted action your very next call. A refused action did not happen.
 - Use actor_milestone after gathering supplies or completing the first wall. Cite the successful
   journal sequences. Never claim placement from the plan alone. When a history question accompanies a world
   action, do the action first unless it depends on the answer or the player asked otherwise.

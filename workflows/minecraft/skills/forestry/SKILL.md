@@ -13,7 +13,7 @@ Use minecraft_mine_block on timber only for an intentional alteration or repair.
 When one tree runs out, walk away from the village toward a second leafy canopy
 and try automatic harvesting again.
 
-After a failed harvest, relocate to natural terrain. Never mine village paths, `dirt_path`, cobblestone edges or building blocks for tools, steps or temporary scaffolding. Leave a difficult tree standing if the approach would damage the village.
+After a failed harvest, check the inventory delta before moving. A `no_path` can occur **after** collecting logs. Keep the gain. If you already have enough, return by the known route. Choose another natural tree only if more timber is needed. Never mine village paths, `dirt_path`, cobblestone edges or building blocks for tools, steps or temporary scaffolding. Leave a difficult tree standing if the approach would damage the village.
 
 1. Check `minecraft_count_inventory` for the requested species. Separate logs needed intact for posts or charcoal from logs available for planks. Check the yield with `minecraft_recipe_search`.
 2. Look for crowns with `minecraft_find_block(pattern="*_leaves")`. Walk toward a stand away from homes and fields, then search for matching logs. A nearby oak log may be a doorway post or farm border.

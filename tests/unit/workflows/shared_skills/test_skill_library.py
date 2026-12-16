@@ -2,10 +2,12 @@
 from unittest import TestCase
 
 from pm_coder import SkillLibrary, SkillText, skill_instructions
+from pm.context_render.prompt import RenderSettings
 from workflows.main_cognition.codelet_registry import load_definitions
+from workflows.minecraft.advice import OperatorLibrary
 from workflows.minecraft.skill_catalog import SkillCatalog
 from workflows.shared_skills.skill_library import (
-    CODELETS, MEMORY_GUIDES, SPECIALTIES, LibraryId, codelet_library, skill_library,
+    CODELETS, MEMORY_GUIDES, SPECIALTIES, LibraryId, codelet_library, reserve_skill_context, skill_library,
 )
 
 
@@ -39,6 +41,29 @@ class CompanionLibraries(TestCase):
             skill_library(LibraryId.SPECIALIST, gameplay=catalog.entries, selected=["unknown"])
         with self.assertRaises(ValueError):
             operator.load("memory-investigation")
+
+    def test_operator_explicit_load_updates_field_notes_for_this_session_only(self) -> None:
+        library = skill_library(LibraryId.GAMEPLAY, gameplay=SkillCatalog.discover().entries)
+        shown: set[str] = set()
+        operator = OperatorLibrary(library.identifier, library.skills, shown)
+        self.assertEqual(operator.load("forestry"), library.load("forestry"))
+        with self.assertRaises(ValueError):
+            operator.load("unknown")
+        self.assertEqual(shown, {"forestry"})
+        self.assertFalse(OperatorLibrary(library.identifier, library.skills, set()).shown)
+
+    def test_prompt_allowance_reserves_catalog_and_only_selected_bodies(self) -> None:
+        settings = RenderSettings(context_window=32000, reserved_output_tokens=4096, input_fraction=.8,
+                                  protocol_tokens=300)
+        guides = SkillCatalog.discover().entries
+        plain = skill_library(LibraryId.GAMEPLAY, gameplay=guides)
+        builder = skill_library(LibraryId.GAMEPLAY, gameplay=guides, selected=["builder"])
+        small = reserve_skill_context(settings, plain)
+        full = reserve_skill_context(settings, builder)
+        self.assertLess(full.input_ceiling, small.input_ceiling)
+        self.assertLess(small.input_ceiling, settings.input_ceiling)
+        self.assertEqual(full.reserved_output_tokens, settings.reserved_output_tokens)
+        self.assertEqual(full.correction_tokens, settings.correction_tokens)
 
     def test_project_planner_receives_memory_guides_only_with_a_memory_grant(self) -> None:
         catalog = SkillCatalog.discover()

@@ -44,8 +44,7 @@ from workflows.minecraft_body.world_text import MinecraftToolResult, WorldObserv
 
 import httpx
 from pm_workflows.drivers import PmCoderDriver
-from pm_coder import skill_instructions
-from workflows.shared_skills.skill_library import LibraryId, skill_library
+from workflows.shared_skills.skill_library import LibraryId, reserve_skill_context, skill_library
 from pm_workflows.inputs import InputError
 from pm_workflows.runtime import WorkflowTerminated
 
@@ -439,8 +438,6 @@ def _execute(context: RoleContext, report: ToolCallReport, *, private: bool) -> 
             from workflows.assistant.session import PRIVATE_INSTRUCTIONS, private_session
             session_instructions = PRIVATE_INSTRUCTIONS if private else SKILL.read_text(encoding="utf-8")
             library = skill_library(LibraryId.PRIVATE if private else LibraryId.TOOLS)
-            # Fit the instructions and seeded catalog here. The native session sends them once.
-            guidance = "\n\n".join((session_instructions, skill_instructions(library), library.listing()))
             status = "MCP suite status: " + ", ".join(suite_status)
             if interrupted_at is not None:
                 status += ("\nResume the remaining body task from the retained world. "
@@ -453,8 +450,8 @@ def _execute(context: RoleContext, report: ToolCallReport, *, private: bool) -> 
             if dead:
                 status += "\nUnavailable MCP services in this session: " + ", ".join(dead) + "."
             render_input = ToolSessionRenderInput(request, report.instruction, tuple(servers),
-                "" if private else str(environment.root.resolve()), guidance, status)
-            rendered = render_tool_session(render_input, settings)
+                "" if private else str(environment.root.resolve()), session_instructions, status)
+            rendered = render_tool_session(render_input, reserve_skill_context(settings, library))
             native_prompt = encode_native_tool_prompt(rendered)
             prompt = native_prompt.prompt
             if private:

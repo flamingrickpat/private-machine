@@ -262,10 +262,11 @@ def render_world_observation(observation: WorldObservation, *, include_area_coun
         inventory = "unavailable"
     lines = [f"Body {observation.body_session or 'unavailable'}; deaths {death_count}",
         f"Feet {coordinates(camera.feet_position)}; body cell {coordinates(camera.block_position)}; facing {camera.cardinal}; yaw {camera.yaw}; pitch {camera.pitch}",
-        f"Health {player.health_reading()}; food {player.food}/20; oxygen {player.oxygen}/20; grounded={player.on_ground}; in water={player.in_water}",
+        f"Health {player.health_reading()}; food {player.food}/20; oxygen {player.oxygen}/20; foot contact with support={player.on_ground}; in water={player.in_water}",
         f"Dimension {player.dimension}; biome {player.biome}; world time {player.time_of_day}; day={player.is_day}; raining={player.is_raining}",
         "Held: " + (item_text(observation.held_item) if observation.held_item is not None else "empty"),
-        "Owned inventory: " + inventory]
+        "Owned inventory: " + inventory,
+        "Foot contact, biome and time of day also apply underground. Nearby blocks and entities can be behind walls."]
     if player.in_lava is not None or player.alive is not None:
         lines.append(f"Alive={player.alive}; in lava={player.in_lava}; life ID={player.life_id}")
     if player.nutrition is not None:
@@ -354,6 +355,8 @@ class BodyReading(BaseModel):
             counts = Counter(entity.entity_type for entity in world.nearby_entities)
             kinds = [f"{count} {kind}" for kind, count in sorted(counts.items())]
             lines.append(f"Nearby entities in this observation: {', '.join(kinds) or 'none'}.")
+            if kinds:
+                lines.append("Proximity includes entities outside the camera view or behind walls.")
         return " ".join(lines)
 
 

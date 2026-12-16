@@ -34,9 +34,9 @@
         13,
         26
       ],
-      "sha256": "a47d2a9d1df0c0ed24ebff200c2f7e13df2baac32813e2031a72ef1264d839ff",
+      "sha256": "6c18faecb19f8cecca4e4809a43a1faf3e3c1c17e50a14c9ec0fa205f6c49267",
       "guidance_source": "workflows/minecraft/skills/navigator/SKILL.md",
-      "guidance_sha256": "8b11ee0d2f8e17aa845fb37bf855ce1357d728bbd3d39993cdac2734cf588220"
+      "guidance_sha256": "442b11c27437280b139dc859587b051d25859f914c5c4199012a1f420bd30e98"
     },
     "recovery": {
       "sections": [
