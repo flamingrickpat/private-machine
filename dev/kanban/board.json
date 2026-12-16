@@ -1,6 +1,12 @@
 {
-  "next_id": 34,
+  "next_id": 35,
   "cards": [
+    {
+      "id": 34,
+      "title": "Give ordinary Minecraft play a skill catalog and a choice of planning effort",
+      "description": "See dev/work_items/minecraft-building.md. Verified skill selection, short repairs and two-way access on local Basalt. Saved worlds show remaining material and reporting errors.",
+      "status": "done"
+    },
     {
       "id": 33,
       "title": "Keep completed cognition work when a concurrent update is compatible",

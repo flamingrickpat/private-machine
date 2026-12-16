@@ -158,7 +158,11 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
             persona_payload = request.persona_context.model_dump(mode="json")
             environment.write_text("inbox/persona.yaml", yaml_util.safe_dump(persona_payload, allow_unicode=True))
             resources = [RESOURCES / "shared.md", RESOURCES / "navigator.md", RESOURCES / f"{request.specialist}.md"]
-            skill = "\n\n".join(path.read_text(encoding="utf-8") for path in dict.fromkeys(resources))
+            skill = ("Before acting, read inbox/request.yaml, the task acceptance criteria, inbox/server-rules.md "
+                     "and inbox/reconciliation.md. Read the attached navigation and specialist guides. Use actor_list_skills and actor_load_skill for specific techniques. "
+                     "Use the current task's coordinates and the live tool schemas. Check observed results "
+                     "against the actual acceptance criteria before returning.\n\n")
+            skill += "\n\n".join(path.read_text(encoding="utf-8") for path in dict.fromkeys(resources))
             skill += ("\n\nYou are a private specialist of the same companion. Do not address the user. "
                       "The companion context is supplied with this task. Its archived copy is inbox/persona.yaml. "
                       "Consult inbox/request.yaml for the full execution contract. Tools use the live MCP schemas. "
@@ -266,7 +270,9 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
             from contextlib import nullcontext
             session = (nullcontext(runtime.agent_model) if runtime.agent_model is not None else
                        runtime.classification_session("Default", False, runtime.stop_event))
+            from workflows.minecraft.advice import add_planning_tools
             server = gateway.server(schemas)
+            add_planning_tools(server, gateway, request.allowed_tools)
             server.add_middleware(ActorUpdates(runtime.memory_store, request.persona_context))
             with session as model, serve_services({"minecraft_actor": server}, loopback_only=True) as servers:
                 # The shared classification session disables thinking by default.

@@ -1,7 +1,6 @@
 """Play one accepted player goal in a sustained native session on the persona's inference slot."""
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
@@ -23,6 +22,8 @@ from pm.llm.prompt_log import log_directory
 from pm.runs.managed_boundary import BoundaryReadSettings
 from pm.utils import yaml_util
 from workflows.minecraft.runtime import require_minecraft_runtime
+from workflows.minecraft.advice import GameplayAdvice, add_planning_tools, repair_feedback
+from workflows.minecraft.planning import PlayPlanner, gameplay_model
 from workflows.minecraft.continuation import ActorUpdates
 from workflows.minecraft.host import MinecraftContextOwner
 from workflows.minecraft.schemas import BodyRoleResult, MinecraftRequest, render_goal
@@ -80,7 +81,7 @@ class GoalSession:
 
     @staticmethod
     def guidance(topic: Literal["navigator", "miner", "builder", "recovery", "gatherer"]) -> str:
-        """Read the available survival guidance for a specific gameplay problem."""
+        """Read the complete survival reference for a topic. For short skills use actor_list_skills."""
         return (Path(__file__).with_name("resources") / f"{topic}.md").read_text(encoding="utf-8")
 
     def milestone(self, update: GoalProgress) -> str:
@@ -167,19 +168,16 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
     environment = runtime.environment
     transport = runtime.minecraft_transport.settings
     gateway = BodyGateway(transport.endpoint, runtime.body_lease.owner, environment, runtime, visual=transport.worker_images)
-    native = runtime.agent_model
-    if native is not None:
-        session = nullcontext(native)
-    elif runtime.classification_session is not None:
-        session = runtime.classification_session("Default", False, runtime.stop_event)
-    else:
-        raise ValueError("Minecraft gameplay needs a configured model session.")
     checkpoint = Path(gateway.journal_source).with_name("body-checkpoint.json")
-    with runtime.body_lease.acquire(), inference_role(InferenceRole.ActiveGameplay), session as model:
+    with runtime.body_lease.acquire(), inference_role(InferenceRole.ActiveGameplay), gameplay_model(runtime) as model:
         try:
             progress = GoalSession(gateway)
             initial = progress.observe_current_body()
             request.goal = gateway.instruction or request.goal or request.instruction
+            if gateway.revision:
+                request.persona_context = MinecraftContextOwner("minecraft").refresh(runtime, request.persona_context)
+            current = initial
+            advice = GameplayAdvice(gateway, PlayPlanner(runtime, model, context.kernel_data, request))
             uncertainty: tuple[UncertainWorldEffect, ...] = ()
             if gateway.previous:
                 reconciled = gateway.reconcile([], uncertain_only=True)
@@ -191,40 +189,16 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
             server = gateway.server(allowed)
             updates = ActorUpdates(runtime.memory_store, request.persona_context)
             server.add_middleware(updates)
+            server.add_middleware(advice)
+            server.add_tool(Tool.from_function(advice.advise, name="actor_plan", output_schema=None))
+            add_planning_tools(server, gateway, request.allowed_tools)
             server.add_tool(Tool.from_function(progress.guidance, name="actor_guidance", output_schema=None))
             server.add_tool(Tool.from_function(progress.milestone, name="actor_milestone", output_schema=None))
+            operator = Path(__file__).with_name("guidance") / "operator.md"
             worker_guidance = (
-                "Carry out the player's current request as the companion's Minecraft body. "
-                "Inspect the requested target before acting. Stop at the requested effect and record its post-check. "
-                "A refusal is a blocked attempt. Do not retry a refused effect just to produce a report. "
-                "Treat praise and descriptions of finished work as context. When asked to leave something "
-                "in place and watch, observe from the requested spot. Change the world only if the "
-                "current request calls for it or a player-specified condition for action occurs. "
-                "The host journals actions and handles reports. Use Minecraft tools for gameplay. "
-                "When a history question accompanies a world action, do the action first unless the player "
-                "asks otherwise or it depends on the answer. Use the supplied context, "
-                "Minecraft memory and observed results. If those leave the event unexplained, say so. "
-                "Leave filesystem searches through past runs and chat logs to the host. "
-                "If a player redirects you, follow the new revision. Report meaningful changes through actor_milestone. "
-                "After a failed route or death observe your position, inventory and hazards and choose a reachable alternative. "
-                "Use actor_guidance for a specific survival problem. Use actor_diagnose when a guard requests it. "
-                "For uncertain earlier effects inspect before repeating. Start from the owned inventory. "
-                "For iron with empty hands, reach wood, craft a pick, then upgrade to stone before mining the ore. "
-                "If a resource search finds nothing nearby, travel to promising terrain before repeating it. "
-                "Once the player's requested outcomes hold, return the completion JSON immediately. "
-                "A partial tool result can satisfy the goal if its world or inventory change meets the request. "
-                "Leave bonus harvesting, extra exploration and journal writing for a later goal. "
-                "The host checks the world and sends the result to the companion for the player. "
-                f"{gateway.camera_guidance()} "
-                "For a visual inspection, give the findings in your summary and identify the journal sequences "
-                "for the views you actually used. Include checks for the requested physical constraints, "
-                "such as remaining at the viewing position. These checks cover position or other world state only. "
-                "Choose checks covering every promised world outcome. "
-                "A block inspection locates material. To claim you dug down to it, verify the open descent "
-                "or the body's position at the landing. "
-                "For a shelter verify walls, roof, usable entrance and interior. If blocked, describe the concrete blocker.\n"
+                operator.read_text(encoding="utf-8") + "\n" + gateway.camera_guidance()
+                + "\nRequired report schema\n"
                 + json.dumps(GoalOutcome.model_json_schema())  # pm-lint: allow PM007 -- exact schema of the agent's required JSON output
-                + "\nIdentify nearby players by their observed Minecraft usernames. A chat partner can be outside the world."
                 + "\nConstraints: " + json.dumps(request.constraints)
                 + "\nUncertain actions: " + "\n".join(effect.model_dump_json() for effect in uncertainty)
             )
@@ -234,9 +208,7 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
             if checkpoint.exists():
                 prior = GoalCheckpoint.model_validate_json(checkpoint.read_bytes())
                 worker_guidance += "\nPrevious session checkpoint: " + prior.model_dump_json()
-            instructions = (render_goal(request.goal, gateway.revision, request.original_request)
-                            + "\nObserved world: "
-                            + render_world_observation(initial) + "\n" + worker_guidance)
+            feedback = ""
             with serve_services({"minecraft_actor": server}, loopback_only=True) as servers:
                 servers["minecraft_actor"]["requestTimeoutMs"] = 660000
                 config = context.kernel_data / "actor-mcp.json"
@@ -251,13 +223,26 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                     if attempt > 1:
                         request.persona_context = MinecraftContextOwner("minecraft").refresh(runtime, request.persona_context)
                         updates.begin_session(request.persona_context)
+                    while advice.plan.revision != gateway.revision:
+                        feedback = ""
+                        if advice.refresh(current):
+                            break
+                        current = progress.observe_current_body()
+                    request.goal = gateway.instruction or request.goal
                     persona = request.persona_context
                     environment.write_text(f"scratch/goal-persona-{attempt}.json", persona.model_dump_json())  # pm-lint: allow PM007 -- archived request on disk
-                    prompt = instructions + "\n" + persona.orientation()
+                    plan = advice.plan
+                    selected = advice.planner.catalog.selected(plan.brief.skills)
+                    prompt = (selected + "\n" + worker_guidance + "\n" + persona.orientation() + "\n"
+                              + render_goal(request.goal, gateway.revision, request.original_request)
+                              + "\nObserved world\n" + render_world_observation(current)
+                              + "\n" + plan.instructions() + feedback)
                     turn_revision = gateway.revision
                     gateway.worker_frames.clear()
+                    advice.start_turns()
                     result = driver.run_session(run_id=context.task_id + "-body", attempt=attempt,
-                        skill="", prompt=prompt, work_dir=context.workspace, runtime=actor_runtime,
+                        skill=str(operator.with_name("play.md")), prompt=prompt, work_dir=context.workspace,
+                        runtime=actor_runtime,
                         mcp_config=config, trace_file=context.kernel_data / "body-agent-trace.jsonl")
                     if result.exit_code:
                         raise RuntimeError(f"Minecraft body session failed: {result.error}")
@@ -276,9 +261,7 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                     if outcome is None and turn_revision != ending["revision"]:
                         current = progress.observe_current_body()
                         request.goal = gateway.instruction or request.goal
-                        instructions = (f"The player changed the instruction to revision {gateway.revision}: {request.goal}\n"
-                            f"Current body: {render_world_observation(current)}\n"
-                            f"Reconcile the requested effect before acting. Return the report if it already holds.\n{worker_guidance}")
+                        feedback = "\nReconcile the requested effect before acting. Report if it already holds."
                         attempt += 1
                         continue
                     handoff = GoalHandoffRequest.from_terminal(gateway, request, ending["revision"], result, diagnostic,
@@ -292,11 +275,13 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                         outcome = handoff.decide(CompilerRuntime(report_session, trace, embedding=embedding))
                         ending = runtime.instructions()
                     reads: list[RecordedRead] = []
-                    if outcome.status == "complete" and ending["revision"] == outcome.revision:
+                    plan = advice.plan
+                    same_plan = plan.revision == ending["revision"] == outcome.revision
+                    if outcome.status == "complete" and same_plan:
                         reads = [RecordedRead.model_validate(row) for row in observe_conditions(context, outcome.conditions)]
                     evidence = GoalEvidence(goal=request.goal, outcome=outcome, revision=ending["revision"], reads=reads)
                     environment.write_text(f"scratch/goal-check-{attempt}.json", evidence.model_dump_json())
-                    if ending["revision"] == outcome.revision and (outcome.status == "blocked" or evidence.verified()):
+                    if same_plan and (outcome.status == "blocked" or evidence.verified()):
                         ending = runtime.instructions(BoundaryReadSettings(close=True, expected_revision=outcome.revision))
                         if ending["revision"] == outcome.revision:
                             break
@@ -305,10 +290,11 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                     gateway.revision = ending["revision"]
                     current = progress.observe_current_body()
                     request.goal = gateway.instruction or request.goal
-                    instructions = (render_goal(request.goal, gateway.revision, request.original_request)
-                                    + "\nLatest world: " + render_world_observation(current)
-                                    + "\nPrevious attempt: " + outcome.summary + "\nWorld checks: "
-                                    + json.dumps(evidence.checks()) + f"\nContinue from the actual world.\n{worker_guidance}")
+                    feedback = ""
+                    if same_plan and plan.revision == gateway.revision:
+                        feedback = "\n" + site_summary(handoff.journal)
+                        feedback += repair_feedback(evidence, advice.planner.catalog)
+                    feedback += "\nContinue from the actual world."
                     attempt += 1
             accepted = evidence.verified()
             summary = outcome.summary

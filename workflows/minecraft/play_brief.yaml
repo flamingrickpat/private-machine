@@ -1,0 +1,25 @@
+spec_version: 2
+prompt_id: minecraft_play_brief
+contract_version: "2"
+blocks:
+  instruction: |
+    Read the attached determine-complexity skill. Review every available skill in the
+    catalog. Read the current request and conversation. Decide effort and select skill
+    names in order of usefulness. The host will load them for you. You have no tools.
+    Give one step for adhoc or complex. Give one to three for short.
+    Return ONE JSON object. Use exactly these five keys. Examples:
+    {"approach":"adhoc","skills":[],"objective":"Check the sun.","steps":["Look west from here."],"success":"The current view answers the question."}
+    {"approach":"short","skills":["builder"],"objective":"Restore the missing door.","steps":["Inspect the opening.","Recover and place the door.","Open it and walk through."],"success":"Both halves are present and the player can pass through."}
+    {"approach":"complex","skills":["architecture","houses"],"objective":"Make the promised shelter.","steps":["Plan a usable home with a personal nook."],"success":"Usable enclosure, entry and exit tested, room for the promised detail."}
+    approach is adhoc, short or complex. skills is a list of zero to four distinct catalog
+    names. For short or complex select at least one skill. steps is an array of strings. No other keys. No prose outside JSON.
+params: {}
+sources:
+  task: {from: {kind: authorized_records, pool: task}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.instruction }}"}]}
+  - protocol: {source: task}
+budget: {input_max_tokens: 24576, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

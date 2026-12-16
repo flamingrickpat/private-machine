@@ -1,6 +1,18 @@
 # Minecraft shared resource
 
-Compiled from minecraft-survival-coach. Shared and specialist resources preserve the upstream sections.
+Compiled from minecraft-survival-coach with PM gameplay guidance.
+
+## Playing through PM
+
+Follow the current task and its allowed tools. The host owns the connection, scripts and resets.
+Use the tools visible in this session, including their displayed prefixes. Report progress privately to the companion.
+Keep notes about the world free of private thoughts and conversation.
+
+- Use the opening observation while fresh. Request another view when the scene, risk or question changes.
+- On `minecraft_inspect_block`, a matching position with `reason=not_found` and `block_name=air` confirms empty space even with `ok=false`.
+  A `block_not_loaded` response or unseen area cells leave that space unknown. Approach before relying on it.
+- `minecraft_add_waypoint` saves a persistent location. A seventh place evicts the oldest. Keep important routes in `minecraft_remember` with kind `routes`.
+  Note kinds also include `world`, `places`, `chests`, `failures` and `journal`. Recall by keyword and recheck changed landmarks.
 
 ## 1. Read this first
 
@@ -16,16 +28,10 @@ The explanation is short because the next action is clear.
 The child does not forget the floor, the food, or the way home.
 
 Use this guide as a play procedure.
-Read the whole guide before sustained play.
 If the player is already in danger, do the recovery procedure first.
-Read the remaining guide from a safe position.
 Keep this guide available throughout the session.
 
-This file is standalone.
-It does not require another prompt skill or a previous chat.
 The live tool schemas supply exact arguments and current limits.
-The workspace supplies the server connection and any available behavior scripts.
-Those scripts are optional.
 
 Obey the user request and the workspace survival rules.
 Use ordinary survival actions.
@@ -394,7 +400,6 @@ Known families of schema differences include:
 | Smelting | Input count and fuel count names |
 | Containers | `chest` versus `position`, count defaults, and optional discovery |
 | Building | Shape names, inclusive bounds, and placement state |
-| TypeScript | Path, arguments, and supported postconditions |
 
 Read `minecraft_info` for connection and capability context that it actually returns.
 If it lacks a schema, use the tool definition itself.
@@ -452,7 +457,6 @@ Save these facts after useful changes:
 
 Use `minecraft_remember` with the supported memory kind.
 Use `minecraft_recall` before repeating work that memory can explain.
-Use waypoints for temporary nearby targets.
 Use durable memory for home and routes that must survive a session.
 
 ### A useful place note

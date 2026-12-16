@@ -22,7 +22,9 @@
         49,
         50
       ],
-      "sha256": "5101c93b36b1120f89cdc14bf79704118c0a5cd019855d155bc2b0b1cfadc48e"
+      "sha256": "0664db3b4bb8b7d910b0161fde093608de316daf39169c2cb82b38b8bd4def05",
+      "guidance_source": "workflows/minecraft/guidance/shared.md",
+      "guidance_sha256": "401af592d081235840780f5a429a0b0f04ffe77032a3c4572ed61502226851f9"
     },
     "navigator": {
       "sections": [
@@ -32,7 +34,9 @@
         13,
         26
       ],
-      "sha256": "50985ecfbb241447ae181a461007f15b4ab3ee85b4c3503c4f60ef61f291490a"
+      "sha256": "a47d2a9d1df0c0ed24ebff200c2f7e13df2baac32813e2031a72ef1264d839ff",
+      "guidance_source": "workflows/minecraft/skills/navigator/SKILL.md",
+      "guidance_sha256": "8b11ee0d2f8e17aa845fb37bf855ce1357d728bbd3d39993cdac2734cf588220"
     },
     "recovery": {
       "sections": [
@@ -45,7 +49,9 @@
         34,
         35
       ],
-      "sha256": "d4f58ce00f4b9f71432e40c7dc36af29029d9c33b56f738e08dd45e1b52338b8"
+      "sha256": "6e842e1de08002f785fae189b429243c24958424f2f787250755897de47c8031",
+      "guidance_source": "workflows/minecraft/skills/recovery/SKILL.md",
+      "guidance_sha256": "d4f32b920ac66b1e98b323647bf353c5db1f2d3291c130904b43569da0b6fd31"
     },
     "gatherer": {
       "sections": [
@@ -58,16 +64,18 @@
         28,
         29
       ],
-      "sha256": "54ee88e5d10adb658e0a3b3a54ea5fdb9f182267ce8671ab43db3b5a76af9f25"
+      "sha256": "180178d6f983322ad3d179f2c4ee6254decde0ac3d33af9ff2d4a14d46cef7ef",
+      "guidance_source": "workflows/minecraft/skills/gatherer/SKILL.md",
+      "guidance_sha256": "1dfe1bebe15b4c713513cd13b6a002daa83ea610e8f15f06b9f636139084e409"
     },
     "builder": {
       "sections": [
         24,
         25
       ],
-      "sha256": "b7934e7fc28f375a09312330539124526d27cca20c66877a784ef0f5c6ca7c3d",
-      "guidance_source": "workflows\\minecraft\\guidance\\builder.md",
-      "guidance_sha256": "f69b3b74b429d89b38676afe3c1e2f47e684bf0e4b5f1a7dc2c0552f2cdddd7c"
+      "sha256": "9bfe41cfce00026abe873cc293ec0d5f3b514e3bba3c01ab6ef6c0026a21cb8b",
+      "guidance_source": "workflows/minecraft/skills/builder/SKILL.md",
+      "guidance_sha256": "cd076d2215a8ff1903f4d9644b1e435a3640226b457e5f08176a48656a07ea78"
     },
     "miner": {
       "sections": [
@@ -75,7 +83,9 @@
         31,
         32
       ],
-      "sha256": "4cba6be064686e168ae081f231d184c6d2048876f44cef06f692a7662b676d34"
+      "sha256": "638fdeb447a5e51d13e2a78812c901741cf9948e6fd6ef45a0b3ce26fa09c3b0",
+      "guidance_source": "workflows/minecraft/skills/miner/SKILL.md",
+      "guidance_sha256": "108a61ea6486d1db779afd43220d334b2bb8d67bbaa17169bad5141aa945e59c"
     }
   }
 }

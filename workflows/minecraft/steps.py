@@ -1,4 +1,4 @@
-"""Minecraft body role.
+"""Route the ordinary gameplay plan, optional strategy and body roles.
 
 Entry point: ``run(context)``. The default runs a sustained native pm-coder
 actor. The explicit boundary-check mode retains the earlier one-action path.
@@ -27,7 +27,7 @@ from pm_workflows.working_target import WorkingEnvironment
 
 from pm.utils import yaml_util
 
-from workflows.minecraft.schemas import BodyRoleResult, MinecraftReport, MinecraftRequest
+from workflows.minecraft.schemas import BodyRoleResult, MinecraftReport, MinecraftRequest, PlanningResult
 
 WORKFLOW_DIR = Path(__file__).resolve().parent
 
@@ -253,12 +253,14 @@ def _run_boundary_check(context: RoleContext) -> BodyRoleResult:
     return {"status": "done", "summary": "minecraft body finished with recorded tool evidence"}
 
 
-def run(context: RoleContext) -> BodyRoleResult:
-    """Select sustained work or the retained explicit W8 boundary check."""
+def run(context: RoleContext) -> BodyRoleResult | PlanningResult:
+    """Keep project leaves and direct checks on their own execution contracts."""
     payload = yaml_util.safe_load(context.runtime.environment.read_text("inbox/request.yaml"))
     # Existing explicit actions and wait fixtures retain their narrow contract.
     narrow = payload.get("mode") == "boundary_check" or payload.get("action_tool") or payload.get("wait_for_cancel") or payload.get("wait_for_update")
     if narrow:
+        if context.phase == "plan":
+            return PlanningResult(status="play", summary="Execute the explicit boundary action.")
         runtime = require_minecraft_runtime(context.runtime)
         with runtime.body_lease.acquire() as reservation:
             try:
@@ -272,8 +274,13 @@ def run(context: RoleContext) -> BodyRoleResult:
     from workflows.minecraft.execution_contracts import ActorAcceptance
     request = MinecraftRequest.model_validate(payload)
     if request.mode == "whole_goal" and request.task_reference is None and request.acceptance == ActorAcceptance():
+        if context.phase in {"plan", "strategize"}:
+            from workflows.minecraft.planning import prepare
+            return prepare(context, request)
         from workflows.minecraft.whole_goal import play_goal
         return play_goal(context, request)
+    if context.phase == "plan":
+        return PlanningResult(status="play", summary="Follow the existing specialist contract.")
     from workflows.minecraft.specialist_session import run_specialist_session
     return run_specialist_session(context)
 

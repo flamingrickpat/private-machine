@@ -27,6 +27,22 @@ Trusted Python roles retain their existing MCP configuration.
 
 The default request mode is `whole_goal`. The worker receives the player's instruction, constraints, current companion context, and a fresh body observation. Each model request uses the active gameplay priority on the persona's configured inference slots. A queued player interaction takes precedence. While the Minecraft server executes a tool call, the worker releases its inference slot.
 
+[`workflows.minecraft.planning.PlayPlanner`][] reads the default `determine-complexity` skill and all local skill descriptions.
+It resolves the current request against the last exchange, chooses the effort and names up to four skills.
+The host loads those texts for the operator and, for complex work, the strategist.
+Both planning roles use structured model calls. Only the operator can change the world.
+
+| Effort | Example | Before pm-coder starts |
+| --- | --- | --- |
+| `adhoc` | Stay here and check the sunset | One immediate step. Familiar observations need no extra skill. |
+| `short` | Patch two gaps in a roof | Up to three steps and a functional check. |
+| `complex` | Build and test a covered crossing | A second call reads the chosen skills and a live observation to plan resources, milestones, a fallback and evidence. |
+
+The host saves the current [`workflows.minecraft.planning.PlayPlan`][] in `scratch/play-plan.json`.
+[`workflows.minecraft.advice.GameplayAdvice`][] checks the instruction revision before mutations. The worker can call
+`actor_plan` after a discovery or redirect. It gets an updated plan and any newly selected skills.
+Explicit body checks and audited project leaves follow their own contracts.
+
 The gateway records each command and its result. For a milestone, the worker selects receipts from the current instruction revision. Cognition receives their measured facts as a workflow event. A mining receipt can show the block, its coordinates, and the inventory change. An area survey includes the number of unseen cells. After the run ends, its terminal hook reads the artifacts and commits their memories.
 
 The player can redirect or stop the active job. An instruction change applies before the next mutation. A companion thought can guide play within the accepted goal. Changing a player-assigned goal requires a new player instruction. On restart the worker reads the current world and checks earlier commands with uncertain effects.
@@ -58,14 +74,44 @@ The driver uses pm-coder's native session, serving context, history, and automat
 Its existing session deadline remains 7,200 seconds.
 This deadline is independent of the number of tools or actions.
 
-## Specialist resources
+## Gameplay skills
+
+[`workflows.minecraft.skill_catalog.SkillCatalog`][] discovers `workflows/minecraft/skills/<name>/SKILL.md`.
+It uses pm-coder's skill parser on files supplied by PM. Managed sessions disable general workspace discovery.
+Both ordinary play and audited specialists can call `actor_list_skills` and `actor_load_skill` by name.
+An actor cannot pass a file path to the loader. No personal skill directory is required at runtime.
+
+To add a technique, create a directory whose lowercase name matches the skill name.
+Describe when to choose it, give actionable instructions, and include a check for success.
+The next planning pass sees the new description. For example, a small kitchen garden could have this file.
+
+```markdown
+---
+name: kitchen-garden
+description: Lay out a small vegetable patch with a reachable harvest path.
+---
+
+Walk the boundary. Keep the entrance free. Check water, light and access.
+After planting, inspect the crop cell and walk the harvest path.
+```
+
+For buildings, the planner can combine `architecture`, `houses` and `materials`.
+[`workflows.minecraft.house.house_layout`][] is an optional calculator. The operator chooses
+dimensions, orientation, materials and origin. It returns a sketch, stock estimate and suggested coordinates.
+The operator can change or ignore the suggestions. `actor_survey` measures visible support and clearance.
+[`workflows.minecraft.traversal.RouteCheck`][] reads recorded feet cells in order after the last build or dig.
+A round trip requires a return to the first cell. Endpoint checks leave the exact intervening path unknown.
+
+## Survival references
 
 [`dev.tools.compile_minecraft_skill.compile_skill`][] copies selected upstream sections into project resources.
 It leaves `C:/Users/rick/.agents/skills/minecraft-survival-coach/SKILL.md` intact.
 `workflows/minecraft/resources/source.json` records its digest and each compiled resource digest.
-Local builder guidance lives in `workflows/minecraft/guidance/builder.md`.
-The compiler appends it and records its separate source digest.
-Recompilation preserves that guidance without changing the installed upstream skill.
+The compiler prepends the current navigator, recovery, gatherer, builder and miner skill bodies to
+their matching references. The shared notes live in `workflows/minecraft/guidance/shared.md`.
+Run `uv run --locked python dev/tools/compile_minecraft_skill.py --source <path-to-SKILL.md>`
+after editing one of those six sources. Each source digest is recorded separately.
+Other gameplay skills are read directly and need no compilation.
 Git preserves LF line endings for these resources so their byte digests survive a fresh checkout.
 
 | Resource | Upstream sections | Purpose |
@@ -77,8 +123,8 @@ Git preserves LF line endings for these resources so their byte digests survive 
 | `builder.md` | 24–25 | Shelter and storage |
 | `miner.md` | 30–32 | Reversible mining, caves, iron, and diamonds |
 
-The session receives the shared resource, navigation resource, and selected specialist resource.
-It receives no example drills or complete upstream prompt.
+An audited specialist receives the shared resource, navigation resource, and selected specialist resource.
+Whole-goal play can consult a longer topical reference with `actor_guidance`.
 The specialist belongs to the same companion and sends no public reply.
 The public dialogue path owns speech to the user.
 

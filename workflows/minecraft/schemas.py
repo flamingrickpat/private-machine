@@ -50,6 +50,13 @@ def render_goal(goal: str, revision: int, original_request: str) -> str:
             "Do not turn a figure of speech into an extra world action or a condition for success.")
 
 
+class PlanningResult(TypedDict):
+    """Kernel transition after preparing a read-only gameplay plan."""
+
+    status: Literal["strategize", "play"]
+    summary: str
+
+
 class BodyRoleResult(TypedDict):
     """Terminal body phase result passed back to the workflow kernel."""
 

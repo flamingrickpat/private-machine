@@ -226,7 +226,7 @@ class BodyGateway:
         return ActorBoundary(instruction=current["instruction"], revision=current["revision"],
                              body_owner=self.transport.leases.owner(self.endpoint))
 
-    def call(self, name: str, arguments: dict, *, close: bool = False) -> dict:
+    def call(self, name: str, arguments: dict[str, JsonValue], *, close: bool = False) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- external MCP arguments and reply
         """Reject overlapping actor plans and wait for a direct read boundary."""
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("Another actor call is still active.")
@@ -482,12 +482,14 @@ class BodyGateway:
         reads = [self.call("minecraft_inspect_block", {"position": point}) for point in positions.values()]
         if any(not observed_target(row, point) for row, point in zip(reads, positions.values())):
             raise RuntimeError("An interrupted action target could not be observed. Do not resume mutation.")
-        receipt = {"schema": "pm.body-reconciliation.v1", "epoch": self.token.epoch if self.token else None,
-                   "instruction_revision": self.revision, "observation_seq": next(
-                       row["seq"] for row in reversed(self.receipts) if row["tool"] == "minecraft_observe"),
-                   "uncertain_world_effects": uncertain,
-                   "retained_actions": pending, "target_reads": reads, "automatic_mutation_replay": False,
-                   "time": time.time()}
+        receipt: dict[str, JsonValue] = {  # pm-lint: allow PM004 -- reconciliation wire record
+            "schema": "pm.body-reconciliation.v1", "epoch": self.token.epoch if self.token else None,
+            "instruction_revision": self.revision, "observation_seq": next(
+                row["seq"] for row in reversed(self.receipts) if row["tool"] == "minecraft_observe"),
+            "uncertain_world_effects": [*uncertain],
+            "retained_actions": [*pending], "target_reads": [*reads], "automatic_mutation_replay": False,
+            "time": time.time(),
+        }
         atomic_json(self.environment._path(f"scratch/reconciliation-{receipt['epoch']}.json"), receipt)
         return receipt
 
