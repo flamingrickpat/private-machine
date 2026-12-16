@@ -2,7 +2,7 @@
 import unittest
 
 from pm.context_render import Role, Turn, render_context
-from pm.context_render.budget import ContextBudget, RequiredContextTooLarge, select_context
+from pm.context_render.budget import ContextBudget, RequiredContextTooLarge
 from pm.context_render.records import ArchitecturalEvidence
 from pm.records.enums import FeatureType
 from pm.records.memory_records import new_feature
@@ -22,8 +22,9 @@ class ReflectionRenderingTests(unittest.TestCase):
         evidence = source_evidence(store.snapshot(), source)
         rendered = render_context(ArchitecturalEvidence((evidence, evidence))).text
         self.assertEqual(rendered.count(source.content), 1)
-        self.assertIn('"record_ref"', rendered)
-        self.assertIn('"reflection_versions"', rendered)
+        self.assertIn(f"[source {source.id}; already shown]", rendered)
+        self.assertIn(f"[source {source.id}; revision 1;", rendered)
+        self.assertNotIn("reflection_versions", rendered)
         self.assertNotIn("generation_source_revisions", rendered)
         self.assertNotIn("dispatch_payload", rendered)
         self.assertEqual(len(store.get_knoxel_by_id(source.id).metadata["generation_source_revisions"]), 1000)
@@ -36,5 +37,8 @@ class ReflectionRenderingTests(unittest.TestCase):
             operation="inspect", owner="inner_thought", summary="Inspect the source.", outcome="unresolved", inputs=[source.id])
         frozen = ReflectionContext(records=[evidence], episodes=[episode])
         groups = context_groups(frozen, {}, required_episode_ids=frozenset({900}))
+        required = [group for group in groups if group.required]
+        self.assertTrue(any(900 in group.episode_ids for group in required))
+        self.assertTrue(any(source.id in group.source_ids for group in required))
         with self.assertRaises(RequiredContextTooLarge):
-            select_context([Turn(Role.System, "Keep the required evidence.")], groups, ContextBudget(context_window=1000))
+            ContextBudget(context_window=1000).require_fit([Turn(Role.User, group.content) for group in required])

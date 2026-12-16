@@ -83,7 +83,7 @@ class TriageReferenceTests(unittest.TestCase):
     def test_unavailable_reference_is_retained_for_every_repeat_without_a_second_request(self) -> None:
         with TemporaryDirectory() as directory:
             home = Path(directory)
-            config = load_config(Path(__file__).resolve().parents[3] / "config.example.yaml")
+            config = load_config(Path(__file__).resolve().parents[3] / "config.yaml.example")
             budget = StudyPostBudget(home / "budget.db", "run", 5, time() + 60)
             source = StudySource(home / "ghost.db", home / "packets")
             case = StudyCase(key="same-build")

@@ -81,7 +81,7 @@ class InteractionBoundaryTests(unittest.TestCase):
         # Exercise the actual hosts without starting the app's embedding backfill.
         app = Application(BusSystem(), [])
         runtime = Path(self.directory.name)
-        stage = LazyStageModel(resolve_connection(load_config(ROOT / "config.example.yaml")), ModelActivation())
+        stage = LazyStageModel(resolve_connection(load_config(ROOT / "config.yaml.example")), ModelActivation())
         self.control = CognitiveControl("control", app, None, ghost=self.store)
         self.control.enable_input_triage()
         self.output: list[str] = []

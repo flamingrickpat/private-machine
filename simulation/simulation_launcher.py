@@ -40,7 +40,7 @@ class Installation(Settings):
 def model_settings(source: Path, destination: Path) -> None:
     """Keep credentials local and enable trace capture in the run's private model configuration."""
     if not source.is_file():
-        raise SetupError(f"Create {source} from {REPO_ROOT / 'config.example.yaml'}. Set chat and embedding endpoints there.")
+        raise SetupError(f"Create {source} from {REPO_ROOT / 'config.yaml.example'}. Set chat and embedding endpoints there.")
     try:
         settings = load_config(source)
         for connection in settings.chat.values():

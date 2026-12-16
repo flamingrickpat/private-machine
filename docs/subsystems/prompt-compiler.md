@@ -50,7 +50,7 @@ this capture cannot recover details from a later conversation.
 Open the character home containing the captured decision. In PowerShell, set `$characterHome` to the directory containing its `ghost.db` and launch the debugger from the repository root.
 
 ```powershell
-.venv/Scripts/python debug.py --home "$characterHome" --config config.yaml
+.venv/Scripts/python start_memory_debugger.py --home "$characterHome" --config config.yaml
 ```
 
 1. Open **Agents**, select **input triage**, and choose a compiled call. Read the actual message roles in order. Click a highlighted identifier or select a phrase to inspect that occurrence.

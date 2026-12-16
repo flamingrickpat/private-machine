@@ -13,7 +13,7 @@ mods and MCP](simulation-minecraft-server.md). Those steps create
 ## Configure your models
 
 ```powershell
-if (-not (Test-Path config.yaml)) { Copy-Item config.example.yaml config.yaml }
+if (-not (Test-Path config.yaml)) { Copy-Item config.yaml.example config.yaml }
 notepad config.yaml
 ```
 

@@ -4,17 +4,28 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from pm.llm.activation import ChatResult, provider_generation
-from pm.llm.config import Connection
+from pm.context_render.story import ShardTemplateValues
+from pm.llm.activation import ChatResult
 from pm.llm.context_window import estimate_tokens
 from pm.llm.prompt_encoding import OpenAIChatEncoder
-from pm.context_render.turns import Content, Media, MediaKind, Role, Text, ToolCall, Turn, VideoFrame, VideoFrames, format_content
+from pm.context_render.turns import (
+    Content,
+    Media,
+    MediaKind,
+    Role,
+    ToolCall,
+    Turn,
+    VideoFrame,
+    VideoFrames,
+    format_content,
+)
 
 
 class TurnTests(unittest.TestCase):
     def test_template_preserves_caption_media_and_question_order(self):
         image = Media(MediaKind.Image, "image/png", data=b"original-image")
-        body = format_content("Before {record} after", record=Content("caption ") + Content(image))
+        values = ShardTemplateValues(title="", tail_label="", items=Content("caption ") + Content(image), tail="")
+        body = format_content("Before {items} after", values)
         with self.assertRaises(TypeError):
             str(body)
         message = OpenAIChatEncoder().encode([Turn(Role.User, body)])["messages"][0]
@@ -55,15 +66,9 @@ class TurnTests(unittest.TestCase):
         self.assertEqual(replay[1]["tool_call_id"], "call-1")
         self.assertNotIn("private", replay[0]["content"])
 
-    def test_thinking_option_remains_per_call(self):
-        connection = Connection(base_url="https://openrouter.ai/api/v1", model="test")
-        self.assertTrue(provider_generation(connection, {"enable_thinking": True})["reasoning"]["enabled"])
-        self.assertFalse(provider_generation(connection, {"enable_thinking": False})["reasoning"]["enabled"])
-
     def test_media_estimate_is_labelled_and_does_not_count_base64_as_text(self):
         small = Turn(Role.User, Content("image") + Content(Media(MediaKind.Image, "image/png", data=b"a")))
         large = Turn(Role.User, Content("image") + Content(Media(MediaKind.Image, "image/png", data=b"a" * 100000)))
         count, label = estimate_tokens("test", [small])
         self.assertEqual(count, estimate_tokens("test", [large])[0])
         self.assertIn("images_by_constant", label)
-

@@ -26,6 +26,21 @@ Start with one question the owner should be able to answer. For example, “Why 
 
 Use the [debugger walkthrough](../../../docs/subsystems/timeline.md) for entry points and current behavior. A simulation opens the same ghost inspector as the standalone debugger.
 
+## Open current evidence
+
+Start `start_memory_debugger.py --home HOME --host 127.0.0.1` on a local copy of a character
+home or a run's `participants/primary` directory. Keep logs and replay packets
+beside `ghost.db`. Pass `--config` with an absent path and check for `READ ONLY`
+when inspecting without a model. Use `start_simulator.py --home .runtime` for the
+workspace. Inspect a recent exchange in [Spamuel's debugger](../../../docs/workflows/inspect-spamuel.md).
+The older screenshots in the README illustrate a different capture.
+
+Check **Overview** counts against the home. Trace one message through **Chat**,
+**Relations**, **Records** and **Agents**. Inspect the compiled prompt, source
+IDs, actual image parts and provider attempts. Distinguish missing capture
+data from a rendering fault. Check that the **Optimization** view explains a
+ghost with no studies as well as one with results.
+
 ## Verify the return trip
 
 Render the actual app against a representative ghost. Use Playwright with Chromium or another available browser. Inspect screenshots at narrow and ultrawide widths, then operate the controls. For a changed investigation, open evidence by keyboard or pointer, follow one reference, close it and check which item has focus and which data is still visible. For a comparison, swap the versions and verify the signs reverse. For scrolling history, load an older page and observe the same message before and after the prepend.

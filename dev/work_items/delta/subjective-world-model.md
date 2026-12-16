@@ -1,6 +1,6 @@
 # Delta · A persistent subjective world model
 
-Queued for [Delta](delta.md) on 15 December 2026. The owner wants the companion to develop, test and revise its own understanding of the world across sessions. The immediate work on [grounding decisions](../grounding-and-deception.md) gives fast conversation access to the senses while slower cognition is still catching up. Keep that direct access throughout Delta.
+Queued for [Delta](delta.md) on 15 December 2026. The owner wants the companion to develop, test and revise its own understanding of the world across sessions. The immediate work on [grounding decisions](../gamma/grounding-and-deception.md) gives fast conversation access to the senses while slower cognition is still catching up. Keep that direct access throughout Delta.
 
 ## What should change over a week
 
@@ -24,12 +24,12 @@ The character can be mistaken. Keep a strong belief from overriding a current di
 - Preserve original observations and attributed speech. Use [RecordScope](../../../pm/records/base.py), source IDs, visible revisions, observation times and commit order. Keep body and session identity with observations. Preserve what a decision could see even when later evidence changes the answer.
 - Start with [BeliefRecord and BeliefShiftRecord](../../../pm/records/cognitive_records.py). Each revisable interpretation needs a subject and scope, supporting and contradicting sources, uncertainty and temporal applicability. Keep the previous version reachable. Distinguish stale, contradicted and unknown. Expiring a sighting does not prove its opposite.
 - Examine [subjective_belief and revise_reflected_belief](../../../workflows/main_cognition/cycle_commits.py) before designing a new writer. Keep exact partner reports under [update_beliefs](../../../workflows/main_cognition/experience.py). Reuse the [observer-specific entity context](../../../workflows/entity_context/schemas.py) for beliefs about another person. A belief about what Jesse believes belongs to its observer.
-- Let fast interaction and review read current authorized senses directly. Main cognition can subsequently integrate changes, revise beliefs and appraise discrepancies. Keep source records available to [private rehearsal](PM_After_This_Version.md), with imagined outcomes separate from experienced events.
-- Connect the situation, chosen action and intended effect to independently recorded expectations and outcomes. Compare the resulting plan changes with [habits and self-control](PM_Enjoyment_Habits_and_Self_Control.md). An unfulfilled wish or surprising outcome can motivate learning. A successful dispatch alone cannot.
+- Let fast interaction and review read current authorized senses directly. Main cognition can subsequently integrate changes, revise beliefs and appraise discrepancies. Keep source records available to [private rehearsal](private-rehearsal.md), with imagined outcomes separate from experienced events.
+- Connect the situation, chosen action and intended effect to independently recorded expectations and outcomes. Compare the resulting plan changes with [habits and self-control](enjoyment-habits-and-self-control.md). An unfulfilled wish or surprising outcome can motivate learning. A successful dispatch alone cannot.
 
 ## Speech, mistakes and later motives
 
-In the [December 15 incident](../regression-1215.md), #11827 recorded leaving the house without checking the crowd. Action #11845 was candid. Speech #11849 nevertheless put Spamuel at the window. Later, #11990 recognized a stale answer and #11991 established a goal to sustain a lie. The two actions #12030 and #12031 then disagreed about what to do. The evidence establishes this sequence. It cannot establish an intention to deceive at #11845.
+In the [December 15 incident](../gamma/regression-1215.md), #11827 recorded leaving the house without checking the crowd. Action #11845 was candid. Speech #11849 nevertheless put Spamuel at the window. Later, #11990 recognized a stale answer and #11991 established a goal to sustain a lie. The two actions #12030 and #12031 then disagreed about what to do. The evidence establishes this sequence. It cannot establish an intention to deceive at #11845.
 
 Preserve what happened, what Spamuel said, what he meant at the time, what he now thinks he meant and what he thinks Jesse understood as distinct claims. If a later decision deliberately conceals a mistake, retain that choice at its actual point in the history. The owner should decide how much retrospective self-deception to allow and how much uncertainty to expose to planning.
 

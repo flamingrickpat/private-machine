@@ -46,7 +46,7 @@ def _git_revision() -> str:
 
 class ConversationAcceptanceTests(unittest.TestCase):
     def setUp(self) -> None:
-        default = "config.local.yaml" if Path("config.local.yaml").is_file() else "config.example.yaml"
+        default = "config.local.yaml" if Path("config.local.yaml").is_file() else "config.yaml.example"
         self.config = load_config(OperatingSystem.environment.get("PM_MODEL_CONFIG", default))
         self.owner = ModelActivation()
         self.connection = resolve_connection(self.config)

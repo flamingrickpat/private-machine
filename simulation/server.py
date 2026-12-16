@@ -138,7 +138,7 @@ class Simulation:
 
     def required_config(self) -> str:
         if self.config is None:
-            raise ValueError("READ ONLY - NO MODEL CONFIGURED. Start simulate.py with --config pointing to a model configuration.")
+            raise ValueError("READ ONLY - NO MODEL CONFIGURED. Run start_simulator.py with --config pointing to a model configuration.")
         return self.config
 
     def participant_home(self, run_id: str, participant_id: str) -> Path:

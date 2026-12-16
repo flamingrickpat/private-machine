@@ -1,10 +1,13 @@
 """Check durable reasons and the fixed vector positions of game-choice affect."""
 from tempfile import TemporaryDirectory
 from pathlib import Path
-import json
 import unittest
 
+from pm.constants import AFFECT_DIRECT_DELTA_GAIN
 from pm.memory.store import MemoryStore
+from pm.records.cognitive_records import Intention
+from pm.records.cycle_state import CycleState
+from pm.records.global_workspace import GwtTurnRecord
 from pm.records.mental_state import FullMentalState
 from tests.unit.test_design_contracts import small_ghost
 from workflows.main_cognition.affect import appraise_state
@@ -32,15 +35,15 @@ class GameChoiceTests(unittest.TestCase):
     def test_real_quiet_choice_is_accepted_without_starting_a_workflow(self) -> None:
         from workflows.main_cognition.phases.route import action_dispatches
         from workflows.main_cognition.schemas import RouteAnswer, RouteCheck, RouteChoice, RoutedDecision
-        original = json.loads(Path("test_data/captures/alpha/game-quiet-choice.json").read_text(encoding="utf-8"))["result"]
-        action = original["actions"][0]
-        # The captured quiet action, read as a route answer of the current schema.
-        answer = RouteAnswer.model_validate(
-            {key: action[key] for key in ("action_type", "workflow_name", "arguments", "presentation")},
-            context=RouteCheck(workflow_names=["minecraft"]).model_dump())
-        routed = RoutedDecision(decision=action["content"], route=RouteChoice.model_validate(answer.model_dump()))
+        # Quiet route from game-quiet-choice.json at 24092646^.
+        answer = RouteAnswer.model_validate({"action_type": "Ignore", "workflow_name": "", "arguments": {},
+            "presentation": {"mode": "candid", "purpose": "", "known_fact_ids": [], "shareable_summary": ""}},
+            context=RouteCheck(workflow_names=["minecraft"]))
+        decision = ("The managed run for mining coal and iron is already active and running. "
+                    "No new user request or world change requires action; continue monitoring the existing task.")
+        routed = RoutedDecision(decision=decision, route=RouteChoice.model_validate(answer.model_dump()))
         self.assertEqual(action_dispatches([routed], decision_tick=1), [])
-        self.assertEqual(routed.decision, action["content"])
+        self.assertEqual(routed.decision, decision)
 
     def test_negative_affect_round_trips_without_changing_vector_size(self):
         baseline = FullMentalState()
@@ -50,9 +53,10 @@ class GameChoiceTests(unittest.TestCase):
         accepted = FullMentalState.init_from_list(state.to_list())
         self.assertEqual(len(accepted.to_list()), len(baseline.to_list()))
         self.assertEqual(len(delta), len(baseline.to_list()))
-        for name in ("resentment", "jealousy", "boredom"):
-            self.assertAlmostEqual(getattr(accepted.state_emotions, name), appraisal.emotion_delta[name])
-        self.assertEqual(accepted.to_list()[406:409], [0.4, 0.5, 0.6])
+        expected = [amount * AFFECT_DIRECT_DELTA_GAIN for amount in (0.4, 0.5, 0.6)]
+        emotions = accepted.state_emotions
+        self.assertEqual([emotions.resentment, emotions.jealousy, emotions.boredom], expected)
+        self.assertEqual(accepted.to_list()[406:409], expected)
 
     def test_refusal_replaces_current_reason_and_retains_the_original_choice(self):
         ghost = small_ghost()
@@ -63,12 +67,17 @@ class GameChoiceTests(unittest.TestCase):
         first = ghost.begin_batch("choose-house")
         added = apply_goal_changes(first, first.view(), [GoalChange(change="add", goal="build house",
                     reason="shared project", priority=0.8)], evidence_ids=[], appraisal_id=10)
+        first.preserve_on_recovery()
         ghost.commit(first)
-        second = ghost.begin_batch("refuse-house")
+        second = ghost.begin_batch("refuse-house", new_tick=True)
         apply_goal_changes(second, second.view(), [GoalChange(change="refuse", goal="build house",
                     reason="resentment about dismissed work", priority=0.8)], evidence_ids=[], appraisal_id=11)
+        second.set_gwt(GwtTurnRecord(tick_id=second.tick_id, slot_id="main", summary="Refused the house project."),
+                       CycleState(tick_id=second.tick_id, mental_state=FullMentalState()))
         ghost.commit(second)
-        retained = MemoryStore.from_checkpoint(path).get_knoxel_by_id(added[0]["intention_id"])
+        reopened = MemoryStore.from_checkpoint(path)
+        retained, = (record for record in reopened.all_knoxels.values() if isinstance(record, Intention))
+        self.assertNotEqual(retained.id, added[0]["intention_id"])
         self.assertEqual(retained.status, "refused")
         self.assertFalse(retained.active)
         self.assertEqual(retained.metadata["appraisal_id"], 11)

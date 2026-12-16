@@ -8,7 +8,7 @@ param(
 $root = Split-Path $PSScriptRoot -Parent
 $python = Join-Path $root '.venv/Scripts/python.exe'
 if (-not (Test-Path -LiteralPath $python)) {
-    Write-Error "Install the PM virtual environment in $root first. See $root/readme_simulation.md."
+    Write-Error "Install the PM virtual environment in $root first. See $root/README_SIMULATION.md."
     exit 2
 }
 Push-Location $root

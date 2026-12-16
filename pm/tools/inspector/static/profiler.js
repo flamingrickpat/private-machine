@@ -303,7 +303,7 @@ class CycleProfiler {
 export async function renderProfiler(root, params, signal) {
   const catalog = await api("api/profile", {}, signal);
   if (!Array.isArray(catalog.mental_channels) || catalog.total_cycles == null) {
-    throw new Error("Restart the running debug.py or simulate.py server to load the updated profiler API.");
+    throw new Error("Restart the running start_memory_debugger.py or start_simulator.py server to load the updated profiler API.");
   }
   let offset = catalog.next_cycle_offset;
   while (offset != null) {

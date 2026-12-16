@@ -112,7 +112,7 @@ class MainAndReselectTests(unittest.TestCase):
         self.target = MemoryBashTarget(self.store, recovery_only=True)
         self.main = MainBoundary("main_cog", self.input.application, None, consolidator=Consolidator(self.store),
             ghost=self.store, working_target=self.target, options=MainCognitionOptions(),
-            stage_model=LazyStageModel(resolve_connection(load_config(ROOT / "config.example.yaml")), ModelActivation()),
+            stage_model=LazyStageModel(resolve_connection(load_config(ROOT / "config.yaml.example")), ModelActivation()),
             workflow=ROOT / "workflows/main_cognition/main_cognition.workflow.md", runtime_root=Path(self.directory.name))
         self.main.entity_context_owner = self.owner
 

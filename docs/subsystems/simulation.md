@@ -122,7 +122,7 @@ Pass this directory to [research mode](timeline.md#comparing-source-recipes) wit
 
 ## Inspect results
 
-- [Overnight baseline](../workflows/spamuel-baseline.md)
+- [Trace a reply in the debugger](../workflows/inspect-spamuel.md)
 - [Simulation workspace](../workflows/simulation-workspace.md)
 - [Execution timeline](timeline.md)
 - [Run engine][simulation.engine.RunEngine]

@@ -6,9 +6,10 @@ import mkdocs_gen_files
 nav = mkdocs_gen_files.Nav()
 roots = [Path("pm"), Path("workflows"), Path("simulation")]
 paths = [p for root in roots for p in root.rglob("*.py")]
-paths += [Path("main.py"), Path("dev/tools/compile_minecraft_skill.py")]
-paths += list(Path("dev/work_items/a18b").glob("*.py"))
-paths += [Path("dev/kanban/server.py"), Path("dev/work_items/k002/recovery.py")]
+paths += [Path("start_pm.py"), Path("start_memory_debugger.py"), Path("start_simulator.py"), Path("start_optimizer.py")]
+paths.append(Path("dev/tools/compile_minecraft_skill.py"))
+paths += list(Path("dev/work_items/alpha/a18b").glob("*.py"))
+paths += [Path("dev/kanban/server.py"), Path("dev/work_items/alpha/k002/recovery.py")]
 for path in sorted(paths):
     if "tests" in path.parts or any(part.startswith("_") for part in path.parts):
         continue

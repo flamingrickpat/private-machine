@@ -25,7 +25,7 @@ from workflows.input_triage.inspection import layout_recipe
 from workflows.tool_call.terminal_report import TerminalReportCase
 
 
-CONFIG = Path(__file__).resolve().parents[3] / "config.example.yaml"
+CONFIG = Path(__file__).resolve().parents[3] / "config.yaml.example"
 
 
 class PersonalDeploymentTests(unittest.TestCase):

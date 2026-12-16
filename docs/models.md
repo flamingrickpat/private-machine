@@ -3,7 +3,21 @@
 The chat model drives dialogue and cognition. The embedding model finds related
 memories. Keep the embedding model and dimensions consistent for an existing home.
 
-1. Copy `config.example.yaml` to `config.yaml`.
+## Gamma requirements
+
+Use **Qwen4** with 128K context per slot, image input, selectable reasoning,
+tool calls and structured output. Four concurrent slots are preferred.
+The local default serves `qwen` on `http://127.0.0.1:8080/v1`.
+
+Use **PPLX Embed v2 Context 0.6B** with a 32K input window, text and image
+embeddings and 1,024 dimensions. The local model ID is
+`pplx-embed-v2-context-0.6b` on `http://127.0.0.1:8081/v1`.
+See [the author's recommended settings](author-setup.md) for the actual
+Windows launchers and a check for degenerate embeddings.
+
+## Configure the endpoints
+
+1. Copy `config.yaml.example` to `config.yaml`.
 2. Set `base_url`, `model`, and `api_key` for both chat presets and embeddings.
 3. Set `embedding.dimensions` to the vector size returned by the endpoint.
 4. Use `--config` to select another file.
@@ -21,8 +35,13 @@ for a local endpoint without authentication.
 | `minecraft` | Selects the body endpoint, timeouts, and lease directory. |
 | `tool_call.mcp_servers` | Lists the MCP servers the companion can discover. |
 
-Explicit `--config` takes priority. The terminal and console otherwise try
-`config.local.yaml`, then `config.yaml`, then `config.example.yaml`.
+The terminal and console use `config.yaml` in the working directory by default.
+Pass `--config PATH` to choose another file. Copy `config.yaml.example` for a new
+installation. The two other examples serve different purposes.
+
+- `config_simulation.yaml.example` contains scenario and installation settings for the numbered launchers. Copy it to `config_simulation.yaml`.
+- `config.yaml.simulation_example` preserves the [author's model settings](author-setup.md#the-15-minute-run), including absolute paths from that run.
+
 Relative cache, log, lease, and startup script paths start at the YAML file.
 
 ## Optimizer limits
@@ -38,9 +57,9 @@ optimizer:
   max_concurrent_requests: null
 ```
 
-These are the defaults when the section is absent. Set `optimizer: null` to use the normal chat limits. A null slot count inherits each endpoint's limit. The local Qwen example selects two slots. Configure the local server to provide the desired context per slot before starting a study. The override caps the available window and cannot enlarge the server's allocation.
+These are the defaults when the section is absent. Set `optimizer: null` to use the normal chat limits. A null slot count inherits each endpoint's limit. The portable Qwen example reserves two optimizer slots with a 131,072-token context cap and a 32,768-token completion limit. Configure the local server to provide the desired context per slot before starting a study. The override caps the available window and cannot enlarge the server's allocation.
 
-The completion allowance includes reasoning and the final answer. A null reasoning effort leaves the choice to the provider. The local example uses `high` for studies independently of the companion's usual effort. With the settings above, at most 196,608 tokens remain for input before framing and correction reserves. The input fraction can limit this further. A provider with a smaller output ceiling needs a lower completion setting.
+The completion allowance includes reasoning and the final answer. A null reasoning effort leaves the choice to the provider. The local example uses `high` for studies independently of the companion's usual effort. With the larger defaults above, at most 196,608 tokens remain for input before framing and correction reserves. The input fraction can limit this further. A provider with a smaller output ceiling needs a lower completion setting.
 
 ## Move an existing setup
 
@@ -49,7 +68,10 @@ Move the credential named by `api_key_env` into `api_key`. Remove
 Move embedding overrides into `embedding` and the body URL into `minecraft.mcp_url`.
 Set cache and log options under `inference_io`.
 
-Use the [overnight example](workflows/spamuel-baseline.md) to match the baseline.
+Never relabel vectors from another model. A matching dimension alone does
+not make two embedding spaces compatible. Use a fresh home from the
+[synthetic canon](workflows/jesse-quickstart.md) for a clean comparison.
+Keep an existing personal home backed up before changing its encoder.
 
 - [Configuration loader][pm.llm.config.load_config]
 - [HTTP requests and replay][pm.llm.http_client.JsonClient]

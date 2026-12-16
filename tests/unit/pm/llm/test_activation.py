@@ -1,5 +1,6 @@
 """Real subprocess and cancellation tests, separate from live generation."""
 import asyncio
+import json
 import socket
 import tempfile
 import unittest
@@ -7,6 +8,12 @@ from unittest import mock
 from pathlib import Path
 from threading import Event
 
+from pydantic import JsonValue
+from pm.context_render.prompt import RenderSettings, require_rendered_prompt
+from pm.context_render.turns import Role, Turn
+from pm.llm.chat_protocol import ChatProfile, FittedChatRequest, prepare_chat
+from pm.llm.generation import ChatTemplateOptions, GenerationSettings
+from pm.llm.reasoning import ReasoningOptions
 from pm.utils.operating_system import OperatingSystem
 from pm.llm.activation import ModelActivation, run_startup
 from pm.llm.http_client import JsonClient, ModelError
@@ -15,7 +22,6 @@ from pm.llm.config import resolve_connection
 
 class ActivationTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_chat_attempt_retains_prompt_without_credentials(self) -> None:
-        import json
         with tempfile.TemporaryDirectory() as directory, socket.socket() as reserved:
             reserved.bind(("0.0.0.0", 0))
             connection = resolve_connection(base_url=f"http://127.0.0.1:{reserved.getsockname()[1]}/v1",
@@ -107,39 +113,54 @@ class ActivationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ProviderGenerationTests(unittest.TestCase):
-    """The thinking switch reaches OpenRouter in its own field."""
+    """Check the serialized request before any provider I/O."""
 
-    def _connection(self, url):
-        from pm.llm.config import Connection
-        return Connection(base_url=url, model="m")
+    def request_body(self, endpoint: str, generation: GenerationSettings) -> dict[str, JsonValue]:
+        settings = RenderSettings(context_window=65536, input_fraction=0.8, reserved_output_tokens=4096)
+        prompt = require_rendered_prompt("reasoning controls", (Turn(Role.User, "Read this."),), settings)
+        request = FittedChatRequest(prompt, generation, settings)
+        profile = ChatProfile(endpoint=endpoint, model="qwen", provider=None,
+                              require_reasoning=False, output_tokens=4096)
+        return json.loads(prepare_chat(request, profile, seed=7).body)
 
-    def test_openrouter_receives_reasoning_enabled(self):
-        from pm.llm.activation import provider_generation
-        generation = {"temperature": 0.1, "chat_template_kwargs": {"enable_thinking": False}}
-        result = provider_generation(self._connection("https://openrouter.ai/api/v1"), generation)
-        self.assertEqual(result["reasoning"], {"enabled": False})
-        self.assertNotIn("reasoning", generation)
+    def test_thinking_is_per_request_and_uses_the_endpoint_protocol(self) -> None:
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                settings = GenerationSettings(enable_thinking=enabled, temperature=0.2)
+                hosted = self.request_body("https://openrouter.ai/api/v1", settings)
+                local = self.request_body("http://127.0.0.1:8080/v1", settings)
+                self.assertEqual(hosted["reasoning"], {"enabled": enabled})
+                self.assertEqual(local["chat_template_kwargs"], {"enable_thinking": enabled})
+                self.assertNotIn("enable_thinking", hosted)
+                self.assertNotIn("chat_template_kwargs", hosted)
+                self.assertNotIn("enable_thinking", local)
+                self.assertEqual(settings.enable_thinking, enabled)
 
-    def test_workflow_thinking_option_is_neutral(self):
-        from pm.llm.activation import provider_generation
-        generation = {"enable_thinking": False, "temperature": 0.2}
-        hosted = provider_generation(self._connection("https://openrouter.ai/api/v1"), generation)
-        local = provider_generation(self._connection("http://localhost/v1"), generation)
-        self.assertEqual(hosted["reasoning"], {"enabled": False})
-        self.assertEqual(local["chat_template_kwargs"], {"enable_thinking": False})
-        self.assertNotIn("enable_thinking", hosted)
-        self.assertNotIn("chat_template_kwargs", hosted)
-        self.assertNotIn("enable_thinking", local)
-        self.assertEqual(generation, {"enable_thinking": False, "temperature": 0.2})
+    def test_explicit_controls_take_precedence_over_the_template(self) -> None:
+        template = ChatTemplateOptions(enable_thinking=False)
+        settings = GenerationSettings(chat_template_kwargs=template)
+        self.assertEqual(self.request_body("http://localhost/v1", settings)["chat_template_kwargs"],
+                         {"enable_thinking": False})
+        self.assertEqual(self.request_body("https://openrouter.ai/api/v1", settings)["reasoning"],
+                         {"enabled": False})
+        explicit = GenerationSettings(chat_template_kwargs=template, reasoning=ReasoningOptions(effort="low"))
+        self.assertEqual(self.request_body("https://openrouter.ai/api/v1", explicit)["reasoning"], {"effort": "low"})
 
-    def test_local_host_and_explicit_reasoning_stay_unchanged(self):
-        from pm.llm.activation import provider_generation
-        generation = {"chat_template_kwargs": {"enable_thinking": False}}
-        local = provider_generation(self._connection("http://127.0.0.1:8080/v1"), generation)
-        self.assertEqual(local, generation)
-        explicit = {**generation, "reasoning": {"effort": "low"}}
-        hosted = provider_generation(self._connection("https://openrouter.ai/api/v1"), explicit)
-        self.assertEqual(hosted["reasoning"], {"effort": "low"})
+    def test_token_budgets_and_effort_are_translated_at_the_wire_boundary(self) -> None:
+        settings = GenerationSettings(reasoning=ReasoningOptions(enabled=True, max_tokens=768))
+        hosted = self.request_body("https://openrouter.ai/api/v1", settings)
+        local = self.request_body("http://localhost/v1", settings)
+        self.assertEqual(hosted["reasoning"], {"enabled": True, "max_tokens": 768})
+        self.assertEqual(local["reasoning_budget_tokens"], 768)
+        self.assertEqual(local["chat_template_kwargs"], {"enable_thinking": True})
+        legacy = GenerationSettings(reasoning_budget_tokens=768)
+        self.assertEqual(self.request_body("https://openrouter.ai/api/v1", legacy)["reasoning"], {"max_tokens": 768})
+        effort = GenerationSettings(reasoning_effort="low")
+        self.assertEqual(self.request_body("https://openrouter.ai/api/v1", effort)["reasoning"], {"effort": "low"})
+        self.assertEqual(self.request_body("http://localhost/v1", effort)["reasoning_effort"], "low")
+        excluded = GenerationSettings(reasoning=ReasoningOptions(exclude=True))
+        self.assertEqual(self.request_body("http://localhost/v1", excluded)["reasoning"], {"exclude": True})
+        self.assertNotIn("reasoning", self.request_body("https://openrouter.ai/api/v1", GenerationSettings()))
 
 
 if __name__ == "__main__":

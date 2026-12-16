@@ -1,6 +1,6 @@
 """Interrupt the real managed memory worker on a disposable character.
 
-The local chat and embedding services in config.example.yaml must be running.
+The local chat and embedding services in config.yaml.example must be running.
 The fixture supplies two conversations separated by more than a session gap.
 The accepted checkpoint must retain exactly the first complete conversation.
 """
@@ -29,7 +29,7 @@ class LiveMemorySleepTests(unittest.TestCase):
         project = Path(__file__).resolve().parents[2]
         evidence = project / ".runtime" / "live-memory-sleep" / uuid4().hex
         evidence.mkdir(parents=True)
-        config = live_model_config(project / "config.example.yaml", evidence)
+        config = live_model_config(project / "config.yaml.example", evidence)
         checkpoint = evidence / "ghost.pickle"
         ghost = MemoryStore(PersonaConfig(companion_name="Spamuel", user_name="Jesse"), checkpoint=checkpoint)
         companion = ghost.store_knoxel(Entity(content="Spamuel", aliases=[], entity_class=EntityClass.Self))

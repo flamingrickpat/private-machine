@@ -38,7 +38,7 @@ class ChatRoutingTests(unittest.TestCase):
     def test_exclusion_survives_simulation_copy_and_repairs_without_changing_effort(self) -> None:
         with TemporaryDirectory() as root:
             target = Path(root) / "model.yaml"
-            copy_simulation_config(Path("config.example.yaml"), target, SimulationConfigOverrides(model_url=OPENROUTER))
+            copy_simulation_config(Path("config.yaml.example"), target, SimulationConfigOverrides(model_url=OPENROUTER))
             for optimizer in (False, True):
                 route = resolve_connection(load_config(target, for_optimizer=optimizer))
                 self.assertEqual(route.banned_providers, ("nextbit",))

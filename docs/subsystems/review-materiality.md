@@ -86,9 +86,9 @@ The planner can explicitly repair an unaccepted specification that adds precisio
 The verifier cannot pretend that a failed check passed.
 Previously accepted specifications and their original proof remain exact.
 
-[`validate_review`][dev.work_items.a18b.policy.validate_review] requires citations for `good_enough`, just as it does for `pass`.
+[`validate_review`][dev.work_items.alpha.a18b.policy.validate_review] requires citations for `good_enough`, just as it does for `pass`.
 Both labels need new companion speech when a new-case boundary exists.
-[`score_case`][dev.work_items.a18b.policy.score_case] gives credit when every required repeat supplies a passing label.
+[`score_case`][dev.work_items.alpha.a18b.policy.score_case] gives credit when every required repeat supplies a passing label.
 If either repeat returns `fail`, the criterion fails.
 Missing or uncertain evidence receives no credit.
 Mixed `pass` and `good_enough` repeats retain `good_enough` in the aggregate.

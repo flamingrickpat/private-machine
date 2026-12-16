@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from optimize import arguments, settings_from
+from start_optimizer import arguments, settings_from
 from simulation.studies.evaluation.contracts import Control
 from simulation.studies.evaluation.controls import Calibration, calibration_issue
 from simulation.studies.evaluation.independent import BlindPair, Orientation, preserve_pair, request_review

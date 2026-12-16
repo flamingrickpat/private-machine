@@ -1,0 +1,125 @@
+chat:
+  Default:
+    api_key: ''
+    base_url: http://127.0.0.1:8080/v1
+    capacity_pool_id: null
+    compiler_timeout_seconds: null
+    completion_token_limit: 8192
+    context_input_fraction: 0.85
+    context_window: null
+    disable_threading: false
+    load_group_id: null
+    max_concurrent_requests: 4
+    model: qwen
+    override_context: 98000
+    pool_scheduling:
+      aging_seconds: 60.0
+      max_background: null
+      max_optimization: null
+      max_per_character: null
+      max_reconsolidation: null
+    profile_revision: null
+    provider: null
+    request_timeout_seconds: 99999.0
+    require_reasoning: false
+    retry_completion_token_limit: null
+    shared_context_tokens: null
+    startup_script: null
+  UnitTestEvaluator:
+    api_key: ''
+    base_url: http://127.0.0.1:8080/v1
+    capacity_pool_id: null
+    compiler_timeout_seconds: null
+    completion_token_limit: 8192
+    context_input_fraction: 0.85
+    context_window: null
+    disable_threading: false
+    load_group_id: null
+    max_concurrent_requests: 4
+    model: qwen
+    override_context: 98000
+    pool_scheduling:
+      aging_seconds: 60.0
+      max_background: null
+      max_optimization: null
+      max_per_character: null
+      max_reconsolidation: null
+    profile_revision: null
+    provider: null
+    request_timeout_seconds: 99999.0
+    require_reasoning: false
+    retry_completion_token_limit: null
+    shared_context_tokens: null
+    startup_script: null
+cognitive_control:
+  episode_seconds: 600
+  episode_steps: 6
+  focus_seconds: 900
+  maximum_focus_bias: 0.35
+  maximum_wait_seconds: 86400
+  mental_timeout_seconds: 600
+  parked_seconds: 900
+  post_reply_seconds: 600
+  stalled_steps: 2
+  wait_seconds: 1800
+compiler_endpoints: {}
+compiler_routes: []
+embedding:
+  api_key: ''
+  base_url: http://127.0.0.1:8081/v1
+  capacity_pool_id: null
+  compiler_timeout_seconds: null
+  completion_token_limit: 8192
+  context_input_fraction: 0.8
+  context_window: null
+  dimensions: 1024
+  disable_threading: false
+  load_group_id: null
+  max_concurrent_requests: 8
+  model: pplx-embed-v2-context-0.6b
+  override_context: null
+  pool_scheduling:
+    aging_seconds: 60.0
+    max_background: null
+    max_optimization: null
+    max_per_character: null
+    max_reconsolidation: null
+  profile_revision: null
+  provider: null
+  request_timeout_seconds: null
+  require_reasoning: false
+  response_model: pplx-embed-v2-context-0.6b
+  retry_completion_token_limit: null
+  shared_context_tokens: null
+  startup_script: null
+ghost_backups: false
+inference_io:
+  banned_providers:
+  - nextbit
+  cache_directory: C:\Users\rick\.pm\private-machine\cache
+  completion_cache: false
+  max_attempts_before_disable_thinking: 4
+  prompt_log: true
+  prompt_log_directory: C:\source\pm\private-machine\.runtime\simulation\instances\skills-1216-jesse-spamuel-minecraft\prompts
+  reasoning_effort: low
+  single_slot_lock: null
+  transient_retries: null
+  validation_attempts: 10
+minecraft: null
+optimizer:
+  completion_token_limit: 65536
+  max_concurrent_requests: 2
+  override_context: 262144
+  reasoning_effort: high
+  require_reasoning: true
+profile_cognition: true
+renderer_capture:
+  capture_input: false
+  capture_output: false
+  directory: .runtime\renderer-captures
+thought_delay: 180.0
+tool_call:
+  gwt_turn_limit: 8
+  mcp_servers: []
+  model_connection: Default
+  timeout_seconds: 1800

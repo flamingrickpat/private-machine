@@ -12,7 +12,7 @@ The application binds its timer to nomination, shared attention selection, and b
 An unrelated ordinary message no longer discards a private step that is already calculating.
 Actual-store checks and recorded scenario replays cover storage, recovery, and that continuity boundary.
 They do not establish generated thought quality.
-The <a href="../../dev/work_items/beta-b05.md">B05 engineering record</a> contains current verification results and their limits.
+The <a href="../../dev/work_items/beta/beta-b05.md">B05 engineering record</a> contains current verification results and their limits.
 
 The canonical owner is [`workflows.inner_thought.host.PrivateThoughtLoop`][].
 The parent architecture is the [cognitive pipeline](cognition.md).

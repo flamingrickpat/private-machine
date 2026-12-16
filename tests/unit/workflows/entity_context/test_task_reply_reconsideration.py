@@ -65,7 +65,7 @@ class TaskReplyReconsiderationTests(unittest.TestCase):
         return MainCogLoop("main_cog", Application(bus, []), None,
             ghost=store, working_target=MemoryBashTarget(store),
             workflow=ROOT / "workflows/main_cognition/main_cognition.workflow.md",
-            stage_model=LazyStageModel(resolve_connection(load_config(ROOT / "config.example.yaml")), ModelActivation()),
+            stage_model=LazyStageModel(resolve_connection(load_config(ROOT / "config.yaml.example")), ModelActivation()),
             options=MainCognitionOptions(), runtime_root=runtime_root, consolidator=Consolidator(store))
 
     def test_clean_restart_closes_work_and_raw_snapshot_preserves_reconsideration(self) -> None:

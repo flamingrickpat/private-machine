@@ -24,7 +24,7 @@ from pm.records.memory_records import Entity, Feature
 from workflows.cognitive_control.attention import CapturedPrivateFocus, PrivateFocusChanged, captured_private_focus
 from workflows.cognitive_control.schemas import ControlConfig, FocusState
 from workflows.inner_thought.graph_execution import parked_candidate
-from workflows.inner_thought.graph_host import PrivateInquiryOwner, active_inquiry, parked_inquiries
+from workflows.inner_thought.graph_host import PrivateCommitOwner, PrivateInquiryOwner, active_inquiry, parked_inquiries
 from workflows.inner_thought.inquiry import (
     InquiryRecord, inquiry_history, parked_offer, stage_attention, stage_inquiry_resume, stage_inquiry_step,
 )
@@ -119,7 +119,7 @@ class InquiryResumeTests(unittest.TestCase):
 
     def owner(self) -> PrivateInquiryOwner:
         """Build the private owner that keeps commit authority over the store."""
-        return PrivateInquiryOwner(self.store, commit=self.commit, cancel=Event(), limits=self.limits)
+        return PrivateInquiryOwner(self.store, commit_owner=PrivateCommitOwner(self.store, None, 0), cancel=Event(), limits=self.limits)
 
     def offer(self, parked: InquiryRecord, *, grant: InquiryGrant | None = None,
               now_utc: datetime | None = None, limits: ControlConfig | None = None) -> ParkedInquiryOffer | None:
@@ -162,7 +162,7 @@ class InquiryResumeTests(unittest.TestCase):
     def test_elapsed_deadline_readmits_without_nodes_or_progress(self) -> None:
         parked = self.parked()
         before = parked.receipt.state
-        owner = PrivateInquiryOwner(self.store, commit=self.commit, cancel=Event(), limits=self.limits)
+        owner = PrivateInquiryOwner(self.store, commit_owner=PrivateCommitOwner(self.store, None, 0), cancel=Event(), limits=self.limits)
         reason = "Reconsider the retained question after parking."
         resumed = owner.accept_resume(parked,
             InquiryResumeDecision(operation="feasibility_check", reason=reason, trigger_source_ids=()),

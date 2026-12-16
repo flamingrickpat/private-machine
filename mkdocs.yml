@@ -45,7 +45,8 @@ nav:
       - Jesse spamuel minecraft: workflows/simulation-jesse-spamuel-minecraft.md
       - Minecraft server setup: workflows/simulation-minecraft-server.md
       - Open a simulation: workflows/simulation-workspace.md
-      - Overnight Spamuel baseline: workflows/spamuel-baseline.md
+      - Inspect Spamuel's memory: workflows/inspect-spamuel.md
+      - Author's recommended settings: author-setup.md
       - Operator console: workflows/console.md
       - Development loop: workflows/development.md
       - Local Kanban board: workflows/kanban.md

@@ -1,7 +1,7 @@
 ﻿"""Run the real early-triage kernel and check accepted state and publication fencing.
 
-The overnight Spamuel database supplies an established character, guidance and
-claim family. The virtual date matches the pilot's two-case comparison workload.
+Each case forks the shipped Spamuel canon with the live embedding configuration.
+The virtual date matches the pilot's two-case comparison workload.
 """
 from __future__ import annotations
 
@@ -10,11 +10,11 @@ from pathlib import Path
 from time import monotonic
 import unittest
 from uuid import uuid4
-from zipfile import ZipFile
 
 from pydantic import BaseModel
 
 from pm import vclock
+from pm.app.operator_config import default_config_path
 from pm.bus.bus import BusSystem
 from pm.host.application import Application
 from pm.llm.activation import ModelActivation
@@ -23,6 +23,8 @@ from pm.llm.mcp_config import ToolCallConfig
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.workflow_sessions import WorkflowModels
 from pm.memory.store import MemoryStore
+from pm.utils.operating_system import OperatingSystem
+from simulation.simulation_launcher import prepare_seed
 from tests.live.configuration import live_model_config
 from workflows.cognitive_control.host import CognitiveControl
 from workflows.companion import build_app
@@ -46,11 +48,10 @@ class LiveInputTriageTests(unittest.TestCase):
         out = ROOT / ".runtime" / "compiler-live" / uuid4().hex
         out.mkdir(parents=True)
         print(f"Early-triage evidence at {out}", flush=True)
-        config_path = live_model_config(ROOT / "config.yaml", out)
+        source = Path(OperatingSystem.environment.get("PM_MODEL_CONFIG", default_config_path()))
+        config_path = live_model_config(source, out)
         config = load_config(config_path)
-        with ZipFile(ROOT / "test_data/baselines/spamuel-overnight-sqlite.zip") as archive:
-            archive.extract("ghost.db", out)
-        checkpoint = out / "ghost.db"
+        checkpoint = prepare_seed(None, out, config_path) / "ghost.db"
         activation = ModelActivation(checkpoint)
         model = LazyStageModel(resolve_connection(config), activation, live_test=True, capture_options=config.renderer_capture)
         clock = vclock.VirtualClock(datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc))
@@ -106,7 +107,6 @@ class LiveInputTriageTests(unittest.TestCase):
     def test_direct_work_body_status_and_quoted_request(self) -> None:
         """Stage dispatch with a real, explicitly assigned body. The worker stays idle."""
         from pm.runs.run_receipt import ManagedRunReceipt
-        from pm.utils.operating_system import OperatingSystem
         from simulation.source import SimulationConfigOverrides, copy_simulation_config
         from workflows.main_cognition.schemas import PendingDispatch
         from workflows.public_speech.body_status import idle_body_receipt
@@ -115,7 +115,7 @@ class LiveInputTriageTests(unittest.TestCase):
         out.mkdir(parents=True)
         print(f"Early-triage control evidence at {out}", flush=True)
         config_path = out / "model-config.yaml"
-        source = Path(OperatingSystem.environment.get("PM_MODEL_CONFIG", str(ROOT / "config.yaml")))
+        source = Path(OperatingSystem.environment.get("PM_MODEL_CONFIG", default_config_path()))
         body_url = OperatingSystem.environment.get("MINECRAFT_MCP_URL")
         if not body_url:
             body = load_config(source).minecraft
@@ -123,11 +123,9 @@ class LiveInputTriageTests(unittest.TestCase):
                 self.fail("NOT RUN — set MINECRAFT_MCP_URL for the live body dispatch test.")
             body_url = body.mcp_url
         copy_simulation_config(source, config_path,
-                               SimulationConfigOverrides(overnight=True, body_url=body_url, prompt_directory=out / "prompts"))
+                               SimulationConfigOverrides(body_url=body_url, prompt_directory=out / "prompts"))
         config = load_config(config_path)
-        with ZipFile(ROOT / "test_data/baselines/spamuel-overnight-sqlite.zip") as archive:
-            archive.extract("ghost.db", out)
-        checkpoint = out / "ghost.db"
+        checkpoint = prepare_seed(None, out, config_path) / "ghost.db"
         activation = ModelActivation(checkpoint)
         model = LazyStageModel(resolve_connection(config), activation, live_test=True, capture_options=config.renderer_capture)
         app = build_app(None, out / "runtime", checkpoint_path=checkpoint, cognition="real", stage_model=model,

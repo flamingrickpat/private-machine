@@ -22,23 +22,23 @@ from workflows.main_cognition.phases.structure_binder import BinderInput
 
 class StudyContractTests(unittest.TestCase):
     def test_optimizer_limits_leave_the_normal_model_and_embeddings_alone(self) -> None:
-        normal = load_config("config.example.yaml")
-        study = load_config("config.example.yaml", for_optimizer=True)
+        normal = load_config("config.yaml.example")
+        study = load_config("config.yaml.example", for_optimizer=True)
         endpoint = resolve_connection(study)
         self.assertEqual(endpoint.model, resolve_connection(normal).model)
         self.assertEqual(study.embedding, normal.embedding)
-        self.assertEqual(endpoint.override_context, 262144)
-        self.assertEqual(endpoint.completion_token_limit, 65536)
+        self.assertEqual(endpoint.override_context, 131072)
+        self.assertEqual(endpoint.completion_token_limit, 32768)
         self.assertEqual(endpoint.max_concurrent_requests, 2)
         self.assertTrue(endpoint.require_reasoning)
         self.assertEqual(endpoint.io.reasoning_effort, "high")
-        self.assertIsNone(resolve_connection(normal).io.reasoning_effort)
+        self.assertEqual(resolve_connection(normal).io.reasoning_effort, "low")
         self.assertEqual(resolve_connection(normal).max_concurrent_requests, 4)
         self.assertEqual(resolve_connection(normal).completion_token_limit, 8192)
         self.assertFalse(resolve_connection(normal).require_reasoning)
 
     def test_optimizer_defaults_inherit_slots_and_null_disables_overrides(self) -> None:
-        example = Path("config.example.yaml").read_text(encoding="utf-8")
+        example = Path("config.yaml.example").read_text(encoding="utf-8")
         before, section = example.split("\noptimizer:\n", 1)
         _, after = section.split("\nchat:\n", 1)
         with TemporaryDirectory() as directory:

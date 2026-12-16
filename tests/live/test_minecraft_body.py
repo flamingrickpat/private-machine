@@ -84,7 +84,7 @@ class LiveMinecraftBodyTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.mcp_url = type(self).mcp_url
-        config_path = OperatingSystem.environment.get("PM_MODEL_CONFIG", "config.local.yaml" if Path("config.local.yaml").is_file() else "config.example.yaml")
+        config_path = OperatingSystem.environment.get("PM_MODEL_CONFIG", "config.local.yaml" if Path("config.local.yaml").is_file() else "config.yaml.example")
         self.model = LazyStageModel(resolve_connection(load_config(config_path)), ModelActivation(), live_test=True)
 
         self.transport = MinecraftTransport(MinecraftTransportSettings(endpoint=self.mcp_url), self.model)

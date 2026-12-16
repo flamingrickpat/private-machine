@@ -13,6 +13,14 @@ Follow one troublesome turn **and one good control** through the normal workflow
 
 Write a short diagnosis with file/symbol and capture references. Who already knew the missing fact? Did selection drop it, did rendering obscure it, did the model misread it, did validation discard useful work, or did a later publisher contradict it? A failure that first appears downstream can have its cause upstream. Use [the audit cases](references/audit-cases.md) to choose a discriminating control. Recheck old findings on the current checkout.
 
+Check whether the requested behavior was possible. Inspect the shard, public
+dialogue and thought windows, the most recent body observation at prompt build,
+the entity and relationship frame, and the actual image parts on the wire.
+Compare the original and corrected memory sources. A missing option in a
+selector or a missing grant needs an upstream fix. Keep a small, plausible
+mistake distinct from fabricated evidence or an action reported as complete
+without support. Preserve intentional character choices.
+
 ## 2. Discuss the job before tuning it
 
 Show the owner one real request and the **smallest answer** that would have let its consumer do the right thing. Ask what part actually requires judgment. Inspect every field of the target BaseModel against its reader. For each, identify who can know the value at this point, whether Python already has it, and what behavior would change if it were absent. Try answering the rendered request as a human with access only to the material on screen.
@@ -36,7 +44,7 @@ Refactor the owning workflow, its typed consumer and validation together. Keep t
 
 ## 4. Make it an inspectable optimization target
 
-Use [the integration map](references/integration.md) to follow the two-commit triage example and the distinct Dialogue Story path. Identify what the new workflow must own. Implement the authorized source projection, editable recipe, normal runtime binding, frozen replay, agent-specific scoring, and a debugger path from a real capture to a comparison. Exercise each through the caller the owner will actually use. A YAML file alone does not establish that the agent uses it.
+Use [the integration map](references/integration.md) to map the current role registry, frozen inputs, evaluation and adoption. Start with `start_optimizer.py --home HOME --agents all --inventory`. Read `--help` before choosing the mode and cost controls. Identify what the new workflow must own. Implement the authorized source projection, editable recipe, normal runtime binding, frozen replay, agent-specific scoring, and a debugger path from a real capture to a comparison. Exercise each through the caller the owner will actually use. A YAML file alone does not establish that the agent uses it.
 
 Start with a change whose effect you can predict on a particular prompt: a corrected instruction, a different retrieval mix, or a more legible ordering. Compare the fully rendered calls for the **same input**. Record why a variant that changed source code or a projection identifier changed the text. Then explore combinations within the agent’s declared domains.
 

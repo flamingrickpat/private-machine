@@ -15,7 +15,7 @@ Run from the repo root::
     python -m tests.live.long_run --stub --hours 1      # no model, dummy cognition
 
 Model endpoint: the repo's own config (``PM_MODEL_CONFIG``, else
-``config.local.yaml``, else ``config.example.yaml``). Writes
+``config.local.yaml``, else ``config.yaml.example``). Writes
 ``<out>/transcript.jsonl`` and ``<out>/report.json``.
 """
 from __future__ import annotations
@@ -178,7 +178,7 @@ def _model_complete() -> ModelCompletion:
     from pm.llm.activation import ModelActivation
     from pm.llm.config import load_config, resolve_connection
     from pm.llm.stage_model import LazyStageModel
-    default = "config.local.yaml" if Path("config.local.yaml").is_file() else "config.example.yaml"
+    default = "config.local.yaml" if Path("config.local.yaml").is_file() else "config.yaml.example"
     connection = resolve_connection(load_config(OperatingSystem.environment.get("PM_MODEL_CONFIG", default)))
     stage_model = LazyStageModel(connection, ModelActivation(), live_test=True)
     return ModelCompletion(stage_model, stage_model.complete)

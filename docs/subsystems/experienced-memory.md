@@ -37,4 +37,4 @@ false positives.
 - [Workspace and attention](workspace.md)
 - [Episode formation, calendar summaries, and sleep](character-import.md#memory-reconsolidation)
 - [Experience consolidation](memory-consolidation.md)
-- [Inspect Spamuel’s final memory](../workflows/spamuel-baseline.md)
+- [Inspect Spamuel’s memory](../workflows/inspect-spamuel.md)

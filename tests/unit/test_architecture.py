@@ -11,7 +11,10 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-LOCAL_ROOTS = {"pm", "workflows", "runtime", "pm_core", "main", "modules", "tests", "dev", "simulation"}
+LOCAL_ROOTS = {
+    "pm", "workflows", "runtime", "pm_core", "main", "modules", "tests", "dev", "simulation",
+    "start_pm", "start_memory_debugger", "start_simulator", "start_optimizer",
+}
 EVERYTHING_IN_PM = {"records", "llm", "context_render", "memory", "bus", "host", "runs", "app", "console", "paths", "introspection"}
 #: Leaf modules that every runtime package may import. They import no other
 #: runtime package: ``pm.constants`` holds tunable numbers (A19F engineering

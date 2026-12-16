@@ -1,6 +1,6 @@
 # Delta milestone goal
 
-Delta follows the merge of [Gamma](../gamma.md). Its goal is to make the companion's agency over time a target of optimization.
+Delta follows the merge of [Gamma](../gamma/gamma.md). Its goal is to make the companion's agency over time a target of optimization.
 
 ## From individual decisions to sustained agency
 
@@ -12,7 +12,7 @@ The longer study should ask what the companion chose to pursue, how its goals an
 
 - **[A persistent subjective world model](subjective-world-model.md).** Keep track of what the companion observed, what it believes, and what it thinks others know. Let new evidence change future plans while the senses remain directly available during conversation.
 - **[Attractors and repulsors](attractors-and-repulsors.md).** Keep needs broad. Let the character discover which experiences it seeks or avoids and try different ways of getting there. A shared game could grow into a hobby.
-- **[Habits, dopamine-inspired learning signals, and self-control](PM_Enjoyment_Habits_and_Self_Control.md).** Explore how repeated outcomes make some choices easier to repeat, how expectations and outcomes shape what the companion pursues, and how it can delay, interrupt, or override a familiar response when a longer-term goal matters. These are computational ideas for Delta.
+- **[Habits, dopamine-inspired learning signals, and self-control](enjoyment-habits-and-self-control.md).** Explore how repeated outcomes make some choices easier to repeat, how expectations and outcomes shape what the companion pursues, and how it can delay, interrupt, or override a familiar response when a longer-term goal matters. These are computational ideas for Delta.
 - **Neurosymbolic planning and action.** Let the model propose interpretations, goals, and plans. Ground the plan in inspectable world state, available actions, and their prerequisites. Compare expected effects with observed outcomes so the companion can adjust its plan over time.
 
 ## What that could look like

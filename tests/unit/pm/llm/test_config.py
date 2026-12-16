@@ -5,16 +5,15 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from pm.utils.operating_system import OperatingSystem
 from pm.llm.config import ConnectionConfig, LlmPreset, ModelConfig, load_config, resolve_connection
 
 
 class ModelConfigTests(unittest.TestCase):
     def setUp(self):
-        self.config = load_config("config.example.yaml")
+        self.config = load_config("config.yaml.example")
 
     def test_validation_budget_is_shared_by_presets_and_must_be_positive(self) -> None:
-        template = Path("config.example.yaml").read_text(encoding="utf-8")
+        template = Path("config.yaml.example").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "config.yaml"
             for value in ("1", "3", "0", "true"):
@@ -49,53 +48,25 @@ class ModelConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve_connection()
 
-    def test_env_file_supplies_a_missing_credential_without_exporting_it(self) -> None:
-        name = "PM_W1_ENV_FILE_SECRET"
-        previous = OperatingSystem.environment.pop("PM_ENV_FILE", None)
-        try:
-            with tempfile.TemporaryDirectory() as directory:
-                env_file = Path(directory) / ".env"
-                env_file.write_text(f'# local\nexport {name}="file-marker"\n', encoding="utf-8")
-                OperatingSystem.environment["PM_ENV_FILE"] = str(env_file)
-                config = ConnectionConfig(base_url="http://localhost:8080/v1", model="qwen", api_key_env=name)
-                self.assertEqual(config.resolve().api_key.get_secret_value(), "file-marker")
-                self.assertNotIn(name, OperatingSystem.environment)
-                OperatingSystem.environment[name] = "process-marker"
-                self.assertEqual(config.resolve().api_key.get_secret_value(), "process-marker")
-        finally:
-            OperatingSystem.environment.pop(name, None)
-            OperatingSystem.environment.pop("PM_ENV_FILE", None)
-            if previous is not None:
-                OperatingSystem.environment["PM_ENV_FILE"] = previous
+    def test_retired_environment_credential_reports_the_yaml_migration(self) -> None:
+        config = ConnectionConfig(base_url="http://localhost/v1", model="qwen", api_key_env="OLD_TOKEN")
+        with self.assertRaisesRegex(ValueError, "Move OLD_TOKEN into api_key"):
+            config.resolve()
 
-    def test_environment_reference_resolves_once(self) -> None:
-        name = "PM_W1_TEST_SECRET"
-        previous = OperatingSystem.environment.get(name)
-        try:
-            OperatingSystem.environment[name] = "first-marker"
-            config = ConnectionConfig(base_url="http://localhost:8080/v1", model="qwen", api_key_env=name)
-            connection = config.resolve()
-            OperatingSystem.environment[name] = "second-marker"
-            self.assertEqual(connection.api_key.get_secret_value(), "first-marker")
-            self.assertEqual(OperatingSystem.environment[name], "second-marker")
-            del OperatingSystem.environment[name]
-            with self.assertRaises(ValueError):
-                config.resolve()
-        finally:
-            if previous is None:
-                OperatingSystem.environment.pop(name, None)
-            else:
-                OperatingSystem.environment[name] = previous
-
-    def test_secret_redaction_and_exclusive_credentials(self):
+    def test_secret_redaction_survives_resolution(self) -> None:
         marker = "credential-marker-not-a-real-key"
         config = ConnectionConfig(base_url="http://localhost/v1", model="qwen", api_key=marker)
+        self.assertEqual(config.resolve().api_key.get_secret_value(), marker)
         for value in (config, config.resolve()):
             self.assertNotIn(marker, repr(value))
             self.assertNotIn(marker, str(value.model_dump()))
             self.assertNotIn(marker, value.model_dump_json())
-        with self.assertRaises(ValidationError) as error:
-            ConnectionConfig(base_url="http://localhost/v1", model="qwen", api_key=marker, api_key_env="KEY")
+
+    def test_legacy_and_literal_credentials_cannot_be_used_together(self) -> None:
+        marker = "credential-marker-not-a-real-key"
+        config = ConnectionConfig(base_url="http://localhost/v1", model="qwen", api_key=marker, api_key_env="KEY")
+        with self.assertRaisesRegex(ValueError, "Move KEY into api_key") as error:
+            config.resolve()
         self.assertNotIn(marker, str(error.exception))
 
     def test_config_requires_evaluator_and_exactly_one_embedding_service(self):
@@ -106,29 +77,28 @@ class ModelConfigTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             ModelConfig.model_validate({**self.config.model_dump(), "embedding_overrides": {}})
 
-    def test_relative_script_and_old_cache_use_config_directory(self):
+    def test_relative_script_resolves_and_old_embedding_cache_is_discarded(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "models.yaml"
-            text = Path("config.example.yaml").read_text(encoding="utf-8").replace(
+            text = Path("config.yaml.example").read_text(encoding="utf-8").replace(
                 "embedding:\n", "embedding:\n  cache_dir: .runtime/embeddings\n")
-            text = text.replace('startup_script: ""', 'startup_script: "start.ps1"')
+            text = text.replace("startup_script: null", 'startup_script: "start.ps1"', 1)
             path.write_text(text, encoding="utf-8")
             config = load_config(path)
             self.assertEqual(resolve_connection(config).startup_script, Path(directory) / "start.ps1")
-            from pm.llm.cache import cache_root
-            self.assertNotIn("cache_dir", config.embedding.model_fields)
-            self.assertNotIn("_previous_cache_dir", config.embedding.__private_attributes__)
+            self.assertNotIn("cache_dir", config.embedding.model_dump())
+            self.assertNotIn("legacy_cache_dir", config.embedding.model_dump())
 
-    def test_cognitive_control_section_stays_a_plain_mapping(self):
-        # The runtime must not import workflows, so it keeps the section as it
-        # is. ControlConfig validates it during assembly and rejects an
-        # unknown key there rather than ignoring it.
-        self.assertEqual(self.config.cognitive_control, {})
+    def test_cognitive_control_section_stays_a_plain_mapping(self) -> None:
+        # Workflow assembly validates the keys. The runtime preserves the supplied mapping.
+        self.assertEqual(self.config.cognitive_control["post_reply_seconds"], 600)
+        without_limits = self.config.model_dump(exclude={"cognitive_control"})
+        self.assertEqual(ModelConfig.model_validate(without_limits).cognitive_control, {})
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "models.yaml"
-            text = (Path("config.example.yaml").read_text(encoding="utf-8")
-                    + "cognitive_control:\n  post_reply_seconds: 900\n")
-            path.write_text(text, encoding="utf-8")
+            example = Path("config.yaml.example").read_text(encoding="utf-8")
+            before, _ = example.split("\ncognitive_control:\n", 1)
+            path.write_text(before + "\ncognitive_control:\n  post_reply_seconds: 900\n", encoding="utf-8")
             self.assertEqual(load_config(path).cognitive_control, {"post_reply_seconds": 900})
 
     def test_credentials_in_urls_are_rejected_without_echo(self):

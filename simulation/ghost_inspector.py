@@ -1,4 +1,4 @@
-"""Serve one character home, embedded in a simulation or directly through debug.py.
+"""Serve one character home, embedded in a simulation or directly through start_memory_debugger.py.
 
 The browser uses the same relative routes under both mounts. Only an explicit POST
 can run a model or change the home. The memory index opens lazily so loading the

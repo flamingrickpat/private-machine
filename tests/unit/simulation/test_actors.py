@@ -1,7 +1,7 @@
 """Deterministic checks of public grounding, identity, and saved continuity.
 
 These use real memory stores and files. They do not certify model quality;
-the real model check lives in ``dev.work_items.k002.actor_immersion``.
+the real model check lives in ``dev.work_items.alpha.k002.actor_immersion``.
 """
 from datetime import datetime, timezone
 import hashlib

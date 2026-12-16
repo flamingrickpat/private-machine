@@ -136,7 +136,7 @@ class GraphReaderTests(unittest.TestCase):
             mental_state=FullMentalState(), control_generation=0)
 
     def _request(self) -> InnerRequest:
-        model = LazyStageModel(resolve_connection(load_config(PROJECT_ROOT / "config.example.yaml")), ModelActivation())
+        model = LazyStageModel(resolve_connection(load_config(PROJECT_ROOT / "config.yaml.example")), ModelActivation())
         module = PrivateThoughtLoop("inner_thought", Application(BusSystem(), []), None,
             working_target=MemoryBashTarget(self.store, "read"), workflow=MANIFEST,
             stage_model=model, runtime_root=self.runtime_root, ghost=self.store)

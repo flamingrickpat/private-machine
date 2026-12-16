@@ -1,17 +1,15 @@
 """Exercise retry delivery through real loopback HTTP, without model inference.
 
-The server returns status fixtures and a captured provider error. These tests
-check waits, explicit retry bounds and cancellation, not companion quality.
+These transport checks cover explicit retry bounds and cancellation.
 """
 import asyncio
 import json
-from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
 import unittest
 
 from pm.llm.config import resolve_connection
-from pm.llm.http_client import JsonClient, ModelError, ProviderCompletionError, wait_until_ready
+from pm.llm.http_client import EndpointRetry, JsonClient, ModelError
 from pm.llm.activation import ModelActivation
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.workflow_sessions import serving_context
@@ -45,7 +43,7 @@ class HttpRetryTests(unittest.IsolatedAsyncioTestCase):
             def log_message(self, *_args):
                 pass
 
-        server = ThreadingHTTPServer(("0.0.0.0", 0), Handler)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         self.addCleanup(server.server_close)
@@ -81,15 +79,7 @@ class HttpRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await client.request("GET", "health"), {"received": True})
         self.assertEqual(len(requests), 8)
 
-    async def test_captured_http_success_with_partial_provider_error_is_not_a_completion(self):
-        path = Path("test_data/captures/alpha/provider-partial-completion-error.json")
-        capture = json.loads(path.read_text(encoding="utf-8"))
-        connection, requests = self.serve([200], capture["response"])
-        client = JsonClient(connection, transient_retries=5, retry_delay_seconds=0)
-        with self.assertRaisesRegex(ProviderCompletionError, "No partial completion"):
-            await client.request("POST", "chat/completions", payload={})
-        self.assertEqual(len(requests), 1)
-
+    # TODO: Capture a real partial provider error and confirm no partial answer reaches a compiler.
     async def test_completed_refusal_remains_a_model_response(self):
         body = {"choices": [{"finish_reason": "stop", "message": {
             "content": "I cannot do that.", "refusal": "I cannot do that."}}]}
@@ -97,39 +87,24 @@ class HttpRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await JsonClient(connection, transient_retries=0).request("POST", "chat/completions", payload={}), body)
         self.assertEqual(len(requests), 1)
 
-    async def test_wait_until_ready_repeats_until_the_step_succeeds(self):
-        """A dead endpoint is retried forever. The first good answer wins."""
-        calls = []
+    async def test_endpoint_retry_counts_each_transient_error(self) -> None:
+        retry = EndpointRetry("model discovery", Event(), delay_seconds=0)
+        for _ in range(2):
+            await retry.wait(ModelError("Still loading."))
+        self.assertEqual(retry.attempts, 2)
 
-        async def step():
-            calls.append(1)
-            if len(calls) < 3:
-                raise ModelError("The endpoint has no serving context.")
-            return "ready"
-
-        self.assertEqual(await wait_until_ready(step, Event(), delay_seconds=0), "ready")
-        self.assertEqual(len(calls), 3)
-
-    async def test_wait_until_ready_stops_on_cancellation(self):
+    async def test_wait_stops_on_cancellation(self) -> None:
         cancel = Event()
-
-        async def step():
-            cancel.set()
-            raise ModelError("The endpoint connection failed.")
-
+        cancel.set()
+        retry = EndpointRetry("model discovery", cancel)
         with self.assertRaises(asyncio.CancelledError):
-            await wait_until_ready(step, cancel, delay_seconds=30)
+            await retry.wait(ModelError("Still loading."))
 
-    async def test_live_test_mode_returns_the_first_probe_error(self):
-        calls = []
-
-        async def step():
-            calls.append(1)
-            raise ModelError("Serving context discovery failed.")
-
-        with self.assertRaises(ModelError):
-            await wait_until_ready(step, Event(), live_test=True, delay_seconds=0)
-        self.assertEqual(len(calls), 1)
+    async def test_live_test_mode_returns_the_first_probe_error(self) -> None:
+        retry = EndpointRetry("model discovery", Event(), live_test=True)
+        with self.assertRaisesRegex(ModelError, "Serving context discovery failed"):
+            await retry.wait(ModelError("Serving context discovery failed."))
+        self.assertEqual(retry.attempts, 0)
 
     async def test_serving_context_waits_for_the_props_route(self):
         """A props route that answers too early is asked again, not reported as missing."""

@@ -6,8 +6,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from pm.context_render.compiler import ResolvedSpec
-from pm.context_render.compiler.retrieval import EmbeddingProfile, ReviewedRetrieval
+from pm.context_render.compiler.retrieval import ReviewedRetrieval
 from pm.context_render.compiler_deployment import BundleService, ReviewedLayout
+from pm.llm.config import load_config
 from simulation.actor_writer import DEFAULT_ACTOR_RECIPE, ActorWriterRecipe
 from simulation.studies.actor import ActorStudy
 from simulation.studies.binder import BinderStudy
@@ -54,8 +55,7 @@ class AgentDefaultsTests(unittest.TestCase):
         self.assertEqual("world-history-v3", source.projection)
         self.assertFalse(source.oracles)
         repository = TRIAGE_SPEC.parents[2]
-        profile = EmbeddingProfile(endpoint="https://openrouter.ai/api/v1", model="perplexity/pplx-embed-v1-0.6b",
-                                   response_model=None, dimensions=1024, revision=None)
+        profile = load_config(repository / "config.yaml.example").embedding.compiler_profile()
         with TemporaryDirectory() as directory:
             service = BundleService(Path(directory) / "ghost.db")
             initial = service.pin(source.prompt_id, "profile", "one", source)

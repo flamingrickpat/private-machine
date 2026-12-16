@@ -17,7 +17,7 @@ chains and invalid internal contracts fail loudly.
 Reading map: schemas defines model drafts and accepted contracts; projection
 folds this stream into compact current context and compares relevant meaning.
 The conceptual manual is docs/subsystems/entity-context.md. Engineering choices
-and verification remain in dev/work_items/beta-b04.md.
+and verification remain in dev/work_items/beta/beta-b04.md.
 """
 from __future__ import annotations
 

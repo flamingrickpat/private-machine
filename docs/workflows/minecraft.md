@@ -17,7 +17,7 @@ if (-not (Test-Path ../pm-minecraft)) {
     git clone https://github.com/flamingrickpat/pm-minecraft.git ../pm-minecraft
 }
 & ../pm-minecraft/setup.ps1
-if (-not (Test-Path config.yaml)) { Copy-Item config.example.yaml config.yaml }
+if (-not (Test-Path config.yaml)) { Copy-Item config.yaml.example config.yaml }
 ```
 
 Start pm-minecraft against your world using its checkout instructions.
@@ -35,7 +35,7 @@ if (-not (Test-Path .runtime/characters/jesse-spamuel/ghost.db)) {
     & ./.venv/Scripts/python.exe -c "from pathlib import Path; from simulation.simulation_launcher import prepare_seed; prepare_seed(None, Path('.runtime/characters/jesse-spamuel'))"
     if ($LASTEXITCODE -ne 0) { throw 'Could not prepare Spamuel.' }
 }
-& ./.venv/Scripts/python.exe main.py --home .runtime/characters/jesse-spamuel --config config.yaml
+& ./.venv/Scripts/python.exe start_pm.py --home .runtime/characters/jesse-spamuel --config config.yaml
 ```
 
 Open the address printed by PM. Ask Spamuel to describe the world.

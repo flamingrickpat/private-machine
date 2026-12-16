@@ -19,9 +19,9 @@ import yaml
 from pm.app.operator_config import default_config_path
 from pm.utils.operating_system import OperatingSystem
 from dev.tools.capture_runtime import capture
-from dev.work_items.a18b.runner import case_config
-from dev.work_items.conversation_review import SEED, start_minecraft
-from dev.work_items.shared.evidence import save_json
+from dev.work_items.alpha.a18b.runner import case_config
+from dev.work_items.alpha.conversation_review import SEED, start_minecraft
+from dev.work_items.alpha.shared.evidence import save_json
 from pm.bus.envelopes import new_envelope
 from pm.memory.store import MemoryStore
 from pm.paths import REPO_ROOT

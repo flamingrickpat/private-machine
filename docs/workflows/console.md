@@ -20,7 +20,7 @@ if (-not (Test-Path ../pm-minecraft)) {
     git clone https://github.com/flamingrickpat/pm-minecraft.git ../pm-minecraft
 }
 & ../pm-minecraft/setup.ps1
-if (-not (Test-Path config.yaml)) { Copy-Item config.example.yaml config.yaml }
+if (-not (Test-Path config.yaml)) { Copy-Item config.yaml.example config.yaml }
 & ./.venv/Scripts/python.exe -m pm.console.server
 ```
 

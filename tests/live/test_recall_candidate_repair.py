@@ -45,7 +45,7 @@ class LiveRecallCandidateRepairTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        default = "config.local.yaml" if Path("config.local.yaml").is_file() else "config.example.yaml"
+        default = "config.local.yaml" if Path("config.local.yaml").is_file() else "config.yaml.example"
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:8]
         cls.out = ROOT / ".runtime/recall-candidate-repair" / stamp
         cls.out.mkdir(parents=True)

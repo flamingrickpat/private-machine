@@ -10,7 +10,7 @@ Three ways to start:
 - ``--home DIR``: the character home folder. Memory loads from and saves to
   ``DIR/ghost.db``, which must exist. The runtime root is ``DIR/runtime``.
   The persona comes from the home files. The web chat starts by default.
-- ``main.py --inspector --home DIR`` opens the same debugger as ``debug.py --home DIR``.
+- ``start_pm.py --inspector --home DIR`` opens the same debugger as ``start_memory_debugger.py --home DIR``.
 - ``--embed`` with ``--home`` or ``--checkpoint``: no session at all. Every
   stored embedding vector is recomputed with the configured embedding model
   and saved, after an endpoint quality check. See
@@ -73,7 +73,7 @@ class LaunchPlan(BaseModel):
     ``seed`` is the seed file of the terminal mode; it is None with a home.
     ``checkpoint`` is the accepted Ghost checkpoint; None means an explicit
     in-memory session without persistence (``--ephemeral``). With a home,
-    the checkpoint is ``home/ghost.db``. ``main.py`` routes an ``inspector`` plan to
+    the checkpoint is ``home/ghost.db``. ``start_pm.py`` routes an ``inspector`` plan to
     the home debugger and passes the selected model configuration. ``embed``
     recomputes every stored vector of that checkpoint and saves it.
     """
@@ -111,7 +111,7 @@ def build_parser(default_seed: Path) -> argparse.ArgumentParser:
     parser.add_argument("--web", action="store_true", help="Start the web chat. Always on with --home.")
     parser.add_argument("--web-port", type=int, default=WEB_CHAT_PORT, help=f"Web chat port. Default: {WEB_CHAT_PORT}")
     parser.add_argument("--inspector", action="store_true",
-                        help="Open the home memory debugger (also available from debug.py).")
+                        help="Open the home memory debugger (also available from start_memory_debugger.py).")
     parser.add_argument("--inspector-port", type=int, default=INSPECTOR_PORT,
                         help=f"Inspector port. Default: {INSPECTOR_PORT}")
     parser.add_argument("--embed", action="store_true",
@@ -200,7 +200,7 @@ def start_plan(plan: LaunchPlan, *, assembly: TerminalAssembly) -> int:
         print(MemoryStore.from_checkpoint(plan.checkpoint).export_clean(plan.clean), flush=True)
         return 0
     if plan.inspector:
-        raise ValueError("A debugger plan needs a character home with ghost.db. Use debug.py --home DIR.")
+        raise ValueError("A debugger plan needs a character home with ghost.db. Use start_memory_debugger.py --home DIR.")
     if plan.embed:
         from pm.app.embed_cli import run_embedding_rebuild
 

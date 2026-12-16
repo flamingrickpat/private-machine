@@ -1,8 +1,8 @@
 # Compare simulation results
 
 Use the same scenario and starting memory to compare changes to a companion.
-The [overnight Spamuel baseline](../workflows/spamuel-baseline.md) includes a
-conversation, profiler spans, and final memory from one completed run.
+Keep the two runs in separate directories. [Inspect each Spamuel home](../workflows/inspect-spamuel.md)
+to compare the conversation, profiler and final memory.
 
 - [Run Jesse and Spamuel in Minecraft](../workflows/simulation-jesse-spamuel-minecraft.md)
 - [Inspect a local run](../workflows/simulation-workspace.md)

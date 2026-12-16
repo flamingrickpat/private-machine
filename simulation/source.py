@@ -146,7 +146,7 @@ def freeze_source(destination: Path, config: Path) -> FrozenSource:
         if not raw:
             continue
         relative = Path(raw.decode("utf-8"))
-        if relative.parent == Path(".") and relative.match("config*.yaml") and relative.name != "config.example.yaml":
+        if relative.parent == Path(".") and (relative.match("config*.yaml") or relative.name == "config.yaml.simulation_example"):
             continue  # Operator model configurations can contain credentials.
         if relative.is_relative_to(Path("test_data")) and relative.name.endswith((".zip", ".tar.zst")):
             continue  # Baseline review archives are never participant source.

@@ -3,7 +3,7 @@
 Start the workspace from the PM checkout. The home names the container for character homes and simulation runs.
 
 ```powershell
-.\.venv\Scripts\python.exe simulate.py --home .runtime --config config.yaml
+.\.venv\Scripts\python.exe start_simulator.py --home .runtime --config config.yaml
 ```
 
 Open [the simulation workspace](http://127.0.0.1:8095/). The default config is `config.yaml` in the current directory. With no model config, the workspace opens read-only.
@@ -16,7 +16,7 @@ Open [the simulation workspace](http://127.0.0.1:8095/). The default config is `
 4. When the run finishes, choose the character home and select **Optimize input triage**. The progress display counts completed evaluations. Use **Inspect optimization** to compare candidates. If a candidate wins, select **Use selected recipe** to adopt it for this ghost.
 5. To try it on new input, select **Continue from this ghost**. Enter a new situation. The child simulation receives a SQLite backup of the selected current ghost, including its adopted recipe and captured optimizer history.
 
-**Memory debugger** opens the same ghost inspector as `debug.py`. Choose a participant when a run contains several companions. You can open the selected ghost in a separate tab and keep the conversation visible.
+**Memory debugger** opens the same ghost inspector as `start_memory_debugger.py`. Choose a participant when a run contains several companions. You can open the selected ghost in a separate tab and keep the conversation visible.
 
 The workspace model config applies to new simulations and optimizer runs. A resumed simulation uses its saved model config. Each adopted recipe belongs to its captured model profile.
 
@@ -38,4 +38,4 @@ For `--home .runtime`, each simulation lives in `.runtime/simulation/runs/<run-i
 | `attempts/<n>/` | Source revision, model configuration hash, captured evidence and attempt report |
 | `state.json` | Controller state, public deliveries and scenario progress |
 
-Use the participant folder as the `--home` for `debug.py`, `optimize.py` or `main.py`. See [the simulation subsystem](../subsystems/simulation.md).
+Use the participant folder as the `--home` for `start_memory_debugger.py`, `start_optimizer.py` or `start_pm.py`. See [the simulation subsystem](../subsystems/simulation.md).

@@ -52,7 +52,7 @@ def _wait_for(predicate, timeout=20.0):
 
 class LiveAssistantTests(unittest.TestCase):
     def setUp(self) -> None:
-        default = "config.local.yaml" if Path("config.local.yaml").is_file() else "config.example.yaml"
+        default = "config.local.yaml" if Path("config.local.yaml").is_file() else "config.yaml.example"
         self.config = load_config(OperatingSystem.environment.get("PM_MODEL_CONFIG", default))
 
     def test_assistant_executes_a_real_management_tool(self):

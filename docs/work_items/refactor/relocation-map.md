@@ -72,7 +72,7 @@ No file is deleted. Reserved code moves with its owner.
 | `console/worker.py` | `pm/console/worker.py` | move | 2 | |
 | `console/static/*` | `pm/console/static/*` | move | 2 | |
 | `main.py` (CLI loop) | `pm/app/cli.py` | split | 3 | Terminal entry point. |
-| `main.py` | `main.py` | stays | 3 | Becomes a three-line launcher, so `python main.py` still works. |
+| `main.py` | `start_pm.py` | rename | 3 | The thin launcher was renamed in Gamma. Use `python start_pm.py`. |
 
 ## Behavior: `workflows/`
 

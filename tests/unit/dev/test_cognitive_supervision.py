@@ -7,12 +7,12 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from dev.work_items.a18b.cli import bundle, failed_case, review_case, review_worker, summarize
-from dev.work_items.a18b.identity import save_suite
-from dev.work_items.a18b.report import render
-from dev.work_items.a18b.runner import load_suite, make_packets, public_messages
-from dev.work_items.a18b.supervision import run_worker
-from dev.work_items.shared.evidence import save_json, sha256_file
+from dev.work_items.alpha.a18b.cli import bundle, failed_case, review_case, review_worker, summarize
+from dev.work_items.alpha.a18b.identity import save_suite
+from dev.work_items.alpha.a18b.report import render
+from dev.work_items.alpha.a18b.runner import load_suite, make_packets, public_messages
+from dev.work_items.alpha.a18b.supervision import run_worker
+from dev.work_items.alpha.shared.evidence import save_json, sha256_file
 
 
 class CognitiveSupervisionTests(unittest.TestCase):

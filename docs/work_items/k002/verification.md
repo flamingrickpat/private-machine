@@ -52,7 +52,7 @@ No full unit or contract suite was requested or run.
 
 ## Forced interruption and recovery
 
-The real recovery gate lives in `dev/work_items/k002/recovery.py`.
+The real recovery gate lives in `dev/work_items/alpha/k002/recovery.py`.
 It forks the full Spamuel checkpoint, resumes its approved dialogue, delivers a newer message, and waits for actual main-cognition inference.
 It then terminates the owned process and reopens the ghost through normal clean recovery.
 

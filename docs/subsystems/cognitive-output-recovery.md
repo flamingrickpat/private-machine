@@ -51,7 +51,7 @@ Successful JSON parsing alone does not establish correct behavior.
 ## Reviewer output
 
 Each reviewer call still judges one criterion from the original admissible evidence.
-[`dev.work_items.a18b.review.evaluate`][] permits three samples to obtain an assessable response. The frozen request links to its compiled build. The compiler journal retains provider requests, raw answers, validation diagnostics and the link from each repair to the previous attempt.
+[`dev.work_items.alpha.a18b.review.evaluate`][] permits three samples to obtain an assessable response. The frozen request links to its compiled build. The compiler journal retains provider requests, raw answers, validation diagnostics and the link from each repair to the previous attempt.
 The input budget includes the repair context and response schema.
 No evidence is silently removed.
 

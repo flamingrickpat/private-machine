@@ -135,4 +135,4 @@ Replay a copy of the snapshot when the result may diverge and the earlier succes
 
 - [The private thought loop](../subsystems/private-loop.md) explains what the current private scenarios exercise.
 - [Prompt log](tool-call.md) records individual live prompts beside a run; a recording serves a similar purpose for repeated comparison.
-- The <a href="../../dev/work_items/beta-b05.md">B05 engineering record</a> holds this harness's first results and their limits.
+- The <a href="../../dev/work_items/beta/beta-b05.md">B05 engineering record</a> holds this harness's first results and their limits.

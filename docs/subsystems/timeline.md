@@ -3,7 +3,7 @@
 Open a character home to follow one input from Jesse's public message to the model request, the records it used, and the next decision. The simulation workspace opens the same debugger as the standalone command.
 
 ```powershell
-.\.venv\Scripts\python.exe debug.py --home .runtime\characters\jesse-spamuel --config config.yaml
+.\.venv\Scripts\python.exe start_memory_debugger.py --home .runtime\characters\jesse-spamuel --config config.yaml
 ```
 
 Open [the standalone debugger](http://127.0.0.1:8771/). For a simulated participant, pass its actual home under the run's `participants` directory. A missing model configuration allows inspection and displays **READ ONLY - NO MODEL CONFIGURED**.
@@ -79,9 +79,9 @@ A companion can accumulate thousands of decisions in one relationship. Personal 
 Run the following commands from the repository root. Replace `HOME` with the directory containing the companion's `ghost.db`. Add `--config PATH` for a different serving profile.
 
 ```powershell
-uv run --locked --group compiler-study python optimize.py --home HOME --agents all --inventory
-uv run --locked --group compiler-study python optimize.py --home HOME --agents all --dry-run
-uv run --locked --group compiler-study python optimize.py --home HOME --agents all --evaluation balanced --history-days 28 --max-cases 100 --rounds 2 --max-minutes 240
+uv run --locked --group compiler-study python start_optimizer.py --home HOME --agents all --inventory
+uv run --locked --group compiler-study python start_optimizer.py --home HOME --agents all --dry-run
+uv run --locked --group compiler-study python start_optimizer.py --home HOME --agents all --evaluation balanced --history-days 28 --max-cases 100 --rounds 2 --max-minutes 240
 ```
 
 Inventory and dry runs inspect local history without contacting a model. Review the model names, estimated request count, available confirmation groups and unpriced work. Historical times and prices are estimates. Provider availability, context fitting, model reasoning, parallelism and retries can substantially change them.
@@ -107,8 +107,8 @@ Use `--evaluation deep --help` to see the individual controls and defaults. Expl
 Use a [participant archive](simulation.md#participant-archives) as `HOME`. Run the roles of interest in the same batch so they share a reservation. The [research split][simulation.studies.sampling.research_split] takes the latest complete scenes before looking at individual roles. A scene opened for one role can no longer be fresh in a later batch on that home. Repeats, adjacent time windows and resumed attempts in one scene cannot inflate the count. Older archives without verified scene intervals support development only. Check both group counts and warnings in the inventory.
 
 ```powershell
-uv run --locked --group compiler-study python optimize.py --home HOME --mode research --agents all --inventory
-uv run --locked --group compiler-study python optimize.py --home HOME --mode research --agents structure_binder --research-variant 2 --dry-run
+uv run --locked --group compiler-study python start_optimizer.py --home HOME --mode research --agents all --inventory
+uv run --locked --group compiler-study python start_optimizer.py --home HOME --mode research --agents structure_binder --research-variant 2 --dry-run
 ```
 
 The second command fixes the comparison to the second authored alternative listed for the binder. Remove `--dry-run` to execute. The optimizer skips proposal rounds and compares that alternative with the repository recipe, including on fresh scenes if it loses during development. This prevents a cross-character report from silently losing the cases where the challenger did poorly. Without a fixed variant, development selects one challenger for confirmation.
@@ -173,9 +173,9 @@ Independent review is required when the margins point in opposite directions bey
 ### Apply or restore a recipe
 
 ```powershell
-uv run --locked --group compiler-study python optimize.py --home HOME --status RUN_ID
-uv run --locked --group compiler-study python optimize.py --home HOME --adopt RUN_ID
-uv run --locked --group compiler-study python optimize.py --home HOME --rollback RUN_ID
+uv run --locked --group compiler-study python start_optimizer.py --home HOME --status RUN_ID
+uv run --locked --group compiler-study python start_optimizer.py --home HOME --adopt RUN_ID
+uv run --locked --group compiler-study python start_optimizer.py --home HOME --rollback RUN_ID
 ```
 
 [Deployment][simulation.studies.deployment.DeploymentSelection] checks the actual serving route, companion, source, contract, schema and generation. Only a confirmed selection can replace its recorded predecessor. Rollback restores that predecessor while the same selection still owns the active generation. A changed model or changed source needs a new measurement. The simulation participant, Story, Minecraft history, draft check and stage director use other recipe owners and export their selections for inspection.

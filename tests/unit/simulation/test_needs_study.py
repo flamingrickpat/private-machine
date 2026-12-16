@@ -38,7 +38,7 @@ from workflows.main_cognition.needs_agent import (
 )
 from workflows.main_cognition.needs_contract import NeedAxis, NeedEvent, NeedsPacket
 
-CONFIG = Path(__file__).resolve().parents[3] / "config.example.yaml"
+CONFIG = Path(__file__).resolve().parents[3] / "config.yaml.example"
 NOW = datetime(2026, 11, 6, 9)
 
 
