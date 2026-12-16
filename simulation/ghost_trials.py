@@ -431,12 +431,14 @@ class StudyRoute(BaseModel):
     endpoint: str
     model: str
     provider: str | None
+    banned_providers: tuple[str, ...] = ()
     require_reasoning: bool
     revision: str | None
 
     @classmethod
     def observed(cls, companion: str, connection: Connection) -> StudyRoute:
         return cls(companion=companion, endpoint=connection.base_url, model=connection.model,
+                   banned_providers=connection.banned_providers,
                    provider=connection.provider, require_reasoning=connection.require_reasoning, revision=connection.profile_revision)
 
     @classmethod
@@ -445,6 +447,7 @@ class StudyRoute(BaseModel):
         request = InputTriageRequest.model_validate_json(store.read_input(source_build))
         binding = store.load(replay_build).plan.binding
         return cls(companion=request.cycle.companion_name, endpoint=binding.endpoint_id, model=binding.model_id,
+                   banned_providers=binding.banned_providers,
                    provider=binding.provider_id, require_reasoning=binding.require_reasoning, revision=binding.operator_revision)
 
     def configured(self, config: ModelConfig) -> bool:

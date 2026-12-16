@@ -44,6 +44,11 @@ from pm.utils.llm_validation import format_error
 T = TypeVar("T")
 
 
+def transient_status(method: str, status: int) -> bool:
+    """Retry a timed-out catalog read. Never expand timeout retries to potentially billed generations."""
+    return (method == "GET" and status == 408) or status == 429 or status >= 500
+
+
 class ModelError(RuntimeError):
     pass
 
@@ -286,9 +291,9 @@ class JsonClient:
             payload = dict(payload or {})
             if "seed" not in payload:
                 payload["seed"] = secrets.randbelow(2**31)
-            if urlsplit(self.connection.base_url).hostname == "openrouter.ai":
-                if self.connection.provider is not None:
-                    payload["provider"] = {"only": [self.connection.provider], "allow_fallbacks": False}
+            routing = self.connection.chat_routing
+            if routing is not None:
+                routing.apply(payload)  # pm-lint: allow PM005 -- OpenRouter chat body before hashing and transport
         if exchange is not None:
             if not chat or not fresh_sample:
                 raise ValueError("A compiled exchange requires a fresh chat request.")
@@ -375,7 +380,7 @@ class JsonClient:
                                 f"The model rejected the rendered prompt as too large (HTTP {response.status_code}).")
                     if rejected_message_protocol(response):
                         raise ModelError("The model rejected the message protocol. Inspect the tool-call transcript.")
-                    if response.status_code == 429 or response.status_code >= 500:
+                    if transient_status(method, response.status_code):
                         failure = f"Model service returned HTTP {response.status_code}."
                     elif not response.is_success:
                         raise ModelRequestRejected(f"Model request rejected ({http_failure_reason(response)}).",

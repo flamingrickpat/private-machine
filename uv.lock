@@ -1103,8 +1103,8 @@ wheels = [
 
 [[package]]
 name = "pm-coder"
-version = "0.10.6"
-source = { git = "https://github.com/flamingrickpat/pm-coder.git?rev=main#00dd272bc79c55d5f24e887767a14f496f9f283b" }
+version = "0.10.7"
+source = { git = "https://github.com/flamingrickpat/pm-coder.git?rev=main#b25c63f1a7a840d8f862c7433e350cf16d5af784" }
 dependencies = [
     { name = "httpx" },
     { name = "just-bash" },

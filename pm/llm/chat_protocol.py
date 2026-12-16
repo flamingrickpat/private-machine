@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+from operator import not_
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+from pm.llm.config import ProviderSelection
 from pm.context_render.prompt import RenderedPrompt, RenderSettings
 from pm.llm.generation import GenerationSettings
 from pm.llm.multimodal import encode_messages
@@ -26,6 +28,7 @@ class ChatProfile(BaseModel):
     endpoint: str
     model: str
     provider: str | None
+    banned_providers: tuple[str, ...] = Field(default=(), exclude_if=not_)
     require_reasoning: bool
     output_tokens: int
 
@@ -95,8 +98,9 @@ def prepare_chat(request: FittedChatRequest, profile: ChatProfile, seed: int, *,
     outbound["model"] = profile.model
     outbound.update(encoded)
     outbound["stream"] = False
-    if profile.provider is not None and host == "openrouter.ai":
-        outbound["provider"] = {"only": [profile.provider], "allow_fallbacks": False}
+    routing = ProviderSelection.for_endpoint(profile.endpoint, profile.provider, profile.banned_providers)
+    if routing is not None:
+        routing.apply(outbound)
     outbound["seed"] = seed
     body = json.dumps(outbound, ensure_ascii=False, sort_keys=canonical, separators=(",", ":"), allow_nan=False)  # pm-lint: allow PM007 -- exact UTF-8 chat wire encoding
     return PreparedChat(body=body, reasoning_excluded=bool(reasoning.exclude))

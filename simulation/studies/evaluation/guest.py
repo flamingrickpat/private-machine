@@ -30,7 +30,7 @@ from pm.host.durable_files import atomic_json
 from pm.host.mcp_listeners import McpServerDescriptor, serve_services
 from pm.llm.compiler_exchange import StudyPostBudget
 from pm.llm.completion import AnswerAttemptsExhausted
-from pm.llm.concurrency import connection_admission
+from pm.llm.workflow_sessions import native_request_policy
 from pm.llm.config import ModelConfig, resolve_connection
 from pm.llm.http_client import cancellable
 from pm.llm.structured import JsonOutputError, extract_json
@@ -201,9 +201,7 @@ class Guest:
         # metered campaign fail closed on overflow or exhausted transport
         # instead. SDK, tool, and JSON retries still use the observed client.
         metered = self.budget is not None
-        policy = pm_coder.ModelRequestPolicy(
-            connection_admission(connection), self.stop, 1 if metered else attempts
-        )
+        policy = native_request_policy(connection, self.stop, 1 if metered else attempts)
         window, _ = await serving_context(connection, self.stop)
         session.context_window = window
         effort = connection.io.reasoning_effort
@@ -222,8 +220,6 @@ class Guest:
         )
         extra_body = pm_coder.thinking_body(settings)
         if pm_coder.is_openrouter_endpoint(connection.base_url):
-            if connection.provider:
-                extra_body["provider"] = {"only": [connection.provider], "allow_fallbacks": False}
             if effort in ("low", "high", "xhigh"):
                 extra_body["reasoning"] = {"enabled": True, "effort": effort}
             elif connection.require_reasoning:

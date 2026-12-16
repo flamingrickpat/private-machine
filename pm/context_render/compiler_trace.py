@@ -115,6 +115,7 @@ def encode_built(built: BuiltPrompt) -> PreparedChat:
     binding = built.binding
     limits = binding.render_settings
     profile = ChatProfile(endpoint=binding.endpoint_id, model=binding.model_id, provider=binding.provider_id,
+                          banned_providers=binding.banned_providers,
                           require_reasoning=binding.require_reasoning, output_tokens=limits.reserved_output_tokens)
     request = FittedChatRequest(built.rendered, built.generation, limits)
     return prepare_chat(request, profile, binding.seed)

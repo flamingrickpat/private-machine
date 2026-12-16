@@ -44,6 +44,13 @@ class ConfiguredAgentModel(AgentModel):
     activation: ModelActivation
 
 
+def native_request_policy(connection: Connection, cancel: Event, attempts: int | None = None) -> ModelRequestPolicy:
+    """Keep the endpoint's routing through native tool turns, retries and compaction."""
+    limit = connection.io.validation_attempts if attempts is None else attempts
+    return ModelRequestPolicy(connection_admission(connection), cancel, limit,
+        openrouter_provider=connection.provider, openrouter_ignore=connection.banned_providers)
+
+
 def wait_before_retry(cancel: Event, delay_seconds: float = 30) -> None:
     """Sleep between retries on this thread. Cancellation ends the sleep early."""
     deadline = time.monotonic() + delay_seconds
@@ -292,8 +299,7 @@ class WorkflowModels:
             yield ConfiguredAgentModel(connection.base_url, connection.model, connection.api_key.get_secret_value(),
                                        context, enable_thinking=connection.require_reasoning, live_test=self.live_test,
                                        connection=connection, activation=activation,
-                                       request_policy=ModelRequestPolicy(connection_admission(connection), cancel,
-                                           connection.io.validation_attempts))
+                                       request_policy=native_request_policy(connection, cancel))
         except ModelOutputExhausted as error:
             raise AnswerAttemptsExhausted("", format_error(error)) from error
         except (asyncio.CancelledError, WorkflowTerminated):

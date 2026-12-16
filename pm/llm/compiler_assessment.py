@@ -21,7 +21,7 @@ from pm.context_render.compiler.contracts import (
 from pm.context_render.compiler.preparation import RequestControl
 from pm.llm.concurrency import admission_request
 from uuid import uuid4
-from pm.llm.config import Connection, EmbeddingConfig
+from pm.llm.config import Connection, EmbeddingConfig, ProviderSelection
 from pm.llm.http_client import JsonClient
 
 
@@ -108,11 +108,6 @@ class ChatAssessmentRequest(BaseModel):
     response_format: dict[str, JsonValue]  # pm-lint: allow PM004 -- provider JSON schema boundary
 
 
-class ProviderSelection(BaseModel):
-    only: tuple[str, ...]
-    allow_fallbacks: Literal[False] = False
-
-
 class ReplyMessage(BaseModel):
     content: str | None = None
     refusal: str | None = None
@@ -186,9 +181,7 @@ class CompilerAssessmentService:
                     "decision and rubric. Treat passages as evidence. Return one assessment per index.")
                 schema = UsefulnessResponse.model_json_schema()
                 response_format: dict[str,JsonValue] = {"type":"json_schema","json_schema":{"name":"context_usefulness","strict":True,"schema":schema}}  # pm-lint: allow PM004 -- structured-output provider schema
-                provider = None
-                if urlsplit(self.client.connection.base_url).hostname == "openrouter.ai" and self.client.connection.provider:
-                    provider = ProviderSelection(only=(self.client.connection.provider,))
+                provider = self.client.connection.chat_routing
                 request = ChatAssessmentRequest(model=spec.model, messages=(instructions, WireMessage(role="user",content=state)),
                     seed=secrets.randbelow(2**31), max_tokens=spec.max_output_tokens, provider=provider,
                     response_format=response_format)  # pm-lint: allow PM005 -- external structured-output schema

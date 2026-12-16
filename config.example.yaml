@@ -1,6 +1,8 @@
 # Local Qwen and Perplexity embedding example. Copy to config.yaml and use the IDs served by your endpoints.
 # minecraft: null disables the body. For a body, set mcp_url, request_timeout_seconds, and probe_timeout_seconds.
 inference_io:
+  # OpenRouter chat only. Base slugs exclude every variant. Use [] to allow all providers.
+  banned_providers: [nextbit]
   max_attempts_before_disable_thinking: 4
   reasoning_effort: null  # Use the model default. Qwen accepts low, high, xhigh, or "off".
   validation_attempts: 10  # Includes the initial answer.

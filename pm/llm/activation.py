@@ -390,6 +390,7 @@ class ChatClient:
     async def _send_fitted(self, request: FittedChatRequest, cancel: Event | None) -> ChatResult:
         """Encode the measured turns with the generation options reserved at preparation."""
         profile = ChatProfile(endpoint=self.connection.base_url, model=self.connection.model,
+            banned_providers=self.connection.banned_providers,
             provider=self.connection.provider, require_reasoning=self.connection.require_reasoning,
             output_tokens=request.limits.reserved_output_tokens)
         generation = request.generation.with_default_effort(self.connection.io.reasoning_effort)

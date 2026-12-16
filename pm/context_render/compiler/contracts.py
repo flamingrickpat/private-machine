@@ -9,6 +9,7 @@ from __future__ import annotations
 from enum import StrEnum
 from datetime import datetime
 from hashlib import sha256
+from operator import not_
 from pathlib import Path
 from typing import Literal
 
@@ -437,6 +438,7 @@ class ExecutionBinding(CompilerRecord):
     response_schema_hash: str = ""
     model_id: str = ""
     provider_id: str | None = None
+    banned_providers: tuple[str, ...] = Field(default=(), exclude_if=not_)
     require_reasoning: bool = False
     activation_generation: int = Field(default=0, ge=0)
     serving_window: int = Field(default=0, ge=0)

@@ -48,6 +48,8 @@ from simulation.studies.triage import TriageStudy
 def route_id(route: Connection) -> str:
     """Compare model and budget policies across independent runs without persisting credentials."""
     limits = route.model_dump_json(exclude={"api_key", "startup_script"})  # pm-lint: allow PM007 -- study identity
+    if route.banned_providers:
+        limits += f"/{route.banned_providers}"
     return digest(f"{limits}/{route.io.reasoning_effort}/{route.io.validation_attempts}")
 
 

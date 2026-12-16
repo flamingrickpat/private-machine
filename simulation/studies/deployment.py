@@ -206,6 +206,8 @@ class ServingRoute(BaseModel, frozen=True, extra="forbid"):
         sampler = role.generation.with_default_effort(connection.io.reasoning_effort)
         sampler_data = sampler.model_dump_json()  # pm-lint: allow PM007 -- workflow sampling and schema identity
         policy = f"{limits}|{role.context_cap}|{connection.io.validation_attempts}"
+        if connection.banned_providers:
+            policy += f"|{connection.banned_providers}"
         return cls(endpoint=connection.base_url, model=connection.model, provider=connection.provider,
                    revision=connection.profile_revision, require_reasoning=connection.require_reasoning,
                    limits_hash=sha256(policy.encode()).hexdigest(), sampler_hash=sha256(sampler_data.encode()).hexdigest())

@@ -129,6 +129,7 @@ class ServingModel(BaseModel):
     host: str | None
     model: str
     provider: str | None
+    banned_providers: tuple[str, ...] = ()
     profile_revision: str | None
     context_window: int | None
     override_context: int | None
@@ -142,6 +143,7 @@ class ServingModel(BaseModel):
     @classmethod
     def capture(cls, name: str, connection: ConnectionConfig) -> Self:
         return cls(name=name, host=urlsplit(connection.base_url).hostname, model=connection.model,
+                   banned_providers=connection.banned_providers,
                    provider=connection.provider, profile_revision=connection.profile_revision,
                    context_window=connection.context_window, override_context=connection.override_context,
                    context_input_fraction=connection.context_input_fraction,

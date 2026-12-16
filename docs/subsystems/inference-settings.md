@@ -7,6 +7,7 @@ The inference queue admits work according to priority.
 | YAML field | Purpose |
 | --- | --- |
 | `inference_io.validation_attempts` | Maximum samples for one validation decision, including the first. Defaults to 10. |
+| `inference_io.banned_providers` | Exclude whole providers when OpenRouter routes chat. Defaults to an empty list. |
 | `max_concurrent_requests` | Caps simultaneous chat requests admitted by PM to the same endpoint URL. Presets that share the URL use the lowest finite limit. |
 | `inference_io.single_slot_lock` | Processes that use the same lock file share one chat slot. Relative paths start beside the model YAML. |
 | `request_timeout_seconds` | Includes time queued at the model server. |
@@ -23,6 +24,27 @@ In a simulation, each PM persona gets its own configured chat capacity. With one
 the persona's cognition, speech, and task workers share the lock in its runtime directory.
 Other personas can make requests at the same time. Simulated human messages, direction,
 and evaluation use the provider independently of the personas. Embedding requests run independently.
+
+## Excluding a chat provider
+
+When one provider repeatedly truncates a task, adjust the routing separately from the task's reasoning budget.
+Add the list under the existing `inference_io` key of the model YAML used for launch.
+
+```yaml
+inference_io:
+  banned_providers: [nextbit]
+```
+
+The [provider selection][pm.llm.config.ProviderSelection] sends [OpenRouter's ignore list](https://openrouter.ai/docs/guides/routing/provider-selection)
+on chat requests to `openrouter.ai`. Use the base slug to exclude every variant. Set the list to `[]` to allow them again.
+Other hosts and embedding requests receive no such field. A preset with a specific `provider` already excludes every other
+provider. A conflicting pin and ban raise a configuration error before a model call.
+
+The compiler saves effective exclusions with the serving profile, so the first draw and its repairs use the same route.
+A historical wire request keeps its original settings. New simulation attempts copy their source YAML, so check the
+launcher's model file when reusing an older installation.
+
+## Response validation
 
 Structured generation and its output repairs share the same sample count. A valid answer ends the decision immediately.
 After exhaustion, ordinary interaction can retain a usable decision and choose a sample from the most frequent executable route.

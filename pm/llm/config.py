@@ -14,7 +14,7 @@ import yaml
 
 from pm.constants import DEFAULT_VALIDATION_ATTEMPTS
 from pm.utils import yaml_util
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictInt, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, SecretStr, StrictInt, field_validator, model_validator
 
 from pm.llm.mcp_config import MinecraftConfig, ToolCallConfig
 from pm.context_render.prompt import RendererCaptureOptions
@@ -32,9 +32,21 @@ class LlmPreset(StrEnum):
 
 
 class InferenceIO(BaseModel):
-    """Local completion replay and prompt evidence settings for a model request."""
+    """Routing, generation, replay and prompt evidence settings for a model request."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+    banned_providers: tuple[str, ...] = Field(default=(),
+        description="OpenRouter chat providers to exclude, by base slug. Empty allows all. Ignored on other hosts.")
+
+    @field_validator("banned_providers")
+    @classmethod
+    def provider_slugs(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        """A base slug covers all of a provider's endpoints, including quantization variants."""
+        names = {name.strip().casefold() for name in values}
+        if any(not name or "/" in name or any(char.isspace() for char in name) for name in names):
+            raise ValueError("Use nonempty OpenRouter base slugs such as 'nextbit', without endpoint suffixes.")
+        return tuple(sorted(names))
 
     validation_attempts: StrictInt = Field(default=DEFAULT_VALIDATION_ATTEMPTS, ge=1,
         description="Maximum samples for one output validation, including the initial answer.")
@@ -62,6 +74,44 @@ class PoolScheduling(BaseModel):
     max_background: StrictInt | None = Field(default=None, gt=0, description="Combined private, optimization and reconsolidation ceiling.")
     max_optimization: StrictInt | None = Field(default=None, gt=0)
     max_reconsolidation: StrictInt | None = Field(default=None, gt=0)
+
+
+class ProviderSelection(BaseModel, frozen=True):
+    """OpenRouter chat routing fields. Omit unused fields from the actual request."""
+
+    only: tuple[str, ...] | None = None
+    allow_fallbacks: Literal[False] | None = None
+    ignore: tuple[str, ...] | None = None
+
+    @classmethod
+    def for_endpoint(cls, endpoint: str, pin: str | None, banned: tuple[str, ...]) -> ProviderSelection | None:
+        if urlsplit(endpoint).hostname != "openrouter.ai":
+            return None
+        if pin is not None:
+            if pin.partition("/")[0].strip().casefold() in banned:
+                raise ValueError("The pinned OpenRouter provider is also in inference_io.banned_providers.")
+            return cls(only=(pin,), allow_fallbacks=False)
+        return cls(ignore=banned) if banned else None
+
+    def apply(self, body: dict[str, JsonValue]) -> None:  # pm-lint: allow PM004 -- OpenRouter chat wire fields
+        """Preserve per-request parameter requirements when filtering the provider pool."""
+        existing = body.get("provider")
+        if existing is not None and not isinstance(existing, dict):
+            raise ValueError("OpenRouter provider routing must be an object.")
+        fields = dict(existing or {})
+        if self.only is not None:
+            fields.pop("order", None)
+            fields.pop("ignore", None)
+            fields["only"] = list(self.only)
+            fields["allow_fallbacks"] = False
+        elif self.ignore:
+            exclusions = fields.get("ignore")
+            if exclusions is None:
+                exclusions = []
+            if not isinstance(exclusions, list) or not all(isinstance(item, str) for item in exclusions):
+                raise ValueError("OpenRouter provider.ignore must contain provider slugs.")
+            fields["ignore"] = [*exclusions, *(item for item in self.ignore if item not in exclusions)]
+        body["provider"] = fields
 
 
 class Connection(BaseModel):
@@ -117,6 +167,17 @@ class Connection(BaseModel):
         if self.shared_context_tokens is not None and self.shared_context_tokens < self.max_concurrent_requests:
             raise ValueError("The shared context allocation must supply at least one token per slot.")
         return self
+
+    @property
+    def chat_routing(self) -> ProviderSelection | None:
+        """Resolve the same chat policy for PM and pm-coder."""
+        return ProviderSelection.for_endpoint(self.base_url, self.provider, self.io.banned_providers)
+
+    @property
+    def banned_providers(self) -> tuple[str, ...]:
+        """The exclusions which actually affect this connection's replay identity."""
+        policy = self.chat_routing  # pm-lint: allow PM003 -- resolved routing value from a property
+        return policy.ignore if policy and policy.ignore else ()
 
     @field_validator("base_url")
     @classmethod
@@ -276,6 +337,8 @@ class ModelConfig(BaseModel):
 
     @model_validator(mode="after")
     def required_presets(self) -> "ModelConfig":
+        for route in (*self.chat.values(), *self.compiler_endpoints.values()):
+            ProviderSelection.for_endpoint(route.base_url, route.provider, self.inference_io.banned_providers)
         declared: dict[str, Connection] = {}  # pm-lint: allow PM004 -- owner of each explicitly configured capacity pool
         for connection in (*self.chat.values(), *self.compiler_endpoints.values(), self.embedding):
             if (connection.pool_scheduling != PoolScheduling() and not 0 < connection.max_concurrent_requests < 9999

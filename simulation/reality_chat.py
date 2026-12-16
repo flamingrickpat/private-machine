@@ -15,7 +15,7 @@ from uuid import UUID
 from typing import Literal
 
 from pm_coder import (
-    ModelRequestPolicy, SessionStore, build_settings, connected_agent, is_openrouter_endpoint, make_model, owned_model_client,
+    SessionStore, build_settings, connected_agent, is_openrouter_endpoint, make_model, owned_model_client,
     run_turn, thinking_body,
 )
 from pydantic import BaseModel, ConfigDict, Field
@@ -26,7 +26,7 @@ from pydantic_ai.models.openai import OpenAIChatModelSettings
 
 from pm.host.durable_files import atomic_json
 from pm.utils.llm_validation import format_error
-from pm.llm.concurrency import connection_admission
+from pm.llm.workflow_sessions import native_request_policy
 from pm.llm.config import Connection
 from pm.llm.http_client import cancellable
 from pm.llm.workflow_sessions import serving_context
@@ -146,7 +146,7 @@ class RealityChat:
     async def answer(self, question: str) -> str:
         connection = self.connection
         window, _ = await serving_context(connection, self.stop)
-        policy = ModelRequestPolicy(connection_admission(connection), self.stop, connection.io.validation_attempts)
+        policy = native_request_policy(connection, self.stop)
         effort = connection.io.reasoning_effort
         settings = build_settings(cwd=self.session.path, base_url=connection.base_url, model=connection.model,
                                   api_key=connection.api_key.get_secret_value(), context_window=window,
@@ -155,8 +155,6 @@ class RealityChat:
         self.session.context_window = window
         extra_body = thinking_body(settings)
         if is_openrouter_endpoint(connection.base_url):
-            if connection.provider:
-                extra_body["provider"] = {"only": [connection.provider], "allow_fallbacks": False}
             if effort in ("low", "high", "xhigh"):
                 extra_body["reasoning"] = {"enabled": True, "effort": effort}
             elif connection.require_reasoning:

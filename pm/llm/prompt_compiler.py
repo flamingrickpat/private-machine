@@ -144,6 +144,7 @@ class CompilerRuntime:
             protocol_tokens=resolved.protocol_tokens, correction_tokens=resolved.correction_tokens,
             estimate_factor=resolved.estimate_factor)
         chat = ChatProfile(endpoint=connection.base_url, model=connection.model, provider=connection.provider,
+            banned_providers=connection.banned_providers,
             require_reasoning=connection.require_reasoning, output_tokens=resolved.reserved_output_tokens)
         metadata = self.session.model.owner.metadata(connection)
         capabilities = ServingCapabilities.from_catalog(metadata)
@@ -160,6 +161,7 @@ class CompilerRuntime:
             catalog_fingerprint=profile.catalog_fingerprint, counter_version=profile.counter_version,
             context_source=source, rejected_routes=tuple(rejected), load_epoch=self.session.model.owner.load_epoch, endpoint_id=connection.base_url, model_profile=model_profile,
             model_id=connection.model, provider_id=connection.provider, require_reasoning=connection.require_reasoning,
+            banned_providers=connection.banned_providers,
             bundle_id="unresolved", render_settings=render_limits, generation=generation,
             seed=secrets.randbelow(2**31) if seed is None else seed, response_schema_hash=schema_digest(response_model),
             serving_window=resolved.context_window, max_concurrent_requests=connection.max_concurrent_requests)
@@ -291,8 +293,9 @@ class CompilerRuntime:
             raise RuntimeError(f"The deployment for {built.build_id} changed after preparation.")
         client = self.session.model.client
         connection = client.connection
-        if (connection.base_url, connection.model, connection.provider, connection.require_reasoning) != (
-                binding.endpoint_id, binding.model_id, binding.provider_id, binding.require_reasoning):
+        if (connection.base_url, connection.model, connection.provider, connection.require_reasoning,
+                connection.banned_providers) != (binding.endpoint_id, binding.model_id, binding.provider_id,
+                                                 binding.require_reasoning, binding.banned_providers):
             raise ValueError(f"The active connection differs from the binding of {built.build_id}.")
         if self.session.model.owner.load_epoch != binding.load_epoch:
             raise RuntimeError(f"The deployment was reactivated after build {built.build_id}. Rebuild from current state.")
