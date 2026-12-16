@@ -11,10 +11,14 @@ from pm.records.enums import EntityClass, FeatureType
 from pm.context_render.budget import RequiredContextTooLarge, TokenEstimator
 from pm.context_render.prompt import RenderSettings
 from pm.context_render.turns import Role
-from workflows.dialogue_story.context import StoryRenderInput, render_story, select_story_prompt, with_director_notes
+from workflows.dialogue_story.context import (
+    StoryRenderInput, render_story, render_story_selection, select_story_prompt, with_director_notes,
+)
+from workflows.dialogue_story.history_rendering import quoted_passages, review_with_recall
 from workflows.dialogue_story.schemas import StoryGuidance, StoryRequest
 from workflows.minecraft_body.capabilities import ActiveMinecraftWork
 from workflows.dialogue_story.steps import build_story_messages, load_prompts, review_conversation
+from workflows.public_speech.claim_review import ClaimGrant, capture_claim_request
 from workflows.public_speech.public_context import DialogueTurn, EvidenceItem, PublicContext, ToolEvidence
 from workflows.public_speech.situational_guidance import EntitySituationEvidence, SituationSource, SituationalGuidance
 from workflows.public_speech.speech_review import (
@@ -126,6 +130,68 @@ class StoryContextBudgetTests(unittest.TestCase):
         displayed = review_conversation(story)
         self.assertEqual(displayed[0], story.prior_dialogue[0])
         self.assertEqual([turn.knoxel_id for turn in displayed], [*range(1, 15), 20])
+
+    def test_recalled_passages_preserve_contiguous_sentences(self) -> None:
+        original = "A note. First claim. Second claim.\nI changed my mind. Third claim."
+        recalled = "Earlier note. First claim. Second claim. Third claim."
+        self.assertEqual(quoted_passages(original, recalled), ["First claim. Second claim.", "Third claim."])
+        self.assertEqual(quoted_passages("I never said it was mine.", "it was mine."), [])
+
+    def test_only_visible_exact_partner_quotes_can_reach_claim_review(self) -> None:
+        story = self.request([])
+        story.current_user_message = "Who wrote the note?"
+        moment = datetime(2026, 1, 1, tzinfo=UTC)
+        quote = "It wasn't my uncle. My aunt wrote the note."
+        speech = TemporalHistoryItem(record_id=1, started_at=moment, ended_at=moment, kind="feature",
+            level=0, content=quote + " " + "Another detail. " * 4000, source="Jesse",
+            feature_type=FeatureType.Dialogue, public_utterance=True, evidence_role="user_report",
+            relevance=0.5, token_cost=11000)
+        summary = TemporalHistoryItem(record_id=2, started_at=moment, ended_at=moment, kind="summary",
+            level=1, content="We talked about family.", source="history", feature_type=None,
+            covered_feature_ids=(1,), relevance=0.5, token_cost=10)
+        update = TemporalHistoryItem(record_id=3, started_at=moment, ended_at=moment, kind="feature",
+            level=0, content="Entity context: " + quote, source="Jesse", source_ids=(1,),
+            feature_type=FeatureType.StateUpdate, public_utterance=False, evidence_role="derived",
+            relevance=0.5, token_cost=15)
+        settings = RenderSettings(context_window=32000, input_fraction=0.8, reserved_output_tokens=8192)
+        story.input_budget_tokens = settings.input_ceiling
+        assert story.public_context is not None
+        story.public_context.temporal_history = TemporalHistoryInput(items=(speech, summary, update))
+        plan = select_story_prompt(story, load_prompts(), settings)
+        rendered = render_story_selection(story, plan, settings)
+        self.assertIn(3, rendered.visible_source_ids)
+        self.assertNotIn(1, rendered.visible_source_ids)
+        history = review_conversation(plan.request)
+        draft = "Your aunt."
+        turns = review_with_recall(plan.request, rendered, history, draft)
+        self.assertEqual(turns[-1], history[-1])
+        excerpt, = [turn for turn in turns if turn.recalled_excerpt]
+        self.assertEqual((excerpt.speaker, excerpt.knoxel_id, excerpt.text), ("Jesse", 1, quote))
+        request = capture_claim_request(draft, story.public_context, turns, (), None)
+        assert request is not None
+        self.assertEqual(request.question_id, 20)
+        row, = [entry for entry in request.snapshot().candidates if entry.record_id == 1]
+        self.assertEqual((row.source, row.required, row.salience), ("dialogue", False, 1.0))
+        self.assertNotIn("Another detail", row.turn.content.text)
+        label = "D" + row.key.removeprefix("prior-")
+        self.assertFalse(ClaimGrant(request=request, displayed=frozenset()).permits(label))
+        self.assertTrue(ClaimGrant(request=request, displayed=frozenset({row.key})).permits(label))
+        for version in ("2", "3", "4", "5"):
+            archived = request.model_copy(update={"minecraft_task": None, "question_id": None})
+            with self.assertRaisesRegex(ValueError, "recalled excerpts"):
+                archived.captured_snapshot(version)
+        full = DialogueTurn(speaker="Jesse", knoxel_id=1, text=speech.content, timestamp=moment.isoformat())
+        fitted = review_with_recall(plan.request, rendered, [full, *history], draft)
+        original, = [turn for turn in fitted if turn.knoxel_id == 1]
+        self.assertTrue(original.recalled_excerpt)
+        self.assertEqual(original.text, full.text)
+        self.assertFalse(full.recalled_excerpt)
+        self.assertEqual(review_with_recall(plan.request, rendered, history, "Nice weather."), history)
+        for excluded in (speech.model_copy(update={"public_utterance": False}),
+                         speech.model_copy(update={"source": "Frank"}),
+                         speech.model_copy(update={"content": "My aunt only read the note."})):
+            story.public_context.temporal_history = TemporalHistoryInput(items=(excluded, summary, update))
+            self.assertEqual(review_with_recall(story, rendered, history, draft), history)
 
     def test_idle_body_reading_follows_old_survival_dialogue(self) -> None:
         story = self.request([])

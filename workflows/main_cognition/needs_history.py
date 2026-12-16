@@ -13,10 +13,13 @@ from pydantic import BaseModel, Field
 
 from pm.context_render.compiler.records import CommittedRecordKey, GrantedRecord
 from pm.context_render.window import native_private_feature
-from pm.memory.dependencies import source_fingerprint
+from pm.memory.dependencies import SourceDependency, capture_source, source_fingerprint
 from pm.memory.snapshot import Snapshot
+from pm.memory.write_batch import WriteBatch
 from pm.records.base import RecordBase
-from pm.records.memory_records import Feature
+from pm.records.enums import ActionType, FeatureType
+from pm.records.memory_records import ActionSchemaRecord, Feature
+from workflows.inner_thought.graph_outcomes import read_graph_outcome
 from workflows.inner_thought.inquiry import (
     INQUIRY_EPISODE_KEY,
     INQUIRY_RECEIPT_KEY,
@@ -70,6 +73,58 @@ def review_versions(view: Snapshot) -> dict[int, int]:  # pm-lint: allow PM004 -
             if f.metadata.get("needs_appraisal") is True}
 
 
+def capture_purpose_source(view: Snapshot, record_id: int) -> SourceDependency:
+    """Guard the selected purpose shown by an interval or situational guidance.
+
+    The supervisor binds a tool action to its run on completion. Execution
+    results come from separate workflow events. A selected purpose can already
+    have a binding if the worker has finished but no public reply is attached.
+    """
+    dependency = capture_source(view, record_id, current_head=True)
+    record = view.get(record_id)
+    if (not isinstance(record, ActionSchemaRecord)
+            or record.action_type not in {ActionType.ToolCall, ActionType.ToolCallAndReply}
+            or record.metadata.get("public_reply_id") is not None):
+        return dependency
+    dispatch = record.metadata.get("dispatch_status")
+    execution = record.metadata.get("execution_status")
+    if dispatch == "pending" and execution in {None, "running"} and "run_id" not in record.metadata:
+        return dependency.model_copy(update={"unbound_tool_purpose": True})  # pm-lint: allow PM005 -- declared source projection
+    return dependency
+
+
+def guard_needs_record(changes: WriteBatch, view: Snapshot, grant: GrantedRecord,
+                       pending_action_ids: tuple[int, ...], *,
+                       selected_purpose_ids: frozenset[int] = frozenset()) -> None:
+    """Keep the original evidence, even when an exchange settles during appraisal.
+
+    An incoming line still says the same thing after it has an answer. A pending
+    speech action contributes only its proposed purpose, never fulfillment. Its
+    delivery or cancellation is explicitly revisited in the next interval.
+    A selected tool purpose has no credit. The separate outcome, published
+    words and all other credits still require the original revision.
+    """
+    record_id = grant.key.record_id
+    record = view.get(record_id)
+    conversation = (isinstance(record, Feature) and record.feature_type == FeatureType.Dialogue
+                    and record.metadata.get("publication_status") is None)
+    purpose = (record_id in pending_action_ids and isinstance(record, ActionSchemaRecord)
+               and record.action_type in {ActionType.Reply, ActionType.InitiateUserConversation})
+    if record_id in selected_purpose_ids and isinstance(record, ActionSchemaRecord):
+        selected = capture_purpose_source(view, record_id)
+        if selected.unbound_tool_purpose:
+            if (grant.revision != selected.revision or grant.fingerprint != selected.fingerprint
+                    or grant.scope != record.scope):
+                raise ValueError(f"Selected purpose {record_id} does not match the frozen needs grant.")
+            changes.expect_source(selected)
+            return
+    if conversation or purpose:
+        changes.expect_source(SourceDependency(record_id=record_id, revision=grant.revision,
+            fingerprint=grant.fingerprint, current_head=True))
+    else:
+        changes.expect_revision(record_id, grant.revision)
+
+
 def capture_history(request: CycleRequest, view: Snapshot, sources: list[RecordBase]) -> NeedHistory:
     """Collect just the applicable prior credits, visible questions and actual source revisions."""
     window = request.shard_window
@@ -96,6 +151,14 @@ def capture_history(request: CycleRequest, view: Snapshot, sources: list[RecordB
             parents = [*record.lineage.source_event_ids, *record.lineage.parent_record_ids]
             result.sources[key] = sorted({item for item in parents if item in view.revisions
                                           and view.get(item).scope == record.scope})
+            if (isinstance(record, Feature) and record.feature_type in (FeatureType.InnerMonologue, FeatureType.Thought)
+                    and record.lineage.operation == "expectation_review"):
+                # Only the graph's scoped resolution can attest to an outcome.
+                # A review may quote a convincing earlier appraisal in its prose.
+                outcome = read_graph_outcome(record)
+                update = outcome.integration.expectation if outcome is not None else None
+                if update is None or update.action != "resolve" or not update.observation_ids:
+                    result.unverified_expectation_reviews.append(key)
         identity = outcome_key(record)
         if identity is not None:
             outcomes[identity] = min(key, outcomes.get(identity, key))

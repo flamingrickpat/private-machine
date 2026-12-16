@@ -44,7 +44,7 @@ from pm.context_render.turns import Turn
 from pm.records.base import persisted_type_name
 from pm.records.enums import FeatureType
 from pm.records.memory_records import Feature
-from pm.records.mental_state import FullMentalState
+from pm.records.mental_state import FullMentalState, StateCognition, StateEmotions, StateNeeds
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from pm.llm.concurrency import wait_model_futures
@@ -52,6 +52,7 @@ from pm.records.workspace import SELF_SHARD, ShardKey
 
 from workflows.main_cognition.csm_view import record_tokens, render_story
 from workflows.main_cognition.cycle_work import CycleWork
+from workflows.main_cognition.needs_contract import OBSERVED, NeedAxis, NeedsReview, Pressure
 from pm.runs.role_io import load_yaml
 from workflows.main_cognition.phases.model import PROMPTS_DIR, complete_prose
 from workflows.inference_settings import DECISION_WORKERS
@@ -87,25 +88,6 @@ class CognitionSeed(BaseModel):
     low: SeedSide | None = None
 
 
-class BipolarSeed(BaseModel):
-    """A bipolar feeling axis: ``path`` is ``<state part>.<axis>``, with a name for each pole."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    path: str = ""
-    positive: str = ""
-    negative: str = ""
-
-
-class UnipolarSeed(BaseModel):
-    """A unipolar feeling axis: ``path`` is ``<state part>.<axis>``, with its name in the phrase."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    path: str = ""
-    name: str = ""
-
-
 class SeedTable(BaseModel):
     """The seed phrase table of ``experience.yaml``. See the comments in that file."""
 
@@ -113,14 +95,13 @@ class SeedTable(BaseModel):
 
     cognition: list[CognitionSeed] = Field(default_factory=list[CognitionSeed])
     emotion_threshold: float = 0.4
-    bipolar: list[BipolarSeed] = Field(default_factory=list[BipolarSeed])
-    unipolar: list[UnipolarSeed] = Field(default_factory=list[UnipolarSeed])
-    fear: UnipolarSeed = Field(default_factory=UnipolarSeed)
+    emotions: list[str] = Field(default_factory=list[str])
     emotion_tiers: list[Tier] = Field(default_factory=list[Tier])
     emotion_template: str = ""
-    emotion_adverbs: dict[str, str] = Field(default_factory=dict[str, str])
+    emotion_adverbs: dict[str, str] = Field(default_factory=dict[str, str])  # pm-lint: allow PM004 -- wording by intensity
     fear_template: str = ""
-    drives: list[str] = Field(default_factory=list[str])
+    need_names: dict[NeedAxis, str] = Field(default_factory=dict[NeedAxis, str])  # pm-lint: allow PM004 -- name by axis
+    need_onset: dict[NeedAxis, str] = Field(default_factory=dict[NeedAxis, str])  # pm-lint: allow PM004 -- phrase by axis
     need_tiers: list[Tier] = Field(default_factory=list[Tier])
     need_template: str = ""
 
@@ -146,58 +127,77 @@ def tier_word(value: float, tiers: list[Tier]) -> str | None:
     return next((word for threshold, word in tiers if value >= threshold), None)
 
 
-def axis_value(state: FullMentalState, path: str) -> float | None:
-    """Return the value at ``<state part>.<axis>``, or None when the part is absent.
+def feeling_phrase(state: StateEmotions, table: SeedTable, delta: Sequence[float]) -> str:
+    """Rank current feelings by magnitude and the rise in this appraisal.
 
-    Only ``state_relationship`` can be absent: a cycle without a partner
-    has no relationship state.
+    A new onset can double salience at most. Intensity wording always uses
+    the actual level. Stable partner traits live in the relationship context.
     """
-    part, axis = path.split(".")
-    container = getattr(state, part)
-    return None if container is None else float(getattr(container, axis))
+    positions = StateEmotions.get_vector_positions()
+    levels = state.to_vector()
+    winner = ""
+    score = table.emotion_threshold
+    for name in table.emotions:
+        index = positions[name]
+        level = levels[index]
+        onset = max(0.0, delta[index]) if delta else 0.0
+        salience = level + min(level, onset)
+        if salience > score:
+            winner, score = name, salience
+    if not winner:
+        return ""
+    intensity = tier_word(levels[positions[winner]], table.emotion_tiers) or "a"
+    if winner == "fear":
+        return table.fear_template.format(word=intensity.capitalize())
+    return table.emotion_template.format(name=winner, adverb=table.emotion_adverbs[intensity])
 
 
-def seed_phrases(state: FullMentalState, table: SeedTable) -> list[str]:
-    """Return the seed phrases of ``state``. Port of ``_generate_state_seed_phrases``.
+def want_phrase(state: StateNeeds, table: SeedTable, review: NeedsReview | None,
+                group_ids: frozenset[int] | None) -> str:
+    """Give an established shortage or one newly felt want a first-person voice.
 
-    1. Cognitive style: one phrase for each cognitive axis whose value
-       reaches a tier on its high side, else on its low side.
-    2. The dominant feeling: the strongest feeling above
-       ``emotion_threshold``, with a gradual intensity word.
-    3. The most pressing need, when its pressure reaches a need tier.
+    A small fresh change need not cross a deprivation threshold. The change
+    must have moved the state, and its causes must belong to this group.
+    No reason text or attribution crosses from the private needs review.
     """
+    if group_ids is None:
+        levels = state.to_vector()
+        positions = StateNeeds.get_vector_positions()
+        pressure, axis = max((state.closeness_need if axis == NeedAxis.CLOSENESS_NEED
+                              else 1.0 - levels[positions[axis]], axis) for axis in OBSERVED)
+        word = tier_word(pressure, table.need_tiers)
+        if word:
+            return table.need_template.format(word=word, name=table.need_names[axis])
+    if review is None or review.answer is None:
+        return ""
+    rises = [(abs(review.applied[change.axis]), change.axis) for change in review.answer.changes
+             if change.pressure == Pressure.RISES and review.applied.get(change.axis)
+             and (group_ids is None or group_ids.issuperset(change.evidence_ids))]
+    return table.need_onset[max(rises)[1]] if rises else ""
+
+
+def seed_phrases(state: FullMentalState, table: SeedTable, *, delta: Sequence[float] = (),
+                 review: NeedsReview | None = None, group_ids: frozenset[int] | None = None,
+                 evidence_ids: Sequence[int] = ()) -> list[str]:
+    """Open with felt experience only where the current group supports it."""
     phrases: list[str] = []
-    for seed in table.cognition:
-        value = float(getattr(state.state_cognition, seed.axis))
+    cognition = state.state_cognition.to_vector()
+    positions = StateCognition.get_vector_positions()
+    for seed in table.cognition if group_ids is None else ():
+        value = cognition[positions[seed.axis]]
         for side, intensity in ((seed.high, value), (seed.low, seed.low_origin - value)):
             word = tier_word(intensity, side.tiers) if side is not None else None
             if word is not None and side is not None:
                 phrases.append(side.template.format(word=word))
                 break
 
-    candidates: list[tuple[float, str, bool]] = []
-    for seed in table.bipolar:
-        value = axis_value(state, seed.path)
-        if value is not None and abs(value) > table.emotion_threshold:
-            candidates.append((abs(value), seed.positive if value > 0 else seed.negative, False))
-    for seed in [*table.unipolar, table.fear]:
-        value = axis_value(state, seed.path)
-        if value is not None and value > table.emotion_threshold:
-            candidates.append((value, seed.name, seed is table.fear))
-    if candidates:
-        value, name, fear = max(candidates, key=lambda item: item[0])
-        intensity = tier_word(value, table.emotion_tiers) or "a"
-        if fear:
-            phrases.append(table.fear_template.format(word=intensity.capitalize(), name=name))
-        else:
-            phrases.append(table.emotion_template.format(name=name, adverb=table.emotion_adverbs[intensity]))
-
-    needs = state.state_needs.model_dump()
-    pressures = [(value if name in table.drives else 1.0 - value, name) for name, value in needs.items()]
-    pressure, name = max(pressures)
-    word = tier_word(pressure, table.need_tiers)
-    if word is not None:
-        phrases.append(table.need_template.format(word=word, name=name.replace("_", " ")))
+    if group_ids is None or (evidence_ids and group_ids.issuperset(evidence_ids)):
+        feeling = feeling_phrase(state.state_emotions, table, delta)
+        if feeling:
+            phrases.append(feeling)
+    want = want_phrase(state.state_needs, table, review, group_ids)
+    if want:
+        phrases.append(want)
     return phrases
 
 
@@ -312,7 +312,8 @@ def experience_continuation(context: RoleContext, messages: Sequence[TurnInput])
 
 def run(context: RoleContext, work: CycleWork) -> CycleWork:
     prompts = load_experience_prompts()
-    seed = seed_text(seed_phrases(work.state.mental_state, prompts.seed_phrases), prompts)
+    seed = seed_text(seed_phrases(work.state.mental_state, prompts.seed_phrases,
+                                 delta=work.affect.delta_vec, review=work.needs_review), prompts)
     prefix = StoryPrefix(work, settings=role_model(context.runtime).render_settings(),
             capture_settings=role_model(context.runtime).capture_settings("main-cognition"))
     raw = experience_continuation(context, build_messages(work, prompts, prefix, seed))
@@ -325,21 +326,26 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
     # The group entries exist before the calls, so the prefix of each group
     # hides the whole-moment experience (``hidden_for``). The group text then
     # does not repeat the content of the other groups.
-    work.experience.groups = [GroupExperience(key=key, seed=seed) for key in keys]
+    for group in work.state.stimulus_groups:
+        if group.key in keys:
+            phrases = seed_phrases(work.state.mental_state, prompts.seed_phrases, delta=work.affect.delta_vec,
+                                   review=work.needs_review, group_ids=frozenset(group.stimulus_ids),
+                                   evidence_ids=work.appraisal.evidence_ids)
+            work.experience.groups.append(GroupExperience(key=group.key, seed=seed_text(phrases, prompts)))
     prefixes = [StoryPrefix(work, group=key, settings=role_model(context.runtime).render_settings(),
             capture_settings=role_model(context.runtime).capture_settings("main-cognition")) for key in keys]
     session = role_model(context.runtime)
     if session.model.connection.disable_threading:
-        texts = [experience_continuation(context, build_messages(work, prompts, prefixes[index], seed, keys[index]))
-            for index in range(len(keys))]
+        texts = [experience_continuation(context, build_messages(work, prompts, prefix, item.seed, item.key))
+                 for prefix, item in zip(prefixes, work.experience.groups, strict=True)]
     else:
         with ThreadPoolExecutor(max_workers=DECISION_WORKERS) as executor:
             futures = [executor.submit(copy_context().run, experience_continuation, context,  # pm-lint: allow PM003 -- executor starts the worker with the current inference role
-                                       build_messages(work, prompts, prefixes[index], seed, keys[index]))
-                       for index in range(len(keys))]
+                                       build_messages(work, prompts, prefix, item.seed, item.key))
+                       for prefix, item in zip(prefixes, work.experience.groups, strict=True)]
             texts = wait_model_futures(futures, session.cancel)
     for item, raw_group in zip(work.experience.groups, texts, strict=True):
-        item.text = f"{seed}{continuation(raw_group, seed)}{focus_phrase(work, prompts, item.key)}".strip()
+        item.text = f"{item.seed}{continuation(raw_group, item.seed)}{focus_phrase(work, prompts, item.key)}".strip()
         item.record_id = record_experience(work, item.text)
         enter_self_tail(work, item.record_id)
     work.receipt("experience", f"experience of {len(text)} characters, {len(seed)} seed characters; "
@@ -348,13 +354,10 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
 
 
 __all__ = [
-    "BipolarSeed",
     "CognitionSeed",
     "ExperiencePrompts",
     "SeedSide",
     "SeedTable",
-    "UnipolarSeed",
-    "axis_value",
     "build_messages",
     "continuation",
     "enter_self_tail",

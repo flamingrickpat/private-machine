@@ -51,6 +51,12 @@ Block and region checks also require a fresh dimension observation.
 
 ## Evidence lifetime
 
+Before deciding to build again, triage and the worker can consult the prior task's site, reported result
+and [journal measurements][workflows.minecraft.goal_site.site_summary]. Speech and review also receive dated
+outcomes. A failed placement can still establish which cells were inspected. Checking four cells after building
+a sixteen-block roof supports a claim about those four cells. A later change or a question about current
+conditions may require another inspection. A local command holding the body leaves the next observation busy.
+
 Acceptance records attainment at the verifier's observation time.
 For example, a gathering leaf can establish that materials entered inventory.
 A dependent crafting leaf can consume those materials without erasing the earlier achievement.

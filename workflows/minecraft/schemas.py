@@ -40,7 +40,9 @@ class MinecraftRequest(BaseModel):
 
 def render_goal(goal: str, revision: int, original_request: str) -> str:
     """Disambiguate the delegated action without expanding it or reviving an old order."""
-    if revision or not original_request.strip() or original_request.strip() == goal.strip():
+    if not original_request.strip():
+        return f"Current task (revision {revision})\n{goal}"
+    if revision or original_request.strip() == goal.strip():
         return f"Current player request (revision {revision})\n{goal}"
     return (f"Companion's delegated task (revision 0)\n{goal}\n"
             f"Player's exact wording for this task\n{original_request}\n"

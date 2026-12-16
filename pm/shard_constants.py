@@ -33,12 +33,16 @@ WORKSPACE_TAIL_TOKENS = 6_000  # Additional native stream, per shard.
 WORKSPACE_TAIL_CANDIDATES = 96  # Newest stream records offered for a native tail.
 DIALOGUE_THOUGHT_LIMIT = 12  # Ordinary self-tail thoughts in a historical reply transcript.
 
-# Read once from the permitted snapshot. The body capture retains its own world
-# time. A later capture cannot update a prompt already sent to a writer.
+# World minutes since the last visible body activity in this camera session.
+# Within this interval speech reserves the last cycle's screenshot and the
+# writer's latest distinct screenshot. At 5x speed an hour is 12 real minutes.
+BODY_ACTIVE_MINUTES = 60
+# A picture can stay useful after a move or a pause. Only an unchanged
+# viewpoint within this shorter interval can be called a current view.
 BODY_VISION_MINUTES = 5
 FAST_VIEW_MAX_EDGE = 384  # Longest image edge in pixels for fast choice and routing previews.
 STORY_VISUAL_FRACTION = 0.05  # Unused visual allowance remains available to text.
-STORY_OBSERVATION_LIMIT = 4  # Includes the most recent view or a pinned task result.
+STORY_OBSERVATION_LIMIT = 4  # Includes reserved pictures. Recall adds one frame per remaining cluster.
 VISUAL_CLUSTER_CANDIDATES = 48  # Bound the cosine matrix after ranking by query.
 
 # A partner's conversation context holds references, not an extra text window.

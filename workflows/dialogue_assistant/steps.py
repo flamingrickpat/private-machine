@@ -39,6 +39,7 @@ from workflows.dialogue_assistant.rendering import (AssistantPrompts, AssistantR
 from pm.utils import yaml_util
 import httpx
 from workflows.public_speech.public_context import DialogueTurn, memory_sections, task_lines, thought_direction
+from workflows.public_speech.visual_guidance import picture_source, speech_vision
 from workflows.public_speech.speech_text import (
     SpeechOutputError, strip_classifier_report, strip_narrator_setup, validate_public_speech,
 )
@@ -51,6 +52,7 @@ from workflows.dialogue_assistant.schemas import (
     AssistantMessage, AssistantToolCall, AssistantFunctionCall,
     AssistantReport,
     AssistantRequest,
+    ObservationFailure,
     ObservationMetadata,
     ToolReceipt,
     McpEndpoint as McpEndpoint,
@@ -259,7 +261,8 @@ async def _call_mcp(servers: Sequence[McpEndpoint], invocation: ToolInvocation) 
                 # Never stringify a private MCP result, even on failure. Its
                 # metadata holds an entire knoxel, including any original bytes.
                 if result.is_error:
-                    raise ToolExecutionError("The live observation failed. Current conditions are unconfirmed.")
+                    failure = ObservationFailure.model_validate(result.meta or {})
+                    raise ToolExecutionError(failure.text)
                 observation = ObservationMetadata.model_validate(result.meta)
                 return McpToolResult(observation.text, True, observation.episode)
             if result.is_error:
@@ -310,6 +313,10 @@ async def execute_tool_calls(message: AssistantMessage, request: AssistantReques
         if not set(ids).issubset({image.id for image in attached}):
             raise ValueError("An observation must carry its own referenced images.")
         request.images = (*request.images, *attached)
+        if request.public_context is not None:
+            for image in attached:
+                request.public_context.picture_sources[image.id] = picture_source(
+                    receipt.observation, image, current_view=True)
         tags = " ".join(image_tag(key) for key in ids)
         tool_messages.append(AssistantMessage(role=Role.User, content=f"Observation from tool call {receipt.tool_call_id} {tags}"))
     return ToolExecutionBatch(tuple(receipts), tuple(tool_messages))
@@ -404,6 +411,7 @@ def review_and_revise(request: AssistantRequest, candidate: str, messages: list[
         repair_input = AssistantContinuationInput(
             messages=retained, tools=(), images=request.images, generation=generation,
             director_notes=notes, priority_image_ids=assistant_image_priority(request, receipts),
+            vision=speech_vision(request.public_context),
         )
         rendered = capture_assistant_continuation(complete, repair_input)
         writer_turns = rendered.turns
@@ -463,7 +471,7 @@ def run(context: RoleContext) -> AssistantRoleResult:
         # On the last allowed turn, ban tools so the model must answer in text.
         allow_tools = schemas if turn < turns - 1 else ()
         continuation = AssistantContinuationInput(tuple(messages), allow_tools, request.images, generation,
-            priority_image_ids=assistant_image_priority(request, receipts))
+            priority_image_ids=assistant_image_priority(request, receipts), vision=speech_vision(request.public_context))
         payload = capture_assistant_continuation(completion, continuation).turns
         raw = asyncio.run(completion.complete_tools_async(payload, tools=allow_tools,
             settings=prompts.get("generation", GenerationSettings()), budget=speech_budget))

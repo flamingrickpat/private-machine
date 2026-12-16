@@ -25,8 +25,8 @@ from pm_workflows.working_target import AgentTarget
 from pm.utils.llm_validation import format_error
 from pm.constants import DEFAULT_VALIDATION_ATTEMPTS
 from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
-from pm.llm.concurrency import connection_admission, inference_admission
-from pm.llm.workflow_sessions import ConfiguredAgentModel
+from pm.llm.concurrency import inference_admission
+from pm.llm.workflow_sessions import ConfiguredAgentModel, native_request_policy
 from pm.host.mcp_listeners import serve_services
 from pm.llm.prompt_log import log_directory
 from pm.memory.agent_tools import MemoryReadSession
@@ -148,12 +148,10 @@ async def _run(runtime: WorkflowRuntime, connection: AgentModel, target: AgentTa
     policy = connection.request_policy
     if policy is None:
         if isinstance(connection, ConfiguredAgentModel):
-            admission = connection_admission(connection.connection)
-            limit = connection.connection.io.validation_attempts
+            policy = native_request_policy(connection.connection, runtime.stop_event)
         else:
-            admission = inference_admission(connection.base_url)
-            limit = DEFAULT_VALIDATION_ATTEMPTS
-        policy = ModelRequestPolicy(admission, runtime.stop_event, limit)
+            policy = ModelRequestPolicy(inference_admission(connection.base_url), runtime.stop_event,
+                                        DEFAULT_VALIDATION_ATTEMPTS)
     budget = budget if budget is not None else SampleBudget(policy.validation_attempts)
     settings = build_settings(cwd=target.cwd, base_url=connection.base_url,
         api_key=connection.api_key, model=connection.model, context_window=connection.context_window,

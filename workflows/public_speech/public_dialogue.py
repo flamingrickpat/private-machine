@@ -15,14 +15,18 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from pm import vclock
+from pm.memory.observations import CameraContinuity
 from pm.bus.envelopes import Envelope, new_envelope, new_id
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.concurrency import InferenceRole, inference_role
+from pm.memory.evidence import EvidenceItem
 from pm.memory.snapshot import Snapshot
+from pm.records.cognitive_records import ExpectationRecord
 from pm.records.memory_records import Feature
 from pm.records.world_records import BodyEpisodeRecord
 from pm.runs.workflow_module import CognitiveWorkflow
 from pm.utils.llm_validation import format_error
+from workflows.inner_thought.expectations import effect_id
 from workflows.main_cognition.schemas import ActionMetadata, ActionRequest, Stimulus
 from workflows.minecraft_body.capabilities import (
     CapabilitySnapshot,
@@ -34,6 +38,7 @@ from workflows.public_speech.dependencies import (
 )
 from workflows.public_speech.public_context import build_public_context, order_dialogue
 from workflows.public_speech.publication import (
+    ReplyCoverage,
     commit_public_reply,
     exchange_record,
     publish_reply,
@@ -157,7 +162,7 @@ class PublicDialogue(CognitiveWorkflow):
             )
             view = self.ghost.snapshot()
             captured_at = vclock.utcnow()
-            if request.knoxel_id is None or request.task_receipt is not None:
+            if request.knoxel_id is None:
                 return ReplyEvidence(view, captured_at, capabilities, frozenset(), ())
             scope = view.get(request.knoxel_id).scope
             runs = partner_runs(self.ghost, request.partner_entity_id, scope, view)
@@ -166,12 +171,14 @@ class PublicDialogue(CognitiveWorkflow):
                                  tuple(run.outcome_id for run in recent if run.outcome_id is not None))
 
     def public_context(self, request: ActionRequest, planned: PlannedContext | None = None,
-                       late_ids: Sequence[int] = (), evidence: ReplyEvidence | None = None) -> PublicContext:
+                       late_ids: Sequence[int] = (), evidence: ReplyEvidence | None = None,
+                       writer_camera: CameraContinuity | None = None) -> PublicContext:
         """Freeze one reply's sources for the publication guard."""
         assert self.ghost is not None
         frozen = evidence or self.freeze_reply(request)
         with self.ghost.lock:
             self._public_context = build_public_context(self.ghost, request, capabilities=frozen.capabilities,
+                                                        writer_camera=writer_camera,
                                                         evidence_view=frozen.view, permitted_runs=frozen.permitted_runs,
                                                         pinned_outcome_ids=frozen.outcome_ids,
                                                         planned=planned, late_ids=list(late_ids))
@@ -272,7 +279,32 @@ class PublicDialogue(CognitiveWorkflow):
         spoken = self.partner_stimuli(request) + self.late_stimuli(request, late)
         evidence = self.freeze_reply(request)
         planned = self.reply_context(request, evidence, late)
-        public = self.public_context(request, planned, late_ids=late, evidence=evidence)
+        # Snapshotting body capabilities takes transport locks. Keep those
+        # outside the memory lock, including on the fast publication path.
+        prior = request.interaction_dependencies
+        writer_camera = (self.capability_owner.snapshot().camera
+                         if prior is not None and prior.turn is not None and self.capability_owner else None)
+        # Retrieval runs outside the store lock. Refresh just the optional
+        # forecast lane once before rendering. A later resolution may remove
+        # an old prediction, never authorize reading its new version.
+        assert self.ghost is not None
+        with self.ghost.lock:
+            premises: set[int] = set(prior.source_ids) if prior is not None else set()
+            if request.plan is not None:
+                premises.update(request.plan.evidence_ids)
+            retained: list[EvidenceItem] = []
+            for item in planned.evidence:
+                source = evidence.view.get_knoxel_by_id(item.knoxel_id)
+                if (isinstance(source, ExpectationRecord) and source.id not in premises
+                        and not item.lane.startswith("shard:")):
+                    if source.id not in self.ghost.all_knoxels:
+                        continue
+                    if source.status == "pending" and (
+                            effect_id(evidence.view, source) is None or effect_id(self.ghost, source) is None):
+                        continue
+                retained.append(item)
+            planned.evidence = retained
+            public = self.public_context(request, planned, late_ids=late, evidence=evidence, writer_camera=writer_camera)
         return spoken, planned, public
 
     def late_stimuli(self, request: ActionRequest, late_ids: list[int]) -> list[Stimulus]:
@@ -338,15 +370,8 @@ class PublicDialogue(CognitiveWorkflow):
             targets = set(request.answer_ids)
         if not targets:
             return set()
-        view = self.ghost.snapshot(targets, capture=False)
-        replies: set[int] = set()
-        for key in targets:
-            source = view.get(key)
-            reply_id = source.metadata.get("public_reply_id")
-            if source.metadata.get("exchange_status") != "resolved" or not isinstance(reply_id, int):
-                return set()
-            replies.add(reply_id)
-        return replies
+        coverage = ReplyCoverage.read(self.ghost, targets)
+        return set() if coverage.pending else coverage.reply_ids
 
     def stale_reply_reason(self, envelope: Envelope, request: ActionRequest, *, retire: bool = False) -> str:
         """Check every explicit target and optionally retire a fully answered action under the same lock."""
@@ -401,6 +426,8 @@ class PublicDialogue(CognitiveWorkflow):
             # receipt must never become the recovery evidence for this action.
             self._public_context = None
             try:
+                if request.action_origin != "task_reply" and request.answer_ids and len(request.answer_ids) > 1:
+                    ReplyCoverage.read(self.ghost, set(request.answer_ids)).reject_partial()
                 stop_source = request.task_receipt.report_source_id if request.task_receipt else None
                 if control is not None:
                     control.validate_selection(request.interaction_selection_id)

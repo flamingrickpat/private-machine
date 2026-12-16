@@ -1,5 +1,19 @@
 # Visual evidence in public replies
 
+## Direct camera checks on 16 December
+
+An original camera check can be an episode with no managed run. The same test for an original
+capture now governs retrieval, selection and revalidation of the cycle reference. Managed task
+summaries that repeat pictures still cannot advance their time.
+
+The archive replay in `.runtime/vision1216/fixes/camera_replay.py` used the preserved grants,
+commit sequence, original media and saved world clocks. Eight of ten main snapshots had an
+eligible picture and all eight selected the newest. The other two remained empty. Story carried
+the latest available frame in 17 of 17 eligible requests, up from 8. All 29 reservations survived
+image fitting. One near-expiry case used the saved prompt clock because the original had no
+explicit camera-check time. No gameplay or new retrieval was performed. See `camera-main.csv`
+and `camera-story.csv` in the same folder.
+
 The December 14 run exposed two independent errors. The worker could save a picture without showing it to its model. A speaker could also receive a worker's report without receiving the picture. A third defect could discard a complete JSON report and return its last nested object.
 
 ## What changed

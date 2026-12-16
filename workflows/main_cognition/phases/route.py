@@ -202,7 +202,7 @@ def route(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix: 
         change_sources=frozenset(change_sources))
     try:
         return complete(context, build_messages(work, prompts, prefix, decision), RouteAnswer,
-                        validation_context=check)
+                        validation_context=check, require_valid_json=True)
     except AnswerAttemptsExhausted as error:
         assert context.runtime is not None
         decision_key = hashlib.sha256(decision.model_dump_json().encode()).hexdigest()[:16]

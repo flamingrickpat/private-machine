@@ -100,6 +100,7 @@ class _RecoveryRecords:
     records: Mapping[int, RecordBase]
     head_ids: set[int]
     ticks: set[int]
+    lifecycle_sequences: dict[int, int]  # pm-lint: allow PM004 -- latest applied lifecycle sequence by record ID
 
 
 class MemoryStore(RecordIndex):
@@ -265,6 +266,9 @@ class MemoryStore(RecordIndex):
         # Snapshots share this append-only index. Their frozen revisions bound
         # lookups, and a new projection installs a separate index.
         self._producer_sequences: dict[int, int] = {}  # pm-lint: allow PM004 -- record IDs to creating transaction sequences
+        # A caption can finish while an identical new frame is still in a write batch.
+        self._model_captions: dict[str, str] = {}  # pm-lint: allow PM004 -- image digest to derived description
+        self._lifecycle_sequences: dict[int, int] = {}  # pm-lint: allow PM004 -- latest lifecycle sequence per record
         super().__init__(None, config)
         self.embedding_index = VectorIndex()
         self.embeddings: EmbeddingService | None = None
@@ -425,6 +429,8 @@ class MemoryStore(RecordIndex):
             self._subticks = SubTickIndex(current_basis=max(
                 (key for key, turn in self.gwt_turns.items() if turn.slot_id == "main"), default=None))
             self._producer_sequences = {}
+            self._model_captions.clear()
+            self._lifecycle_sequences = {}
 
     def accept_import(self) -> None:
         """Make an explicit persona import the recovery baseline and save it.
@@ -506,14 +512,16 @@ class MemoryStore(RecordIndex):
             records = self._history.select(ids)
             for key, fields in lifecycle.items():
                 records.members[key] = StoredRecord(key, fields)
-            return _RecoveryRecords(records=records, head_ids=heads, ticks=ticks)
+            return _RecoveryRecords(records=records, head_ids=heads, ticks=ticks,  # pm-lint: allow PM005 -- recovered records keyed by ID
+                                    lifecycle_sequences=membership.lifecycle_sequences)
         records = {key: self._history[key] for key in ids}
         for key, fields in lifecycle.items():
             record = records[key].copy_for_edit()
             record.metadata = {**record.metadata, **deepcopy(fields)}
             freeze_record(record)
             records[key] = record
-        return _RecoveryRecords(records=records, head_ids=heads, ticks=ticks)
+        return _RecoveryRecords(records=records, head_ids=heads, ticks=ticks,  # pm-lint: allow PM005 -- recovered records keyed by ID
+                                lifecycle_sequences=membership.lifecycle_sequences)
 
     def _project(self, *, raw: bool = False) -> None:
         """Install a recovery view while retaining raw records and maximum counters."""
@@ -527,6 +535,7 @@ class MemoryStore(RecordIndex):
             default=None))
         self._producer_sequences = {key: item.sequence for item in history.transactions.values()
                                     for key in item.created_ids}
+        self._lifecycle_sequences = projection.lifecycle_sequences
         runs = deepcopy(history.baseline_runs)
         consolidations = deepcopy(history.baseline_consolidations)
         for transaction in history.transactions.values():
@@ -605,7 +614,8 @@ class MemoryStore(RecordIndex):
             return Snapshot(records, gwt, {key: self.revisions[key] for key in allowed},
                             embedding_index=self.embedding_index if self.embedding_index.path or self.embedding_index.visual.profile else None,
                             commit_ids=frozenset(accepted), historical_records=historical,
-                            _producer_sequences=self._producer_sequences)
+                            _producer_sequences=self._producer_sequences,
+                            _lifecycle_sequences=projection.lifecycle_sequences)
 
     def state(self, records: Mapping[int, RecordBase] | None = None, cycles: list[CycleState] | None = None) -> CycleStateModel:
         """Return typed state with shared records. This method copies no record values."""
@@ -665,7 +675,7 @@ class MemoryStore(RecordIndex):
                    if tick in projection.ticks and set(turn.knoxel_ids).issubset(allowed)}
             return Snapshot(records, gwt, {key: view.revisions[key] for key in allowed},
                 self.embedding_index if self.embedding_index.path else None, frozenset(accepted), historical,  # pm-lint: allow PM005 -- historical versions by record ID
-                _producer_sequences=self._producer_sequences)
+                _producer_sequences=self._producer_sequences, _lifecycle_sequences=projection.lifecycle_sequences)
 
     def snapshot(self, visible_ids: Iterable[int] | None = None, *, capture: bool = True) -> Snapshot:
         """Capture membership and revisions while sharing the central record instances.
@@ -698,7 +708,8 @@ class MemoryStore(RecordIndex):
                                 frozenset(self._live_transactions), historical,
                                 tuple(key for key in self._knoxels_by_class[Entity] if key in records),
                                 tuple(key for key in self._knoxels_by_class[Feature] if key in records),
-                                _producer_sequences=self._producer_sequences)
+                                _producer_sequences=self._producer_sequences,
+                                _lifecycle_sequences=self._lifecycle_sequences)
             logging.getLogger(__name__).info(
                 "Memory snapshot knoxels=%s historical=%s gwt=%s seconds=%.3f",
                 len(records), len(historical), len(gwt), _time.monotonic() - _started)
@@ -1120,9 +1131,13 @@ class MemoryStore(RecordIndex):
             for record in batch._new.values():
                 if record.supersedes_id is not None:
                     merge_alt_text(record.metadata, self.get_knoxel_by_id(record.supersedes_id).metadata)
+                if MEDIA_KEY in record.metadata and self._model_captions:
+                    self._retain_caption(record)
             records = {key: self._all_knoxels[key] for key in batch._lifecycle if key not in batch._new}
             records.update({key: record for key, record in batch._new.items() if not record.tombstone})
+            lifecycle_ids: list[int] = []
             for key, fields in batch._lifecycle.items():
+                lifecycle_ids.append(key)
                 record = records[key].copy_for_edit()
                 record.metadata = {**record.metadata, **deepcopy(fields)}
                 records[key] = record
@@ -1155,14 +1170,20 @@ class MemoryStore(RecordIndex):
                 raise ValueError(f"Causal inputs are outside the live view: {sorted(missing)}")
             if not batch._input_commits.issubset(self._live_transactions):
                 raise ValueError("A transaction dependency is outside the live view.")
-            # A later read of a delivered utterance depends on the witnessed
-            # speech. A direct read of any other output of its producer still
-            # depends on the producer and its generation inputs.
+            # Delivered speech is witnessed by its acknowledgement. Other
+            # outputs normally depend on the generation inputs. If recovery
+            # discarded those inputs, reading a retained observation must
+            # never pull the abandoned branch back into accepted history.
             observed_publications: dict[str, str] = {}  # pm-lint: allow PM004 -- acknowledgement commit IDs by publication commit ID
             for item in self.causal_history.published_replies():
                 if item.acknowledgement_commit_id in self._live_transactions:
                     observed_publications[item.publication_commit_id] = item.acknowledgement_commit_id
                     producers[item.reply_id] = item.acknowledgement_commit_id
+                    publication = self.causal_history.transactions[item.publication_commit_id]
+                    if ((publication.authority is not None and publication.authority not in self._live_transactions)
+                            or any(key not in self._live_transactions for key in publication.dependencies)):
+                        for record_id in publication.created_ids:
+                            producers[record_id] = item.acknowledgement_commit_id
             dependencies = {producers[key] for key in inputs if key in producers}
             dependencies.update(observed_publications.get(key, key) for key in batch._input_commits)
             authority = producers.get(batch._authority)
@@ -1269,6 +1290,11 @@ class MemoryStore(RecordIndex):
             self._subticks.observe(transaction)
             for record_id in transaction.created_ids:
                 self._producer_sequences[record_id] = transaction.sequence
+            if lifecycle_ids:
+                # Older snapshots keep their exact delivery boundary.
+                self._lifecycle_sequences = self._lifecycle_sequences.copy()
+                for record_id in lifecycle_ids:
+                    self._lifecycle_sequences[record_id] = transaction.sequence
             if not isinstance(self._visible_history, RecordMembership):
                 self._visible_history = {**self._visible_history, **batch._new, **{key: records[key] for key in batch._lifecycle}}
             self.applied_commits = {**self.applied_commits, batch.commit_id: receipt}
@@ -1278,6 +1304,19 @@ class MemoryStore(RecordIndex):
             logging.getLogger(__name__).debug("Memory commit id=%s tick=%s added=%s updated=%s", receipt.commit_id,
                                               receipt.tick_id, len(receipt.added_ids), len(receipt.updated_ids))
             return receipt
+
+    def _retain_caption(self, record: RecordBase) -> None:
+        """Only reuse model descriptions of identical bytes. Keep the new frame's provenance."""
+        media = metadata_media(record.metadata)
+        changed = False
+        for image in media.images:
+            caption = self._model_captions.get(image.sha256)
+            if caption and not image.alt_text:
+                image.alt_text = caption
+                image.alt_text_source = "model"
+                changed = True
+        if changed:
+            record.metadata[MEDIA_KEY] = media.model_dump(mode="json")  # pm-lint: allow PM007 -- persisted media document
 
     def find_image(self, image_id: str) -> RecordImage | None:
         """Return the image with this id from the newest accepted record that holds it.
@@ -1293,6 +1332,8 @@ class MemoryStore(RecordIndex):
                     continue
                 for image in metadata_media(metadata).images:
                     if image.id == image_id:
+                        if image.sha256 and image.alt_text and image.alt_text_source == "model":
+                            self._model_captions[image.sha256] = image.alt_text
                         return image
         return None
 
@@ -1335,6 +1376,8 @@ class MemoryStore(RecordIndex):
                 for image in media.images:
                     if image.id == image_id and not image.alt_text:
                         image.alt_text, image.alt_text_source = alt_text, source
+                        if source == "model" and image.sha256:
+                            self._model_captions[image.sha256] = alt_text
                         hit = True
                 if hit:
                     object.__setattr__(record, "metadata", {**record.metadata, MEDIA_KEY: media.model_dump(mode="json")})
@@ -1374,7 +1417,7 @@ class MemoryStore(RecordIndex):
                 if dependency.current_head:
                     return False
                 current = self._visible_history.get(key)
-            return current is not None and source_fingerprint(current) == dependency.fingerprint
+            return current is not None and dependency.matches(current)
 
     def get_knoxel_by_id(self, knoxel_id: int) -> RecordBase | None:
         """Return a live head or an exact historical record, and guard the read."""

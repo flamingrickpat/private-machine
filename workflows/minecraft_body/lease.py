@@ -1,10 +1,11 @@
 """Reserve a Minecraft endpoint and serialize its commands inside one PM process."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+import asyncio
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from threading import Event, Lock, RLock
-from typing import Generator
+from typing import AsyncGenerator, Generator
 from urllib.parse import urlsplit, urlunsplit
 import uuid
 
@@ -56,15 +57,35 @@ class BodyLeases:
         self.reservations: dict[str, BodyReservation] = {}  # pm-lint: allow PM004 -- normalized endpoint identifies each reservation
         self.command_locks: dict[str, Lock] = {}  # pm-lint: allow PM004 -- normalized endpoint identifies each command lock
 
-    @contextmanager
-    def command(self, endpoint: str, cancel: Event | None = None, *, wait: bool = True) -> Generator[None, None, None]:
-        """Serialize reads and actions. Cancellation stops a queued call."""
+    def _command_lock(self, endpoint: str) -> Lock:
         key = body_key(endpoint)
         with self.lock:
             lock = self.command_locks.get(key)
             if lock is None:
                 lock = Lock()
                 self.command_locks[key] = lock
+            return lock
+
+    @asynccontextmanager
+    async def observation(self, endpoint: str, *, wait_seconds: float) -> AsyncGenerator[None, None]:
+        """Give a running command a chance to finish without blocking the MCP event loop."""
+        lock = self._command_lock(endpoint)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_seconds
+        while not lock.acquire(blocking=False):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise BodyBusy("The body is still executing another command locally.")
+            await asyncio.sleep(min(0.05, remaining))
+        try:
+            yield
+        finally:
+            lock.release()
+
+    @contextmanager
+    def command(self, endpoint: str, cancel: Event | None = None, *, wait: bool = True) -> Generator[None, None, None]:
+        """Serialize reads and actions. Cancellation stops a queued call."""
+        lock = self._command_lock(endpoint)
         if not wait:
             if not lock.acquire(blocking=False):
                 raise BodyBusy("The Minecraft body is executing another command. No fresh observation was taken.")

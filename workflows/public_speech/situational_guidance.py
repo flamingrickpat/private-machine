@@ -90,14 +90,19 @@ class SituationalGuidance(BaseModel):
     intentions: list[SituationSource] = Field(default_factory=list[SituationSource])
     recent_moves: list[RecentMove] = Field(default_factory=list[RecentMove])
 
-    def source_revisions(self) -> dict[int, int]:
-        """Return every source dependency, including the partner identity anchor."""
+    def source_revisions(self, *, include_selected_actions: bool = True) -> dict[int, int]:  # pm-lint: allow PM004 -- record IDs to revisions
+        """Collect the sources that require ordinary evidence checks.
+
+        Main cognition guards selected purposes separately. The same record
+        cited by another part of the guidance retains its ordinary guard.
+        """
         sources = list(self.intentions)
         if self.partner is not None:
             sources.extend(self.partner.context)
             sources.extend(self.partner.recent_dialogue)
         for move in self.recent_moves:
-            sources.append(move.action)
+            if include_selected_actions or move.status != "selected":
+                sources.append(move.action)
             if move.utterance is not None:
                 sources.append(move.utterance)
         revisions = {source.record_id: source.revision for source in sources}

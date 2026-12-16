@@ -1,6 +1,12 @@
 {
-  "next_id": 33,
+  "next_id": 34,
   "cards": [
+    {
+      "id": 33,
+      "title": "Keep completed cognition work when a concurrent update is compatible",
+      "description": "All five archived races passed at the affected commit boundaries. 123 focused tests passed. Measure full-cycle savings on the next live run. See dev/work_items/cognition-conflicts.md and .runtime/check1216/conflict-repairs/.",
+      "status": "done"
+    },
     {
       "id": 32,
       "title": "Delta · Let the companion discover what it likes doing",

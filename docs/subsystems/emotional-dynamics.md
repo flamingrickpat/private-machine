@@ -57,8 +57,17 @@ before the main cycle claims it. Each eligible line carries its own NEW label.
 The [specialist][workflows.main_cognition.needs_agent.assess_needs] considers what would have been
 different without those new experiences. A continuing concern can still be important even when it
 warrants no further change. A new private realization can reveal a wish for closeness.
+Reviewing a prediction can reveal such a wish even when the outcome remains unknown.
+For that review to change learning pressure, its recorded conclusion must resolve a
+prediction against cited observations. Other kinds of insight, such as noticing repeated
+thoughts, can still support learning directly.
 Only ordinary appraisal can supply evidence about a relationship.
 Time alone lets earlier fulfillment fade. Silence alone supplies no evidence of rejection.
+
+The [history fit][workflows.main_cognition.needs_agent.fit_needs_history] measures the compiled prompt against
+its input budget. When necessary it drops whole background entries before sacrificing the chance to judge a
+new event. Every eligible line keeps its source. If those lines alone exceed the budget the receipt records
+the overflow. A proposed move can explain a purpose. Only delivery or independent evidence can establish an outcome.
 
 ### One judgment and one commit
 
@@ -85,6 +94,17 @@ and a lack of eligible evidence have separate statuses. None grants credit. A st
 no new credits. A branch inherits its accepted prefix. The sample keeps the request's world time
 even when the host commits it later, so the next read uses the elapsed time since appraisal.
 The [debugger](timeline.md) retains the compiled request and attempts for inspection.
+
+## What reaches attention and experience
+
+[Codelet competition][workflows.main_cognition.codelet_registry.family_state_pressure] uses the mean unmet
+demand across sensed supplies. An urgent shortage, the closeness drive or boredom can dominate that mean.
+An unmeasured resource at its neutral starting level cannot set a permanent floor on the pressure.
+
+The [experience opening][workflows.main_cognition.phases.experience.seed_phrases] can use a transient emotion
+or a freshly supported want. A recent rise can make a feeling stand out. Its wording still follows the actual
+intensity. Stable trust belongs to the relationship context and cannot win each opening by sheer magnitude.
+An experience for an individual shard can omit a cue when its evidence concerns a different situation.
 
 ## The affect step
 

@@ -18,6 +18,7 @@ from fastmcp.tools import ToolResult
 from mcp.types import TextContent
 
 from pm.constants import MINECRAFT_MCP_SERVER
+from pm.host.durable_files import BodyBusy
 from pm.records.base import Provenance
 from pm.records.enums import SourceKind
 from pm.records.media import MediaProvenance, attach_images, image_from_bytes
@@ -25,6 +26,7 @@ from pm.records.world_records import BodyEpisodeRecord
 from workflows.dialogue_assistant.schemas import (
     AssistantFunctionCall,
     AssistantToolCall,
+    ObservationFailure,
     ObservationMetadata,
     ToolDescriptor,
 )
@@ -58,6 +60,8 @@ def observation_record(result: MinecraftToolReply, reading: str, *, include_imag
         return episode
     block = result["images"][0]
     stamp = capture.captured_at.isoformat()
+    episode.metadata["body_session"] = observation.body_session
+    episode.evidence.update(frame_id=capture.frame_id, captured_at=stamp, received_at=result["observed_at"])
     image = image_from_bytes(base64.b64decode(block["base64"], validate=True), block["media_type"],
         provenance=MediaProvenance(source="tool", server=MINECRAFT_MCP_SERVER, tool=BODY_TOOL, created_at=stamp))
     direction = f", {observation.direction}" if observation.direction else ""
@@ -102,18 +106,24 @@ class MinecraftObservation:
 
     async def observe(self, include_image: bool = False, include_ground: bool = False) -> ToolResult:
         """Measure under the body lease. Never move or start a worker task."""
-        with self.transport.leases.command(self.transport.settings.endpoint, wait=not include_ground):
-            try:
-                async with asyncio.timeout(5 if include_ground else None):
-                    result = await self.transport.call_async(BODY_TOOL, {"include_image": include_image})
-            except TimeoutError as error:
-                raise ToolError("The live body read timed out. Current state is unconfirmed.") from error
-            if not result["ok"]:
-                raise ToolError(f"Minecraft observation failed: {result['result']}")
-            world = WorldObservation.model_validate(result["result"])
-            reading = (f"Fresh Minecraft observation at {result['observed_at']}\n"
-                       + render_world_observation(world, include_area_counts=not include_ground))
-            if include_ground:
-                reading += "\n" + world.ground_description(await self.transport.inspect_ground(world))
-        metadata = ObservationMetadata(episode=observation_record(result, reading, include_image=include_image))
-        return ToolResult(content=[TextContent(type="text", text=metadata.text)], meta=metadata.model_dump(mode="json"))
+        try:
+            async with self.transport.leases.observation(self.transport.settings.endpoint, wait_seconds=1.5):
+                async with asyncio.timeout(5):
+                    result = await self.transport.call_async(BODY_TOOL, {"include_image": include_image})  # pm-lint: allow PM005 -- MCP tool arguments
+                    if not result["ok"]:
+                        raise ToolError("The live body did not return a reading.")
+                    world = WorldObservation.model_validate(result["result"])
+                    reading = (f"Fresh Minecraft observation at {result['observed_at']}\n"
+                               + render_world_observation(world, include_area_counts=not include_ground))
+                    if include_ground:
+                        reading += "\n" + world.ground_description(await self.transport.inspect_ground(world))
+        except BodyBusy:
+            failure = ObservationFailure(observation_failure="busy")
+        except TimeoutError:
+            failure = ObservationFailure(observation_failure="timeout")
+        else:
+            metadata = ObservationMetadata(episode=observation_record(result, reading, include_image=include_image))
+            return ToolResult(content=[TextContent(type="text", text=metadata.text)],
+                              meta=metadata.model_dump(mode="json"))  # pm-lint: allow PM007 -- scoped MCP observation metadata
+        return ToolResult(content=[TextContent(type="text", text=failure.text)], is_error=True,
+                          meta=failure.model_dump(mode="json"))  # pm-lint: allow PM007 -- scoped MCP failure code

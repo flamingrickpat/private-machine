@@ -6,9 +6,12 @@ phase ends before coalition competition, attention ratings or memory writes.
 """
 from __future__ import annotations
 
-from pm.context_render.compiler import ResolvedSpec
+from dataclasses import replace
+
+from pm.context_render.compiler import BuildSnapshot, ResolvedSpec
 from pm.context_render.compiler.overlay import SparseOverlay
 from pm.context_render.compiler_trace import TraceStore
+from pm.context_render.turns import Content
 from simulation.studies.contracts import Product, Recipe, StudyCase, StudySource, Trial
 from workflows.main_cognition.phases.structure_binder import (
     BINDER,
@@ -53,6 +56,14 @@ RUBRIC = (
 )
 
 
+def binder_evidence(snapshot: BuildSnapshot) -> Content:
+    """Keep ordered text and pictures together until the reviewer's modality is known."""
+    evidence = Content()
+    for candidate in snapshot.candidates:
+        evidence += "\n\n" + candidate.turn.content
+    return evidence.strip()
+
+
 class BinderStudy:
     """Compare the source binder and a concise, explicitly shaped attention handoff."""
 
@@ -79,9 +90,16 @@ class BinderStudy:
             raise ValueError(f"{trial.case.key} is not a structure binder build.")
         request = BinderInput.model_validate_json(store.read_input(trial.case.key))
         snapshot = request.snapshot()
-        if snapshot != capture.snapshot:
+        # The task owns the JSON instructions. A format clarification may replace
+        # that string on replay. Every evidence turn, its role, order, grants
+        # and the rest of the recorded envelope must still match exactly.
+        rules = next(row for row in snapshot.candidates if row.key == "rules")
+        restored = tuple(
+            row.model_copy(update={"turn": replace(row.turn, content=rules.turn.content)})  # pm-lint: allow PM005 -- update just the immutable format instruction
+            if row.key == rules.key else row for row in capture.snapshot.candidates)
+        if snapshot != capture.snapshot.model_copy(update={"candidates": restored}):  # pm-lint: allow PM005 -- compare the complete input using current format guidance
             raise ValueError(f"Binder input differs from the authorized snapshot for {trial.case.key}.")
-        evidence = "\n\n".join(candidate.turn.content.text for candidate in snapshot.candidates)
+        evidence = binder_evidence(snapshot)
 
         binder = StructureBinder(trial.runtime())
         result = binder.bind(request, candidate=trial.recipe.spec(), seed=trial.seed)

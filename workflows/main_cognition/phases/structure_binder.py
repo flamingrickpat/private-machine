@@ -92,10 +92,13 @@ class BinderInput(BaseModel):
     def snapshot(self) -> BuildSnapshot:
         rules = (f"Choose zero to {STRUCTURE_BINDER_MAX} groups. Only the displayed M labels are eligible. "
                  f"Target shards: {', '.join(self.targets)}. Keep each relationship in its own shard. "
-                 "Return a JSON object with a structures array. For each group give members (two or more "
-                 "distinct M labels), theme (short name), reason (why the relationship matters now), and target "
-                 "(one target shard). Optional relations link positions within that group's members array, "
-                 "counting from 1, e.g. {\"source\":1,\"relation\":\"contradicts\",\"target\":2}. "
+                 'Return only JSON in this shape, substituting your own evidence and target: '
+                 '{"structures":[{"members":["M3","M7"],"theme":"short name",'
+                 '"reason":"What M3 and M7 each contribute and why it matters now.",'
+                 '"target":"self","relations":[{"source":1,"relation":"contradicts","target":2}]}]}. '
+                 'Use at least two distinct displayed label strings per group. Put evidence in reason. '
+                 'Use one listed target per group. Omit relations unless useful. Each link uses two different '
+                 'positions in that group, counted from 1 in members order. Use only the keys shown. '
                  'When no group earns attention, return {"structures":[]}.')
         catalog = ImageCatalog(self.images)
 

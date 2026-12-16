@@ -160,6 +160,11 @@ class SelfManagement(CognitiveWorkflow):
             request.operation = args.operation.strip() or ("update" if args.run_id else "start")
             if request.operation == "start":
                 request.arguments = args.payload()
+        # Both start routes can inherit reply routing from a previous task.
+        # Its original wording would give Minecraft the old goal again.
+        if (request.operation == "start" and request.workflow_name == "minecraft"
+                and selected.inherits_workflow_correlation(request.workflow_name, envelope.correlation_id)):
+            original = None
         if request.operation == "update" and args.change_source_id is not None:
             request.request_id = change_request_id(request.run_id, args.change_source_id)
         request.arguments["_public_reply_requested"] = isinstance(action, ActionSchemaRecord) and action.action_type == ActionType.ToolCallAndReply

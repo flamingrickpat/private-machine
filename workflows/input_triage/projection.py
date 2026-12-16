@@ -278,6 +278,13 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
             recent[thought.record_id] = thought.render()
             priorities[thought.record_id] = RecordPriority("workspace", 1.0)
             memberships.setdefault(thought.record_id, set()).add("workspace")
+    if request.direct_workflows:
+        for run in cycle.managed_runs:
+            if run.outcome_id is None:
+                continue
+            recent[run.outcome_id] = f"Earlier {run.workflow_name} report (history only). {run.outcome}"
+            priorities[run.outcome_id] = RecordPriority("guidance", 1.0)
+            memberships.setdefault(run.outcome_id, set()).add("guidance")
     catalog = ImageCatalog(cycle.images)
     current_ids = {item.knoxel_id for item in cycle.stimuli}
     for record_id, priority in priorities.items():

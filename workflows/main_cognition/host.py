@@ -40,7 +40,10 @@ turn, and the cycle state in one batch. Original source meaning and current
 authority remain guarded; bookkeeping revisions alone can preserve meaning.
 Entity proposals use the shared staging owner at final acceptance. A stale
 entity parent produces an explicit deferred proposal while valid historical
-appraisal can commit. Current actions separately compare the entity meaning
+appraisal can commit. A compatible private expectation resolution keeps
+its own evidence and replaces only the redundant forecast write. Selected
+tool purposes can survive a first run binding. Outcome claims still need
+their original evidence. Current actions separately compare the entity meaning
 that governed their selection, including changes staged by this cycle.
 Conversational replies also compare the partner's conversation against the
 frozen input view. New partner input or a committed reply can obsolete a
@@ -119,6 +122,7 @@ from pm.memory.dependencies import SourceDependency, capture_source
 from pm.llm.http_client import ModelError
 from pm.llm.prompt_encoding import TurnInput
 from pm.memory.snapshot import GhostCancelled, Snapshot
+from pm.memory.observations import ChoiceView, latest_screenshot
 from workflows.main_cognition.run_outcomes import include_outcomes, managed_history, partner_runs, recent_runs
 from pm.memory.read_scope import ReadScope
 from pm.memory.store import MemoryStore
@@ -154,10 +158,11 @@ from workflows.entity_context.owner import EntityContextOwner, active_claims
 from workflows.entity_context.projection import EntityContextChanged, project_entity_context, validate_entity_context
 from workflows.entity_context.schemas import EntityContextProposal, EntityProjectionQuery, EntityUpdateResult
 from workflows.main_cognition.expectations import SOURCE_REF as EXPECTATION_SOURCE
-from workflows.main_cognition.expectations import is_observed, offered_expectations
+from workflows.inner_thought.expectations import guard_effect
+from workflows.main_cognition.expectations import concurrent_resolution, is_observed, offered_expectations
 from workflows.main_cognition.interval_review import build_interval_review
 from workflows.public_speech.speech_slip import STIMULUS_KIND as SLIP_STIMULUS, pending_slips
-from workflows.main_cognition.needs_history import capture_history, review_versions
+from workflows.main_cognition.needs_history import capture_history, capture_purpose_source, guard_needs_record, review_versions
 from pm.llm.structured import ModelFormatError
 from pm.llm.completion import AnswerAttemptsExhausted
 from workflows.main_cognition.phases.codelets import RECOMMENDATION
@@ -172,7 +177,6 @@ from workflows.main_cognition.schemas import (
     ManagedRunView,
     MemoryCandidate,
     MentalProposal,
-    OpenExpectation,
     RecordView,
     ShardStream,
     Stimulus,
@@ -187,7 +191,7 @@ from workflows.public_speech.public_context import build_public_context
 from workflows.public_speech.dependencies import (
     PartnerFrontierChanged, capture_conversation_frontier, is_public_player_dialogue,
 )
-from workflows.public_speech.situational_guidance import build_situational_guidance
+from workflows.public_speech.situational_guidance import SituationalGuidance, build_situational_guidance
 
 if TYPE_CHECKING:
     # The embedding service loads model configuration on first use. Import it
@@ -778,7 +782,6 @@ class MainCogLoop(CognitiveWorkflow):
             companion_name=self.ghost.get_companion_name(), user_name=self.ghost.get_user_name(),
             partner_entity_id=entity_id, supported_capabilities=self.ghost.ghost_config.supported_capabilities,
             scopes=tuple(scopes)) for entity_id, scopes in sorted(guidance_scopes.items())]
-        open_expectations = self._open_expectations(memory_view)
         # The previous accepted main state holds the review frontier. A cycle
         # that is not accepted leaves it unchanged, so the next one re-reads
         # the same interval.
@@ -787,6 +790,7 @@ class MainCogLoop(CognitiveWorkflow):
             after_sequence=previous.interval_reviewed_sequence if previous is not None else None,
             pending_action_ids=previous.interval_pending_action_ids if previous is not None else ())
         observed_stimulus_ids = self._observed_stimulus_ids(memory_view, stimuli, sources)
+        open_expectations = offered_expectations(memory_view, tuple(observed_stimulus_ids))
         known = [shard.key for shard in previous.workspace.all_shards()] if previous is not None else [SELF_SHARD]
         # The user's shard always gets a tail, so a reply to the user after a
         # thought or a workflow event still reads the latest dialogue.
@@ -798,6 +802,7 @@ class MainCogLoop(CognitiveWorkflow):
             excluded_ids=frozenset(self._stimulus_ids))
         candidates = ShardContextCandidates.read(memory_view, window_request)
         window = candidates.capture()
+        screenshot = latest_screenshot(memory_view, window_request, capabilities.camera if capabilities else None)
         # A speaker can appear through recall, a recent line or a retained
         # workspace item even when the new stimulus concerns a different task.
         recent_dialogue = [line.record_id for line in candidates.dialogue[-CSM_RECENT_DIALOGUE_TURNS:]]
@@ -975,6 +980,8 @@ class MainCogLoop(CognitiveWorkflow):
             identity=identity,
             streams=streams,
             shard_window=window,
+            latest_screenshot=screenshot,
+            choice_view=ChoiceView.preview_of(memory_view, screenshot) if screenshot else None,
             open_expectations=open_expectations,
             observed_stimulus_ids=observed_stimulus_ids,
             interval_review=interval_review,
@@ -1001,10 +1008,6 @@ class MainCogLoop(CognitiveWorkflow):
             return None
         entity_id = source.entity_id or memory_view.entity_id_for_content(source.source, include_aliases=True)
         return None if entity_id is None or entity_id == self_entity_id else int(entity_id)
-
-    def _open_expectations(self, memory_view: Snapshot) -> list[OpenExpectation]:
-        """Return the expectations this cycle checks (:func:`~workflows.main_cognition.expectations.offered_expectations`)."""
-        return offered_expectations(memory_view)
 
     def _observed_stimulus_ids(self, memory_view: Snapshot, stimuli: list[Stimulus],
                                sources: list[RecordBase]) -> list[int]:
@@ -1190,9 +1193,9 @@ class MainCogLoop(CognitiveWorkflow):
         schema per released dispatch with its expectations, the expectation
         check results, the GWT turn with the shard changes, and the cycle
         state. An enabled backup follows the commit and precedes all bus events.
-        A backup error propagates after memory acceptance. A stale source, a
-        concurrently changed expectation, or a concurrent focus change aborts
-        the whole batch.
+        A backup error propagates after memory acceptance. A stale source,
+        incompatible expectation resolution or concurrent focus change
+        aborts the whole batch.
         """
         if self.stop_event.is_set() or self.run_stop.is_set():
             return
@@ -1214,6 +1217,8 @@ class MainCogLoop(CognitiveWorkflow):
         if self._memory_view is None:
             raise RuntimeError(f"Main cognition tick {tick} lost its input snapshot.")
         conversation_ids = {key for context in request.conversations for key in context.source_ids()}
+        if request.latest_screenshot is not None:
+            conversation_ids.add(request.latest_screenshot.record_id)
         if request.identity is not None:
             conversation_ids.update(request.identity.source_ids())
         for source_id in set(request.shard_window.source_revisions()).union(conversation_ids):
@@ -1222,10 +1227,18 @@ class MainCogLoop(CognitiveWorkflow):
         if request.needs_history is not None:
             if work.needs_review is None:
                 raise ValueError("A main appraisal must return the needs specialist's receipt.")
+            if request.interval_review is None:
+                raise ValueError("A needs appraisal requires its frozen action interval.")
             changes.expect_metadata_version("needs_appraisal", True, review_versions(self._memory_view))
-            for grant in (*request.needs_history.granted, *request.needs_history.context):
+            selected = frozenset(entry.move.action.record_id for entry in request.interval_review.moves
+                                 if entry.move.status == "selected")
+            for grant in request.needs_history.granted:
                 if grant.key.record_id not in self._stimulus_dependencies:
-                    changes.expect_revision(grant.key.record_id, grant.revision)
+                    guard_needs_record(changes, self._memory_view, grant, request.interval_review.pending_action_ids,
+                                       selected_purpose_ids=selected)
+            for grant in request.needs_history.context:
+                if grant.key.record_id not in self._stimulus_dependencies:
+                    guard_needs_record(changes, self._memory_view, grant, request.interval_review.pending_action_ids)
         for dependency in self._stimulus_dependencies.values():
             changes.expect_source(dependency)
         for selection in request.minecraft_histories:
@@ -1233,14 +1246,8 @@ class MainCogLoop(CognitiveWorkflow):
                 changes.expect_source(capture_source(self._memory_view, record.record_id, current_head=False))
         for source_id, revision in self._focus_source_revisions.items():
             changes.expect_revision(source_id, revision)
-        # Guidance presents current interpretations and purposes. A historical
-        # predecessor still exists after a correction, but must not govern a
-        # newly accepted choice once its authoritative head has changed.
         for guidance in request.situational_guidance:
-            for source_id, revision in guidance.source_revisions().items():
-                changes.expect_source(capture_source(self._memory_view, source_id, current_head=True))
-        for outcome in work.expectations:
-            changes.expect_revision(outcome.record_id, outcome.revision)
+            guard_guidance(changes, self._memory_view, guidance)
         for memory in work.selected_memories:
             changes.expect_source(capture_source(self._memory_view, memory.knoxel_id,
                                                  current_head=memory.knoxel_id in self._memory_view.all_knoxels))
@@ -1367,9 +1374,6 @@ class MainCogLoop(CognitiveWorkflow):
                     topic_hints=list(lineage.topic_hints), reality=lineage.reality)))
             created_order.append(accepted_focus.id)
         memory_evidence = [item.model_dump(mode="json") for item in work.selected_memories]
-        # The check results come first, so a superseded expectation keeps
-        # its checked fulfillment.
-        apply_expectation_outcomes(changes, view, work)
         stimuli = {item.knoxel_id: item for item in request.stimuli}
         published: list[tuple[ActionDispatch, int, ActionRequest]] = []
         rejected: list[ActionDispatch] = []
@@ -1526,6 +1530,11 @@ class MainCogLoop(CognitiveWorkflow):
         changes.set_gwt(turn, state)
         # Serialize acceptance and outbox enqueue with Critical assessment.
         with self.ghost.lock:
+            if work.expectations:
+                # Private thought can finish even during staging. Consult the
+                # live heads only at acceptance, never as new prompt evidence.
+                apply_expectation_outcomes(changes, self._memory_view, work,
+                                           current=self.ghost.snapshot(capture=False))
             entity_outcomes: list[EntityUpdateResult] = []
             staged_proposals: list[EntityContextProposal] = []
             reissued: dict[str, str] = {}  # pm-lint: allow PM004 -- fresh child proposal ID to original deferred ID
@@ -2111,53 +2120,49 @@ def remap_pending(work: CycleWork, mapping: dict[int, int]) -> None:
     work.experience.rekey(mapping)
 
 
+def guard_guidance(changes: WriteBatch, view: Snapshot, guidance: SituationalGuidance) -> None:
+    """Keep live authority for every source, including ones cited in more than one role.
+
+    A selected move tells the cycle what the companion chose. Its subsequent
+    run receipt belongs to a later observation. Independent uses of the same
+    action as evidence still require its full original meaning.
+    """
+    for source_id in guidance.source_revisions(include_selected_actions=False):
+        changes.expect_source(capture_source(view, source_id, current_head=True))
+    for move in guidance.recent_moves:
+        if move.status == "selected":
+            changes.expect_source(capture_purpose_source(view, move.action.record_id))
+
+
 def stage_expectations(changes: WriteBatch, view: Snapshot, work: CycleWork, dispatch: ActionDispatch,
                        action_id: int) -> list[int]:
-    """Stage the expected reactions of one published action. Return the new record ids.
+    """Stage provisional predictions. Only an executed action displaces earlier forecasts.
 
     Port of the record part of ``_generate_expectations_for_action``. Each
     record links the action, the group's stimuli, and the intention versions
-    that governed the action (``goal_ids``, the action's ``intention_ids``). An open expectation
-    that a new one supersedes gets the status ``superseded``, with the new
-    record as its observation, unless the check of this cycle already
-    resolved it. The cycle read its revision; the commit rejects a
-    concurrent change.
+    that governed the action (``goal_ids``, the action's ``intention_ids``). Keep
+    the proposed replacement links until delivery is known. A selection
+    cannot be evidence for or against an earlier forecast.
     """
     created = []
     by_id = {item.record_id: item for item in work.request.open_expectations}
-    checked = {item.record_id: item for item in work.expectations}
     action = view.get(action_id)
     if not isinstance(action, ActionSchemaRecord):
         raise TypeError(f"Expectation source {action_id} is not the staged action record.")
     for draft in dispatch.expectations:
+        replaces = [key for key in draft.supersedes_ids if key in by_id
+                    and set(by_id[key].about_entity_ids) == set(draft.about_entity_ids)]
         record = changes.create(ExpectationRecord(
             content=draft.content, anticipation=draft.content, expected_outcome=draft.content,
+            scope=action.scope,
             status="pending", expected_valence=draft.expected_valence, urgency=draft.urgency,
             about_entity_ids=list(draft.about_entity_ids), created_from_action_id=action_id,
             goal_ids=list(action.intention_ids),
             evidence_ids=list(dispatch.stimulus_ids),
             provenance=Provenance(source_kind=SourceKind.Self, source_ref=EXPECTATION_SOURCE),
-            metadata={"decision": dispatch.content, "action_id": dispatch.action_id}))
+            metadata={"decision": dispatch.content, "action_id": dispatch.action_id,  # pm-lint: allow PM005 -- durable forecast metadata
+                      "replaces_expectation_ids": replaces}))
         created.append(record.id)
-        for old_id in draft.supersedes_ids:
-            if old_id in checked and checked[old_id].status != "pending":
-                continue
-            old = view.get(old_id).copy_for_edit()
-            if not isinstance(old, ExpectationRecord):
-                raise TypeError(f"Superseded record {old_id} is not an expectation.")
-            if old_id in checked:
-                # This view reads the payload before this cycle's check, so the
-                # successor would lose the check. Carry its fulfillment and its
-                # counted observations over.
-                old.fulfillment = checked[old_id].fulfillment
-                old.counted_observation_ids = [*old.counted_observation_ids, *checked[old_id].observation_ids]
-            old.status = "superseded"
-            old.observation_ids = [record.id]
-            old.resolved_tick_id = changes.tick_id
-            old.metadata = {**old.metadata, "resolution_reason": "a new expectation replaced it",
-                            "resolved_by": EXPECTATION_SOURCE}
-            changes.expect_revision(old_id, by_id[old_id].revision)
-            changes.replace(old)
     return created
 
 
@@ -2178,19 +2183,26 @@ def stimulus_record(memory_view: Snapshot, ghost: MemoryStore, record_id: int) -
     return stored
 
 
-def apply_expectation_outcomes(changes: WriteBatch, view: Snapshot, work: CycleWork) -> None:
+def apply_expectation_outcomes(changes: WriteBatch, view: Snapshot, work: CycleWork, *,
+                               current: Snapshot | None = None) -> None:
     """Stage the check results of the appraise phase on the checked expectations.
 
-    Every checked record gets its new fulfillment and adds the rated stimuli
+    Every still-open record gets its new fulfillment and adds the rated stimuli
     to ``counted_observation_ids``, also when it stays pending and did not
     move: a later cycle that presents the same observation again does not
     rate it again (B07 decision D3 b). A supported or contradicted record
     also gets its status, its observations (the stimuli of the check), and the
-    resolution tick. The metadata keeps the impacts of the check. The cycle
-    read each record's revision; a concurrent replacement by the private loop
-    refuses the whole commit, and the retried cycle reads fresh state.
+    resolution tick. If private thought resolved the same forecast during
+    inference, preserve its compatible resolution and its causal history.
+    Keep the assessment of the earlier evidence in the commit manifest.
+    Guard the action and observations using the original input view. When
+    inference and staging used different views, the caller supplies the
+    current heads under the acceptance lock solely to reconcile a resolution.
     """
+    heads = current if current is not None else view
+    retained: list[int] = []
     for outcome in work.expectations:
+        changes.expect_revision(outcome.record_id, outcome.revision)
         record = view.get(outcome.record_id).copy_for_edit()
         if not isinstance(record, ExpectationRecord):
             raise TypeError(f"Checked record {outcome.record_id} is not an expectation.")
@@ -2199,6 +2211,15 @@ def apply_expectation_outcomes(changes: WriteBatch, view: Snapshot, work: CycleW
             if observation_id in counted:
                 raise ValueError(f"Observation {observation_id} was already counted for expectation {record.id}.")
             counted.append(observation_id)
+        guard_effect(changes, view, record, outcome.observation_ids)
+        if record.id not in heads.all_knoxels:
+            winner = concurrent_resolution(heads, record, outcome)
+            # The private turn can postdate begin_batch. Record the dependency
+            # so recovery also preserves that turn and its single resolution.
+            changes.include_reference(heads, winner.id)
+            changes.expect_head(winner.id, heads.revisions[winner.id])
+            retained.append(winner.id)
+            continue
         record.counted_observation_ids = counted
         record.fulfillment = outcome.fulfillment
         if outcome.status != "pending":
@@ -2208,6 +2229,10 @@ def apply_expectation_outcomes(changes: WriteBatch, view: Snapshot, work: CycleW
         record.metadata = {**record.metadata, "last_check": outcome.model_dump(mode="json"),
                            "last_check_tick": changes.tick_id, "resolved_by": EXPECTATION_SOURCE}
         changes.replace(record)
+    if retained:
+        checks = [check.model_dump(mode="json") for check in work.expectations]  # pm-lint: allow PM007 -- serialize original assessments to the causal journal
+        changes.depend_on(retained, manifest={  # pm-lint: allow PM005 -- causal receipt for skipped expectation writes
+            "retained_private_resolutions": retained, "expectation_checks": checks})
 
 
 __all__ = ["InnerThoughtLoop", "MainCogLoop", "apply_expectation_outcomes",

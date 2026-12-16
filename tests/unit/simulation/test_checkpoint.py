@@ -3,20 +3,24 @@ from datetime import datetime
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import unittest
 
 from pm.host.durable_files import atomic_json
+from pm.app.control import OperatorStimulus
 from pm.memory.checkpoint import write_checkpoint
 from pm.memory.store import MemoryStore
 from pm.records.cycle_state import PersonaConfig
-from pm.records.enums import FeatureType, InterlocusType
+from pm.records.enums import ActionType, EntityClass, FeatureType, InterlocusType
 from pm.records.global_workspace import GwtTurnRecord
-from pm.records.memory_records import Feature
+from pm.records.memory_records import ActionSchemaRecord, Entity, Feature
 from pm.vclock import VirtualClock
 from pm import vclock
 from simulation.engine import ParticipantSelection, RunEngine
+from simulation.participant import Participant
 from simulation.personas import write_home
 from simulation.plans import ScenarioPlan
+from workflows.companion import build_app
 
 
 def admit(store: MemoryStore, text: str) -> int:
@@ -32,6 +36,64 @@ class CoordinatedCheckpointTests(unittest.TestCase):
     def setUp(self) -> None:
         self.addCleanup(vclock.install, vclock.active())
         vclock.install(VirtualClock(datetime.fromisoformat("2026-05-30T21:03:00+00:00")))
+
+    def test_terminal_freeze_interrupts_owned_work_and_keeps_a_consistent_snapshot(self) -> None:
+        with TemporaryDirectory() as home:
+            root = Path(home)
+            store = MemoryStore(PersonaConfig(companion_name="Spamuel", user_name="Jesse"), checkpoint=root / "ghost.db")
+            people = store.begin_batch("people")
+            people.preserve_on_recovery()
+            people.create(Entity(content="Spamuel", aliases=[], entity_class=EntityClass.Self))
+            people.create(Entity(content="Jesse", aliases=[], entity_class=EntityClass.Human))
+            store.commit(people)
+            selection = store.begin_batch("selection", new_tick=True)
+            action = selection.create(ActionSchemaRecord(content="Wait.", action_type=ActionType.ToolCall,
+                metadata={"action_id": "stop-held", "dispatch_status": "pending"}))  # pm-lint: allow PM005 -- persisted action metadata
+            selection.set_gwt(GwtTurnRecord(tick_id=selection.tick_id, knoxel_ids=[action.id]))
+            store.commit(selection)
+            app = build_app(None, root, ghost=store, cognition="dummy", enable_minecraft=False, record_lifecycle=False)
+            participant = Participant(root, "unused", 0, root / "failure.json")
+            participant.app = app
+            operator = app.runtime_control
+            try:
+                task = app.supervisor.start(action_id="stop-held", workflow_name="local_task",
+                    instructions="Wait.", arguments={"wait_for_cancel": True})  # pm-lint: allow PM005 -- local workflow argument
+                run_id = task["run_id"]
+                deadline = time.monotonic() + 10
+                while app.supervisor.status(run_id)["state"] != "running" and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertEqual(app.supervisor.status(run_id)["state"], "running")
+                stimulus = OperatorStimulus(text="Remember this.", delivery_id="before").model_dump(mode="json")  # pm-lint: allow PM007 -- HTTP control stimulus
+                operator("/control/send", stimulus)
+                self.assertGreater(app.main_cog.mailbox.pending(), 0)
+                participant.control("/control/stop-for-snapshot", {})  # pm-lint: allow PM005 -- terminal HTTP freeze
+                self.assertTrue(app.drained.wait(12))
+                app.raise_if_error()
+                self.assertTrue(app.idle())
+                self.assertFalse(app.shutdown_event.is_set())
+                self.assertTrue(all(module.stop_event.is_set() for module in app.modules))
+                self.assertEqual(app.supervisor.status(run_id)["state"], "interrupted")
+                with self.assertRaises(ValueError):
+                    operator("/control/send", stimulus)
+                with self.assertRaises(ValueError):
+                    operator("/control/thaw", {})  # pm-lint: allow PM005 -- empty HTTP control request
+                participant.control("/control/snapshot", {"name": "stop"})  # pm-lint: allow PM005 -- HTTP snapshot
+                snapshot = root / "snapshots" / "stop.db"
+                self.assertEqual(json.loads(snapshot.with_suffix(".json").read_bytes()), participant.clock_receipt())
+                raw = MemoryStore.from_checkpoint(snapshot, raw=True)
+                self.assertEqual(raw.managed_runs[run_id]["state"], "interrupted")
+                self.assertFalse(any(row["message"]["event"] == "interrupted" for row in raw.managed_runs[run_id]["events"]))
+                restored = MemoryStore.from_checkpoint(snapshot)
+                self.assertEqual(restored.managed_runs[run_id]["state"], "cancelled")
+                revived = restored.get_knoxel_by_id(action.id)
+                assert isinstance(revived, ActionSchemaRecord)
+                self.assertEqual(revived.metadata["execution_status"], "cancelled")
+                self.assertTrue(all(row["published"] for row in restored.managed_runs[run_id]["events"]))
+                self.assertEqual(sum(row.content == "Remember this." for row in restored.all_features), 1)
+                participant.control("/control/shutdown", {})  # pm-lint: allow PM005 -- empty HTTP control request
+                self.assertTrue(app.shutdown_event.is_set())
+            finally:
+                participant.close()
 
     def test_restore_keeps_both_ghosts_clock_and_transit_on_the_same_branch(self) -> None:
         with TemporaryDirectory() as directory:

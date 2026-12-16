@@ -264,12 +264,12 @@ class CapabilitySnapshotOwner:
                 avatar = self.transport.avatar_identity
                 play_observation = ""
                 if reading is not None and body_work:
-                    play_observation = (f"Observed at {reading.observed_at.isoformat()}\n"
+                    play_observation = (f"Observed at {reading.measurement_time.isoformat()}\n"
                                         + render_world_observation(reading.observation, include_area_counts=False))
                 snapshot.minecraft = MinecraftCapabilityState(endpoint=self.endpoint, tools=self.transport.tools,
                     username=avatar.username if avatar is not None else None,
                     status="unknown" if connected is None else ("connected" if connected else "disconnected"),
-                    observed_at=reading.observed_at if reading else None,
+                    observed_at=reading.measurement_time if reading else None,
                     observation_summary=reading.summary() if reading else "", play_observation=play_observation,
                     active_work=tuple(body_work))
 

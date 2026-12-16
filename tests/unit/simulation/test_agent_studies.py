@@ -10,10 +10,14 @@ from pydantic import ValidationError
 from pm.context_render.compiler import ResolvedSpec
 from pm.context_render.turns import Content, Media, MediaKind, Text
 from pm.llm.config import CompilerRoute, InferenceIO, OptimizerConfig, compiler_route, load_config, resolve_connection
+from pm.records.media import image_from_bytes
 from simulation.ghost_optimization import OptimizationSettings
+from simulation.studies.binder import binder_evidence
 from simulation.studies.contracts import Delivery, Product, SceneTimeline
 from simulation.studies.gepa_search import StudyLogger
 from simulation.studies.targets import StudyAgent
+from tests.unit.pm.llm.test_multimodal import png
+from workflows.main_cognition.phases.structure_binder import BinderInput
 
 
 class StudyContractTests(unittest.TestCase):
@@ -78,6 +82,17 @@ class StudyContractTests(unittest.TestCase):
         encoded = product.model_dump_json()  # pm-lint: allow PM007 -- replay receipt serialization
         restored = Product.model_validate_json(encoded)
         self.assertEqual(restored.evidence, evidence)
+
+    def test_binder_study_retains_the_frozen_picture_and_following_broadcast(self) -> None:
+        image = image_from_bytes(png(3))
+        request = BinderInput(invocation="picture", ghost="companion", tick=1, frame="Before the image",
+            stimuli=image.tag, broadcasts=("After the image",), members=(), targets={}, images=(image,))
+        evidence = binder_evidence(request.snapshot())
+        before, picture, after = evidence.parts
+        assert isinstance(before, Text) and isinstance(picture, Media) and isinstance(after, Text)
+        self.assertIn("Before the image", before.text)
+        self.assertEqual(picture.data, image.data())
+        self.assertIn("After the image", after.text)
 
     def test_authored_alternatives_are_distinct_and_compiled_exports_round_trip(self) -> None:
         with TemporaryDirectory() as directory:

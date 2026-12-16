@@ -12,6 +12,7 @@ from workflows.minecraft.goal_handoff import (
     GoalHandoffRequest,
 )
 from workflows.minecraft.host import MinecraftContextOwner
+from workflows.minecraft.goal_site import site_summary
 from workflows.minecraft_body.spatial import WorldPosition
 from workflows.minecraft_body.world_text import (
     BodyAttemptDelta,
@@ -29,6 +30,23 @@ from workflows.public_speech.task_receipts import (
 
 
 class GoalHandoffEvidenceTests(unittest.TestCase):
+    def test_latest_server_result_wins_at_a_cell_and_rejected_placements_do_not_count(self) -> None:
+        built = BodyJournalResult.model_validate_json(
+            '{"seq":1,"revision":0,"session":"one","tool":"minecraft_build","time":1,"ok":true,'
+            '"arguments":{},"result":{"placed":[{"block_name":"oak_planks","position":{"x":8,"y":71,"z":9}},'
+            '{"block_name":"oak_planks","position":{"x":9,"y":71,"z":9}}]}}')
+        rechecked = BodyJournalResult.model_validate_json(
+            '{"seq":2,"revision":0,"session":"one","tool":"minecraft_inspect_block","time":2,"ok":true,'
+            '"arguments":{},"result":{"block_name":"air","position":{"x":9,"y":71,"z":9}}}')
+        failed = BodyJournalResult.model_validate_json(
+            '{"seq":3,"revision":0,"session":"one","tool":"minecraft_build","time":3,"ok":false,'
+            '"arguments":{},"result":{"reason":"refused"}}')
+        text = site_summary((built, rechecked, failed))
+        self.assertIn("placed 1 oak_planks in x8..8 y71 z9..9", text)
+        self.assertIn("saw 1 air in x9..9 y71 z9..9", text)
+        self.assertNotIn("#3", text)
+        self.assertLessEqual(len(text), 620)
+
     def test_body_and_report_retain_requested_meaning_only_for_the_original_revision(self) -> None:
         from workflows.minecraft.schemas import MinecraftRequest, render_goal
 

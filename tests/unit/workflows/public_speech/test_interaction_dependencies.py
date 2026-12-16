@@ -436,7 +436,8 @@ class InteractionDependencyTests(unittest.TestCase):
             stimuli=[Stimulus(knoxel_id=first.id), Stimulus(knoxel_id=current.id)]))
         reply_id = commit_public_reply(self.store, "The new answer.", current_correlation,
                                       commit_id="current-answer", action_id=action_id, context=context)
-        self.assertIsNotNone(reply_id)
+        assert reply_id is not None
+        self.assertEqual(self.store.snapshot().get(reply_id).metadata["responding_to_ids"], [current.id])
         resolved = exchange_record(self.store, current_correlation)
         assert resolved is not None
         self.assertEqual(resolved.metadata["public_reply_id"], reply_id)

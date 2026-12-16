@@ -4,6 +4,10 @@ workflow_requests: |
   such as "could you gather three logs?" can still be a direct request to do the work.
   A capability question, current-state question, quoted request, joke, hypothetical,
   request to change or check an existing run, or Critical input has workflow_task: null.
+  Check earlier reports for the same object and task. Encouragement to finish something
+  already done, or asking what to call it, is conversation. Leave workflow_task null.
+  A request for another instance, a change to the result or a specific repair can be new work.
+  Even a failed task can have successful inspections. A failed look alone shows no change.
   When one available worker can perform the requested work and answer an accompanying question
   from its observations, select that worker now. Pass both parts as one task. Its admission
   gets an immediate acknowledgment and its eventual result gets a separate reply. Leave genuinely

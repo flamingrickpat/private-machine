@@ -10,23 +10,21 @@ import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from io import BytesIO
 
 import numpy as np
-from PIL import Image
-from numpy.typing import NDArray
 from pydantic import BaseModel
 
 from pm.context_render.window import ShardContextRequest
 from pm.memory.evidence import EvidenceItem
 from pm.memory.retrieval import candidate, distinctive_terms
-from pm.memory.snapshot import Snapshot
+from pm.memory.snapshot import CommitOrder, Snapshot
 from pm.memory.semantic_clusters import semantic_clusters
 from pm.memory.visual_index import ImageVectors
 from pm.records.base import RecordBase, RecordScope
 from pm.records.enums import FeatureType
 from pm.records.media import MEDIA_KEY, RecordImage, image_ids, metadata_media
-from pm.shard_constants import BODY_VISION_MINUTES, STORY_OBSERVATION_LIMIT, VISUAL_CLUSTER_CANDIDATES
+from pm.records.workspace import ScreenshotReference
+from pm.shard_constants import BODY_ACTIVE_MINUTES, BODY_VISION_MINUTES, STORY_OBSERVATION_LIMIT, VISUAL_CLUSTER_CANDIDATES
 from pm.records.memory_records import Feature
 from pm.records.world_records import BodyEpisodeRecord
 
@@ -67,14 +65,19 @@ def task_observation_ids(view: Snapshot, scope: RecordScope, run_id: str, revisi
 
 
 def task_observation(view: Snapshot, key: int, scope: RecordScope, run_id: str, revision: int,
-                     execution_epoch: int | None = None) -> EvidenceItem:
+                     execution_epoch: int | None = None, *, camera: CameraContinuity | None = None,
+                     as_of: datetime | None = None) -> EvidenceItem:
     """Recheck the task authority before exposing the pinned record to a writer."""
     record = view.get(key)
     if (key not in view.all_knoxels or not run_id or record.scope != scope or record.metadata.get("run_id") != run_id
             or (execution_epoch is not None and record.metadata.get("execution_epoch", 1) != execution_epoch)
             or record.metadata.get("instruction_revision", 0) != revision or not has_observation(record)):
         raise ValueError(f"Observation {key} does not belong to this task, instruction, execution and scope.")
-    return observation_item(view, record)
+    item = observation_item(view, record)
+    if (camera is not None and as_of is not None and record.metadata.get("kind") == "visual_observation"
+            and current_capture(record, camera, as_of)):
+        item.lane = "current_observation"
+    return item
 
 
 def observation_item(view: Snapshot, record: RecordBase) -> EvidenceItem:
@@ -146,6 +149,13 @@ class CameraContinuity(BaseModel):
             isinstance(received, str) and datetime.fromisoformat(received) >= self.changed_at)
 
 
+def current_capture(record: RecordBase, camera: CameraContinuity | None, as_of: datetime) -> bool:
+    """Apply the same clock and viewpoint limits to a pinned task and a retrieved frame."""
+    return (isinstance(record, BodyEpisodeRecord)
+            and (camera is None or camera.permits(record))
+            and timedelta(0) <= as_of - record.timestamp_world_end <= timedelta(minutes=BODY_VISION_MINUTES))
+
+
 @dataclass(frozen=True, slots=True)
 class VisualQuery:
     """The original planner's grant, world clock and already encoded focus."""
@@ -166,19 +176,21 @@ class ChoiceView(BaseModel):
     preview: RecordImage
 
     @classmethod
-    def capture(cls, view: Snapshot, audience: ShardContextRequest,
-                camera: CameraContinuity | None) -> ChoiceView | None:
+    def preview_of(cls, view: Snapshot, ref: ScreenshotReference) -> ChoiceView:
         from pm import shard_constants
         from pm.context_render.images import preview_image
-        query = VisualQuery(permitted=view.all_knoxels.keys(), audience=audience,
-                            text="", vector=(), selected=frozenset(), camera=camera)
-        # Without a query vector the planner only returns the current frame.
-        for item in plan_observations(view, query):
-            source = view.get(item.knoxel_id)
-            tagged = image_ids(item.text)
-            image = next(image for image in metadata_media(source.metadata).images if image.id in tagged)
-            return cls(record_id=source.id, captured_at=source.timestamp_world_end,
-                       preview=preview_image(image, shard_constants.FAST_VIEW_MAX_EDGE))
+        source = view.get(ref.record_id)
+        image = next(image for image in metadata_media(source.metadata).images if image.id == ref.image_id)
+        return cls(record_id=source.id, captured_at=source.timestamp_world_end,
+                   preview=preview_image(image, shard_constants.FAST_VIEW_MAX_EDGE))
+
+    @classmethod
+    def capture(cls, view: Snapshot, audience: ShardContextRequest,
+                camera: CameraContinuity | None) -> ChoiceView | None:
+        """Return a preview only if the caller needs a current viewpoint."""
+        ref = latest_screenshot(view, audience, camera)
+        if ref and current_capture(view.get(ref.record_id), camera, audience.as_of_utc):
+            return cls.preview_of(view, ref)
         return None
 
 
@@ -205,19 +217,103 @@ class VisualReading:
         return item
 
 
-def small_pixels(image: RecordImage) -> NDArray[np.float32]:
-    with Image.open(BytesIO(image.data())) as source:
-        return np.asarray(source.convert("RGB").resize((256, 144)), dtype=np.float32)
+def original_capture(record: BodyEpisodeRecord) -> bool:
+    """Direct tool checks have no run. Within a run only the capture owns the observation time."""
+    return record.metadata.get("kind") == "visual_observation" or not record.metadata.get("run_id")
 
 
-def local_change(left: NDArray[np.float32], right: NDArray[np.float32]) -> bool:
-    """Preserve concentrated movement that disappears into a global embedding.
+def latest_screenshot(view: Snapshot, audience: ShardContextRequest,
+                      camera: CameraContinuity | None) -> ScreenshotReference | None:
+    """Freeze a reference from this grant without waiting for visual indexing.
 
-    Compare 8-pixel tiles on small previews. Subtract the median tile change
-    so global exposure shifts alone do not count as a moving foreground.
+    An activity can keep the session active without taking another picture.
+    A later task summary can never replace an original capture or date it anew.
     """
-    tiles = np.abs(left - right).reshape(18, 8, 32, 8, 3).mean(axis=(1, 3, 4))
-    return float(tiles.max() - np.median(tiles)) >= 12.0
+    if camera is None or not camera.connected or not camera.session:
+        return None
+    active_since = audience.as_of_utc - timedelta(minutes=BODY_ACTIVE_MINUTES)
+    active = False
+    captures: list[tuple[datetime, CommitOrder]] = []
+    for record in view.all_knoxels.values():
+        if (not isinstance(record, BodyEpisodeRecord) or record.metadata.get("body_session") != camera.session
+                or record.timestamp_world_end > audience.as_of_utc or not audience.visible(record)):
+            continue
+        active |= record.timestamp_world_end >= active_since
+        if original_capture(record) and has_observation(record):
+            captures.append((record.timestamp_world_end, view.commit_order(record.id)))
+    if active:
+        for _, order in sorted(captures, reverse=True):
+            record = view.get(order.record_id)
+            tagged = image_ids(record.content)
+            for image in reversed(metadata_media(record.metadata).images):
+                if image.provenance.source == "tool" and image.id in tagged:
+                    return ScreenshotReference(record_id=record.id, revision=view.revisions[record.id], image_id=image.id)
+    return None
+
+
+def screenshot_pair(view: Snapshot, audience: ShardContextRequest, camera: CameraContinuity | None,
+                    shard: ScreenshotReference | None) -> tuple[ScreenshotReference, ...]:
+    """Keep distinct cycle and writer frames even when their embeddings are identical.
+
+    Revalidate the cycle reference against the writer's audience and session.
+    Only the most recent capture may make a claim about the current viewpoint.
+    """
+    latest = latest_screenshot(view, audience, camera)
+    if latest is None or camera is None:
+        return ()
+    if shard is None or shard.image_id == latest.image_id:
+        return (latest,)
+    record = view.all_knoxels.get(shard.record_id)
+    if (not isinstance(record, BodyEpisodeRecord) or view.revisions[shard.record_id] != shard.revision
+            or not audience.visible(record) or record.timestamp_world_end > audience.as_of_utc
+            or not original_capture(record)
+            or record.metadata.get("body_session") != camera.session or shard.image_id not in image_ids(record.content)):
+        return (latest,)
+    return latest, shard
+
+
+def reserved_screenshots(view: Snapshot, audience: ShardContextRequest, camera: CameraContinuity | None,
+                         shard: ScreenshotReference | None) -> tuple[EvidenceItem, ...]:
+    """Keep the original dates even after a camera move or a pause."""
+    frames: list[EvidenceItem] = []
+    for ref in screenshot_pair(view, audience, camera, shard):
+        record = view.get(ref.record_id)
+        image = next((item for item in metadata_media(record.metadata).images
+                      if item.id == ref.image_id and item.provenance.source == "tool"), None)
+        if image is None:
+            raise ValueError(f"Missing original attachment for body observation {ref.record_id}.")
+        lane = "shard_observation"
+        if not frames:
+            lane = "current_observation" if current_capture(record, camera, audience.as_of_utc) else "latest_observation"
+        item = VisualReading(record, image).evidence(view, reason=lane, score=1.0)
+        item.lane = lane
+        frames.append(item)
+    return tuple(frames)
+
+
+def merge_observations(view: Snapshot, reserved: tuple[EvidenceItem, ...], planned: tuple[EvidenceItem, ...],
+                       *, task: bool) -> tuple[EvidenceItem, ...]:
+    """Deduplicate by pixels, then let reserved pictures represent their recall clusters."""
+    if not reserved:
+        return planned
+    result = list(reserved)
+    seen = {tag for item in reserved for tag in image_ids(item.text)}
+    optional = [item for item in planned if (task or item.lane != "current_observation")
+                and not seen.intersection(image_ids(item.text))]
+    # A task result is separately authorized evidence. Preserve it even if it
+    # resembles the current view. An unindexed frame still gets its own slot.
+    if optional and not task and view.embedding_index is not None:
+        ordered = [tag for item in (*reserved, *optional) for tag in image_ids(item.text)]
+        vectors = view.embedding_index.visual.vectors(ordered)
+        ranked = ImageVectors((key, vectors[key]) for key in ordered if key in vectors)
+        for cluster in semantic_clusters(ranked, indistinguishable_distance=0.002):
+            seen.update(cluster[1:])
+    for item in optional:
+        tags = image_ids(item.text)
+        if not seen.intersection(tags):
+            result.append(item)
+            seen.update(tags)
+    return tuple(result[:STORY_OBSERVATION_LIMIT])
 
 
 class CaptureRevision(BaseModel):
@@ -247,8 +343,7 @@ def plan_observations(view: Snapshot, query: VisualQuery) -> tuple[EvidenceItem,
         record = view.get(key)
         if not query.audience.visible(record) or record.timestamp_world_end > now or not has_observation(record):
             continue
-        body = isinstance(record, BodyEpisodeRecord)
-        capture = body and (record.metadata.get("kind") == "visual_observation" or not record.metadata.get("run_id"))
+        capture = isinstance(record, BodyEpisodeRecord) and original_capture(record)
         tagged = set(image_ids(record.content))
         sources = EpisodeSources.model_validate(record.evidence) if isinstance(record, BodyEpisodeRecord) and not capture else None
         for image in metadata_media(record.metadata).images:
@@ -263,9 +358,7 @@ def plan_observations(view: Snapshot, query: VisualQuery) -> tuple[EvidenceItem,
                 continue
             reading = VisualReading(record, image)
             readings[image.id] = reading
-            if (capture and isinstance(record, BodyEpisodeRecord)
-                    and (query.camera is None or query.camera.permits(record))
-                    and now - record.timestamp_world_end <= timedelta(minutes=BODY_VISION_MINUTES)
+            if (capture and current_capture(record, query.camera, now)
                     and (recent is None or record.timestamp_world_end >= recent.record.timestamp_world_end)):
                 recent = reading
 
@@ -302,23 +395,8 @@ def plan_observations(view: Snapshot, query: VisualQuery) -> tuple[EvidenceItem,
     clusters = semantic_clusters(prioritized, indistinguishable_distance=0.002, compare_leaders=compare_leaders)
     for group in clusters:
         key = group[0]
-        # A local change is an additional distinct observation even if the
-        # background occupies almost the whole field of view.
         if recent is None or key != recent.image.id:
             results.append(readings[key].evidence(view, reason="visual similarity", score=scores[key]))
-        if comparison and len(group) > 1 and len(results) < STORY_OBSERVATION_LIMIT:
-            reference = np.asarray(vectors[key])
-            preview = None
-            for other in group[1:]:
-                vector = np.asarray(vectors[other])
-                cosine = float(reference @ vector / (np.linalg.norm(reference) * np.linalg.norm(vector)))
-                if cosine < 0.998:
-                    continue
-                if preview is None:
-                    preview = small_pixels(readings[key].image)
-                if local_change(preview, small_pixels(readings[other].image)):
-                    results.append(readings[other].evidence(view, reason="local visual change", score=scores[other]))
-                    break
         if len(results) >= STORY_OBSERVATION_LIMIT:
             break
     return tuple(results[:STORY_OBSERVATION_LIMIT])

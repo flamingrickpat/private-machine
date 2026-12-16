@@ -22,6 +22,8 @@ from pydantic import BaseModel, Field, JsonValue
 from pm import shard_constants, vclock
 from pm.context_render.window import ShardContextCandidates, ShardContextRequest
 from pm.records.base import RecordScope
+from pm.records.memory_records import ActionSchemaRecord
+from workflows.main_cognition.run_outcomes import RunAudience, include_outcomes, partner_runs, recent_runs
 from pm.records.workspace import GlobalWorkspace, ShardKey
 from pm.llm.mcp_config import MinecraftConfig
 from pm.llm.stage_model import LazyStageModel
@@ -115,7 +117,13 @@ class MinecraftContextOwner:
                 excluded = frozenset({dispatch.original_id})
             elif dispatch.action_id is not None:
                 scope = store.snapshot([dispatch.action_id]).get(dispatch.action_id).scope
-            return MinecraftRequestContext(persona_context=self.capture_persona(store, (scope,), excluded))
+            partner = None
+            if dispatch.action_id is not None:
+                action = store.snapshot([dispatch.action_id]).get(dispatch.action_id)
+                if not isinstance(action, ActionSchemaRecord) or action.scope != scope:
+                    raise ValueError("The Minecraft task must share its dispatch action's scope.")
+                partner = RunAudience.model_validate(action.metadata).partner
+            return MinecraftRequestContext(persona_context=self.capture_persona(store, (scope,), excluded, partner))
 
     def refresh(self, runtime: MinecraftWorkflowRuntime, previous: MinecraftPersona) -> MinecraftPersona:
         """A new planner, body session or specialist keeps the grant and reads a new frontier."""
@@ -123,10 +131,10 @@ class MinecraftContextOwner:
             raise RuntimeError(f"{self.workflow} requires the managed runtime's memory store to refresh its shard.")
         grant = previous.window.request
         with runtime.memory_store.lock:
-            return self.capture_persona(runtime.memory_store, grant.scopes, grant.excluded_ids)
+            return self.capture_persona(runtime.memory_store, grant.scopes, grant.excluded_ids, previous.partner_entity_id)
 
     def capture_persona(self, store: MemoryStore, scopes: tuple[RecordScope, ...],
-                        excluded_ids: frozenset[int]) -> MinecraftPersona:
+                        excluded_ids: frozenset[int], partner_entity_id: int | None = None) -> MinecraftPersona:
         """Render the window and native shard against exactly one membership under the store lock."""
         from workflows.main_cognition.action_request import prepare_request_workspace
         from workflows.main_cognition.schemas import ActionRequest, RequestShard
@@ -149,6 +157,15 @@ class MinecraftContextOwner:
         opening = (*candidates.dialogue[-limit:], *candidates.thoughts[-limit:])
         request = ActionRequest(group=key, gwt_tick=tick, shard_window=window,
             shards=[RequestShard(name=self.workflow, shard=workspace.shard(key))])
+        reports: list[str] = []
+        if partner_entity_id is not None:
+            scope, = scopes
+            runs = [run for run in partner_runs(store, partner_entity_id, scope, view)
+                    if run.workflow_name in {"minecraft", "minecraft_project"}]
+            for run in include_outcomes(view, recent_runs(runs), scope):
+                if run.outcome_id is not None:
+                    reports.append(f"Report #{run.outcome_id}. {run.outcome}")
         return MinecraftPersona(companion_name=companion, user_name=user,
+            partner_entity_id=partner_entity_id, prior_reports=tuple(reports),
             character_card=store.get_simple_character_story_block(), workspace=shard_story(view, request, companion),
             window=window.receipt(), opening_activity_ids=tuple(item.record_id for item in opening))

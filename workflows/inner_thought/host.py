@@ -450,7 +450,6 @@ class PrivateThoughtLoop(CognitiveWorkflow):
                         break
             thoughts = self._recent_private_thoughts(view)
             goals = active_intentions(view)
-            expectations = pending_expectations(view)
             latest_appraisal = self._latest_appraisal(view)
             startup_gap = self._startup_gap_seconds()
             latest_user = self._latest_user_dialogue(view)
@@ -466,6 +465,8 @@ class PrivateThoughtLoop(CognitiveWorkflow):
         identities = WindowIdentities.from_view(view, audience)
         if identities.companion_id is not None:
             audience = audience.model_copy(update={"scopes": (view.get(identities.companion_id).scope,)})
+        expectations = pending_expectations(view, scope=audience.scopes[0],
+            tick_id=main_cycle.tick_id if main_cycle else None)
         if latest_user is not None and not audience.visible(latest_user):
             latest_user = None
 

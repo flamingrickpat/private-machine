@@ -89,6 +89,10 @@ The [focused local checks](context-planning.md#empty-history-records) cover norm
 
 ## Overlapping answers
 
+The writer preserves the sources that justified the choice. If a past thought mentions a forecast that has
+since changed, the reference still identifies the original thought. An obsolete optional forecast drops out
+of current context. A change to a premise of the selected reply still requires a fresh decision.
+
 An ordinary reply can still be in preparation when another answer reaches
 the same partner. If that answer addresses a later input, the host rechecks
 the decision before staging and again before publication. The refreshed
@@ -98,8 +102,21 @@ receipt or deliberate follow-up has its own reason to speak.
 
 ## Agentic review
 
+After image fitting, [visual guidance][workflows.public_speech.visual_guidance.speech_vision] identifies which
+pictures reached the writer and when each observation was recorded. An upload has a receipt time and may have
+an unknown capture time. A historical picture can support a memory of the view. A claim to have just checked
+the scene needs fresh evidence. A repeated frame may reuse a model caption while retaining its own provenance.
+The reviewer reads the same time distinctions. A failed or busy camera yields no new observation.
+
 Story and Assistant share a [publication decision][workflows.public_speech.speech_review.publication_review]. A greeting can pass immediately. For other drafts the host numbers the speaker's words, labels the observations and receipts with E, and labels public speech with D.
-Review v5 requires the current question and offers the writer's fitted spoken history with source IDs. Recent lines have priority when the review budget is tight. Private thoughts stay out of that conversation. [ClaimRequest][workflows.public_speech.claim_review.ClaimRequest] verifies older captures with their original renderer before replay.
+Review requires the current question and offers the writer's fitted spoken history with source IDs. Recent lines have priority when the review budget is tight. Private thoughts stay out of that conversation. [ClaimRequest][workflows.public_speech.claim_review.ClaimRequest] verifies older captures with their original renderer before replay.
+
+An older correction can reach the writer through a memory after the original exchange has left the transcript.
+[Story review][workflows.dialogue_story.history_rendering.review_with_recall] can prioritize up to two relevant
+passages within the same dialogue budget. Each passage must appear verbatim in a displayed update and in a
+directly linked public statement by the partner. The reviewer sees the original speaker and time. A paraphrase,
+a private thought or an unshown update cannot supply a quotation. A quotation can establish what someone said.
+It cannot establish that an action succeeded.
 
 The reviewer checks present state and completed events separately. A job starting does not establish a result. An empty inventory today does not erase yesterday's work. A conversation can establish who made a choice and whether they changed their mind. For example, when a partner switches from walking to taking the train, the later statement supports the new plan. Neither statement establishes that they arrived.
 

@@ -33,6 +33,12 @@ class NeedAxis(StrEnum):
     AUTONOMY = "autonomy"
 
 
+# Neither runtime power nor processor capacity has a sensor in this projection.
+UNSENSED = (NeedAxis.ENERGY_STABILITY, NeedAxis.PROCESSING_POWER)
+OBSERVED = tuple(axis for axis in NeedAxis if axis not in UNSENSED)
+SUPPLIES = tuple(axis for axis in OBSERVED if axis != NeedAxis.CLOSENESS_NEED)
+
+
 class Pressure(StrEnum):
     """Change in an unmet need, irrespective of how its level is stored."""
 
@@ -117,6 +123,8 @@ class NeedHistory(BaseModel):
     context: list[GrantedRecord] = Field(default_factory=list[GrantedRecord])
     acknowledgments: list[int] = Field(default_factory=list[int])
     task_reports: list[int] = Field(default_factory=list[int])
+    unverified_expectation_reviews: list[int] = Field(default_factory=list[int], exclude_if=not_,
+        description="Private reviews with no observation-backed resolution in their retained integration.")
     recent: list[NeedsReview] = Field(default_factory=list[NeedsReview])
     considered: list[int] = Field(default_factory=list[int])
     sources: dict[int, list[int]] = Field(default_factory=dict[int, list[int]])  # pm-lint: allow PM004 -- visible origin IDs by thought

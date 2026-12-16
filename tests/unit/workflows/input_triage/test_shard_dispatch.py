@@ -18,6 +18,7 @@ from pm.records.global_workspace import GwtTurnRecord
 from pm.records.memory_records import ActionSchemaRecord, Entity, Feature
 from pm.records.workspace import SELF_SHARD, ShardKey, WorkspaceItem
 from pm.runs.supervisor import ManagedRunSupervisor
+from pm.runs.run_receipt import ManagedRunReceipt
 from pm.runs.workflow_spec import WorkflowSpec
 from workflows.input_triage.host import build_input_request
 from workflows.input_triage.projection import capture_triage
@@ -25,10 +26,13 @@ from workflows.input_triage.schemas import EarlyTriageAssessment
 from workflows.input_triage.workflow_requests import stage_workflow_requests
 from workflows.main_cognition.action_request import request_shards
 from workflows.main_cognition.catalogue import WorkflowCatalogue
-from workflows.main_cognition.schemas import ActionRequest, PendingDispatch, TriageItem, TriageResult
+from workflows.main_cognition.schemas import ActionRequest, PendingDispatch, TriageItem, TriageResult, WorkflowOption
+from workflows.main_cognition.rendering import render_managed_runs
 from workflows.minecraft.host import MinecraftContextOwner
 from workflows.public_speech.reply_recovery import user_reply_request
 from workflows.public_speech.task_receipts import TaskReceipt
+from workflows.public_speech.public_context import ability_lines, build_public_context
+from workflows.public_speech.claim_review import capture_claim_request
 from workflows.tool_call.host import ToolCallContextCapture, ToolContextSettings
 from workflows.tool_call.rendering import ToolSessionRenderInput, render_tool_session
 from workflows.tool_call.schemas import ToolCallRequest
@@ -157,6 +161,58 @@ class ShardDispatchTests(unittest.TestCase):
         assert previous is not None
         self.assertEqual(previous.workspace.self_shard.tail_ids, [])
         self.assertEqual(previous.workspace.self_shard.item_ids(), [])
+
+    def save_result(self, speaker: Entity, task: str, state: str, result: str) -> Feature:
+        request = ActionRequest(action_id=task, workflow_name="minecraft", partner_entity_id=speaker.id)
+        action = self.commit_tool(request, task)
+        batch = self.ghost.begin_batch(task + "-result", embed=False)
+        receipt = ManagedRunReceipt(
+            run_id=task, action_id=task, workflow_name="minecraft", parent_correlation=task,
+            state=state, latest_event=state, artifact_path=str(self.root),
+            authority_record_id=action.id, causal_commit_id=batch.commit_id,
+            arguments={"_public_action_schema_id": action.id})  # pm-lint: allow PM005 -- supervisor launch arguments
+        batch.set_run_receipt(task, dict(receipt.to_dict()))  # pm-lint: allow PM005 -- managed run wire receipt
+        report = batch.create(Feature(content=result, feature_type=FeatureType.WorldEvent, causal=True,
+            provenance=Provenance(source_kind=SourceKind.Workflow),
+            metadata={"memory_kind": "artifact_report", "kind": "outcome", "run_id": task}))  # pm-lint: allow PM005 -- persisted task report
+        self.ghost.commit(batch)
+        return report
+
+    def test_same_target_and_failed_inspection_survive_dispatch_and_status_without_other_listeners(self) -> None:
+        self.accept_main_then_inner()
+        done = self.save_result(self.jesse, "build", "completed", "Dirt shelter x3-7 z12-16. Walls complete.")
+        prior = self.save_result(self.jesse, "inspect", "failed",
+                                 "North view. " * 85 + "Roof verified solid. No plank placed.")
+        hidden = self.save_result(self.frank, "other", "completed", "Frank's private build.")
+        message = self.speak(self.jesse, "Walls first. Does it get a name?", "follow-up")
+        request = build_input_request(self.ghost, self.ghost.snapshot(), [self.input(message)],
+                                      run_id="triage", check_prior_tasks=True)
+        request.direct_workflows = [WorkflowOption(name="minecraft")]
+        required = {item.record_id for item in capture_triage(request).candidates if item.required}
+        self.assertTrue({done.id, prior.id}.issubset(required))
+        self.assertNotIn(hidden.id, required)
+        self.assertIn("Roof verified solid", render_managed_runs(request.cycle.managed_runs))
+        follow = ActionRequest(action_id="follow", workflow_name="minecraft", partner_entity_id=self.jesse.id)
+        dispatch = self.commit_tool(follow, "follow")
+        arguments = {"_public_action_schema_id": dispatch.id, "_public_original_request_id": message.id}
+        persona = MinecraftContextOwner("minecraft").capture(self.ghost, arguments).persona_context  # pm-lint: allow PM005 -- supervisor launch arguments
+        self.assertIn("Dirt shelter x3-7", persona.orientation())
+        self.assertIn("Task failed", persona.orientation())
+        self.assertNotIn("Frank's private build", persona.orientation())
+        status = user_reply_request(self.ghost, knoxel_id=message.id, action_id="status", exchange=message,
+                                    task_receipt=TaskReceipt(workflow_name="minecraft", state="idle"))
+        speech = self.commit_tool(status, "status")
+        status.knoxel_id = speech.id
+        public = build_public_context(self.ghost, status)
+        self.assertIn("Roof verified solid", "\n".join(ability_lines(public)))
+        claim = capture_claim_request("The roof is gone.", public, [], [], None)
+        assert claim is not None
+        self.assertTrue(any(fact.record_id == prior.id and "Roof verified solid" in fact.text for fact in claim.facts))
+        self.assertNotIn(hidden.id, [fact.record_id for fact in claim.facts])
+        latest = self.save_result(self.jesse, "change", "completed", "Roof removed at x3-7 z12-16.")
+        again = build_public_context(self.ghost, status)
+        self.assertEqual([item.knoxel_id for item in again.recent_outcomes], [prior.id, latest.id])
+        self.assertIn("Roof removed", "\n".join(ability_lines(again)))
 
     def test_new_workflow_request_refreshes_both_speakers_and_preserves_old_capture(self) -> None:
         main = self.accept_main_then_inner()

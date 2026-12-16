@@ -77,6 +77,17 @@ class Snapshot:
     feature_ids: tuple[int, ...] | None = None
     _producer_sequences: Mapping[int, int] = field(  # pm-lint: allow PM004 -- record IDs to creating transaction sequences
         default_factory=dict[int, int], repr=False, compare=False)
+    _lifecycle_sequences: Mapping[int, int] = field(  # pm-lint: allow PM004 -- record IDs to latest lifecycle transaction
+        default_factory=dict[int, int], repr=False, compare=False)
+
+    def lifecycle_sequence(self, record_id: int) -> int:
+        """Return when the state visible in this grant took effect.
+
+        A committed utterance may be acknowledged much later. A response
+        must follow the delivery, while transcript order stays unchanged.
+        """
+        created = self.commit_order(record_id)
+        return self._lifecycle_sequences.get(record_id, created.sequence)
 
     def commit_order(self, record_id: int) -> CommitOrder:
         """Return insertion order inside this grant, independent of work started in parallel.

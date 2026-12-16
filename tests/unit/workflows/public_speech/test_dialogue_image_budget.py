@@ -48,9 +48,10 @@ from workflows.dialogue_story.context import (
 )
 from workflows.dialogue_story.schemas import StoryRequest
 from workflows.dialogue_story.steps import load_prompts as story_prompts
-from workflows.public_speech.public_context import PublicContext
+from workflows.public_speech.public_context import DialogueTurn, PromptNames, PublicContext, time_lines
+from workflows.public_speech.claim_review import capture_claim_request
 from workflows.public_speech.speech_review import writer_captions, writer_images
-from workflows.public_speech.visual_guidance import SPEECH_VISION
+from workflows.public_speech.visual_guidance import SPEECH_VISION, picture_source, speech_vision
 
 
 def picture(index: int, width: int = 640, height: int = 480, *, tool: bool = False) -> RecordImage:
@@ -61,6 +62,45 @@ def picture(index: int, width: int = 640, height: int = 480, *, tool: bool = Fal
 
 
 class DialogueImageBudgetTests(unittest.TestCase):
+    def test_selected_picture_clock_follows_a_new_occurrence_even_when_pixels_are_identical(self) -> None:
+        image = picture(12, 1920, 1080, tool=True)
+        omitted = picture(2, tool=True)
+        old = BodyEpisodeRecord(id=41, body_id="body", content=image.tag,
+                                timestamp_world_end=datetime(2026, 6, 8, 9, 31))
+        current = BodyEpisodeRecord(id=72, body_id="body", content=image.tag,
+                                    timestamp_world_end=datetime(2026, 6, 9, 0, 32))
+        current.evidence["captured_at"] = "2026-12-16T07:25:00Z"
+        context = PublicContext(companion_name="Spamuel", user_name="Jesse")
+        context.picture_sources[omitted.id] = picture_source(old, omitted)
+        turns = (Turn(Role.System, "Speak"), Turn(Role.User, omitted.tag + " and " + image.tag))
+        for reading, label in ((old, "Historical observation"), (current, "Current observation")):
+            context.picture_sources[image.id] = picture_source(reading, image, current_view=reading is current)
+            budget = ImageBudget((omitted, image), TokenEstimator(), 32768, (image.id,), max_tool_images=1,
+                                 guidance=speech_vision(context))
+            selected = budget.resolve(turns)
+            self.assertEqual(rendered_image_ids(selected), (image.id,))
+            system = selected[0].content.text
+            self.assertIn("Picture 1. " + label, system)
+            self.assertNotIn("Picture 2.", system)
+            self.assertIn(reading.timestamp_world_end.isoformat(), system)
+            self.assertEqual(SPEECH_VISION.remove(system), "Speak")
+            displayed = writer_images(selected, (image,))
+            claim = capture_claim_request("I just looked.", context, [], [], None, displayed)
+            assert claim is not None
+            self.assertEqual(claim.facts[-1].record_id, reading.id)
+            self.assertIn(label, claim.facts[-1].text)
+            if reading is current:
+                self.assertIn("2026-12-16T07:25:00Z (camera clock)", system)
+                self.assertNotIn("2026-06-08", system)
+        unknown = ImageBudget((image,), TokenEstimator(), 32768, (), guidance=SPEECH_VISION)
+        self.assertIn("Undated picture", unknown.resolve((turns[0], Turn(Role.User, image.tag)))[0].content.text)
+
+    def test_chat_elapsed_time_has_no_spatial_meaning(self) -> None:
+        before = DialogueTurn(speaker="Jesse", timestamp="2026-06-01T10:00:00", text="Goodnight.")
+        lines = time_lines("2026-06-09T10:00:00", [before], story_prompts(), PromptNames("Spamuel", "Jesse"))
+        self.assertIn("8 days", " ".join(lines))
+        self.assertIn("measures contact only", " ".join(lines))
+
     def test_patch_allowance_measures_actual_pixels_once_per_distinct_tag(self) -> None:
         image = picture(1)
         estimator = TokenEstimator()
@@ -72,6 +112,41 @@ class DialogueImageBudgetTests(unittest.TestCase):
         self.assertTrue(estimator.measurement_label(turns).endswith(".images_by_patch"))
         solo = budget.resolve((Turn(Role.User, image.tag),))
         self.assertEqual(estimator.estimate(solo) - estimator.estimate((Turn(Role.User, ""),)), 621)
+
+    def test_reserved_views_survive_small_allowance_and_competing_history(self) -> None:
+        when = datetime(2026, 12, 14, tzinfo=UTC).isoformat()
+        cycle, latest, extra = (picture(i, 1680, 900, tool=True) for i in (21, 22, 23))
+        observations = (
+            EvidenceItem(knoxel_id=41, lane="shard_observation", text=cycle.tag, timestamp=when),
+            EvidenceItem(knoxel_id=42, lane="latest_observation", text=latest.tag, timestamp=when),
+            EvidenceItem(knoxel_id=43, lane="observation", text=extra.tag, timestamp=when),
+        )
+        context = PublicContext(companion_name="Lin", user_name="Rae", observations=observations)
+        vision = speech_vision(context)
+        budget = ImageBudget((cycle, latest, extra), TokenEstimator(), 1600, (extra.id,), max_tool_images=1,
+                             max_visual_tokens=1, guidance=vision)
+        fitted = budget.resolve((Turn(Role.User, extra.tag + cycle.tag + latest.tag),), fit_required=True)
+        vision.verify(fitted)
+        self.assertEqual(rendered_image_ids(fitted), (cycle.id, latest.id))
+        self.assertLessEqual(max(rendered_image_sizes(fitted).values()), 384)
+        self.assertLessEqual(TokenEstimator().estimate(fitted), budget.input_ceiling)
+        with self.assertRaisesRegex(ValueError, "Required images missing"):
+            vision.verify(budget.resolve((Turn(Role.User, latest.tag),)))
+
+        # Both real speech renderers and the tool continuation carry the same pins.
+        settings = RenderSettings(context_window=32768, input_fraction=.8, reserved_output_tokens=4096)
+        images = (extra, cycle, latest)
+        story = StoryRequest(companion_name="Lin", partner_name="Rae", character_card_story="A curious friend.",
+                             current_user_message="Still there?", images=images, public_context=context)
+        assistant = AssistantRequest(companion_name="Lin", partner_name="Rae", current_user_message="Still there?",
+                                     images=images, public_context=context)
+        spoken = render_story(StoryRenderInput(story, story_prompts()), settings)
+        initial = render_assistant_prompt(AssistantRenderInput(assistant, assistant_prompts()), settings)
+        continuation = AssistantContinuationInput(tuple(assistant_transcript(initial)), (), images,
+            priority_image_ids=assistant_image_priority(assistant), vision=vision)
+        for prompt in (spoken, initial, render_assistant_continuation(continuation, settings)):
+            self.assertTrue({cycle.id, latest.id}.issubset(rendered_image_ids(prompt.turns)))
+            self.assertLessEqual(prompt.estimated_tokens, prompt.input_ceiling)
 
     def test_priority_and_bounds_apply_only_to_visible_images(self) -> None:
         photos = tuple(picture(i, 20, 20) for i in range(10))

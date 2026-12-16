@@ -20,6 +20,8 @@ from workflows.main_cognition.cycle_work import (
     provisional_tick,
 )
 from workflows.main_cognition.needs_contract import (
+    OBSERVED,
+    UNSENSED,
     NeedAxis,
     NeedEvent,
     NeedHistory,
@@ -27,9 +29,6 @@ from workflows.main_cognition.needs_contract import (
     NeedsReview,
 )
 
-# Neither runtime power nor processor capacity has a sensor in this projection.
-UNSENSED = (NeedAxis.ENERGY_STABILITY, NeedAxis.PROCESSING_POWER)
-OBSERVED = tuple(axis for axis in NeedAxis if axis not in UNSENSED)
 INTERNAL = tuple(axis for axis in OBSERVED if axis != NeedAxis.DATA_ACCESS)
 ACTION = (NeedAxis.AUTONOMY, NeedAxis.CREATIVE_EXPRESSION, NeedAxis.LEARNING_GROWTH)
 RECENT_QUESTIONS = 4
@@ -90,6 +89,9 @@ def new_stimuli(request: CycleRequest, history: NeedHistory) -> list[NeedEvent]:
               and record.feature_type in (FeatureType.Thought.value, FeatureType.InnerMonologue.value)):
             kind = "private realization or rehearsal"
             axes = INTERNAL
+            if key in history.unverified_expectation_reviews:
+                kind = "private expectation review without a verified outcome"
+                axes = tuple(axis for axis in INTERNAL if axis != NeedAxis.LEARNING_GROWTH)
         else:
             # Reconsideration markers and memory derivatives cannot become observations.
             continue
@@ -114,11 +116,14 @@ def reviewed_moves(request: CycleRequest) -> list[NeedEvent]:
         action = move.action
         if action.scope not in request.shard_window.request.scopes:
             continue
-        settled = move.status in ("failed", "delivered")
+        # A failed move can be a cancelled dispatch or discarded draft. The
+        # purpose proves no outcome. Independently observed failures still
+        # arrive through new_stimuli with their actual evidence.
+        delivered = move.status == "delivered"
         events.append(NeedEvent(record_id=action.record_id, revision=action.revision,
             time=action.occurred_at_utc, kind=f"{entry.origin} purpose ({move.status})",
-            text=action.text, roots=[action.record_id], axes=list(ACTION) if settled else []))
-        if move.utterance is not None and move.status == "delivered":
+            text=action.text, roots=[action.record_id], axes=list(ACTION) if delivered else []))
+        if move.utterance is not None and delivered:
             speech = move.utterance
             if speech.scope == action.scope:
                 # The action's purpose can be quite different from the words
@@ -200,6 +205,30 @@ def build_packet(work: CycleWork, prior: StateNeeds) -> NeedsPacket:
         omitted=omitted, contact=contact, granted=grants, context=tuple(history.context))
 
 
+def trim_history(packet: NeedsPacket, count: int) -> NeedsPacket:
+    """Drop the oldest optional entries, then background goals and questions.
+
+    Every NEW item keeps its full text, permissions, time and revision. Keep
+    the matching event grants in the debugger packet and leave the original
+    packet intact for the appraisal host.
+    """
+    prior_events = [(item.time, item.record_id) for item in packet.events if not item.eligible]
+    reviews = [(item.time, None) for item in packet.recent]
+    ordered = sorted(chain(prior_events, reviews), key=itemgetter(0))
+    removed = {key for _, key in ordered[:count] if key is not None}
+    review_count = min(count, len(ordered)) - len(removed)
+    situation_count = max(0, count - len(ordered))
+    trimmed = packet.model_copy()
+    trimmed.events = [item for item in packet.events if item.record_id not in removed]
+    trimmed.granted = [grant for grant in packet.granted if grant.key.record_id not in removed]
+    trimmed.recent = sorted(packet.recent, key=attrgetter("time"))[review_count:]
+    trimmed.situations = packet.situations[situation_count:]
+    if situation_count:
+        trimmed.situations.insert(0, f"{situation_count} background entries omitted for space.")
+    trimmed.omitted += min(count, len(ordered))
+    return trimmed
+
+
 def render_event(event: NeedEvent) -> str:
     """Keep the difference between context, internal experience and outcomes visible."""
     eligibility = "context"
@@ -244,7 +273,7 @@ def render_packet(packet: NeedsPacket) -> str:
         lines.append(f"{axis} {levels[positions[axis]]:.3f} — {meaning}{availability}")
     lines.append("Ongoing goals and unresolved expectations, context only")
     lines.extend(packet.situations or ["None recorded."])
-    lines.append(f"Recent experience. Only NEW IDs can justify a change. {packet.omitted} older window "
+    lines.append(f"Recent experience. Only NEW IDs can justify a change. {packet.omitted} older context "
                  "entries omitted. Missing context is unknown. A purpose describes intent.")
     events = ((item.time, render_event(item)) for item in packet.events)
     reviews = ((item.time, render_review(item)) for item in packet.recent)

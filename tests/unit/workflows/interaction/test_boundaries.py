@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic
 from types import FrameType
 import unittest
 
@@ -27,6 +28,8 @@ from pm.memory.snapshot import GhostConflict
 from pm.memory.store import MemoryStore
 from pm.records.conversation import ConversationChange
 from pm.records.base import Provenance
+from pm.records.cognitive_records import ExpectationRecord
+from pm.records.lineage import RecordLineage
 from pm.records.cycle_records import ActionDecision, ActionPlan, StimulusGroup
 from pm.records.cycle_state import CycleState, PersonaConfig
 from pm.records.enums import ActionType, EntityClass, FeatureType, InterlocusType, SourceKind
@@ -34,6 +37,8 @@ from pm.records.global_workspace import GwtTurnRecord
 from pm.records.media import RecordImage, image_from_bytes
 from pm.records.memory_records import ActionSchemaRecord, Entity, Feature
 from pm.records.mental_state import StateRelationship
+from pm.runs.supervisor import ManagedRunSupervisor
+from tests.support import Recorder
 from tests.unit.pm.records.test_media import png
 from workflows.cognitive_control.host import CognitiveControl
 from workflows.input_triage.schemas import EarlyTriageAssessment, InputSourcePayload, TriageEvidence
@@ -42,6 +47,7 @@ from workflows.interaction.records import interaction_owned_sources, interaction
 from workflows.interaction.schemas import InteractionDecision, InteractionOutcome, InteractionReceipt, InteractionRequest
 from workflows.interaction.steps import prepare_work, selection_messages
 from workflows.main_cognition.host import MainCogLoop, MainCognitionOptions
+from workflows.main_cognition.dispatch_recovery import replay_intents
 from workflows.main_cognition.phases.decide import conversation_instruction, decision_check
 from workflows.main_cognition.phases.route import group_of
 from workflows.main_cognition.schemas import ActionDispatch, ActionRequest, PendingDispatch, RouteChoice, TriageItem, TriageResult
@@ -51,7 +57,7 @@ from workflows.main_cognition.story_prefix import StoryPrefix
 from workflows.memory_consolidation.artifact_consolidation import Consolidator
 from workflows.public_speech.dependencies import InteractionContextChanged, PartnerFrontierChanged
 from workflows.public_speech.public_context import build_public_context
-from workflows.public_speech.publication import acknowledge_reply, commit_public_reply
+from workflows.public_speech.publication import acknowledge_reply, commit_public_reply, validate_public_context
 from workflows.public_speech.publication_control import ReplySuperseded
 from workflows.public_speech.user_input import UserInputProxy
 
@@ -138,6 +144,75 @@ class InteractionBoundaryTests(unittest.TestCase):
         return InteractionReceipt(selection_id=request.selection_id,
             source_ids=[item.knoxel_id for item in request.cycle.stimuli], outcome=InteractionOutcome.Quiet,
             decision=InteractionDecision(variants=[]), dependencies=request.dependencies)
+
+    def select_reply(self, message: Envelope) -> ActionRequest:
+        selection = self.request([message])
+        group, = prepare_work(selection).state.stimulus_groups
+        receipt = InteractionReceipt(selection_id=selection.selection_id, source_ids=group.stimulus_ids,
+            outcome=InteractionOutcome.Reply, decision=InteractionDecision(variants=["Answer the question."]),
+            route=RouteChoice(action_type="Reply", workflow_name="dialogue_story"),
+            dispatch=ActionDispatch(action_id="named", action_type="Reply", workflow_name="dialogue_story",
+                group=group.key, stimulus_ids=group.stimulus_ids, answer_ids=group.stimulus_ids),
+            dependencies=selection.dependencies)
+        self.module.accept_selection(receipt)
+        action = interaction_receipts(self.store.snapshot())[group.stimulus_ids[0]].action_request
+        assert action is not None
+        return action
+
+    def test_story_retains_a_thoughts_ancestry_after_the_prediction_is_resolved(self) -> None:
+        before = self.store.begin_batch("before", embed=False)
+        before.preserve_on_recovery()
+        forecast = before.create(ExpectationRecord(content="Jesse may ask about the handwriting."))
+        note = before.create(Feature(content="Jesse corrected me. Her sister wrote the note.",
+            feature_type=FeatureType.StateUpdate, causal=True, interlocus=InterlocusType.PrivateInternal,
+            provenance=Provenance(source_kind=SourceKind.Self),
+            lineage=RecordLineage(episode_id="private", operation="nomination", source_event_ids=[forecast.id])))
+        self.store.commit(before)
+        message = self.submit("Who wrote the note?")
+        action = self.select_reply(message)
+        assert action.interaction_dependencies and action.knoxel_id
+        self.assertNotIn(forecast.id, action.interaction_dependencies.source_ids)
+        changes = self.store.begin_batch("private-resolution", embed=False)
+        resolved = forecast.copy_for_edit()
+        resolved.status = "supported"
+        successor = changes.replace(resolved)
+        self.store.commit(changes)
+        writer = StoryDialogue("story", Application(BusSystem(), []), None, working_target=self.target,
+            workflow=ROOT / "workflows/dialogue_story/dialogue_story.workflow.md",
+            runtime_root=Path(self.directory.name), tools_factory=None, ghost=self.store)
+        envelope = new_envelope("interaction", "data", "action.request", message.correlation_id, action.payload())
+        public = StoryRequest.model_validate(writer.prepare_input([envelope])).public_context
+        assert public and public.interaction_dependencies
+        self.assertIn(note.id, public.head_ids)
+        self.assertIn(forecast.id, public.revisions)
+        self.assertNotIn(forecast.id, public.head_ids)
+        self.assertNotIn(successor.id, public.input_record_ids)
+        self.assertFalse(next(d.current_head for d in public.interaction_dependencies.sources
+                              if d.record_id == forecast.id))
+        validate_public_context(self.store, public)
+        reply = commit_public_reply(self.store, "Your sister.", message.correlation_id, commit_id="sister",
+            action_origin="interaction", action_id=action.knoxel_id, context=public,
+            addressee_entity_id=action.partner_entity_id)
+        self.assertIsNotNone(reply)
+        self.assertIsNone(commit_public_reply(self.store, "Your sister.", message.correlation_id,
+            commit_id="duplicate", action_id=action.knoxel_id, context=public))
+        self.module.refresh_selection(action.interaction_selection_id)
+        self.assertEqual(self.module.mailbox.pending(), 0)
+
+    def test_expanded_evidence_rejection_reopens_only_the_original_unsent_choice(self) -> None:
+        message = self.submit("Who wrote the note?")
+        action = self.select_reply(message)
+        self.assertFalse(self.module.remaining_inputs([message]))
+        self.module.refresh_selection(action.interaction_selection_id)
+        queued = self.module.mailbox.take_batch(self.module.stop_event, 0)
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(self.module.remaining_inputs(queued), queued)
+        refreshed = self.request(queued)
+        self.assertNotEqual(refreshed.selection_id, action.interaction_selection_id)
+        self.module.accept_selection(self.quiet_receipt(refreshed))
+        self.assertFalse(self.module.remaining_inputs(queued))
+        assert action.knoxel_id is not None
+        self.assertEqual(self.store.snapshot().get(action.knoxel_id).metadata["dispatch_status"], "cancelled")
 
     def test_quiet_root_survives_default_clean_restart_without_a_main_turn(self) -> None:
         path = Path(self.directory.name) / "ghost.pickle"
@@ -312,6 +387,100 @@ class InteractionBoundaryTests(unittest.TestCase):
         conversation = work.state.workspace.shard(group.key).conversation
         assert conversation is not None
         self.assertEqual(list(conversation.matters), [newer])
+
+    def joint_reply(self, selection: InteractionRequest) -> InteractionReceipt:
+        """One proposed reply addressing both classified questions in a coalesced exchange."""
+        group, = prepare_work(selection).state.stimulus_groups
+        return InteractionReceipt(selection_id=selection.selection_id, source_ids=group.stimulus_ids,
+            outcome=InteractionOutcome.Reply,
+            decision=InteractionDecision(variants=["Acknowledge the correction and answer."], answer_ids=group.stimulus_ids),
+            route=RouteChoice(action_type="Reply", workflow_name="dialogue_story"),
+            dispatch=ActionDispatch(action_id="together", action_type="Reply", workflow_name="dialogue_story",
+                group=group.key, stimulus_ids=group.stimulus_ids, answer_ids=group.stimulus_ids),
+            dependencies=selection.dependencies)
+
+    def test_delivery_during_coalesced_selection_keeps_only_the_followup(self) -> None:
+        """The older action finishes while a second selection is considering both inputs."""
+        correction = self.classify(self.input.submit("Mara is my sister. How was your morning?"), "Moderate",
+                                   question="Your morning")
+        followup = self.submit("I meant your actual morning, no punchline.")
+        first = self.select_reply(correction)
+        batch = self.module.coalesce_pending([followup])
+        self.assertEqual(batch[0].correlation_id, correction.correlation_id)
+        frozen = self.request(batch)
+        proposed = self.joint_reply(frozen)
+        older, newer = proposed.source_ids
+        reply_id = commit_public_reply(self.store, "Sister. Okay. I spent the morning reading.",
+            correction.correlation_id, commit_id="first-spoken", action_id=first.knoxel_id,
+            context=build_public_context(self.store, first), addressee_entity_id=first.partner_entity_id)
+        assert reply_id is not None
+        acknowledge_reply(self.store, reply_id)
+        with self.assertRaises(ReplySuperseded):
+            self.module.accept_selection(proposed)
+        self.assertNotIn(proposed.selection_id, self.store.applied_commits)
+        pending = self.module.coalesce_pending(self.module.remaining_inputs(batch))
+        self.assertEqual(pending, [followup])
+        refreshed = self.request(pending)
+        self.assertNotEqual(refreshed.selection_id, frozen.selection_id)
+        self.assertEqual([item.knoxel_id for item in refreshed.cycle.stimuli], [newer])
+        work = prepare_work(refreshed)
+        group, = work.state.stimulus_groups
+        self.assertNotIn(older, decision_check(work, group).eligible_answer_ids)
+        assert frozen.cycle.shard_window is not None and refreshed.cycle.shard_window is not None
+        self.assertNotIn(reply_id, frozen.cycle.shard_window.source_ids)
+        self.assertIn(reply_id, refreshed.cycle.shard_window.source_ids)
+        self.module.accept_selection(self.quiet_receipt(refreshed))
+        self.assertEqual(self.store.snapshot().get(older).metadata["public_reply_id"], reply_id)
+
+    def test_partial_delivery_during_writing_forces_fresh_selection_on_raw_replay(self) -> None:
+        """The dispatch correlation can finish first while another explicit target remains open."""
+        first = self.classify(self.input.submit("Who wrote the note?"), "Moderate", question="The author")
+        second = self.classify(self.input.submit("How was your day?"), "Moderate", question="Your day")
+        proposed = self.joint_reply(self.request([first, second]))
+        older, newer = proposed.source_ids
+        self.module.accept_selection(proposed)
+        action = interaction_receipts(self.store.snapshot())[older].action_request
+        assert action is not None and action.knoxel_id is not None
+        context = build_public_context(self.store, action)
+        reply_id = commit_public_reply(self.store, "I spent the morning reading.", second.correlation_id,
+                                       commit_id="separate-answer")
+        assert reply_id is not None
+        acknowledge_reply(self.store, reply_id)
+        with self.assertRaises(InteractionContextChanged):
+            commit_public_reply(self.store, "Your sister. I spent the morning reading.", second.correlation_id,
+                commit_id="overlap", action_id=action.knoxel_id, context=context,
+                addressee_entity_id=action.partner_entity_id)
+        view = self.store.snapshot()
+        self.assertNotIn("overlap", self.store.applied_commits)
+        self.assertEqual(view.get(older).metadata["exchange_status"], "pending")
+        self.assertEqual(view.get(newer).metadata["public_reply_id"], reply_id)
+
+        path = Path(self.directory.name) / "overlap.db"
+        self.store.checkpoint = path
+        self.store.save()
+        # A normal clean start deliberately abandons unfinished work. Raw
+        # replay retains the action and exercises the dispatch recovery path.
+        reopened = MemoryStore.from_checkpoint(path, raw=True)
+        bus = BusSystem()
+        published = Recorder(bus, "action.request")
+        supervisor = ManagedRunSupervisor(reopened, runtime_root=path.parent, clock=monotonic,
+            workflows={})  # pm-lint: allow PM005 -- empty registry keyed by managed workflow name for speech-only replay
+        replay_intents(reopened, bus, supervisor)
+        replay, = published.events
+        self.assertEqual(replay.correlation_id, second.correlation_id)
+        self.assertEqual(ActionRequest.model_validate(replay.payload).answer_ids, [older, newer])
+        self.control.interaction = self.module
+        writer = StoryDialogue("story", Application(BusSystem(), []), None, working_target=self.target,
+            ghost=self.store, workflow=ROOT / "workflows/dialogue_story/dialogue_story.workflow.md",
+            runtime_root=path.parent, tools_factory=None)
+        writer.cognitive_control = self.control
+        writer.handle_batch([replay])
+        pending = self.module.mailbox.take_batch(self.module.stop_event, 0)
+        self.assertEqual([item.correlation_id for item in pending], [first.correlation_id])
+        refreshed = self.request(self.module.remaining_inputs(pending))
+        self.assertEqual(refreshed.later_reply, "I spent the morning reading.")
+        self.module.accept_selection(self.quiet_receipt(refreshed))
+        self.assertEqual(self.store.snapshot().get(action.knoxel_id).metadata["dispatch_status"], "cancelled")
 
     def test_reserved_question_is_neither_a_main_answer_target_nor_the_routed_exchange(self) -> None:
         marker = self.submit("A previous cause for reconsideration.")

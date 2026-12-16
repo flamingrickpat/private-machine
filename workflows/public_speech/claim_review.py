@@ -92,10 +92,14 @@ class ClaimRequest(GradingRequest):
     question_id: int | None = None
     minecraft_task: bool | None = None
     images: tuple[ClaimImage, ...] = ()
+    turn_world_time: str = ""
     slip_rows: tuple[int, ...] = Field(default=(), description="Dated readings eligible for a private check.")
 
     def captured_snapshot(self, version: str) -> BuildSnapshot:
         """Verify the original evidence before rendering it with the current labels."""
+        if version != CLAIM_TASK.contract_version and (self.turn_world_time or any(
+                turn.recalled_excerpt for turn in self.conversation)):
+            raise ValueError("An older claim capture cannot grant a turn clock or recalled excerpts.")
         if version in ("2", "3", "4", "5") and (self.action_plan is not None or self.slip_rows):
             raise ValueError("An older capture cannot supply a private plan or grant dated discrepancy checks.")
         if version in ("2", "3", "4") and self.minecraft_task is not None:
@@ -216,6 +220,14 @@ class ClaimRequest(GradingRequest):
             rules += "\nA death is recorded. Cause, location and respawn are distinct."
         if self.history_coverage:
             rules += "\n" + self.history_coverage
+        if self.turn_world_time:
+            rules += (
+                f"\nWorld time at the start of this turn: {self.turn_world_time}. A gap in chat measures contact only. "
+                "It cannot establish continuous activity, location or elapsed time in a scene. "
+                "A historical or undated view cannot prove a fresh inspection. "
+                "A failed check leaves the object's state unknown. A newer actual inspection of that object takes priority. "
+                "A repeated guess in dialogue is still a guess. Check material new results, not casual phrasing."
+            )
         heading = f"[{self.question_label}] Partner request"
         rows = [Candidate(key="rules", source="contract", required=True, turn=Turn(Role.User, rules)),
                 Candidate(key="question", source="request", required=True, record_id=self.question_id, turn=Turn(Role.User,
@@ -236,10 +248,15 @@ class ClaimRequest(GradingRequest):
                 turn=Turn(Role.User, content)))
         for number, turn in enumerate(self.conversation, 1):
             if turn.kind == "speech" and (not legacy or number > len(self.conversation) - 5):
+                label = "Earlier chat"
+                priority = 0 if legacy else number / len(self.conversation)
+                if turn.recalled_excerpt:
+                    label = "Earlier chat excerpt"
+                    priority = 1.0
                 rows.append(Candidate(key=f"prior-{number}", source="dialogue",
                     record_id=None if legacy else turn.knoxel_id,
-                    salience=0 if legacy else number / len(self.conversation), turn=Turn(Role.User,
-                    f"[D{number}] Earlier chat, {turn.timestamp or 'time unknown'}: {turn.speaker} said {turn.text}")))
+                    salience=priority, turn=Turn(Role.User,
+                    f"[D{number}] {label}, {turn.timestamp or 'time unknown'}: {turn.speaker} said {turn.text}")))
         numbered = "\n".join(f"{n}. {part}" for n, part in enumerate(self.spans, 1))
         observed = self.fresh_observation
         if observed:
@@ -467,10 +484,19 @@ def capture_claim_request(candidate: str, context: PublicContext, conversation: 
             slip_rows.append(len(facts))
     attached: list[ClaimImage] = []
     for image in images:
-        tag = f"[image:{image.provenance.original_image_id or image.id}]"
+        image_id = image.provenance.original_image_id or image.id
+        picture = context.picture_sources.get(image_id)
+        tag = f"[image:{image_id}]"
         source = next((item for item in context.observations if tag in item.text), None)
         provenance = "Image shown to the speaker. Time unknown. Do not infer the present state."
-        if source is not None:
+        record_id = None
+        if picture is not None:
+            record_id = picture.record_id
+            provenance = picture.label
+            if picture.current_view and record_id is not None and not observation_row:
+                slip_rows.append(len(facts) + 1)
+        elif source is not None:
+            record_id = source.knoxel_id
             label = next(line for line in source.text.splitlines() if tag in line)
             current = source.lane == "current_observation"
             timing = ("Latest frame in the speaker's snapshot. Later measurements take precedence." if current else
@@ -479,7 +505,7 @@ def capture_claim_request(candidate: str, context: PublicContext, conversation: 
                 slip_rows.append(len(facts) + 1)
             provenance = (f"Observation recorded at {source.timestamp} (world time). {timing} "
                           f"{IMAGE_TAG.sub('', label).strip()}")
-        facts.append(ClaimFact(record_id=source.knoxel_id if source is not None else None, text=f"{provenance} "
+        facts.append(ClaimFact(record_id=record_id, text=f"{provenance} "
             "Check only visible details. A still cannot prove motion or the absence of off-screen events."))
         attached.append(ClaimImage(number=len(facts), image=image))
     for caption in captions:
@@ -517,9 +543,15 @@ def capture_claim_request(candidate: str, context: PublicContext, conversation: 
                      for turn in history_turns]
     for fact in (*facts, *server_returns):
         fact.text = IMAGE_TAG.sub("[picture reference]", fact.text)
+    turn_time = ""
+    if context.shard_window is not None:
+        turn_time = context.writer_time().isoformat()
+    elif context.situational_guidance is not None:
+        turn_time = context.situational_guidance.as_of_utc.isoformat()
     return ClaimRequest(invocation_id=uuid4().hex, character=context.companion_name, question=question, question_id=question_id,
         draft=candidate, conversation=tuple(history_turns), facts=tuple(facts), post_death=death_record is not None,
         history_coverage=history_coverage, attributed_dialogue=True, body_report=body_report,
+        turn_world_time=turn_time,
         selected_action=selected_action, action_plan=plan, server_returns=tuple(server_returns), observation_row=observation_row,
         minecraft_task=minecraft_task, images=tuple(attached), slip_rows=tuple(slip_rows))
 

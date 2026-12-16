@@ -117,6 +117,8 @@ def render_managed_runs(runs: list[ManagedRunView]) -> str:
                     completed.append(f"    {instruction_line}")
             continue
         lines.append(f"[{run.run_id}; {run.workflow_name}; {run.state}] {run.instructions or ''}")
+        if run.outcome:
+            lines.append(f"  Observations from this attempt #{run.outcome_id}. {run.outcome}")
         if run.revision:
             lines.append(f"Instruction revision {run.revision}, worker has consumed {run.applied_revision}.")
             if run.original_instructions and run.original_instructions != run.instructions:
@@ -162,6 +164,7 @@ class CognitionStoryInput:
     optional_ceiling: int = 0
     images: tuple[RecordImage, ...] = ()
     window: ShardContextWindow | None = None
+    camera_lines: tuple[str, ...] = ()
 
     def represented_ids(self) -> frozenset[int]:
         """Sources shown by the current events and shard history, including ordinary tails."""
@@ -177,7 +180,7 @@ def shard_prompt(input: CognitionStoryInput) -> ShardPromptInput:
     return ShardPromptInput(input.operation, input.companion_name, input.system, input.story_template,
         input.acknowledgement, input.shard_template, input.shard_labels, input.character, input.feeling,
         input.guidance, input.new_events, input.new_ids, input.records, input.shards, input.instruction,
-        input.optional_ceiling, input.images, input.window)
+        input.optional_ceiling, input.images, input.window, input.camera_lines)
 
 
 def cognition_story_turns(input: CognitionStoryInput, selected: frozenset[int]) -> tuple[Turn, ...]:

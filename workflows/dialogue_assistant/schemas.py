@@ -68,6 +68,21 @@ class ObservationMetadata(BaseModel):
         return IMAGE_TAG.sub("", self.episode.content).strip()
 
 
+class ObservationFailure(BaseModel):
+    """Translate a private observation failure into public evidence without relaying MCP errors."""
+
+    observation_failure: Literal["busy", "timeout"] | None = None
+
+    @property
+    def text(self) -> str:
+        if self.observation_failure == "busy":
+            return ("My body was busy with another command locally. No new reading was taken. "
+                    "This says nothing about the outside world or any change to earlier observations.")
+        if self.observation_failure == "timeout":
+            return "The live observation timed out. Current conditions and the reason for the delay are unconfirmed."
+        return "The live observation failed. Current conditions are unconfirmed."
+
+
 class ToolReceipt(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

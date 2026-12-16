@@ -234,10 +234,11 @@ class StoryPrefix:
                 records = {key: addressed_record(record, request) for key, record in records.items()}
         events = render_story(records, new_ids, with_id=False) or "(nothing new happens)"  # pm-lint: allow PM005 -- views keyed by knoxel ID
         images = request.images
-        if request.choice_view is not None:
-            frame = request.choice_view
-            events += (f"\nLatest view captured at {frame.captured_at.isoformat()} (world time). "
-                       f"This still shows only what was in view. {frame.preview.tag}")
+        camera_lines: list[str] = []
+        for frame in request.camera_views():
+            label = "Last main cycle" if frame is request.shard_view else "Latest available"
+            camera_lines.append(f"{label} picture at {frame.captured_at.isoformat()} (world time). "
+                                f"This still shows only what was in view then. {frame.preview.tag}")
             if all(image.id != frame.preview.id for image in images):
                 images = (*images, frame.preview)
         self.render_input = CognitionStoryInput("main cognition story", self.companion, system,
@@ -247,7 +248,7 @@ class StoryPrefix:
             work.affect.felt or work.state_summary or "(no feeling recorded)",
             f"Runtime world time: {request.cycle_time.isoformat()} UTC. Partner receptivity is unknown without evidence.",
             events, frozenset(new_ids), records, shard_inputs, situations=tuple(situations), images=images,  # pm-lint: allow PM005 -- same knoxel index
-            window=window)
+            window=window, camera_lines=tuple(camera_lines))
         self.select_context = select_context
         self.settings = settings
         self.capture_settings = capture_settings

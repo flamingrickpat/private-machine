@@ -55,9 +55,10 @@ async def private_session(model: AgentModel, config: Path, log_root: Path, sessi
     store.context_window = settings.context_window
     toolsets = pm_coder.load_timed_mcp_toolsets(config)
     native_model = pm_coder.make_model(settings, "agent", session=store)
+    options = pm_coder.OpenAIChatModelSettings(parallel_tool_calls=False, extra_body=pm_coder.thinking_body(settings))
     agent: Agent[None, str] = Agent(model=native_model, instructions=PRIVATE_INSTRUCTIONS,
         toolsets=[pm_coder.SnapshotToolset(CombinedToolset(toolsets), session=store)],
-        retries=attempts - 1, model_settings=pm_coder.OpenAIChatModelSettings(parallel_tool_calls=False, extra_body=pm_coder.thinking_body(settings)))
+        retries=attempts - 1, model_settings=options)
     from pm.runs.draft_session import close_native_model
     try:
         async with asyncio.timeout(timeout_seconds):
@@ -65,7 +66,7 @@ async def private_session(model: AgentModel, config: Path, log_root: Path, sessi
             conclusion = await read_private_conclusion(agent, settings, store, prompt.prompt, prompt.images, runtime)
             if conclusion:
                 return conclusion
-            summary: Agent[None, str] = Agent(model=native_model,
+            summary: Agent[None, str] = Agent(model=native_model, model_settings=options,
                 instructions="Summarize the private session from the recorded evidence in one sentence.")
             while not conclusion:
                 runtime.check_cancelled()

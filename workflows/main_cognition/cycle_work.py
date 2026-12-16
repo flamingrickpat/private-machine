@@ -21,12 +21,15 @@ No phase writes the memory store. The host owns the store and the bus.
 """
 from __future__ import annotations
 
+from operator import not_
+
 from pm.llm.session import ModelSession
 from pm.context_render.identity import IdentityContext
 from pm.context_render.window import ShardContextWindow
 
 from pm.memory.retrieval import RetrievalTrace
 from pm.memory.observations import ChoiceView
+from pm.records.workspace import ScreenshotReference
 
 from pm import vclock
 from pm.records.media import RecordImage
@@ -135,6 +138,7 @@ class CycleRequest(BaseModel):
     latest_body_observation: str = ""
     latest_body_observation_id: int | None = None
     choice_view: ChoiceView | None = None
+    shard_view: ChoiceView | None = Field(default=None, exclude_if=not_)
     runtime_orientation: str = ""
     capabilities: list[str] = Field(default_factory=list[str])
     available_workflows: list[WorkflowOption] = Field(default_factory=list[WorkflowOption])
@@ -160,6 +164,7 @@ class CycleRequest(BaseModel):
     narrative_ids: list[int] = Field(default_factory=list[int])
     streams: list[ShardStream] = Field(default_factory=list[ShardStream])
     shard_window: ShardContextWindow | None = None
+    latest_screenshot: ScreenshotReference | None = Field(default=None, exclude_if=not_)
     conversations: tuple[ConversationContext, ...] = ()
     open_expectations: list[OpenExpectation] = Field(default_factory=list[OpenExpectation])
     #: Stimuli that report an observed event. A thought, a reconsideration
@@ -183,6 +188,9 @@ class CycleRequest(BaseModel):
     interaction_source_ids: list[int] = Field(default_factory=list[int])
     #: Explicit partner requests whose task dispatch was committed by early triage.
     workflow_request_source_ids: list[int] = Field(default_factory=list[int])
+
+    def camera_views(self) -> tuple[ChoiceView, ...]:
+        return tuple(frame for frame in (self.choice_view, self.shard_view) if frame is not None)
 
     def runs_for(self, group: StimulusGroup) -> list[ManagedRunView]:
         """Keep a partner's task evidence and control grants within their own scope."""

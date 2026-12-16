@@ -8,7 +8,8 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from pm.memory.dependencies import capture_source
+from pm.context_render.compiler.records import CommittedRecordKey, GrantedRecord
+from pm.memory.dependencies import capture_source, changed_dependencies
 from pm.memory.snapshot import GhostConflict
 from pm.memory.store import MemoryStore
 from pm.memory.write_batch import WriteBatch
@@ -32,15 +33,21 @@ from workflows.interaction.schemas import (
 )
 from workflows.main_cognition.cycle_commits import apply_goal_changes
 from workflows.main_cognition.expectations import SOURCE_REF
+from workflows.main_cognition.host import guard_guidance
 from workflows.main_cognition.interval_review import (
     IntervalReview,
     build_interval_review,
     render_interval_review,
 )
+from workflows.main_cognition.needs_history import capture_purpose_source, guard_needs_record
 from workflows.main_cognition.schemas import ActionRequest, GoalChange
 from workflows.public_speech.dependencies import WorkDependencies
 from workflows.public_speech.publication import acknowledge_reply, commit_public_reply
-from workflows.public_speech.situational_guidance import GuidanceDisposition
+from workflows.public_speech.situational_guidance import (
+    EntitySituationEvidence,
+    GuidanceDisposition,
+    SituationalGuidance,
+)
 
 
 class IntervalReviewTests(unittest.TestCase):
@@ -70,10 +77,10 @@ class IntervalReviewTests(unittest.TestCase):
         self.assertEqual(len(heads), 1, receipts)
         return heads[0].id
 
-    def act(self, content: str, *, intention_ids: list[int]) -> ActionSchemaRecord:
+    def act(self, content: str, *, intention_ids: list[int], action_type: ActionType = ActionType.Reply) -> ActionSchemaRecord:
         """Commit one main action with its governing versions and one expectation, as the main commit does."""
         batch = self.store.begin_batch(f"act-{content[:8]}", embed=False)
-        action = batch.create(ActionSchemaRecord(content=content, action_type=ActionType.Reply,
+        action = batch.create(ActionSchemaRecord(content=content, action_type=action_type,
             intention_ids=list(intention_ids),
             metadata={"action_id": f"act:{content}", "dispatch_status": "pending",
                       "dispatch_payload": {"action_origin": "main"}}))
@@ -278,6 +285,168 @@ class IntervalReviewTests(unittest.TestCase):
         self.assertEqual(outcome.move.status, "failed")
         self.assertIsNone(outcome.move.utterance)
         self.assertEqual(cancelled.pending_action_ids, ())
+
+    def test_question_may_settle_but_cannot_be_replaced_during_appraisal(self) -> None:
+        frozen = self.store.snapshot(capture=False)
+        key = self.message.id
+        source = capture_source(frozen, key, current_head=True)
+        grant = GrantedRecord(key=CommittedRecordKey(ghost_id="self", record_id=key),
+                              revision=source.revision, fingerprint=source.fingerprint, scope=self.message.scope)
+        resolution = self.store.begin_batch("answer", embed=False)
+        resolution.set_lifecycle(key, exchange_status="resolved")
+        self.store.commit(resolution)
+        accepted = self.store.begin_batch("resolution-review", embed=False)
+        guard_needs_record(accepted, frozen, grant, ())
+        self.store.commit(accepted)
+        correction = self.store.begin_batch("correction", embed=False)
+        replacement = correction.view().get(key).copy_for_edit()
+        replacement.content = "I meant next Friday."
+        correction.replace(replacement)
+        self.store.commit(correction)
+        rejected = self.store.begin_batch("correction-review", embed=False)
+        guard_needs_record(rejected, frozen, grant, ())
+        with self.assertRaises(GhostConflict):
+            self.store.commit(rejected)
+
+    def test_delivery_during_appraisal_does_not_invalidate_the_pending_purpose(self) -> None:
+        start = self.frontier()
+        action = self.act("Ask tomorrow.", intention_ids=[self.goal_v1])
+        frozen = self.store.snapshot(capture=False)
+        review = build_interval_review(frozen, after_record_id=start)
+        line = "Are we finishing tomorrow?"
+        reply_id = commit_public_reply(self.store, line, "", commit_id="concurrent-reply",
+                                       action_id=action.id, addressee_entity_id=self.jesse.id)
+        assert reply_id is not None
+        acknowledge_reply(self.store, reply_id)
+        batch = self.store.begin_batch("slow-appraisal", new_tick=True, embed=False)
+        source = capture_source(frozen, action.id, current_head=True)
+        grant = GrantedRecord(key=CommittedRecordKey(ghost_id="self", record_id=action.id),
+                              revision=source.revision, fingerprint=source.fingerprint, scope=action.scope)
+        guard_needs_record(batch, frozen, grant, review.pending_action_ids)
+        self.accept_main_cycle(batch, through=review.through_record_id, sequence=review.through_sequence,
+                               pending=review.pending_action_ids)
+        [update] = self.review_since_acceptance(self.store).moves
+        self.assertTrue(update.delivery_update)
+        self.assertEqual(update.move.status, "delivered")
+        assert update.move.utterance is not None
+        self.assertEqual(update.move.utterance.text, line)
+
+    def test_context_guard_never_overrides_a_decision_about_execution(self) -> None:
+        action = self.act("Ask tomorrow.", intention_ids=[self.goal_v1])
+        frozen = self.store.snapshot(capture=False)
+        source = capture_source(frozen, action.id, current_head=True)
+        grant = GrantedRecord(key=CommittedRecordKey(ghost_id="self", record_id=action.id),
+                              revision=source.revision, fingerprint=source.fingerprint, scope=action.scope)
+        cancel = self.store.begin_batch("cancel", embed=False)
+        cancel.set_lifecycle(action.id, dispatch_status="cancelled", execution_status="cancelled")
+        self.store.commit(cancel)
+        exact = self.store.begin_batch("execution", embed=False)
+        exact.expect_revision(action.id, source.revision)
+        guard_needs_record(exact, frozen, grant, (action.id,))
+        with self.assertRaises(GhostConflict):
+            self.store.commit(exact)
+        settled = self.store.begin_batch("settled", embed=False)
+        guard_needs_record(settled, frozen, grant, ())
+        with self.assertRaises(GhostConflict):
+            self.store.commit(settled)
+
+    def test_a_tool_purpose_survives_first_run_binding_but_other_readers_remain_strict(self) -> None:
+        for channel, terminal in ((ActionType.ToolCall, "failed"), (ActionType.ToolCallAndReply, "completed")):
+            prior_record_id = self.frontier()
+            action = self.act(f"{terminal} inspect the path", intention_ids=[self.goal_v1], action_type=channel)
+            if channel == ActionType.ToolCallAndReply:
+                running = self.store.begin_batch("start-tool", embed=False)
+                running.set_lifecycle(action.id, execution_status="running")
+                self.store.commit(running)
+            frozen = self.store.snapshot(capture=False)
+            review = build_interval_review(frozen, after_record_id=prior_record_id)
+            selected = frozenset(entry.move.action.record_id for entry in review.moves
+                                 if entry.move.status == "selected")
+            self.assertEqual(selected, {action.id})
+            self.assertEqual(review.pending_action_ids, ())
+            ordinary = capture_source(frozen, action.id, current_head=True)
+            purpose = capture_purpose_source(frozen, action.id)
+            grant = GrantedRecord(key=CommittedRecordKey(ghost_id="self", record_id=action.id),
+                                  revision=ordinary.revision, fingerprint=ordinary.fingerprint, scope=action.scope)
+            settled = self.store.begin_batch(f"settle-{terminal}", embed=False)
+            settled.set_lifecycle(action.id, dispatch_status="admitted", execution_status=terminal,
+                                  run_id=f"run-{terminal}")
+            self.store.commit(settled)
+            current = self.store.snapshot(capture=False)
+            self.assertEqual(changed_dependencies(current, [ordinary]), (action.id,))
+            self.assertEqual(changed_dependencies(current, [purpose]), ())
+            self.assertEqual(current.get(action.id).metadata["run_id"], f"run-{terminal}")
+            for mode in ("revision", "meaning"):
+                for strict_first in (True, False):
+                    guarded = self.store.begin_batch(f"{mode}-{terminal}-{strict_first}", embed=False)
+                    for strict in (strict_first, not strict_first):
+                        if not strict:
+                            guard_needs_record(guarded, frozen, grant, (), selected_purpose_ids=selected)
+                        elif mode == "revision":
+                            guarded.expect_revision(action.id, ordinary.revision)
+                        else:
+                            guarded.expect_source(ordinary)
+                    with self.assertRaises(GhostConflict):
+                        self.store.commit(guarded)
+            # A grant reused for a different purpose is still revision sensitive.
+            outside = self.store.begin_batch(f"other-{terminal}", embed=False)
+            guard_needs_record(outside, frozen, grant, ())
+            with self.assertRaises(GhostConflict):
+                self.store.commit(outside)
+            accepted = self.store.begin_batch(f"purpose-{terminal}", embed=False)
+            guard_needs_record(accepted, frozen, grant, (), selected_purpose_ids=selected)
+            accepted.expect_source(purpose)
+            self.store.commit(accepted)
+
+    def test_guidance_keeps_a_separate_source_guard_when_a_selected_tool_is_also_context(self) -> None:
+        start = self.frontier()
+        action = self.act("Check the trail for Jesse.", intention_ids=[self.goal_v1], action_type=ActionType.ToolCall)
+        frozen = self.store.snapshot(capture=False)
+        review = build_interval_review(frozen, after_record_id=start)
+        move = next(entry.move for entry in review.moves if entry.move.action.record_id == action.id)
+        self.assertEqual(move.status, "selected")
+        guidance = SituationalGuidance(as_of_utc=move.action.occurred_at_utc, companion_name="Spamuel",
+                                        recent_moves=[move])
+        selected = self.store.begin_batch("guidance-purpose", embed=False)
+        guard_guidance(selected, frozen, guidance)
+        guidance.partner = EntitySituationEvidence(entity_id=self.jesse.id, revision=frozen.revisions[self.jesse.id],
+            name="Jesse", entity_class=EntityClass.Human, context=[move.action])
+        combined = self.store.begin_batch("guidance-overlap", embed=False)
+        guard_guidance(combined, frozen, guidance)
+        settled = self.store.begin_batch("settle-trail", embed=False)
+        settled.set_lifecycle(action.id, dispatch_status="admitted", execution_status="completed", run_id="trail")
+        self.store.commit(settled)
+        self.store.commit(selected)
+        with self.assertRaises(GhostConflict):
+            self.store.commit(combined)
+
+    def test_a_purpose_cannot_gain_a_different_plan_or_rebind_an_existing_run(self) -> None:
+        action = self.act("Read the sign.", intention_ids=[self.goal_v1], action_type=ActionType.ToolCall)
+        frozen = self.store.snapshot(capture=False)
+        purpose = capture_purpose_source(frozen, action.id)
+        altered = frozen.get(action.id).copy_for_edit()
+        altered.metadata["run_id"] = "run-one"
+        self.assertFalse(purpose.matches(altered))  # No terminal receipt.
+        altered.metadata.update(dispatch_status="admitted", execution_status="completed")
+        self.assertTrue(purpose.matches(altered))
+        altered.metadata["dispatch_payload"]["run_id"] = "nested"
+        self.assertFalse(purpose.matches(altered))
+        settled = self.store.begin_batch("terminal", embed=False)
+        settled.set_lifecycle(action.id, dispatch_status="admitted", execution_status="completed", run_id="run-one")
+        self.store.commit(settled)
+        bound = capture_purpose_source(self.store.snapshot(capture=False), action.id)
+        self.assertFalse(bound.unbound_tool_purpose)
+        other = self.store.begin_batch("rebind", embed=False)
+        other.set_lifecycle(action.id, run_id="run-two")
+        self.store.commit(other)
+        self.assertFalse(self.store.source_matches(bound))
+
+        updated = self.store.begin_batch("edit", embed=False)
+        replacement = updated.view().get(action.id).copy_for_edit()
+        replacement.content = "Read the other sign."
+        updated.replace(replacement)
+        self.store.commit(updated)
+        self.assertFalse(self.store.source_matches(purpose))
 
     def test_a_cycle_that_is_not_accepted_leaves_the_frontier_unchanged(self) -> None:
         start = self.frontier()

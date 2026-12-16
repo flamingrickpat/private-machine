@@ -312,6 +312,8 @@ def validate_graph_outcome_rules(integration: IntegrationResult, rules: GraphOut
     if outside:
         raise IntegrationError(f"expectation.observation_ids {outside} are outside the frozen view; cite only supplied ids")
     if update.action == "resolve":
+        if update.expectation_id not in known:
+            raise IntegrationError("A resolution requires a displayed expectation. Use action='none' if none is shown.")
         observed = sorted(known.intersection(rules.observed_source_ids))
         not_observed = sorted(set(update.observation_ids) - set(rules.observed_source_ids))
         if not_observed:
@@ -319,6 +321,14 @@ def validate_graph_outcome_rules(integration: IntegrationResult, rules: GraphOut
                 f"expectation.observation_ids {not_observed} are thoughts, interpretations, or other derived "
                 f"records, not observed events, so they cannot resolve an expectation. The observed records you "
                 f"may cite are {observed}. Cite one of them, or set expectation.action to 'none'")
+        for reaction in rules.reactions:
+            if reaction.expectation_id != update.expectation_id:
+                continue
+            allowed = sorted(known.intersection(reaction.observation_ids))
+            if not set(update.observation_ids).issubset(allowed):
+                raise IntegrationError(
+                    f"Only observation_ids {allowed} can resolve expectation {reaction.expectation_id}. "
+                    "A reaction requires the right speaker after delivery. Use action='none' if none qualifies.")
 
 
 __all__ = ["STAGE_ORDER", "CONTINUATIONS", "GRAPH_DISCLOSURE_MODES", "GRAPH_EXPECTATION_ACTIONS", "PROGRESS_KINDS",

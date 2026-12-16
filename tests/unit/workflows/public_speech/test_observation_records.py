@@ -5,13 +5,17 @@ import struct
 import unittest
 from datetime import datetime, timedelta
 
+from pm import vclock
 from pm.context_render.images import rendered_image_ids
 from pm.context_render.prompt import RenderSettings
 from pm.context_render.turns import Text
 from pm.context_render.window import ShardContextRequest
 from pm.llm.config import EmbeddingConfig
 from pm.memory.embeddings import EmbeddingService
-from pm.memory.observations import CameraContinuity, ChoiceView, VisualQuery, plan_observations, recall_observations, task_observation_ids
+from pm.memory.observations import (
+    CameraContinuity, ChoiceView, VisualQuery, latest_screenshot, merge_observations, plan_observations,
+    recall_observations, reserved_screenshots, screenshot_pair, task_observation, task_observation_ids,
+)
 from pm.memory.store import MemoryStore
 from pm.records.base import Provenance, RecordScope
 from pm.records.cycle_state import PersonaConfig
@@ -19,14 +23,22 @@ from pm.records.enums import FeatureType, InterlocusType, SourceKind
 from pm.records.media import RecordImage, attach_images, with_tags
 from pm.records.memory_records import Feature
 from pm.records.world_records import BodyEpisodeRecord
-from pm.shard_constants import BODY_VISION_MINUTES
+from pm.records.workspace import ShardKey
+from pm.shard_constants import BODY_ACTIVE_MINUTES, BODY_VISION_MINUTES
 from tests.unit.workflows.public_speech.test_dialogue_image_budget import picture
 from workflows.dialogue_story.context import StoryRenderInput, render_story
 from workflows.dialogue_story.schemas import StoryRequest
 from workflows.dialogue_story.steps import load_prompts
-from workflows.main_cognition.schemas import ActionRequest, Stimulus
+from workflows.main_cognition.cycle_work import CycleRequest
+from workflows.main_cognition.phases.intake import refresh_workspace_tails, start
+from workflows.main_cognition.schemas import ActionRequest, RequestShard, Stimulus
+from workflows.main_cognition.story_prefix import StoryPrefix
+from workflows.public_speech.context_planning import PlannedContext
+from workflows.public_speech.dependencies import FastTurn, capture_dependencies
+from workflows.public_speech.shard_context import capture_reply_window
 from workflows.public_speech.claim_review import ClaimRequest, capture_claim_request
-from workflows.public_speech.public_context import build_public_context
+from workflows.public_speech.images import resolve_public_images
+from workflows.public_speech.public_context import PublicContext, build_public_context
 from workflows.public_speech.publication import commit_public_reply
 from workflows.public_speech.speech_review import writer_images
 from workflows.public_speech.task_receipts import TaskReceipt
@@ -36,8 +48,8 @@ class ObservationRecords(unittest.TestCase):
     def setUp(self) -> None:
         self.store = MemoryStore(PersonaConfig(user_name="Rae", companion_name="Lin"))
         self.image = picture(240, tool=True)
-        self.episode = BodyEpisodeRecord(content="Desk inspection", body_id="desk-probe",
-            metadata={"run_id": "desk", "instruction_revision": 2})
+        self.episode = BodyEpisodeRecord(content="Desk inspection", body_id="desk-probe")
+        self.episode.metadata.update(run_id="desk", instruction_revision=2)
         tags = attach_images(self.episode.metadata, [self.image])
         self.episode.content = with_tags(self.episode.content, tags)
 
@@ -75,6 +87,157 @@ class ObservationRecords(unittest.TestCase):
         batch.create(frame)
         self.store.commit(batch)
         return frame.id
+
+    def test_fast_writer_adds_only_the_new_camera_record_to_the_cycle_view_without_an_index(self) -> None:
+        camera = CameraContinuity(connected=True, session="desk-A")
+        now = vclock.utcnow()
+        old = self.capture(self.image, now - timedelta(minutes=15))
+        audience = ShardContextRequest(companion_name="Lin", user_name="Rae", main_tick=4, as_of_utc=now)
+        reference = latest_screenshot(self.store.snapshot(), audience, camera)
+        self.assertIsNotNone(reference)
+        main = start(CycleRequest(latest_screenshot=reference))
+        workspace = main.state.workspace
+        workspace.ensure_shard(ShardKey(kind="entity", ref="3"))
+        workspace.ensure_shard(ShardKey(kind="workflow", ref="desk"))
+        refresh_workspace_tails(workspace, CycleRequest())
+        self.assertTrue(all(item.latest_screenshot == reference for item in workspace.all_shards()))
+        # A later cycle refreshes (and can clear) the reference without changing an old action.
+        following = start(CycleRequest(previous_state=main.state))
+        self.assertTrue(all(item.latest_screenshot is None for item in following.state.workspace.all_shards()))
+        frozen = self.store.snapshot()
+        prior = capture_dependencies(frozen, [], guidance_tick=4, critical_epoch=0, partner_entity_id=None,
+                                     scopes=[RecordScope()], turn=FastTurn(as_of_utc=now, capabilities=None))
+        request = ActionRequest(shards=[RequestShard(name="Lin", shard=workspace.self_shard)],
+                                interaction_dependencies=prior)
+        window = capture_reply_window(frozen, request, "Lin", "Rae", now, 4)
+        batch = self.store.begin_batch("new-private-evidence", embed=False)
+        private = batch.create(Feature(content="Hidden detail", feature_type=FeatureType.InnerMonologue))
+        self.store.commit(batch)
+        new = self.capture(picture(80, tool=True), vclock.utcnow())
+        context = build_public_context(self.store, request, evidence_view=frozen, writer_camera=camera,
+                                      planned=PlannedContext(shard_window=window))
+        self.assertEqual([(i.knoxel_id, i.lane) for i in context.observations],
+                         [(new, "current_observation"), (old, "shard_observation")])
+        self.assertEqual(set(context.input_record_ids) - set(frozen.revisions), {new})
+        self.assertGreaterEqual(context.writer_time(), self.store.snapshot().get(new).timestamp_world_end)
+        self.assertNotIn(private.id, context.revisions)
+        assert context.interaction_dependencies is not None
+        self.assertTrue({old, new}.issubset(context.interaction_dependencies.source_ids))
+        self.assertEqual(set(context.input_commit_ids), set(frozen.commit_ids))
+
+    def test_direct_camera_check_replaces_a_task_frame_and_survives_as_the_next_shard_picture(self) -> None:
+        now = vclock.utcnow()
+        camera = CameraContinuity(connected=True, session="desk-A")
+        audience = ShardContextRequest(companion_name="Lin", user_name="Rae", main_tick=4, as_of_utc=now)
+        old = self.capture(self.image, now - timedelta(minutes=10))
+        cycle = latest_screenshot(self.store.snapshot(), audience, camera)
+        photo = picture(86, tool=True)
+        direct = BodyEpisodeRecord(body_id="desk-probe", content=photo.tag, outcome="observed",
+                                   timestamp_world_begin=now, timestamp_world_end=now)
+        direct.metadata.update(kind="episode", body_session="desk-A")
+        direct.evidence.update(frame_id="still", captured_at=now.isoformat(), received_at=now.isoformat())
+        attach_images(direct.metadata, [photo])
+        commit_public_reply(self.store, "I checked.", "", commit_id="direct-check", observation=direct)
+        view = self.store.snapshot()
+        pins = reserved_screenshots(view, audience, camera, cycle)
+        self.assertEqual([(pin.knoxel_id, pin.lane) for pin in pins],
+                         [(direct.id, "current_observation"), (old, "shard_observation")])
+        preview = ChoiceView.capture(view, audience, camera)
+        assert preview is not None
+        self.assertEqual(preview.record_id, direct.id)
+        following = latest_screenshot(view, audience, camera)
+        next_task = self.capture(picture(22, tool=True), now)
+        updated = self.store.snapshot()
+        pins = reserved_screenshots(updated, audience, camera, following)
+        self.assertEqual([(pin.knoxel_id, pin.lane) for pin in pins],
+                         [(next_task, "current_observation"), (direct.id, "shard_observation")])
+        excluded = ShardContextRequest(companion_name="Lin", user_name="Rae", main_tick=4,
+                                       excluded_ids=frozenset({direct.id}), as_of_utc=now)
+        self.assertEqual(latest_screenshot(view, excluded, camera), cycle)
+        self.assertEqual(len(screenshot_pair(updated, excluded, camera, following)), 1)
+
+    def test_run_summary_and_upload_cannot_replace_the_latest_original_camera_frame(self) -> None:
+        now = vclock.utcnow()
+        camera = CameraContinuity(connected=True, session="desk-A")
+        audience = ShardContextRequest(companion_name="Lin", user_name="Rae", main_tick=4, as_of_utc=now)
+        original = self.capture(picture(42, tool=True), now - timedelta(minutes=BODY_VISION_MINUTES + 1))
+        self.episode.metadata.update(kind="episode", body_session="desk-A")
+        upload = picture(10)
+        copy = BodyEpisodeRecord(body_id="desk-probe", content=upload.tag,
+                                 timestamp_world_begin=now, timestamp_world_end=now)
+        copy.metadata.update(kind="episode", body_session="desk-A")
+        attach_images(copy.metadata, [upload])
+        batch = self.store.begin_batch("later-report", embed=False)
+        batch.create(self.episode)
+        batch.create(copy)
+        self.store.commit(batch)
+        view = self.store.snapshot()
+        pin, = reserved_screenshots(view, audience, camera, None)
+        self.assertEqual((pin.knoxel_id, pin.lane), (original, "latest_observation"))
+        self.assertIsNone(ChoiceView.capture(view, audience, camera))
+
+    def test_reservation_expires_separately_from_viewpoint_and_rechecks_visibility(self) -> None:
+        now = vclock.utcnow()
+        camera = CameraContinuity(connected=True, session="desk-A", changed_at=now)
+        key = self.capture(self.image, now - timedelta(minutes=BODY_ACTIVE_MINUTES))
+        audience = ShardContextRequest(companion_name="Lin", user_name="Rae", main_tick=4, as_of_utc=now)
+        view = self.store.snapshot()
+        ref = latest_screenshot(view, audience, camera)
+        frame, = reserved_screenshots(view, audience, camera, ref)
+        self.assertEqual((frame.knoxel_id, frame.lane), (key, "latest_observation"))
+        excluded = ShardContextRequest(companion_name="Lin", user_name="Rae", main_tick=4,
+                                       excluded_ids=frozenset({key}), as_of_utc=now)
+        later = ShardContextRequest(companion_name="Lin", user_name="Rae", main_tick=4,
+                                    as_of_utc=now + timedelta(microseconds=1))
+        self.assertFalse(reserved_screenshots(view, excluded, camera, ref))
+        self.assertFalse(reserved_screenshots(view, later, camera, ref))
+        self.assertFalse(reserved_screenshots(view, audience, CameraContinuity(connected=True, session="other"), ref))
+        self.assertFalse(reserved_screenshots(view, audience, CameraContinuity(connected=False, session="desk-A"), ref))
+        same = self.capture(self.image, now)
+        repeated, = reserved_screenshots(self.store.snapshot(), audience, camera, ref)
+        self.assertEqual(repeated.knoxel_id, same)
+
+    def test_similar_images_have_one_recall_slot_but_two_distinct_reservations_survive(self) -> None:
+        self.open_visual_index()
+        now = vclock.utcnow()
+        camera = CameraContinuity(connected=True, session="desk-A")
+        audience = ShardContextRequest(companion_name="Lin", user_name="Rae", main_tick=4, as_of_utc=now)
+        first = self.capture(self.image, now)
+        ref = latest_screenshot(self.store.snapshot(), audience, camera)
+        extra, last = picture(50, tool=True), picture(80, tool=True)
+        middle = self.capture(extra, now)
+        latest = self.capture(last, now)
+        index = self.store.embedding_index
+        assert index.anchor is not None
+        with index.anchor:
+            index.anchor.executemany("insert into media_embeddings(profile, media_id, embedding) values (?, ?, ?)",
+                [(index.visual.profile, img.id, struct.pack("<ee", 1, 0)) for img in (self.image, extra, last)])
+        view = self.store.snapshot()
+        query = VisualQuery((first, middle, latest), audience, "What can you see?", (1, 0), frozenset(), camera)
+        self.assertEqual([i.knoxel_id for i in plan_observations(view, query)], [latest])
+        pins = reserved_screenshots(view, audience, camera, ref)
+        recalled = task_observation(view, middle, self.episode.scope, "desk", 2)
+        selected = merge_observations(view, pins, (recalled,), task=False)
+        self.assertEqual([i.knoxel_id for i in selected], [latest, first])
+        latest_ref, shard_ref = screenshot_pair(view, audience, camera, ref)
+        current_frame, cycle_frame = ChoiceView.preview_of(view, latest_ref), ChoiceView.preview_of(view, shard_ref)
+        request = CycleRequest(companion_name="Lin", user_name="Rae", cycle_time=now, latest_screenshot=ref,
+                               choice_view=current_frame, shard_view=cycle_frame)
+        encoded = request.model_dump_json()  # pm-lint: allow PM007 -- actual cycle inbox serialization boundary
+        work = start(CycleRequest.model_validate_json(encoded))
+        prefix = StoryPrefix(work, settings=RenderSettings(context_window=32768, input_fraction=.8,
+                                                         reserved_output_tokens=2048))
+        for turns in (prefix.turns, prefix.ask("Consider the evidence.")):
+            self.assertCountEqual(rendered_image_ids(turns), [current_frame.preview.id, cycle_frame.preview.id])
+        context = PublicContext(companion_name="Lin", user_name="Rae", observations=selected)
+        for key in (first, middle, latest):
+            context.revisions[key] = view.revisions[key]
+        images = resolve_public_images(self.store, context, [extra.tag])
+        self.assertEqual(len(context.picture_clusters), 1)
+        story = StoryRequest(companion_name="Lin", partner_name="Rae", character_card_story="A curious friend.",
+                             current_user_message="Look here " + extra.tag, images=images, public_context=context)
+        prompt = render_story(StoryRenderInput(story, load_prompts()), prefix.settings)
+        self.assertCountEqual(rendered_image_ids(prompt.turns), [last.id, self.image.id])
 
     def test_explicit_resume_requires_new_observation_even_without_an_instruction_change(self) -> None:
         batch = self.store.begin_batch("inspection")
@@ -154,10 +317,17 @@ class ObservationRecords(unittest.TestCase):
         self.assertEqual(preview.record_id, key)
         self.assertEqual(plan_observations(view, VisualQuery((key,), audience, "", (), frozenset(), current))[0].lane,
                          "current_observation")
+        pinned = task_observation(view, key, self.episode.scope, "desk", 2, camera=current, as_of=now)
+        self.assertEqual(pinned.lane, "current_observation")
+        expired = now + timedelta(minutes=BODY_VISION_MINUTES, seconds=1)
+        stale = task_observation(view, key, self.episode.scope, "desk", 2, camera=current, as_of=expired)
+        self.assertNotEqual(stale.lane, "current_observation")
         for camera in (CameraContinuity(connected=False, session="desk-A"),
                        CameraContinuity(connected=True, session="desk-B"),
                        CameraContinuity(connected=True, session="desk-A", changed_at=now + timedelta(seconds=1))):
             self.assertIsNone(ChoiceView.capture(view, audience, camera))
+            moved = task_observation(view, key, self.episode.scope, "desk", 2, camera=camera, as_of=now)
+            self.assertNotEqual(moved.lane, "current_observation")
 
     def test_archived_report_excludes_earlier_execution_even_when_its_pixels_rank_highest(self) -> None:
         self.open_visual_index()
@@ -196,8 +366,10 @@ class ObservationRecords(unittest.TestCase):
         self.assertFalse(task_observation_ids(view, RecordScope(reality_id=90), "desk", 2))
         receipt = TaskReceipt(workflow_name="inspection", run_id="desk", state="completed",
                               observation_ids=keys, observation_revision=2)
+        wrong = receipt.model_copy()
+        wrong.run_id = "wrong"
         with self.assertRaisesRegex(ValueError, "does not belong"):
-            build_public_context(self.store, ActionRequest(task_receipt=receipt.model_copy(update={"run_id": "wrong"}),
+            build_public_context(self.store, ActionRequest(task_receipt=wrong,
                 partner_name="Rae", stimuli=[Stimulus(knoxel_id=question.id, text=question.content, source="user_input")]))
         settings = RenderSettings(context_window=32000, input_fraction=0.8, reserved_output_tokens=4096)
         for task in (receipt, None):
@@ -215,7 +387,8 @@ class ObservationRecords(unittest.TestCase):
             images = writer_images(rendered.turns, scene.images)
             review = capture_claim_request("The panel looks red.", context, (), (), None, images)
             assert review is not None
-            frozen = ClaimRequest.model_validate_json(review.model_dump_json())
+            encoded = review.model_dump_json()  # pm-lint: allow PM007 -- replay the archived claim request
+            frozen = ClaimRequest.model_validate_json(encoded)
             self.assertEqual(rendered_image_ids([row.turn for row in frozen.snapshot().candidates]), (self.image.id,))
             self.assertEqual(frozen.images[0].image.data(), self.image.data())
             self.assertEqual(frozen.facts[frozen.images[0].number - 1].record_id, self.episode.id)

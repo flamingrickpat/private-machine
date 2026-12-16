@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 from pydantic import ValidationError
 
+from pm.context_render.budget import RequiredContextTooLarge
 from pm.context_render.compiler import BuiltPrompt, ExecutionBinding
 from pm.context_render.compiler.records import CommittedRecordKey, GrantedRecord
 from pm.context_render.compiler_trace import TraceStore
@@ -32,6 +33,7 @@ from workflows.main_cognition.needs_agent import (
     NEEDS_TASK,
     GroundedNeedsAnswer,
     assess_needs,
+    fit_needs_history,
     needs_snapshot,
 )
 from workflows.main_cognition.needs_contract import NeedAxis, NeedEvent, NeedsPacket
@@ -68,6 +70,43 @@ class NeedsStudyTests(unittest.TestCase):
         built = self.runtime.build(plan, needs_snapshot(self.packet))
         self.runtime.record_input(built, self.packet)
         return built
+
+    def test_only_optional_history_can_be_removed_before_a_needs_call(self) -> None:
+        original = StudyAgent.Needs.target().recipes()[0]
+        plan = self.runtime.candidate_plan(NEEDS_TASK, original.spec(), self.binding)
+        old = NeedEvent(record_id=41, revision=3, time=NOW, kind="speech", speaker="Jesse",
+                        text="An older uncredited topic. " * 4000, roots=[], axes=[])
+        latest = NeedEvent(record_id=43, revision=1, time=NOW, kind="speech", speaker="Spamuel",
+                           text="Which show was that?", roots=[], axes=[])
+        self.packet.events.extend((old, latest))
+        for event in (old, latest):
+            self.packet.granted.append(GrantedRecord(
+                key=CommittedRecordKey(ghost_id="2", record_id=event.record_id), revision=event.revision,
+                fingerprint=str(event.record_id), scope=RecordScope()))
+        fitted = fit_needs_history(plan, self.packet)
+        self.assertEqual(len(self.packet.events), 3)
+        self.assertEqual(fitted.omitted, 1)
+        self.assertEqual(fitted.events, [self.packet.events[0], latest])
+        self.assertEqual([g.key.record_id for g in fitted.granted], [42, 43])
+        self.assertEqual(fitted.eligible_ids, self.packet.eligible_ids)
+        built = self.runtime.build(plan, needs_snapshot(fitted))
+        self.runtime.record_input(built, fitted)
+        frozen = TraceStore(self.database, read_only=True).load(built.build_id).snapshot
+        self.assertEqual(needs_snapshot(fitted, captured=frozen), frozen)
+        self.assertIn("1 older context entries omitted", frozen.candidates[0].turn.content.text)
+        with self.assertRaises(ValidationError):
+            GroundedNeedsAnswer.model_validate_json(
+                '{"changes":[{"axis":"learning_growth","pressure":"eases","strength":"small",'
+                '"evidence_ids":[41],"reason":"A correction clarified the concert date."}]}',
+                context=fitted, strict=True)
+
+        # A larger NEW event still surfaces a real overflow, without a quiet omission.
+        self.packet.events[0] = NeedEvent(record_id=42, revision=2, time=NOW, kind="speech", speaker="Jesse",
+                                          text=old.text, roots=[42], axes=[NeedAxis.LEARNING_GROWTH])
+        oversized = fit_needs_history(plan, self.packet)
+        self.assertEqual(oversized.events, self.packet.events[:1])
+        with self.assertRaises(RequiredContextTooLarge):
+            self.runtime.build(plan, needs_snapshot(oversized))
 
     def test_instruction_edits_keep_the_entire_timeline_and_contract(self) -> None:
         target = StudyAgent.Needs.target()

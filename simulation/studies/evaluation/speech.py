@@ -231,7 +231,36 @@ def history_draft(trial: Trial, selected: MinecraftHistorySelection) -> Observat
     )
 
 
-def story_review(trial: Trial, raw: str) -> Observation:
+def _story_claim_input(scene: StoryRequest, raw: str, journal: Path) -> ClaimRequest | None:
+    """Keep the original writer's fitted evidence even when a control changes its answer."""
+    context = scene.public_context or story.review_context(scene)
+    report_path = journal.with_name("report.json")
+    images = ()
+    if report_path.is_file():
+        report = StoryReport.model_validate_json(report_path.read_bytes())
+        grant = StoryGradeRequest.from_report(scene, report)
+        final = report.attempts[-1] if report.attempts else None
+        review = final.review if final is not None else None
+        if review is not None and review.claim_build_id:
+            trace = TraceStore(journal, read_only=True)
+            saved = ClaimRequest.model_validate_json(trace.read_input(review.claim_build_id))
+            partner_request = scene.current_user_message and scene.current_message_speaker in ("", None, scene.partner_name)
+            if (saved.character != scene.companion_name or saved.draft != report.candidate
+                    or (partner_request and saved.question_id != scene.current_message_id)):
+                raise ValueError("The fitted claim input does not match the final Story answer and question.")
+            image_ids = {row.image.provenance.original_image_id or row.image.id for row in saved.images}
+            if image_ids != {image.id for image in grant.images}:
+                raise ValueError("The fitted claim input differs from the writer's recorded image grant.")
+            # Keep original clocks, attributed excerpts, captions and fitted pixels together.
+            return saved.model_copy(update={"invocation_id": uuid4().hex, "draft": raw})  # pm-lint: allow PM005 -- isolated draft mutation
+        images = tuple(preview_image(image, grant.rendered_image_sizes[image.id]) for image in grant.images)
+    # Greetings and older reports may have no claim build. Never reconstruct
+    # additional excerpts or pixels from the unselected lifetime catalog.
+    return capture_claim_request(raw, context, story.review_conversation(scene), (),
+                                 scene.minecraft_death_record_id, images)
+
+
+def story_review(trial: Trial, raw: str, journal: Path) -> Observation:
     path = trial.case.packet
     if path is None:
         return Observation.missing("Story claim review", "Original Story scene unavailable.")
@@ -239,18 +268,7 @@ def story_review(trial: Trial, raw: str) -> Observation:
     if sha256(body).hexdigest() != trial.case.key:
         raise ValueError("Story scene changed since selection.")
     scene = StoryRequest.model_validate_json(body)
-    context = scene.public_context or story.review_context(scene)
-    # A mutated draft still gets exactly the original writer's visual evidence.
-    # Prior trials with no recorded display grant remain text-only.
-    report_path = trial.output / "report.json"
-    images = ()
-    if report_path.is_file():
-        report = StoryReport.model_validate_json(report_path.read_bytes())
-        grant = StoryGradeRequest.from_report(scene, report)
-        images = tuple(preview_image(image, grant.rendered_image_sizes[image.id]) for image in grant.images)
-    request = capture_claim_request(
-        raw, context, story.review_conversation(scene), (), scene.minecraft_death_record_id, images
-    )
+    request = _story_claim_input(scene, raw, journal)
     if request is None:
         return Observation(
             endpoint="Story claim review",
@@ -427,7 +445,7 @@ def consume(agent: StudyAgent, trial: Trial, product: Product, raw: str, journal
             return claim_effect(trial, claim_decision(trial, product, raw, journal))
         if agent == StudyAgent.Story:
             validate(agent, trial, product, raw, journal)
-            return story_review(trial, raw)
+            return story_review(trial, raw, journal)
         raise ValueError(f"Unsupported speech handoff {agent}.")
     except (AnswerAttemptsExhausted, EmptyCompletionError, SpeechOutputError) as error:
         return Observation.missing("Speech handoff", f"No usable consumer answer ({type(error).__name__}).")

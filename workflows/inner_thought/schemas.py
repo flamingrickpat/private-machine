@@ -157,6 +157,14 @@ class FocusAdviceRequest(BaseModel):
     citable_ids: tuple[int, ...] = Field(description="Every record ID the advice may promote or reduce: the IDs this integration can cite.")
 
 
+class ReactionEvidence(BaseModel):
+    """Observations eligible for one particular action or speaker."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    expectation_id: int
+    observation_ids: tuple[int, ...]
+
+
 class GraphOutcomeRules(BaseModel):
     """Facts that the store owner of a graph outcome checks, supplied beside the integration request.
 
@@ -175,6 +183,8 @@ class GraphOutcomeRules(BaseModel):
                     "(pm.memory.evidence.OBSERVED_EVIDENCE_ROLES). Only these can resolve an expectation.")
     intention_ids: tuple[int, ...] = Field(
         description="IDs of the supplied active goals. An expectation may attach only these goals.")
+    reactions: tuple[ReactionEvidence, ...] = Field(default=(),
+        description="Per-forecast restrictions for reactions to specific actions or by specific people.")
 
 
 class IntegrationResult(BaseModel):

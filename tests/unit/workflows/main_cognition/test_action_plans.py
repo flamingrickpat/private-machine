@@ -3,6 +3,8 @@ import unittest
 
 from pydantic import ValidationError
 
+from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.structured import JsonOutputError, parse_response
 from pm.records.cycle_records import (
     ActionDecision,
     ActionPlan,
@@ -12,7 +14,7 @@ from pm.records.cycle_records import (
 from pm.records.workspace import ShardKey
 from workflows.interaction.schemas import InteractionDecision
 from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
-from workflows.main_cognition.phases.decide import decision_check, decision_sources
+from workflows.main_cognition.phases.decide import decision_check, decision_sources, retained_decision
 from workflows.main_cognition.phases.route import (
     action_dispatches,
     retained_route,
@@ -25,6 +27,12 @@ from workflows.main_cognition.schemas import (
     RouteAnswer,
     RouteCheck,
 )
+
+
+def misplaced(plan: ActionPlan, ids: str) -> str:
+    """Insert a raw answer_ids field into an otherwise valid serialized plan."""
+    encoded = plan.model_dump_json()  # pm-lint: allow PM007 -- test the model's wire format
+    return '{"answer_ids":' + ids + ',' + encoded.removeprefix("{")
 
 
 class ActionPlanTests(unittest.TestCase):
@@ -46,6 +54,93 @@ class ActionPlanTests(unittest.TestCase):
                 self.assertEqual(saved.text, plan.action)
                 self.assertEqual(ActionDecision.model_validate_json(saved.model_dump_json()).plan, plan)  # pm-lint: allow PM007 -- verify the encoded decision contract
             self.assertFalse(schema.model_validate_json('{"plans":[]}', context=self.check).variants)
+
+    def test_one_misplaced_question_list_preserves_the_whole_decision(self) -> None:
+        self.check.eligible_answer_ids = frozenset({7, 12})
+        plan = self.bluff.model_dump_json()  # pm-lint: allow PM007 -- submit an otherwise valid plan
+        for schema in (DecisionAnswer, InteractionDecision):
+            for ids in ("[]", "[12]", "[12,7]"):
+                outer = f'{{"plans":[{plan}],"answer_ids":{ids}}}'
+                nested = misplaced(self.bluff, ids)
+                expected = parse_response(outer, schema, validation_context=self.check)
+                self.assertEqual(expected.plans, (self.bluff,))
+                for raw in (f'{{"plans":[{nested}]}}', f'{{"plans":[{nested}],"answer_ids":{ids}}}'):
+                    with self.subTest(schema=schema.__name__, raw=raw):
+                        self.assertEqual(parse_response(raw, schema, validation_context=self.check), expected)
+                        error = AnswerAttemptsExhausted(raw, "wording", samples=[raw])
+                        self.assertEqual(retained_decision(schema, error, self.check), expected)
+
+    def test_only_plan_keeps_its_guidance_even_when_answer_ids_are_repeated(self) -> None:
+        self.check.eligible_answer_ids = frozenset({12})
+        guidance = '"guidance_disposition":"suspend","guidance_reason":"Jesse wants quiet company."'
+        plan = self.candid.model_dump_json()  # pm-lint: allow PM007 -- reproduce the wire placement of the decision
+        expected = parse_response(f'{{"plans":[{plan}],"answer_ids":[12],{guidance}}}',
+                                  InteractionDecision, validation_context=self.check)
+        self.assertEqual(expected.guidance_disposition, "suspend")
+        self.assertEqual(expected.guidance_reason, "Jesse wants quiet company.")
+        for nested_ids, outer_ids in (('', ',"answer_ids":[12]'), (',"answer_ids":[12]', ''),
+                                      (',"answer_ids":[12]', ',"answer_ids":[12]')):
+            nested = plan[:-1] + f',{guidance},"explicit_workflow_request":false{nested_ids}}}'
+            raw = f'{{"plans":[{nested}]{outer_ids}}}'
+            with self.subTest(raw=raw):
+                self.assertEqual(parse_response(raw, InteractionDecision, validation_context=self.check), expected)
+                error = AnswerAttemptsExhausted(raw, "wording", samples=[raw])
+                self.assertEqual(retained_decision(InteractionDecision, error, self.check), expected)
+                with self.assertRaises(JsonOutputError):
+                    parse_response(raw, DecisionAnswer, validation_context=self.check)
+                self.assertFalse(retained_decision(DecisionAnswer, error, self.check).plans)
+
+    def test_misplaced_choices_cannot_grant_task_authority_or_override_another_choice(self) -> None:
+        plan = self.candid.model_dump_json()  # pm-lint: allow PM007 -- vary only the misplaced decision fields
+        for inner, outer in (
+            ('"explicit_workflow_request":true', ''),
+            ('"explicit_workflow_request":0', ''),
+            ('"explicit_workflow_request":false', ',"explicit_workflow_request":true'),
+            ('"guidance_disposition":"suspend","guidance_reason":"Quiet."', ',"guidance_disposition":"follow"'),
+            ('"guidance_disposition":"decline","guidance_reason":"Quiet."', ',"guidance_reason":"Different."'),
+            ('"guidance_reason":"Quiet."', ''),
+            ('"guidance_disposition":"unknown"', ''),
+        ):
+            for ids in ('', ',"answer_ids":[]'):
+                nested = plan[:-1] + ',' + inner + ids + '}'
+                raw = f'{{"plans":[{nested}],"answer_ids":[]{outer}}}'
+                with self.subTest(raw=raw):
+                    with self.assertRaises(JsonOutputError):
+                        parse_response(raw, InteractionDecision, validation_context=self.check)
+                    error = AnswerAttemptsExhausted(raw, "invalid", samples=[raw])
+                    self.assertFalse(retained_decision(InteractionDecision, error, self.check).plans)
+
+    def test_ambiguous_or_unlisted_answers_require_another_sample(self) -> None:
+        self.check.eligible_answer_ids = frozenset({1, 12})
+        nested = misplaced(self.candid, "[12]")
+        invalid = [
+            f'{{"plans":[{nested},{nested}]}}',
+            f'{{"plans":[{nested}],"answer_ids":[]}}',
+            f'{{"plans":[{nested}],"answer_ids":[1]}}',
+            '{"plans": [bad], "answer_ids": []}',
+        ]
+        for ids in ('null', '12', '"12"', '[99]', '[true]', '["12"]', '[12.0]', '[12,99]',
+                    '[12],"explicit_workflow_request":true', '[12],"guidance_disposition":"suspend"'):
+            invalid.append('{"plans":[' + misplaced(self.candid, ids) + ']}')
+        for raw in invalid:
+            with self.subTest(raw=raw):
+                with self.assertRaises(JsonOutputError):
+                    parse_response(raw, InteractionDecision, validation_context=self.check)
+                error = AnswerAttemptsExhausted(raw, "invalid", samples=[raw])
+                self.assertFalse(retained_decision(InteractionDecision, error, self.check).plans)
+
+    def test_moving_question_ids_cannot_supply_missing_evidence_or_deception_authority(self) -> None:
+        self.check.eligible_answer_ids = frozenset({12})
+        plan = self.bluff.model_dump_json()  # pm-lint: allow PM007 -- preserve deliberate deception evidence
+        with self.assertRaises(ValidationError):
+            parse_response(f'{{"plans":[{plan}]}}', DecisionAnswer, validation_context=self.check)
+        raw = '{"plans":[' + misplaced(self.bluff, "[12]") + ']}'
+        for change in ({"evidence_ids": frozenset({7})}, {"recipient": "Frank"}, {"known_fact_ids": frozenset({12})}):
+            check = self.check.model_copy(update=change)
+            with self.assertRaises(ValidationError):
+                parse_response(raw, InteractionDecision, validation_context=check)
+            error = AnswerAttemptsExhausted(raw, "invalid", samples=[raw])
+            self.assertFalse(retained_decision(InteractionDecision, error, check).plans)
 
     def test_routing_can_assess_the_move_without_being_given_the_deception_label(self) -> None:
         direction = self.bluff.private_description(include_deception=False)

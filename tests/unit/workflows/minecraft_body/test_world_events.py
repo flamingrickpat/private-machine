@@ -11,8 +11,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from pm import vclock
 from pm.bus.bus import BusSystem
 from pm.bus.envelopes import Envelope, new_envelope
+from pm.context_render.recent_experience import recent_experience
+from pm.context_render.window import ShardContextRequest
 from pm.host.application import Application
 from pm.memory.store import MemoryStore
 from pm.records.cycle_records import StimulusGroup
@@ -20,6 +23,7 @@ from pm.records.cycle_state import CycleState, PersonaConfig
 from pm.records.global_workspace import GwtTurnRecord
 from pm.records.workspace import ShardKey
 from pm.runs.run_receipt import ManagedRunReceipt
+from pm.runs.supervisor import ManagedRunSupervisor
 from pm.vclock import VirtualClock
 from tests.support import ManualClock, Recorder
 from workflows.cognitive_control.host import CognitiveControl
@@ -27,6 +31,7 @@ from workflows.cognitive_control.schemas import WaitRequest
 from workflows.main_cognition.cycle_work import CycleRequest
 from workflows.main_cognition.phases.intake import group_key
 from workflows.main_cognition.schemas import Stimulus
+from workflows.minecraft_body.capabilities import CapabilitySnapshotOwner
 from workflows.minecraft_body.mcp_client import (
     MinecraftTransport,
     MinecraftTransportSettings,
@@ -38,6 +43,8 @@ from workflows.minecraft_body.world_events import (
     world_conditions,
 )
 from workflows.minecraft_body.world_text import (
+    BodyReading,
+    StopObservation,
     WorldCamera,
     WorldItem,
     WorldObservation,
@@ -141,6 +148,50 @@ class WorldEventTests(unittest.TestCase):
         self.assertEqual(self.module.last_probe_wall_time, last_read)
         self.assertEqual(self.module.next_tick_seconds, 120)
         self.assertFalse(self.module.journal.exists())
+
+    def test_thought_keeps_the_world_time_when_a_reading_ages(self) -> None:
+        received = datetime(2026, 12, 16, 11, 47, 57, tzinfo=UTC)
+        measured = datetime(2026, 6, 8, 11, 19, 37, tzinfo=UTC)
+        clock = VirtualClock(measured)
+        self.addCleanup(vclock.install, vclock.active())
+        vclock.install(clock)
+        self.world.player.is_day = False
+        transport = self.module.transport
+        transport.latest = BodyReading.capture(observed_at=received, observation=self.world)
+        transport.connected = True
+        transport.view_changed_at = received
+        clock.set(measured + timedelta(minutes=5))
+        supervisor = ManagedRunSupervisor(self.ghost, runtime_root=Path(self.tmp.name), clock=time.monotonic,
+                                           workflows={})  # pm-lint: allow PM005 -- no managed workflows running
+        capabilities = CapabilitySnapshotOwner(self.ghost, supervisor, self.app,
+            endpoint=transport.settings.endpoint, transport=transport).snapshot()
+        audience = ShardContextRequest(companion_name="Spamuel", user_name="Jesse",
+                                       as_of_utc=vclock.utcnow(), main_tick=None)
+        thought = recent_experience(self.ghost.snapshot(), audience, include_thoughts=False,
+                                    body_summary=capabilities.passive_body_summary())
+        self.assertIn("11:24:37 Body context", thought.text)
+        self.assertIn(measured.isoformat(), thought.text)
+        self.assertIn("Nighttime in Minecraft.", thought.text)
+        self.assertNotIn(received.isoformat(), thought.text)
+        self.assertEqual(capabilities.minecraft.observed_at, measured)
+        self.assertEqual(transport.latest.observed_at, received)
+        assert capabilities.camera is not None
+        self.assertEqual(capabilities.camera.changed_at, received)
+        stop = StopObservation(run_id="stop", epoch=1, acknowledged_at=received, reading=transport.latest)
+        saved = StopObservation.model_validate_json(stop.model_dump_json())  # pm-lint: allow PM007 -- replay a saved stop receipt
+        self.assertEqual(saved.reading.observed_at, received)
+        self.assertIn(measured.isoformat(), saved.description())
+        self.assertNotIn(received.isoformat(), saved.description())
+
+    def test_live_and_legacy_body_readings_retain_the_original_measurement(self) -> None:
+        received = datetime(2026, 12, 16, 11, 47, 57, tzinfo=UTC)
+        self.addCleanup(vclock.install, vclock.active())
+        vclock.install(None)
+        self.world.player.alive = False
+        live = BodyReading.capture(observed_at=received, observation=self.world)
+        legacy = BodyReading(observed_at=received, observation=self.world)
+        self.assertEqual(live.summary(), legacy.summary())
+        self.assertIn(received.isoformat(), live.summary())
 
     def test_stop_cancels_a_probe_queued_behind_a_body_command(self) -> None:
         transport = self.module.transport

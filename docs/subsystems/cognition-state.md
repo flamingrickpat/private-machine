@@ -108,6 +108,23 @@ The next review still needs to see speech 2. [The accepted cycle][pm.records.cyc
 | `interval_reviewed_through` | Locate the historical scene for Story. |
 
 Only acceptance advances the review. The first cycle establishes a starting point.
+If an answer arrives during a slow appraisal, the [needs guard][workflows.main_cognition.needs_history.guard_needs_record]
+can accept the unchanged question and the pending speaker's original purpose. The next interval records how
+the move ended. A corrected question, a changed source or a separate requirement for an exact delivery state
+can still invalidate the calculation.
+
+The same distinction applies when a tool finishes during appraisal. Suppose Spamuel decides to check a
+sign. The [purpose he selected][workflows.main_cognition.needs_history.capture_purpose_source] stays true
+even if the worker later fails to reach the sign. Only a separate observation can establish what it said.
+The [guidance check][workflows.main_cognition.host.guard_guidance] preserves the original request and
+any run identity already known to the reader. A reader that also needs the actual result still has to
+pass that independent check.
+
+The [run supervisor][pm.runs.supervisor.ManagedRunSupervisor] records completion, publication and
+acknowledgement separately. Repeating the same terminal status for the same action and execution
+leaves the action revision unchanged. Resuming the task starts a new execution, so its result matters
+even when it ends the same way.
+
 For an old checkpoint with just the ID, the first review uses the sequence of that ID. A lower ID that already arrived before the old review can appear once more during this transition.
 
 **Attribution.** A goal changes by appending a successor with a new id, and an action records the intention ids that were active at its commit.
@@ -117,6 +134,11 @@ An action's `intention_ids` are all active goals at its commit, not the one goal
 Observed in the B07 live gate (Part B): a fast-path reply chosen under "Finish the winter-sea story with Jesse this week" while the next main turn completed that goal reached the following real turn's appraise and goals prompts under that text, marked "since completed", and that turn moved the frontier past the reply.
 
 ## Choosing an effect and checking the result
+
+An action can propose a prediction before the action reaches anyone. A reply that gets cancelled cannot earn
+credit for Jesse's next message. Once the action takes effect, a later observation must be attributable to
+that action before an expectation can count as supported. A historical link to an earlier expectation can
+still explain an old thought after that expectation has been replaced.
 
 An [action plan][pm.records.cycle_records.ActionPlan] keeps the situation as the companion understands it, the proposed move, its intended effect and its evidence together.
 Walking to the shore may make it possible to check on a crowd. The walk alone leaves the crowd's location open.

@@ -13,6 +13,7 @@ completed agent report never runs the agent's tools again.
 from __future__ import annotations
 
 import asyncio
+from abc import ABC, abstractmethod
 from collections.abc import Sequence
 import json
 from threading import Event
@@ -53,6 +54,14 @@ class JsonOutputError(ValueError):
     """The model answer does not contain one valid JSON object."""
 
 
+class JsonInputCheck(BaseModel, ABC):
+    """A validation context that must see the submitted fields before schema repair drops unknown keys."""
+
+    @abstractmethod
+    def prepare_fields(self, fields: dict[str, JsonValue], schema: type[BaseModel]) -> None:  # pm-lint: allow PM004 -- raw model JSON before validation
+        """Normalize only fields owned by the requested answer schema or raise JsonOutputError for a retry."""
+
+
 class ModelFormatError(JsonOutputError):
     """Repair history exhausted the input budget before a valid answer."""
 
@@ -90,18 +99,29 @@ def extract_json(text: str) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- 
         raise JsonOutputError("The model returned invalid JSON.") from error
 
 
-def parse_response(raw: str, schema: type[T], *, validation_context: BaseModel | None = None) -> T:
-    schema_decoder = TypeAdapter(dict[str, JsonValue] | bool)
+def parse_response(raw: str, schema: type[T], *, validation_context: BaseModel | None = None,
+                   require_valid_json: bool = False) -> T:
+    """Keep submitted fields available to decision checks before schema repair can discard them."""
+    syntax_error: JsonOutputError | None = None
+    try:
+        fields = extract_json(raw)
+    except JsonOutputError as error:
+        # A repair can discard the requested action and keep a trailing fragment.
+        if require_valid_json or isinstance(validation_context, JsonInputCheck):
+            raise
+        syntax_error = error
+        extracted = raw
+    else:
+        if isinstance(validation_context, JsonInputCheck):
+            validation_context.prepare_fields(fields, schema)
+        if require_valid_json:
+            return schema.model_validate(fields, context=validation_context)
+        extracted = json.dumps(fields)  # pm-lint: allow PM007 -- schema repair library accepts JSON text
+    schema_decoder: TypeAdapter[dict[str, JsonValue] | bool] = TypeAdapter(dict[str, JsonValue] | bool)  # pm-lint: allow PM004 -- JSON Schema input to json_repair
     try:
         repair_schema = schema_decoder.validate_python(schema.model_json_schema())
     except ValidationError as error:
         raise InternalResponseSchemaError(f"Invalid internal response schema: {schema.__name__}.") from error
-    syntax_error: JsonOutputError | None = None
-    try:
-        extracted = json.dumps(extract_json(raw))  # pm-lint: allow PM007 -- schema repair library accepts JSON text
-    except JsonOutputError as error:
-        syntax_error = error
-        extracted = raw
     try:
         payload = json_repair.loads(extracted, schema=repair_schema)
     except SchemaDefinitionError as error:
@@ -125,7 +145,7 @@ def parse_response(raw: str, schema: type[T], *, validation_context: BaseModel |
 
 
 def complete_json(session: ModelSession, messages: Sequence[TurnInput], schema: type[T], *,
-                  validation_context: BaseModel | None = None,
+                  validation_context: BaseModel | None = None, require_valid_json: bool = False,
                   initial: InitialResponse | None = None, initial_problem: str = "", cancel: Event | None = None,
                   settings: GenerationSettings = GenerationSettings(), budget: SampleBudget | None = None) -> T:
     """Validate samples against one decision budget. A caller-supplied budget includes its initial sample."""
@@ -159,7 +179,8 @@ def complete_json(session: ModelSession, messages: Sequence[TurnInput], schema: 
             raise
         initial = None
         try:
-            return parse_response(raw, schema, validation_context=validation_context)
+            return parse_response(raw, schema, validation_context=validation_context,
+                                  require_valid_json=require_valid_json)
         except (JsonOutputError, ValidationError) as error:
             diagnostic = corrections.record_rejection(schema.__name__, format_error(error))
             rejected.append(raw)

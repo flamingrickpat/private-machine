@@ -1,9 +1,60 @@
 """Exercise the process-local body reservation and command locks."""
+import asyncio
 import threading
 import unittest
 
+from pm.context_render.turns import Role
 from pm.host.durable_files import BodyBusy
+from pm.host.mcp_listeners import serve_services
+from workflows.dialogue_assistant.schemas import (
+    AssistantFunctionCall, AssistantMessage, AssistantRequest, AssistantToolCall, McpEndpoint,
+)
+from workflows.dialogue_assistant.steps import execute_tool_calls
 from workflows.minecraft_body.lease import BodyEpoch, BodyLeases, StaleEpoch
+from workflows.minecraft_body.mcp_client import BODY_TOOL, MinecraftTransport, MinecraftTransportSettings
+from workflows.minecraft_body.observation import MinecraftObservation
+from workflows.public_speech.claim_review import capture_claim_request
+from workflows.public_speech.public_context import PublicContext
+
+
+class ObservationLeaseTests(unittest.IsolatedAsyncioTestCase):
+    async def read_once(self, leases: BodyLeases, endpoint: str) -> None:
+        async with leases.observation(endpoint, wait_seconds=1):
+            with self.assertRaises(BodyBusy), leases.command(endpoint, wait=False):
+                self.fail("A concurrent command displaced the read.")
+
+    async def test_short_command_can_finish_while_observation_waits_on_the_same_loop(self) -> None:
+        leases = BodyLeases()
+        endpoint = "http://localhost:6767/mcp"
+        with leases.command(endpoint):
+            task = asyncio.create_task(self.read_once(leases, endpoint))
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+        await task
+        with leases.command(endpoint, wait=False):
+            self.assertTrue(task.done())
+
+    async def test_local_contention_is_a_typed_mcp_failure_without_a_world_read(self) -> None:
+        transport = MinecraftTransport(MinecraftTransportSettings(), None, leases=BodyLeases())
+        public = PublicContext(companion_name="Spamuel", user_name="Jesse")
+        request = AssistantRequest(companion_name="Spamuel", partner_name="Jesse", current_user_message="Look now.",
+                                   tool_grant=[BODY_TOOL], public_context=public)
+        function = AssistantFunctionCall(name=BODY_TOOL, arguments='{"include_ground":true}')
+        call = AssistantMessage(role=Role.Assistant, tool_calls=[AssistantToolCall(id="look", function=function)])
+        with serve_services({"observation": MinecraftObservation(transport).server()}, loopback_only=True) as listeners:  # pm-lint: allow PM005 -- scoped listener by service name
+            server = McpEndpoint(url=listeners["observation"]["url"], provides_observations=True)
+            with transport.leases.command(transport.settings.endpoint):
+                result = await execute_tool_calls(call, request, [server])
+        receipt, = result.receipts
+        message, = result.messages
+        self.assertFalse(receipt.succeeded)
+        self.assertIsNone(receipt.observation)
+        self.assertIn("locally", message.content)
+        review = capture_claim_request("The rain stopped the reading.", public, [], [receipt.evidence()], None)
+        assert review is not None
+        self.assertIn("locally", review.facts[0].text)
+        self.assertFalse(review.fresh_observation)
+        self.assertIsNone(transport.latest)
 
 
 class BodyLeaseTests(unittest.TestCase):

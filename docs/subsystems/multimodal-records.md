@@ -95,8 +95,8 @@ The latest eligible body picture can already appear while its embedding is pendi
 Historical search uses the reply planner's existing text query and measures cosine similarity against the permitted pictures.
 The planner ranks up to 48 candidates for average-linkage clustering. It scores cuts of the cosine distance matrix by silhouette.
 When the current picture and the best historical match are farther apart than a typical pair, the cut must keep them separate.
-One representative per group normally suffices. A comparison can retain an extra nearly identical view when a small region has changed substantially.
-This catches some movement that a whole-image vector misses. It cannot identify what moved.
+Recall keeps one picture per group. A reserved view already represents its group.
+Two distinct reserved views survive even when they belong to the same group.
 
 ## Prompt encoding
 
@@ -109,13 +109,13 @@ The final [`encode_messages`][pm.llm.multimodal.encode_messages] step rejects un
 ### Story and Assistant allowances
 
 Each writer fits its actual turns with `ImageBudget` in `pm/context_render/images.py`.
-It prioritizes current uploads, then fresh observations, then older evidence.
+It reserves space for the [cycle and writer views](#visual-observations), then fits current uploads and other evidence.
 Current uploads share the allowance so that a large first picture leaves room for the others.
 The whole request can include up to eight distinct pictures.
 Story normally shares five percent of its input allowance across up to four tool pictures.
 The unused space remains available to text. When the partner supplies pictures, Story prioritizes them and uses the larger upload allowance.
 That allowance and the Assistant allowance are the smaller of 4,096 tokens and a quarter of the input after reserves.
-Assistant accepts up to two tool pictures.
+Assistant accepts up to two additional tool pictures alongside its reserved views.
 
 Pillow keeps the aspect ratio and limits the longer edge to 768 pixels.
 The writer can try 512, 384 and 256 pixels when context is tight.
@@ -130,7 +130,9 @@ The normal 1.5 safety factor applies to both text and pictures.
 | 3840 by 2160 in a tight prompt | 256 by 144 | 150 |
 
 The bytes accepted by memory stay unchanged. A prompt preview has its own digest and a link to the stored image.
-If a picture cannot fit even at the smallest size, the writer receives a labeled written description when one is available.
+If an optional picture cannot fit even at the smallest size, the writer receives a labeled written description when one is available.
+The two reserved views may exceed the usual visual share by the cost of their smallest previews.
+The writer trims optional text and checks the actual attachments before sending. If required content alone exceeds the input ceiling, fitting fails.
 The system instruction changes with the actual attachments on each call, including after a tool returns.
 With pictures the speaker can describe visible details. With text alone the speaker can report descriptions and memories without claiming direct sight.
 The claim reviewer receives the displayed bytes and written fallback evidence. A review cannot silently replace a preview with a full-size original.
@@ -168,8 +170,21 @@ The speaker needs no knowledge of the producer's service or file format.
 A camera connected to a robot and an uploaded picture use the same tag resolver.
 
 A completed task pins a record from its own run, instruction revision, execution epoch and scope.
-Ordinary replies freeze the latest permitted body reading at reply planning, within five minutes of the captured world clock.
-They keep that selection across retries. The shard has no live pointer to a camera.
+At main intake, every workspace shard receives the same `latest_screenshot` reference from the cycle's own memory snapshot.
+It holds a record ID, revision and image ID. Ordinary attention can still select other pictures.
+The [capture selector][pm.memory.observations.latest_screenshot] compares original tool pictures from
+both direct camera checks and workflow observations in the connected session. A later task report
+can describe the same picture without moving its capture time forward.
+A fast turn refreshes the conversation while preserving the previous main cycle's picture.
+The main story prefix includes the cycle preview. Fast choice and routing add the latest distinct preview from their own snapshot.
+These previews use a 384-pixel maximum edge and carry the original capture time.
+At writer preparation the fast path checks the live camera again. Only the additional authorized camera record can extend the choice's evidence this way.
+The writer checks the session and scope, keeps both distinct frames and shows identical pixels once. Retries reuse this selection.
+
+`BODY_ACTIVE_MINUTES` in `pm/shard_constants.py` reserves pictures for 60 world minutes after the last visible body activity in the connected session.
+At five times normal speed that is 12 real minutes.
+`BODY_VISION_MINUTES` limits present-tense claims to five world minutes. A change of viewpoint ends that permission sooner.
+For example, after a turn the writer can still describe a tree seen in the cycle picture without claiming the tree is in front of the camera now.
 An older frame can still answer a question through semantic retrieval.
 Older callers without a visual plan can use a selected record or a matching view from the preceding 24 hours.
 Story places the picture in a dated user turn with the source record ID. A later report cannot renew the time of a capture.

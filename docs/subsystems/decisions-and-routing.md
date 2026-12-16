@@ -93,10 +93,14 @@ The route prompt holds every capability, Minecraft, task, and presentation rule 
 It tells the model to keep the intent and the attitude of the decision.
 A tool workflow reads its task from `arguments.instructions`, so the route writes the task there.
 The [`tool_call`](../workflows/tool-call.md) workflow is the exception: its goal is the decision text itself.
+
 For a workflow in `DECISION_GOAL_WORKFLOWS` of the route phase, [`decision_goal_arguments`][workflows.main_cognition.phases.route.decision_goal_arguments] removes routed `instructions`.
 Other arguments, such as a short `tool_goal`, stay.
 The MCP tool list is in the `tool_call` workflow description. Only the route prompt shows that description.
 The decide prompt never names a tool.
+
+When a management action specifies a run revision or the source of a change, a JSON boolean cannot stand in for either identifier. This check also applies when the router revisits earlier answers after exhausting its retries.
+When Minecraft's own events prompt a fresh independent task, both a direct start and a start through SelfManagement keep the reply correlation while dropping the previous task's request and source ID.
 
 The answer is a [`RouteAnswer`][workflows.main_cognition.schemas.RouteAnswer].
 Validation rejects an unknown action type, an unavailable workflow, and an invalid Sleep duration.
@@ -172,7 +176,18 @@ Expectations with the same remaining stimuli share one story-framed call that ra
 - The status is `supported` at a fulfillment of `EXPECTATION_SUPPORTED`, `contradicted` for a direct stimulus that scores at or below `EXPECTATION_CONTRADICTED`, and else `pending`.
 
 The appraisal prompt reads the outcomes in story words.
-The commit stores the new fulfillment, the status, the check, and the rated stimulus ids on each checked record, also when nothing moved ([`apply_expectation_outcomes`][workflows.main_cognition.host.apply_expectation_outcomes]). A concurrent change of a checked record aborts the cycle; the retried cycle reads fresh state, so an expectation the private loop resolved meanwhile is not offered again.
+For each prediction still open at commit, [main cognition][workflows.main_cognition.host.apply_expectation_outcomes]
+stores the fulfillment, status, check and rated stimulus IDs even when fulfillment stayed the same.
+
+Jesse might send a clear answer while main cognition is still assessing her earlier hint. If private
+thought has already resolved the prediction, [the host checks the resolution][workflows.main_cognition.expectations.concurrent_resolution]
+before writing. An undecided assessment can coexist with the later answer. A definite assessment must
+agree on the verdict and the observations. The private resolution stays authoritative and the original
+appraisal keeps its own evidence. The commit journal records `retained_private_resolutions` and
+`expectation_checks` so recovery preserves the accepted result and an investigator can inspect both readings.
+
+A changed prediction, corrected observation, competing verdict or separate decision that still needs
+the old prediction to be open requires a fresh cycle.
 
 One limit remains: a task event that is sent again arrives as a new record with the same meaning, so the counted list does not recognize it.
 

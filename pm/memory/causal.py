@@ -115,6 +115,7 @@ class LedgerMembership:
     head_ids: set[int]
     ticks: set[int]
     lifecycle: dict[int, dict[str, JsonValue]]  # pm-lint: allow PM004 -- record metadata changes indexed by ID and field
+    lifecycle_sequences: dict[int, int]  # pm-lint: allow PM004 -- latest applied lifecycle sequence by record ID
 
 
 class CausalHistory(BaseModel):
@@ -183,6 +184,9 @@ class CausalHistory(BaseModel):
         publications = self.published_replies()
         published_by_ack = {item.acknowledgement_commit_id: item.publication_commit_id
                             for item in publications}
+        deliveries = {publication: self.transactions[ack] for ack, publication in published_by_ack.items()}
+        restarts = [item.sequence for item in self.transactions.values()
+                    if item.manifest.get("operation") == "discard_on_restart"]
         expanded: set[str] = set()
 
         def admit(commit_id: str) -> None:
@@ -197,9 +201,16 @@ class CausalHistory(BaseModel):
                 if key in published_by_ack:
                     accepted.add(published_by_ack[key])
                     continue
-                pending.extend(transaction.dependencies)
-                if transaction.authority is not None:
-                    pending.append(transaction.authority)
+                # Older journals can cite the publisher directly when reading
+                # a retained observation after restart. Follow its delivery on
+                # that edge only. A pre-restart read can still admit the draft.
+                for parent in (*transaction.dependencies, *([transaction.authority] if transaction.authority else [])):
+                    delivery = deliveries.get(parent)
+                    if delivery is not None and any(delivery.sequence < restart < transaction.sequence
+                                                    for restart in restarts):
+                        pending.append(delivery.commit_id)
+                    else:
+                        pending.append(parent)
 
         for transaction in self.transactions.values():
             if transaction.main:
@@ -264,6 +275,7 @@ class CausalHistory(BaseModel):
         heads = set(ids)
         ticks = set(self.baseline_ticks)
         lifecycle: dict[int, dict[str, JsonValue]] = {}  # pm-lint: allow PM004 -- retained metadata changes indexed by record ID and field
+        lifecycle_sequences: dict[int, int] = {}  # pm-lint: allow PM004 -- latest applied lifecycle sequence by record ID
         for transaction in self.transactions.values():
             if transaction.commit_id not in accepted:
                 continue
@@ -279,9 +291,10 @@ class CausalHistory(BaseModel):
                 if is_published and key not in ids:
                     continue
                 lifecycle.setdefault(key, {}).update(fields)
+                lifecycle_sequences[key] = transaction.sequence
             if transaction.main or transaction.manifest.get("gwt"):
                 ticks.add(transaction.tick_id)
-        return LedgerMembership(tuple(ids), heads, ticks, lifecycle)
+        return LedgerMembership(tuple(ids), heads, ticks, lifecycle, lifecycle_sequences)  # pm-lint: allow PM005 -- overlays keyed by record ID
 
     def producers(self) -> dict[int, str]:
         """Map each appended record to its single creating transaction."""

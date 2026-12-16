@@ -43,11 +43,12 @@ from pm.constants import (
 )
 from pm.context_render.story import fill_story_names
 from pm.records.codelet_records import CodeletRegistryState, CodeletRuntimeState
-from pm.records.mental_state import FullMentalState
+from pm.records.mental_state import FullMentalState, StateNeeds
 from pm.utils import yaml_util
 
 from workflows.main_cognition.codelet_pathways import CodeletActivation, get_codelet_pathways
 from workflows.main_cognition.codelet_percepts import CodeletFamily
+from workflows.main_cognition.needs_contract import SUPPLIES
 from workflows.main_cognition.schemas import ActivationScore, PathwayBoost
 
 #: The shipped definitions of the companion codelets.
@@ -132,10 +133,19 @@ def fill(text: str, companion_name: str, entity_name: str) -> str:
 # ---- state match ----------------------------------------------------------
 
 def _supply_pressure(state: FullMentalState) -> float:
-    """Return the most pressing need: 1 minus the lowest supply need, or the closeness drive."""
+    """Track overall unmet demand while preserving an urgent shortage.
+
+    The mean lets each sensed supply move the family even when another stays
+    neutral. Scale the lowest supply from neutral to empty on the same axis
+    as loneliness. Closeness and boredom are already drives.
+    """
     needs = state.state_needs
-    supplies = [value for name, value in needs.model_dump().items() if name != "closeness_need"]
-    return max(1.0 - min(supplies), needs.closeness_need, state.state_emotions.boredom)
+    positions = StateNeeds.get_vector_positions()
+    levels = needs.to_vector()
+    supplies = [levels[positions[axis]] for axis in SUPPLIES]
+    demand = 1.0 - sum(supplies) / len(supplies)
+    shortage = 1.0 - 2.0 * min(supplies)
+    return max(demand, shortage, needs.closeness_need, state.state_emotions.boredom)
 
 
 #: How strongly the mental state calls for each family, in [0, 1].

@@ -28,6 +28,7 @@ from workflows.minecraft.host import MinecraftContextOwner
 from workflows.minecraft.schemas import BodyRoleResult, MinecraftRequest, render_goal
 from workflows.minecraft.execution_contracts import UncertainWorldEffect
 from workflows.minecraft.goal_handoff import GoalHandoffRequest, parse_goal_report
+from workflows.minecraft.goal_site import site_summary
 from workflows.minecraft.steps import build_world
 from workflows.minecraft_body.gateway import BodyGateway, READ_TOOLS
 from workflows.minecraft_body.episode_artifact import write_episode_world
@@ -311,6 +312,10 @@ def play_goal(context: RoleContext, request: MinecraftRequest) -> BodyRoleResult
                     attempt += 1
             accepted = evidence.verified()
             summary = outcome.summary
+            checks = site_summary(handoff.journal)
+            if checks:
+                status = "Goal checks passed." if accepted else "Goal incomplete."
+                summary += f"\n{status} {checks}"
             gateway.instruction = request.goal
             gateway.revision = ending["revision"]
             final = gateway.call("minecraft_observe", {"include_image": False}, close=True)

@@ -22,6 +22,7 @@ from pydantic import (
 )
 
 from pm.constants import CODELET_BUDGET_DEFAULT, CODELET_BUDGET_MAX, DECISION_VARIANTS, EXPECTATION_COUNT
+from pm.llm.structured import JsonInputCheck, JsonOutputError
 from pm.records.mental_state import AppraisalGeneral, AppraisalSocial, FullMentalState, StateEmotions, StateNeeds
 from pm.records.codelet_records import StructureRelation
 from pm.records.cycle_records import ActionDecision, ActionPlan, StimulusGroup
@@ -32,6 +33,7 @@ from pm.records.base import RecordScope
 from workflows.cognitive_control.schemas import FocusProposal, FocusState, WaitRequest
 from workflows.public_speech.public_context import ActionOrigin, Presentation
 from workflows.public_speech.dependencies import ConversationFrontier, WorkDependencies
+from workflows.public_speech.situational_guidance import GuidanceDisposition
 from workflows.entity_context.schemas import EntityContextView, EntityClaimLayer
 
 
@@ -91,6 +93,14 @@ class ActionArguments(BaseModel):
     minecraft_read: Literal["", "inventory", "state"] = ""
     reconsolidation_mode: ReconsolidationMode = ReconsolidationMode.Background
     timeout_seconds: float | None = Field(default=None, strict=True)
+
+    @field_validator("expected_epoch", "change_source_id", mode="before")
+    @classmethod
+    def reject_boolean_identifiers(cls, value: JsonValue) -> JsonValue:
+        """Preserve quoted IDs while preventing JSON booleans from becoming 0 or 1."""
+        if isinstance(value, bool):
+            raise ValueError("Supply an integer or null instead of a boolean.")
+        return value
 
     @model_serializer(mode="wrap")
     def _supplied_only(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
@@ -969,7 +979,7 @@ class InhibitionAssessment(DecisionInhibition):
     reminder_evidence: ReminderEvidence | None
 
 
-class DecisionCheck(BaseModel):
+class DecisionCheck(JsonInputCheck):
     """The validation context of one decide answer.
 
     ``workflow_names`` are the configured workflow names. A decision that
@@ -982,6 +992,49 @@ class DecisionCheck(BaseModel):
     recipient: str = ""
     known_fact_ids: frozenset[int] = frozenset()
     allow_imperfect: bool = False
+
+    def prepare_fields(self, fields: dict[str, JsonValue], schema: type[BaseModel]) -> None:  # pm-lint: allow PM004 -- raw model JSON before validation
+        """Keep a single plan's explicit choices before JSON repair can discard them.
+
+        A misplaced refusal of task authority can only keep authority off.
+        A positive request must always be made at the decision level.
+        """
+        plans = fields.get("plans")
+        decision_keys = {"answer_ids", "guidance_disposition", "guidance_reason", "explicit_workflow_request"}
+        if not isinstance(plans, list) or not any(isinstance(p, dict) and decision_keys.intersection(p) for p in plans):
+            return
+        if len(plans) != 1 or not isinstance(plans[0], dict):
+            raise JsonOutputError("Keep decision fields alongside plans, outside the individual plans.")
+        plan = plans[0]
+        misplaced = plan.keys() - ActionPlan.model_fields.keys()
+        if not misplaced.issubset(decision_keys) or not misplaced.issubset(schema.model_fields):
+            raise JsonOutputError("Only put action plan fields inside plans. Keep decision fields alongside plans.")
+        if "explicit_workflow_request" in plan:
+            if plan["explicit_workflow_request"] is not False or fields.get("explicit_workflow_request", False) is not False:
+                raise JsonOutputError("Give explicit_workflow_request only at the decision level.")
+            fields["explicit_workflow_request"] = plan.pop("explicit_workflow_request")
+        if "guidance_disposition" in plan or "guidance_reason" in plan:
+            for key in ("guidance_disposition", "guidance_reason"):
+                if key in plan:
+                    if not isinstance(plan[key], str) or (key in fields and fields[key] != plan[key]):
+                        raise JsonOutputError(f"Give one consistent {key} alongside plans.")
+                    fields[key] = plan.pop(key)
+            disposition = fields.get("guidance_disposition")
+            reason = fields.get("guidance_reason", "")
+            if not isinstance(disposition, str) or disposition not in GuidanceDisposition:
+                raise JsonOutputError("Give guidance_disposition as follow, decline or suspend alongside plans.")
+            if not isinstance(reason, str) or (disposition != GuidanceDisposition.Follow and not reason.strip()):
+                raise JsonOutputError("Give a guidance_reason when declining or suspending guidance.")
+        if "answer_ids" not in plan:
+            return
+        nested = plan["answer_ids"]
+        if not isinstance(nested, list) or any(type(key) is not int or key not in self.eligible_answer_ids for key in nested):
+            raise JsonOutputError("Use only listed integer question IDs in answer_ids, or [] for none.")
+        if "answer_ids" in fields:
+            outer = fields["answer_ids"]
+            if not isinstance(outer, list) or any(type(key) is not int for key in outer) or outer != nested:
+                raise JsonOutputError("Conflicting answer_ids. Give one list at the same level as plans.")
+        fields["answer_ids"] = plan.pop("answer_ids")
 
 
 class DecisionAnswer(BaseModel):
@@ -1032,7 +1085,7 @@ class DecisionAnswer(BaseModel):
                                  "among this plan's evidence_ids. Otherwise omit deception.")
         if check.eligible_answer_ids and self.variants and self.answer_ids is None:
             if not check.allow_imperfect:
-                raise ValueError("Include answer_ids for the questions this move addresses, or [] if none.")
+                raise ValueError("Include answer_ids next to plans, outside the plan object. Use [] for none.")
             self.answer_ids = []
         if check.allow_imperfect:
             self.plans = self.plans[:DECISION_VARIANTS]
@@ -1099,6 +1152,8 @@ class RouteAnswer(RouteChoice):
 
     model_config = ConfigDict(extra="forbid")
 
+    # Stored RouteChoice defaults to Idle. A live router must explicitly choose it.
+    action_type: str = Field()
     parallel_inquiry: str = Field(default="", description="Independent private assistant inquiry to perform alongside this managed task.")
 
     @model_validator(mode="after")
@@ -1267,6 +1322,8 @@ class OpenExpectation(BaseModel):
         description="Which loop recorded the expectation. Main cognition checks both kinds.")
     counted_observation_ids: list[int] = Field(
         description="Observed records already rated against this expectation; the check skips them.")
+    eligible_observation_ids: tuple[int, ...] | None = Field(default=None,
+        description="Observed stimuli attributable to this action and speaker. Empty means no eligible events.")
 
 
 class ExpectationFulfillment(BaseModel):

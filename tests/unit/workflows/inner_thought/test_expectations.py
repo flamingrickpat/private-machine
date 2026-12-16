@@ -6,7 +6,8 @@ import unittest
 
 from pm.memory.store import MemoryStore
 from pm.records.base import Provenance
-from pm.records.enums import SourceKind
+from pm.records.enums import FeatureType, InterlocusType, SourceKind
+from pm.records.memory_records import Feature
 from pm.records.cognitive_records import ExpectationRecord, Intention
 
 from workflows.inner_thought.expectations import open_expectation, pending_expectations, resolve_expectation
@@ -22,6 +23,14 @@ def commit(ghost, action):
 
 
 class ExpectationLifecycleTests(unittest.TestCase):
+    def later_answer(self, store: MemoryStore) -> int:
+        batch = store.begin_batch("answer", embed=False)
+        answer = batch.create(Feature(content="No, I can't do that tonight.", feature_type=FeatureType.Dialogue,
+            causal=True, interlocus=InterlocusType.Public, override_source="Jesse",
+            provenance=Provenance(source_kind=SourceKind.User)))
+        store.commit(batch)
+        return answer.id
+
     def test_open_expectation_commits_pending_record(self):
         ghost_ = ghost()
         with TemporaryDirectory() as tmp:
@@ -44,21 +53,23 @@ class ExpectationLifecycleTests(unittest.TestCase):
         ghost_ = ghost()
         batch = ghost_.begin_batch("open-2")
         record = open_expectation(
-            batch, anticipation="Jesse replies tonight", expected_outcome="a friendly reply",
+            batch, anticipation="Jesse agrees to meet tonight", expected_outcome="an agreement",
             expected_valence=0.4, uncertainty=0.3, goal_ids=[], evidence_ids=[],
         )
         ghost_.commit(batch)
         revision = ghost_.revisions[record.id]
+        answer_id = self.later_answer(ghost_)
         batch = ghost_.begin_batch("resolve-1")
         resolved = resolve_expectation(batch, record, status="contradicted",
-                                       observation_ids=[50, 51], reason="no reply came",
+                                       observation_ids=[answer_id], reason="Jesse declined.",
                                        revision=revision)
         ghost_.commit(batch)
         stored = ghost_.get_knoxel_by_id(resolved.id)
+        assert isinstance(stored, ExpectationRecord)
         self.assertNotEqual(resolved.id, record.id)
         self.assertEqual(ghost_.get_knoxel_by_id(record.id).status, "pending")
         self.assertEqual(stored.status, "contradicted")
-        self.assertEqual(stored.observation_ids, [50, 51])
+        self.assertEqual(stored.observation_ids, [answer_id])
         self.assertEqual(stored.resolved_tick_id, stored.tick_id)
         self.assertEqual(pending_expectations(ghost_), [])
         self.assertEqual(resolved.status, "contradicted")
@@ -86,6 +97,7 @@ class ExpectationLifecycleTests(unittest.TestCase):
         )
         ghost_.commit(batch)
         revision = ghost_.revisions[record.id]
+        answer_id = self.later_answer(ghost_)
         # Another writer replaces the record first.
         other = ghost_.begin_batch("other-writer")
         replaced = record.copy_for_edit()
@@ -96,7 +108,7 @@ class ExpectationLifecycleTests(unittest.TestCase):
         batch = ghost_.begin_batch("resolve-3")
         with self.assertRaises(GhostConflict):
             resolve_expectation(batch, record, status="unmet",
-                                 observation_ids=[9], reason="", revision=revision)
+                                 observation_ids=[answer_id], reason="", revision=revision)
             ghost_.commit(batch)
 
     def test_pending_ignores_intention_records(self):

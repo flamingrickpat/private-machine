@@ -6,6 +6,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, JsonValue
 
+from pm import vclock
 from workflows.minecraft_body.spatial import Point, WorldPosition
 
 
@@ -35,6 +36,7 @@ class CapturedImage(BaseModel):
 class ImageObservation(BaseModel):
     """The camera clock belongs to the server. Keep it alongside the image bytes."""
 
+    body_session: str = ""
     image: CapturedImage | None = None
     camera: WorldCamera | None = None
 
@@ -317,21 +319,34 @@ class BodyReading(BaseModel):
     model_config = ConfigDict(frozen=True)
     observed_at: datetime
     observation: WorldObservation
+    world_time: datetime | None = None
+
+    @classmethod
+    def capture(cls, *, observed_at: datetime, observation: WorldObservation) -> BodyReading:
+        """Keep receipt time for diagnostics and freeze the companion's clock at observation."""
+        clock = vclock.active()
+        return cls(observed_at=observed_at, observation=observation,
+                   world_time=clock.utc() if clock is not None else observed_at)
+
+    @property
+    def measurement_time(self) -> datetime:
+        """Old stop receipts have only the original observation timestamp."""
+        return self.world_time if self.world_time is not None else self.observed_at
 
     def summary(self) -> str:
         world = self.observation
         player = world.player
         if player.alive is False or player.health <= 0:
-            return f"Body observed dead at {self.observed_at.isoformat()}."
+            return f"Body observed dead at {self.measurement_time.isoformat()}."
         inventory = ", ".join(f"{item.count} {item.name}" for item in world.inventory) or "empty"
         if "inventory" not in world.model_fields_set:
             inventory = "unavailable"
-        lines = [f"At {self.observed_at.isoformat()} the body was alive at {coordinates(world.camera.feet_position)}, "
+        lines = [f"At {self.measurement_time.isoformat()} the body was alive at {coordinates(world.camera.feet_position)}, "
                  f"health {player.health_reading()}, hunger {player.food}/20, inventory {inventory}."]
         if player.biome:
             lines.append(f"Biome: {player.biome}.")
         if "is_day" in player.model_fields_set:
-            lines.append("Daytime." if player.is_day else "Nighttime.")
+            lines.append("Daytime in Minecraft." if player.is_day else "Nighttime in Minecraft.")
         if "death_count" in world.model_fields_set:
             lines.append(f"Deaths this body session: {world.death_count}.")
         if "nearby_entities" in world.model_fields_set:
@@ -366,7 +381,7 @@ class StopObservation(BaseModel):
         """Ground speech in the settled reading, keeping sampled blocks distinct from the view."""
         world = self.reading.observation
         details = [
-            f"Stop confirmed. Measured after stopping at {self.reading.observed_at.isoformat()}.",
+            f"Stop confirmed. Measured after stopping at {self.reading.measurement_time.isoformat()}.",
             render_world_observation(world, include_area_counts=False),
         ]
         details.append(world.ground_description(self.ground))

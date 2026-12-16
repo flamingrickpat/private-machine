@@ -34,7 +34,7 @@ from pm.context_render.budget import evidence_excerpt, PromptSelection, StoryTok
 from pm.context_render.images import ImageBudget
 from pm.context_render.identity import capture_identity
 from pm.context_render.window import ShardContextRequest, WindowIdentities
-from workflows.public_speech.visual_guidance import SPEECH_VISION
+from workflows.public_speech.visual_guidance import speech_vision
 from pm.records.media import image_ids
 from pm.shard_constants import STORY_OBSERVATION_LIMIT, STORY_VISUAL_FRACTION
 from pm.context_render.turns import Turn
@@ -136,7 +136,7 @@ def select_story_prompt(
     images = ImageBudget(request.images, estimator, request.input_budget_tokens, tuple(priority),
                          max_tool_images=STORY_OBSERVATION_LIMIT,
                          max_visual_tokens=allowance, share_tool_allowance=True,
-                         guidance=SPEECH_VISION)
+                         guidance=speech_vision(context))
     evidence = list(context.evidence) if context is not None else []
     requested_pins = set(request.required_evidence_ids)
     required_ids = set(requested_pins)
@@ -438,6 +438,7 @@ def select_story_prompt(
     omitted = [name for name in omitted if name not in included_names]
     selection = PromptSelection(tuple(turns), tuple(included), tuple(omitted), estimator.estimate(turns),
                                 tuple(sorted(source_ids)), ())
+    speech_vision(context).verify(turns)
     return StoryPrompt(selected, selection, history, history_measurement)
 
 

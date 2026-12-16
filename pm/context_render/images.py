@@ -106,17 +106,37 @@ class ImageGuidance:
 
     with_pixels: str
     text_only: str
+    labels: Mapping[str, str] = field(default_factory=dict[str, str])  # pm-lint: allow PM004 -- visible provenance by record image ID
+    unlabeled: str = ""
+    required_ids: tuple[str, ...] = ()
+    picture_clusters: tuple[tuple[str, ...], ...] = ()
+
+    def verify(self, turns: Sequence[Turn]) -> None:
+        """Check the final call, after all text selection, preview fitting and tag resolution."""
+        missing = set(self.required_ids).difference(rendered_image_ids(turns))
+        if missing:
+            raise ValueError(f"Required images missing from the rendered prompt: {sorted(missing)}")
 
     def apply(self, turns: tuple[Turn, ...]) -> tuple[Turn, ...]:
         # Individual history fragments are measured without a system turn.
         if not turns or turns[0].role is not Role.System:
             return turns
-        guidance = self.with_pixels if rendered_image_ids(turns) else self.text_only
+        visible = rendered_image_ids(turns)
+        guidance = self.with_pixels if visible else self.text_only
+        # Number only pixels that survived this fitting pass, in provider
+        # order. A dropped picture's time must not transfer to its neighbor.
+        for index, key in enumerate(visible, start=1):
+            label = self.labels.get(key, self.unlabeled)
+            if label:
+                guidance += f"\nPicture {index}. {label}"
         return (replace(turns[0], content=turns[0].content + guidance), *turns[1:])
 
     def remove(self, system: str) -> str:
         """A tool continuation must choose its own instruction after fitting."""
-        return system.removesuffix(self.with_pixels).removesuffix(self.text_only)
+        prefix, marker, labels = system.rpartition(self.with_pixels)
+        if marker and (not labels or labels.startswith("\nPicture 1. ")):
+            return prefix
+        return system.removesuffix(self.text_only)
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,8 +197,12 @@ class ImageBudget:
         chosen: dict[str, RecordImage] = {}
         edges = (PROMPT_IMAGE_MAX_EDGE, *PROMPT_IMAGE_SMALLER_EDGES)
         minimum = ceil(self.estimator.estimate_factor * image_token_allowance(1, 1))
+        required = tuple(key for key in self.guidance.required_ids if key in candidates) if self.guidance else ()
+        # A partial history trial may contain none of the required tags. On
+        # the complete call buy at least the smallest preview for each one.
+        remaining = max(remaining, minimum * len(required))
         tool_count = 0
-        for key in (*self.priority_ids, *reversed(visible)):
+        for key in (*required, *self.priority_ids, *reversed(visible)):
             if key not in candidates:
                 continue
             candidates.remove(key)
@@ -186,12 +210,20 @@ class ImageBudget:
             if image is None:
                 continue
             tool = image.provenance.source == "tool"
-            if tool and tool_count >= self.max_tool_images:
+            if tool and key not in required and self.guidance and any(
+                    key in cluster and any(peer in chosen for peer in cluster) for cluster in self.guidance.picture_clusters):
+                continue
+            if tool and key not in required and tool_count >= self.max_tool_images:
                 continue
             if remaining < minimum:
                 break
             allowance = remaining
-            if key in uploads:
+            if key in required:
+                pending = sum(other in candidates for other in required)
+                share = pending + 1 + len(uploads - set(required))
+                allowance = max(minimum, remaining // share)
+                uploads.discard(key)
+            elif key in uploads:
                 allowance = max(minimum, remaining // min(len(uploads), PROMPT_MAX_IMAGES - len(chosen)))
                 uploads.remove(key)
             elif tool and self.share_tool_allowance:
@@ -227,4 +259,8 @@ class ImageBudget:
                     chosen[key] = self._preview(original, smaller)
                     break
             else:
-                chosen.popitem()
+                optional = next((key for key in reversed(chosen.keys()) if key not in required), None)
+                if optional is None:
+                    # The caller must trim text or report an impossible input ceiling.
+                    return resolved
+                del chosen[optional]

@@ -4,6 +4,7 @@ import unittest
 from pydantic import ValidationError
 
 from pm.context_render.prompt import RenderSettings
+from pm.llm.structured import JsonOutputError, parse_response
 from pm.records.base import RecordScope
 from pm.records.cycle_records import StimulusGroup
 from pm.records.workspace import ShardKey
@@ -34,6 +35,20 @@ from workflows.public_speech.situational_guidance import GuidanceDisposition
 
 
 class DecisionTaskReceiptTest(unittest.TestCase):
+    def test_route_requires_one_intact_choice_before_dispatch(self) -> None:
+        check = RouteCheck(workflow_names=["dialogue_story"])
+        reply = '{"action_type":"Reply","workflow_name":"dialogue_story"}'
+        fragment = '{"presentation":{"mode":"candid"}}'
+        for sample in (reply + ', "presentation": {"mode":"candid"}}', reply + fragment, reply[:-1]):
+            with self.subTest(sample=sample), self.assertRaises(JsonOutputError):
+                parse_response(sample, RouteAnswer, validation_context=check, require_valid_json=True)
+        with self.assertRaises(ValidationError):
+            parse_response(fragment, RouteAnswer, validation_context=check, require_valid_json=True)
+        for sample, action in ((reply, "Reply"), ('{"action_type":"Idle"}', "Idle")):
+            answer = parse_response(f"```json\n{sample}\n```", RouteAnswer, validation_context=check,
+                                    require_valid_json=True)
+            self.assertEqual(answer.action_type, action)
+
     def test_revision_to_quiet_keeps_the_withheld_move_and_final_guidance(self) -> None:
         request = InteractionRequest(selection_id="select-1", cycle=CycleRequest(stimuli=[Stimulus(knoxel_id=7)]),
             dependencies=WorkDependencies(sources=[], input_commit_ids=[], guidance_tick=1, critical_epoch=0,
@@ -96,6 +111,29 @@ class DecisionTaskReceiptTest(unittest.TestCase):
                 [dispatch] = action_dispatches([RoutedDecision(decision="Check the site.", route=answer)], decision_tick=2)
                 self.assertEqual(dispatch.workflow_name, answer.workflow_name)
                 self.assertEqual(dispatch.action_type, answer.action_type)
+
+    def test_management_ids_reject_booleans_even_after_route_retries(self) -> None:
+        check = RouteCheck(workflow_names=["self_management"], visible_run_ids=frozenset({"shelter"}),
+            updatable_run_ids=frozenset({"shelter"}), change_sources=frozenset({1}))
+        update = ('{"action_type":"ToolCall","workflow_name":"self_management","arguments":'
+                  '{"operation":"update","run_id":"shelter","expected_epoch":1,"change_source_id":1,'
+                  '"change_reason":"The partner changed the site.","instructions":"Use the west bank."}}')
+        for field in ("expected_epoch", "change_source_id"):
+            for value in ("true", "false"):
+                with self.subTest(field=field, value=value):
+                    sample = update.replace(f'"{field}":1', f'"{field}":{value}')
+                    with self.assertRaises(ValidationError) as rejected:
+                        parse_response(sample, RouteAnswer, validation_context=check, require_valid_json=True)
+                    self.assertEqual(rejected.exception.errors()[0]["loc"], ("arguments", field))
+                    self.assertEqual(retained_route((sample,), check, partner_reply=False).action_type, "Idle")
+
+        # Captured model answers also include decimal IDs encoded as strings.
+        for sample in (update, update.replace(':1', ':"1"')):
+            with self.subTest(sample=sample):
+                route = parse_response(sample, RouteAnswer, validation_context=check, require_valid_json=True)
+                self.assertEqual(route.arguments.expected_epoch, 1)
+                self.assertEqual(route.arguments.change_source_id, 1)
+                self.assertEqual(retained_route((sample,), check, partner_reply=False), route)
 
     def test_pending_revision_needs_a_new_partner_source(self) -> None:
         check = RouteCheck(workflow_names=["self_management"], visible_run_ids=frozenset({"shelter"}),

@@ -527,6 +527,7 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
     candidate. Their separate selection receipts remain on ``StoryAttempt``.
     """
     from workflows.dialogue_story.context import render_story_selection, select_story_prompt, with_director_notes
+    from workflows.dialogue_story.history_rendering import review_with_recall
     from pm.context_render.budget import SelectionReceipt
     packet = request.model_copy()
     packet.input_budget_tokens = generate.settings.input_ceiling
@@ -593,7 +594,10 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
             print(f"[dialogue_story] Attempt {len(attempts)} returned no speech; asking again.", flush=True)
             if not director_notes:
                 director_notes = (f"The next line belongs to {request.companion_name}. Write only their spoken words.",)
-        review = review_public_draft(review_complete, candidate, context, conversation=conversation,
+        review_turns = conversation
+        if not review_deps.conversation:
+            review_turns = review_with_recall(planned.request, original, conversation, candidate)
+        review = review_public_draft(review_complete, candidate, context, conversation=review_turns,
                                      images=writer_images(messages, request.images),
                                      captions=writer_captions(messages, request.images),
                                      minecraft_death_record_id=request.minecraft_death_record_id)

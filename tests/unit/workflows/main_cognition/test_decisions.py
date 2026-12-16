@@ -28,7 +28,7 @@ from pm.records.cycle_state import PersonaConfig
 from pm.records.base import Provenance
 from pm.records.enums import EntityClass, FeatureSubtype, FeatureType, SourceKind
 from pm.records.memory_records import ActionSchemaRecord, Entity, Feature
-from pm.records.mental_state import FullMentalState
+from pm.records.mental_state import FullMentalState, StateEmotions, StateRelationship
 from pm.records.workspace import SELF_SHARD, ShardKey
 from pm.runs.workflow_module import PROJECT_ROOT
 from tests.support import ManualClock, Recorder
@@ -279,6 +279,22 @@ class PartnerTests(unittest.TestCase):
 
 
 class ExperienceTests(unittest.TestCase):
+    def test_relationship_is_context_and_a_quiet_moment_needs_no_prefill(self) -> None:
+        state = FullMentalState(state_relationship=StateRelationship(trust=1.0, affection=1.0))
+        table = load_experience_prompts().seed_phrases
+        self.assertEqual(seed_phrases(state, table), [])
+        state.state_emotions.joy = 0.6
+        state.state_emotions.surprise = 0.35
+        self.assertIn("joy", seed_phrases(state, table)[0])
+        delta = StateEmotions(surprise=0.3).to_vector()
+        self.assertIn("surprise", seed_phrases(state, table, delta=delta)[0])
+        self.assertEqual(seed_phrases(state, table, delta=delta, group_ids=frozenset([1]),
+                                      evidence_ids=[1, 2]), [])
+        self.assertIn("surprise", seed_phrases(state, table, delta=delta, group_ids=frozenset([1]),
+                                                evidence_ids=[1])[0])
+        # A large proposed delta cannot turn a negligible readout into a strong feeling.
+        self.assertEqual(seed_phrases(FullMentalState(), table, delta=delta), [])
+
     def test_the_subjective_experience_enters_the_self_tail_and_the_later_prompts(self):
         ghost = ghost_with_entities()
         jesse = say(ghost, "Jesse", "Fine, I still won't pick an ending.")

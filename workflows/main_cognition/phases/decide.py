@@ -177,8 +177,7 @@ def decision_sources(work: CycleWork, group: StimulusGroup) -> tuple[DecisionSou
         # A citation index grants no additional images. The story prefix owns the actual media.
         observation = evidence_excerpt(IMAGE_TAG.sub("[picture reference]", request.latest_body_observation), 360)
         sources[key] = DecisionSource(key, f"Latest body observation {observation!r}", True)
-    if request.choice_view is not None:
-        frame = request.choice_view
+    for frame in request.camera_views():
         sources[frame.record_id] = DecisionSource(frame.record_id,
             f"Camera frame at {frame.captured_at.isoformat()} (visible details only)", True)
     for run in request.runs_for(group):
@@ -349,6 +348,7 @@ def retained_decision[D: DecisionAnswer](schema: type[D], error: AnswerAttemptsE
     for sample in reversed(error.samples):
         try:
             payload = extract_json(sample)
+            relaxed.prepare_fields(payload, schema)
             fields = {name: value for name, value in payload.items() if name in schema.model_fields}
             result = schema.model_validate(fields, context=relaxed)  # pm-lint: allow PM005 -- validate selected fields from a model response
         except (ValidationError, JsonOutputError):

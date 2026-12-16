@@ -165,8 +165,8 @@ class MinecraftTransport:
                                 or name == "minecraft_respawn" and data["ok"]):
                             self.latest = None
                     elif name == BODY_TOOL and data["ok"]:
-                        self.latest = BodyReading(observed_at=observed_at,
-                                                  observation=WorldObservation.model_validate(data))
+                        self.latest = BodyReading.capture(observed_at=observed_at,
+                                                          observation=WorldObservation.model_validate(data))
                         self.connected = True
                     if prior is not None and (self.latest is None
                             or prior.observation.camera != self.latest.observation.camera

@@ -9,6 +9,7 @@ import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from operator import not_
 from typing import TYPE_CHECKING, Literal, TypedDict
 
 from pydantic import AliasPath, BaseModel, ConfigDict, Field, field_validator
@@ -21,11 +22,13 @@ from pm.context_render.window import ShardContextWindow, private_thought_text
 from pm.memory.dependencies import SourceDependency, source_fingerprint
 from pm.memory.evidence import EvidenceItem as EvidenceItem
 from pm.memory.evidence import EvidenceScoreComponents as EvidenceScoreComponents
-from pm.memory.observations import recall_observations, task_observation
+from pm.memory.observations import (
+    CameraContinuity, merge_observations, recall_observations, reserved_screenshots, task_observation,
+)
 from pm.memory.snapshot import Snapshot
 from pm.memory.temporal_context import TemporalHistoryInput
 from pm.records.base import RecordBase, RecordScope
-from pm.records.cognitive_records import OntologyBindingRecord, OntologyTermRecord
+from pm.records.cognitive_records import ExpectationRecord, OntologyBindingRecord, OntologyTermRecord
 from pm.records.cycle_records import ActionPlan
 from pm.records.enums import FeatureType, InterlocusType, SourceKind
 from pm.records.memory_records import Feature
@@ -41,6 +44,7 @@ from workflows.minecraft_body.capabilities import (
     CapabilitySnapshot,
 )
 from workflows.public_speech.context_trace import ContextPlanningTrace
+from workflows.public_speech.visual_guidance import PictureSource
 from workflows.public_speech.dependencies import (
     ConversationFrontier,
     InteractionContextChanged,
@@ -93,6 +97,8 @@ class DialogueTurn(BaseModel):
     # "speech" is public dialogue; "thought" is the companion's own earlier
     # private thought. Only the Story transcript renders thoughts.
     kind: Literal["speech", "thought"] = "speech"
+    recalled_excerpt: bool = Field(default=False, exclude_if=not_,
+        description="A verbatim passage of earlier public speech also shown in a fitted memory. Review only.")
 
 
 class StoredChoice(BaseModel):
@@ -263,6 +269,12 @@ class PublicContext(BaseModel):
     memories: list[str] = Field(default_factory=list)
     evidence: list[EvidenceItem] = Field(default_factory=list[EvidenceItem])
     observations: tuple[EvidenceItem, ...] = ()
+    camera_checked_at: datetime | None = Field(default=None, exclude_if=not_,
+        description="World time of the fast writer's camera read. All other evidence retains its original cutoff.")
+    picture_sources: dict[str, PictureSource] = Field(default_factory=dict[str, PictureSource],  # pm-lint: allow PM004 -- evidence by image ID
+        description="Occurrence selected for each image ID, including attachments found through earlier prose.")
+    picture_clusters: tuple[tuple[str, ...], ...] = Field(default=(), exclude_if=not_,
+        description="Similar tool pictures including additional tags carried by the transcript or shard.")
     recent_outcomes: tuple[EvidenceItem, ...] = ()
     action_plan: ActionPlan | None = None
     shard_story: str = ""
@@ -308,6 +320,11 @@ class PublicContext(BaseModel):
         description="Selected-action and rendered-situation views retained through atomic publication.")
     # The context plan trace (lanes, budgets, semantic status) when planned.
     plan: ContextPlanningTrace | None = None
+
+    def writer_time(self) -> datetime:
+        if self.camera_checked_at is not None:
+            return self.camera_checked_at
+        return self.shard_window.request.as_of_utc if self.shard_window else vclock.utcnow()
 
 
 def thought_direction(context: PublicContext) -> str:
@@ -365,6 +382,7 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
                          permitted_runs: frozenset[str] | None = None,
                          pinned_outcome_ids: tuple[int, ...] | None = None,
                          capabilities: CapabilitySnapshot | None = None,
+                         writer_camera: CameraContinuity | None = None,
                          planned: PlannedContext | None = None,
                          late_ids: Sequence[int] = ()) -> PublicContext:
     """Freeze source guards, public evidence, and separate private direction.
@@ -435,8 +453,11 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
     evidence: list[EvidenceItem] = list(planned.evidence) if planned is not None else []
     ranked_evidence = {item.knoxel_id: item for item in evidence}
     lanes = {item.knoxel_id: item.lane for item in evidence if item.lane}
-    ids = {key for item in evidence for key in [item.knoxel_id, *item.source_ids]}
+    ids = {item.knoxel_id for item in evidence}
+    ancestry = {key for item in evidence for key in item.source_ids}
     ids.update(presentation.known_fact_ids)
+    if action_plan is not None:
+        ids.update(action_plan.evidence_ids)
     window = planned.shard_window if planned is not None else None
     if window is not None:
         # Retrieval can release the store lock. Never validate the old text
@@ -561,10 +582,10 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
     if planned is not None and planned.temporal_history is not None:
         for history_item in planned.temporal_history.items:
             ids.add(history_item.record_id)
-            ids.update(history_item.source_ids)
+            ancestry.update(history_item.source_ids)
     rendered_ids = {item.knoxel_id for item in originals}
     domain_capabilities.evidence_limit = CapabilityEvidenceLimit(records=48, record_characters=1200,
-        omitted_ids=tuple(sorted(ids - rendered_ids - {action_id})))
+        omitted_ids=tuple(sorted((ids | ancestry) - rendered_ids - {action_id})))
     partner_inputs: list[int] = []
     for key in stimulus_ids:
         record = view.get(key)
@@ -612,7 +633,7 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
                 raise ValueError("A task observation needs a reply action or its original request.")
             scope = action.scope if action is not None else view.get(view.latest_committed(partner_inputs)).scope
             observations = tuple(task_observation(view, key, scope, task.run_id, task.observation_revision,
-                                                  task.execution_epoch)
+                                                  task.execution_epoch, camera=domain_capabilities.camera, as_of=now)
                                  for key in task.observation_ids)
     elif planned is not None and planned.observations is not None:
         observations = planned.observations
@@ -621,7 +642,26 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
                 raise InteractionContextChanged(f"Visual source {item.knoxel_id} changed during retrieval.")
     elif partner_inputs:
         observations = recall_observations(view, view.latest_committed(partner_inputs), selected_ids, window.request if window else None)
-    ids.update(item.knoxel_id for item in observations)
+    # Only the camera may extend the fast choice's frozen grant. The dialogue,
+    # recall query, task receipt and all other evidence retain their old cut.
+    reserved: tuple[EvidenceItem, ...] = ()
+    camera_checked_at: datetime | None = None
+    if window is not None:
+        audience = window.request
+        camera = domain_capabilities.camera
+        visual_view = view
+        if writer_camera is not None and request.interaction_dependencies and request.interaction_dependencies.turn:
+            camera = writer_camera
+            visual_view = live
+            camera_checked_at = vclock.utcnow()
+            audience = audience.model_copy(update={"as_of_utc": camera_checked_at})  # pm-lint: allow PM005 -- frozen camera clock
+            domain_capabilities.camera = writer_camera
+        reference = next((entry.shard.latest_screenshot for entry in request.shards
+                          if entry.shard.latest_screenshot is not None), None)
+        reserved = reserved_screenshots(visual_view, audience, camera, reference)
+        observations = merge_observations(visual_view, reserved, observations, task=request.task_receipt is not None)
+    late_visual_ids = {item.knoxel_id for item in reserved if item.knoxel_id not in view.revisions}
+    ids.update(item.knoxel_id for item in observations if item.knoxel_id not in late_visual_ids)
     if history is not None:
         ids.update(record.record_id for record in history.records)
     interaction_dependencies: WorkDependencies | None = None
@@ -630,13 +670,16 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
     outcome_ids: tuple[int, ...] = ()
     if prior is not None:
         validate_dependencies(ghost, prior, current_partner_input=True)
+        # A premise of the choice still matters at publication, even when
+        # the writer's budget did not fit it a second time.
+        ids.update(prior.source_ids)
         if prior.turn is not None:
             outcome_ids = prior.turn.outcome_ids
             if not set(outcome_ids).issubset(prior.source_ids):
                 raise InteractionContextChanged("A task report is outside the choice's grant.")
     elif pinned_outcome_ids is not None:
         outcome_ids = pinned_outcome_ids
-    elif action is not None and request.task_receipt is None and request.partner_entity_id is not None:
+    elif action is not None and request.partner_entity_id is not None:
         # A main action starts a new execution step. Check its assumptions against
         # reports already visible when this execution began.
         runs = partner_runs(ghost, request.partner_entity_id, action.scope, view)
@@ -646,26 +689,37 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         record = view.get(key)
         if not isinstance(record, Feature) or (prior is not None and record.scope not in prior.scopes):
             raise InteractionContextChanged(f"Task report {key} is outside the choice's scope.")
+        if (request.task_receipt is not None and request.task_receipt.run_id
+                and request.task_receipt.run_id == record.metadata.get("run_id")):
+            # The current receipt already carries its own result.
+            continue
         outcome = candidate(view, key, record)
         outcome.text = report_excerpt(record)
         outcome.timestamp = record.timestamp_world_end.isoformat()
         outcomes.append(outcome)
         ids.add(key)
     originals = [item for item in originals if item.knoxel_id not in outcome_ids]
+    # A thought can cite the expectation it considered at the time. Resolving
+    # it later does not rewrite that thought. Guard the original version's
+    # meaning and identity, never substitute a successor outside the grant.
+    # Direct evidence, action premises and corrections still require heads.
+    historical = frozenset(key for key in ancestry - ids if isinstance(view.get_knoxel_by_id(key), ExpectationRecord))
+    ids.update(ancestry)
     # A fast action was committed after selection. Every execution must still
     # compare the sources it rendered with their current meanings and heads.
     if evidence_view is not None:
         for key in ids - {action_id}:
             if (key not in view.revisions or key not in live.revisions
-                    or (key in view.all_knoxels and key not in live.all_knoxels)
+                    or (key not in historical and key in view.all_knoxels and key not in live.all_knoxels)
                     or (view.get(key) is not live.get(key)
                         and source_fingerprint(view.get(key)) != source_fingerprint(live.get(key)))):
                 raise InteractionContextChanged(f"Source {key} changed since the choice.")
+    ids.update(late_visual_ids)
     if prior is not None:
         interaction_dependencies = capture_dependencies(live, sorted(ids),
             guidance_tick=prior.guidance_tick, critical_epoch=prior.critical_epoch,
             partner_entity_id=request.partner_entity_id, scopes=prior.scopes,
-            selected_through_id=prior.selected_through_id, entity_contexts=entity_contexts)
+            selected_through_id=prior.selected_through_id, historical_ids=historical, entity_contexts=entity_contexts)
     return PublicContext(
         companion_name=ghost.get_companion_name(), user_name=ghost.get_user_name(),
         partner_name=request.partner_name or ghost.get_user_name(),
@@ -674,6 +728,7 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         goals=active_goal_texts(view)[:12], action_plan=action_plan,
         memories=[item.text for item in originals],
         evidence=originals, observations=observations, recent_outcomes=tuple(outcomes),
+        camera_checked_at=camera_checked_at if reserved else None,
         shard_story=planned.story if planned is not None else "",
         shard_story_ids=planned.story_ids if planned is not None else (), shard_window=window,
         shard_lines=planned.shard_lines if planned is not None else (),
@@ -684,9 +739,10 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         capabilities=domain_capabilities, ontology=ontology, presentation=presentation,
         action_schema_id=action_id,
         revisions={key: live.revisions[key] for key in ids if key in live.revisions},
-        input_record_ids=list(view.revisions) + ([action.id] if action and action.id not in view.revisions else []),
+        input_record_ids=[*view.revisions, *([action.id] if action and action.id not in view.revisions else []),
+                          *sorted(late_visual_ids)],
         input_commit_ids=sorted(view.commit_ids),
-        head_ids=sorted(ids & set(live.all_knoxels)),
+        head_ids=sorted((ids & set(live.all_knoxels)) - historical),
         source_fingerprints={key: source_fingerprint(live.get(key)) for key in ids if key in live.revisions},
         user_frontier=(request.conversation_frontier.latest_partner_input_id if request.conversation_frontier is not None
                        else view.latest_committed(users) if users else None),
@@ -797,6 +853,7 @@ def time_lines(now: str, turns: list[DialogueTurn], templates: TimeTemplates, na
     if stamps and now:
         gap = (utc_time(now) - utc_time(max(stamps))).total_seconds()
         lines.append(templates["time_since"].format(elapsed=describe_elapsed(gap), last=format_moment(max(stamps)), companion_name=names.companion_name, partner_name=names.partner_name))
+        lines.append("This gap measures contact only. It gives no duration for a place, activity or condition.")
     elif not stamps:
         lines.append(templates["time_first"].format(companion_name=names.companion_name, partner_name=names.partner_name))
     return lines
@@ -883,8 +940,11 @@ def ability_lines(context: PublicContext) -> list[str]:
     if capabilities.runtime_orientation:
         lines.append(capabilities.runtime_orientation)
     lines.extend(capabilities.body_abilities(context.companion_name))
-    for item in context.recent_outcomes:
-        lines.append(f"Earlier task report ({item.timestamp}). {item.text}")
+    if context.recent_outcomes:
+        lines.append("Use earlier reports for what was actually observed or done, including checks during a failed task. "
+                     "A newer check of the same thing takes priority. A failed look or a repeated guess shows no change.")
+        for item in context.recent_outcomes:
+            lines.append(f"Earlier task report ({item.timestamp} world time). {item.text}")
     if context.action_plan is not None:
         lines.append("Private reason for this move. Check its assumptions against direct observations. "
                      f"{context.action_plan.situation}\nIntended effect. {context.action_plan.intended_effect}")

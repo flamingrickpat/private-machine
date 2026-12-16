@@ -1,11 +1,15 @@
+"""Fit the Story timeline and verify what its displayed memories quote from public speech."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 
 from pm.context_render.budget import TokenEstimator
 from pm.context_render.images import ImageBudget
+from pm.context_render.prompt import RenderedPrompt
 from pm.context_render.turns import Role, Turn
+from pm.memory.retrieval import distinctive_terms
 from pm.memory.temporal_context import (TemporalCoverageProblem, TemporalHistoryInput, TemporalHistoryItem,
     TemporalCoverageSelection, TemporalSelectionSettings)
 from pm.records.enums import FeatureType
@@ -50,6 +54,85 @@ def historical_utterance(item: TemporalHistoryItem, known_speakers: set[str]) ->
     # Earlier captures retained the name and evidence role, without the
     # original feature's visibility or provenance. Use the known cast only.
     return item.source in known_speakers and item.evidence_role in ("", "user_report", "companion_utterance")
+
+
+def quoted_passages(speech: str, memory: str) -> list[str]:
+    """Keep contiguous whole sentences shared verbatim. Never join across an omitted clause."""
+    passages: list[str] = []
+    start: int | None = None
+    for sentence in re.finditer(r"\S.*?(?:[.!?](?=\s|$)|(?=\n|$))", speech):
+        if sentence.group() not in memory:
+            start = None
+            continue
+        if start is not None and speech[start:sentence.end()] in memory:
+            passages[-1] = speech[start:sentence.end()]
+        else:
+            start = sentence.start()
+            passages.append(sentence.group())
+    return passages
+
+
+def recall_terms(text: str) -> set[str]:
+    """Allow a possessive in a quoted memory to match the same noun in a draft."""
+    return set(distinctive_terms(re.sub(r"['’]s\b", "", text.casefold())))
+
+
+def review_with_recall(request: StoryRequest, rendered: RenderedPrompt, conversation: list[DialogueTurn],
+                       draft: str) -> list[DialogueTurn]:
+    """Give the reviewer up to two pertinent quotes without enlarging its dialogue budget.
+
+    A derived memory is a lead only. The partner, direct source, public status,
+    verbatim passage and writer visibility must all agree. Keep the question
+    last and the quoted source's original time so later corrections still win.
+    """
+    context = request.public_context
+    if context is None or context.temporal_history is None or rendered.temporal_history is None:
+        return conversation
+    if not conversation or not request.current_user_message or conversation[-1].speaker != request.partner_name:
+        return conversation
+    shown = set(rendered.visible_source_ids)
+    sources = {item.record_id: item for item in context.temporal_history.items
+               if item.kind == "feature" and item.feature_type == FeatureType.Dialogue
+               and item.public_utterance and item.evidence_role == "user_report"
+               and item.source == request.partner_name and item.record_id != request.current_message_id}
+    statements = [recall_terms(part) for part in re.split(r"(?<=[.!?])\s+|\n+", draft)]
+    matches: list[tuple[float, datetime, int, str]] = []
+    for memory in rendered.temporal_history.items:
+        if (memory.record_id not in shown or memory.feature_type != FeatureType.StateUpdate
+                or memory.evidence_role != "derived" or memory.source != request.partner_name):
+            continue
+        for key in memory.source_ids:
+            source = sources.get(key)
+            if source is None or source.started_at > memory.started_at:
+                continue
+            for passage in quoted_passages(source.content, memory.content):
+                terms = recall_terms(passage)
+                if not terms or passage not in rendered.raw_text:
+                    continue
+                # Jaccard similarity per statement keeps a short answer competitive
+                # when the rest of the draft talks about several other topics.
+                relevance = max(len(terms & line) / len(terms | line) for line in statements)
+                if relevance:
+                    matches.append((relevance, source.started_at, key, passage))
+    if not matches:
+        return conversation
+    excerpts: dict[int, DialogueTurn] = {}  # pm-lint: allow PM004 -- selected quote by original speech ID
+    for _, moment, key, passage in sorted(matches, reverse=True):
+        if key in excerpts:
+            continue
+        excerpts[key] = DialogueTurn(speaker=request.partner_name, text=passage, knoxel_id=key,
+                                     timestamp=moment.isoformat(), recalled_excerpt=True)
+        if len(excerpts) == 2:  # pm-lint: allow PM005 -- bound the number of prioritized source IDs
+            break
+    earlier: list[DialogueTurn] = []
+    for turn in conversation[:-1]:
+        if turn.knoxel_id is not None and turn.knoxel_id in excerpts:
+            # A full spoken turn already fitted. Give it the same priority and retain its surrounding context.
+            excerpts.pop(turn.knoxel_id)
+            turn = turn.model_copy()
+            turn.recalled_excerpt = True
+        earlier.append(turn)
+    return [*order_dialogue([*earlier, *excerpts.values()]), conversation[-1]]
 
 
 def history_evidence(item: TemporalHistoryItem) -> EvidenceItem:

@@ -202,6 +202,7 @@ def capture_dependencies(view: Snapshot, source_ids: Sequence[int], *, guidance_
                          scopes: Sequence[RecordScope],
                          turn: FastTurn | None = None,
                          selected_through_id: int | None = None,
+                         historical_ids: frozenset[int] = frozenset(),
                          entity_contexts: Sequence[EntityContextView] = ()) -> WorkDependencies:
     """Keep supplied source meanings and the observed partner frontier.
 
@@ -234,7 +235,8 @@ def capture_dependencies(view: Snapshot, source_ids: Sequence[int], *, guidance_
         selected_ids.append(later_reply_id)
     return WorkDependencies(
         turn=turn,
-        sources=[capture_source(view, key, current_head=key in view.all_knoxels) for key in selected_ids],
+        sources=[capture_source(view, key, current_head=key in view.all_knoxels and key not in historical_ids)
+                 for key in selected_ids],
         input_commit_ids=sorted(view.commit_ids), guidance_tick=guidance_tick,
         critical_epoch=critical_epoch, partner_entity_id=partner_entity_id, partner_name=partner_name,
         scopes=selected_scopes, source_ids=selected_ids, entity_contexts=list(entity_contexts),

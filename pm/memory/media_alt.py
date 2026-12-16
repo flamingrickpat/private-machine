@@ -153,6 +153,23 @@ def complete_alt_text(store: MemoryStore, image_ids: Sequence[str], complete: La
     return written
 
 
+class _ImageDescription:
+    """Share one in-flight model answer without acquiring any memory locks."""
+
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.text = ""
+
+    def describe(self, image: RecordImage, model: LazyStageModel, cancel: Event | None) -> str:
+        with self.lock:
+            if not self.text:
+                try:
+                    self.text = describe_image(image, model, cancel=cancel)
+                except AnswerAttemptsExhausted as error:
+                    logging.getLogger(__name__).warning("Leaving image %s without a description: %s", image.id, error)
+            return self.text
+
+
 class MediaLibrary:
     """The application's media lookup: images from the store, alt text from the model.
 
@@ -164,29 +181,35 @@ class MediaLibrary:
     def __init__(self, store: MemoryStore, complete: LazyStageModel) -> None:
         self.store = store
         self.complete = complete
-        self._locks: dict[str, Lock] = {}
+        self._pending: dict[str, _ImageDescription] = {}  # pm-lint: allow PM004 -- in-flight captions by image ID
         self._guard = Lock()
 
     def find_image(self, image_id: str) -> RecordImage | None:
         """Return the image from the newest accepted record that holds it, or None."""
         return self.store.find_image(image_id)
 
-    def _complete_one(self, image_id: str, cancel: Event | None) -> None:
-        with self._guard:
-            lock = self._locks.setdefault(image_id, Lock())
-        with lock:
-            complete_alt_text(self.store, [image_id], self.complete, cancel=cancel)
-
     async def complete_alt_text(self, image_ids: Sequence[str], *, cancel: Event | None = None) -> None:
-        """Complete missing alt texts in a worker thread, so the caller's event loop keeps running.
+        """Only the model call needs a worker and its own event loop.
 
-        The model call runs its own event loop (``LazyStageModel.complete``),
-        which cannot start inside the caller's loop. Errors propagate.
+        A synchronous publisher can already own the store's reentrant lock.
+        Keep both memory operations on that thread. Release the per-image
+        lock before writing so another publisher waiting on the same caption
+        can finish even if it holds the store lock.
         """
         for image_id in dict.fromkeys(image_ids):
-            image = self.store.find_image(image_id)
-            if image is not None and not image.alt_text:
-                await asyncio.to_thread(self._complete_one, image_id, cancel)
+            with self._guard:
+                pending = self._pending.setdefault(image_id, _ImageDescription())
+            try:
+                image = self.store.find_image(image_id)
+                if image is None or image.alt_text:
+                    continue
+                text = await asyncio.to_thread(pending.describe, image, self.complete, cancel)
+                if text:
+                    self.store.annotate_alt_text(image_id, text, "model")
+            finally:
+                with self._guard:
+                    if self._pending.get(image_id) is pending:
+                        del self._pending[image_id]
 
 
 __all__ = ["AltTextPrompts", "MediaLibrary", "render_alt_text", "AltTextRenderInput", "alt_text_prompts", "clean_alt_text",

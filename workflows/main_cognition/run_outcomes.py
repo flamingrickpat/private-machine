@@ -1,4 +1,4 @@
-"""Pair a completed assignment with its own visible, dated report."""
+"""Pair a finished assignment with its own visible, dated report."""
 
 from __future__ import annotations
 
@@ -83,8 +83,10 @@ def report_excerpt(record: Feature) -> str:
     text = IMAGE_TAG.sub("", record.content).strip()
     run_id = record.metadata.get("run_id")
     text = text.removeprefix(f"Task {run_id} outcome: ").strip()
-    if len(text) > 1400:
-        return text[:880] + " […] " + text[-500:]
+    # Keep room for the inspection and its negative result, which often
+    # follow a much longer description of the scene.
+    if len(text) > 2200:
+        return text[:950] + " […] " + text[-1200:]
     return text
 
 
@@ -92,31 +94,34 @@ def include_outcomes(
     view: Snapshot, runs: list[ManagedRunView], scope: RecordScope | None = None
 ) -> list[ManagedRunView]:
     """Only join already authorized runs. Prefer the actual report to a completion notice."""
-    completed = {
-        run.run_id: run for run in runs if run.run_id and run.state == "completed"
+    finished = {
+        run.run_id: run for run in runs if run.run_id and run.state in {"completed", "failed"}
     }
-    if not completed:
+    if not finished:
         return runs
     latest: dict[str, Feature] = {}  # pm-lint: allow PM004 -- by run ID
     for record in view.features():
         run_id = record.metadata.get("run_id")
         if (
             not isinstance(run_id, str)
-            or run_id not in completed
+            or run_id not in finished
             or not record.causal
             or record.provenance is None
             or record.provenance.source_kind != SourceKind.Workflow
             or scope is not None
             and record.scope != scope
-            or completed[run_id].authority_scope not in (None, record.scope)
+            or finished[run_id].authority_scope not in (None, record.scope)
         ):
             continue
         is_report = (
             record.metadata.get("memory_kind") == "artifact_report"
             and record.metadata.get("kind") == "outcome"
         )
+        # A failed task may have useful inspections. Its raw failure event
+        # can contain private diagnostics, so expose only an actual report.
         terminal = (
-            record.metadata.get("origin") == "workflow.event"
+            finished[run_id].state == "completed"
+            and record.metadata.get("origin") == "workflow.event"
             and record.metadata.get("event") == "completed"
         )
         if not (is_report or terminal):
@@ -130,13 +135,18 @@ def include_outcomes(
             ):
                 continue
         latest[run_id] = record
-    # Keep both the choice and the subsequent speech within the same small budget.
-    for key in sorted((record.id for record in latest.values()), key=view.commit_order)[
-        -2:
-    ]:
+    # Keep a completed result even when several later inspections failed.
+    # Both the choice and subsequent speech share this two-report budget.
+    ordered = sorted((record.id for record in latest.values()), key=view.commit_order)
+    completed = {record.id for run_id, record in latest.items() if finished[run_id].state == "completed"}
+    selected = ordered[-2:]
+    if completed and completed.isdisjoint(selected):
+        selected[0] = max(completed, key=view.commit_order)
+    for key in selected:
         record = view.get(key)
         assert isinstance(record, Feature)
-        run = completed[str(record.metadata["run_id"])]
+        run = finished[str(record.metadata["run_id"])]
         run.outcome_id = record.id
-        run.outcome = f"Reported at {record.timestamp_world_end.isoformat()}. {report_excerpt(record)}"
+        run.outcome = (f"Task {run.state}. Reported at {record.timestamp_world_end.isoformat()} (world time). "
+                       + report_excerpt(record))
     return runs

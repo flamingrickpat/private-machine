@@ -68,11 +68,23 @@ class PrivatePromptInput:
         if self.inquiry is not None:
             text += "\n\n" + self.inquiry.render(displayed)
         if self.outcome is not None:
-            observations = sorted(displayed.intersection(self.outcome.observed_source_ids))
+            if self.outcome.reactions:
+                available = {key for reaction in self.outcome.reactions if reaction.expectation_id in displayed
+                             for key in reaction.observation_ids}
+                observations = sorted(displayed.intersection(available))
+            else:
+                observations = sorted(displayed.intersection(self.outcome.observed_source_ids))
             goals = sorted(displayed.intersection(self.outcome.intention_ids))
             text += (f"\n\nEligible expectation.observation_ids: {observations}. "
                      f"Eligible expectation.goal_ids: {goals}. "
                      "Use action='none' if no observed outcome warrants resolving a prediction.")
+            if self.outcome.reactions:
+                text += ("\nFor the following predictions use ONLY these later, attributed observations. "
+                         "An empty list leaves the prediction open.")
+                for reaction in self.outcome.reactions:
+                    if reaction.expectation_id in displayed:
+                        allowed = sorted(displayed.intersection(reaction.observation_ids))
+                        text += f"\nExpectation {reaction.expectation_id}: {allowed}"
         return resolve_media((Turn(Role.System, self.system), Turn(Role.User, text)), images)
 
 

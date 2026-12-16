@@ -38,8 +38,8 @@ from pm.llm.structured import ModelFormatError
 from pm.memory.bash_view import MemoryBashEnvironment
 from pm.memory.checkpoint import CommitReceipt
 from pm.memory.read_scope import ReadScope
-from pm.memory.snapshot import GhostConflict
-from pm.memory.observations import ChoiceView
+from pm.memory.snapshot import GhostConflict, Snapshot
+from pm.memory.observations import ChoiceView, screenshot_pair
 from workflows.main_cognition.run_outcomes import include_outcomes, partner_runs, recent_runs
 from pm.memory.store import MemoryStore
 from pm.records.base import Provenance, RecordScope
@@ -62,6 +62,7 @@ from workflows.public_speech.dependencies import (
     InteractionContextChanged, PartnerFrontierChanged, capture_dependencies, is_public_player_dialogue,
     validate_dependencies,
 )
+from workflows.public_speech.publication import ReplyCoverage
 from workflows.public_speech.publication_control import ReplySuperseded
 
 if TYPE_CHECKING:
@@ -79,6 +80,12 @@ class PartnerScope:
 
 class UnchangedSelectionConflict(GhostConflict):
     """A refreshed request still presents the evidence of a rejected selection."""
+
+
+class _SelectionInput(InputSourcePayload):
+    """An explicit speech rejection only reopens its own unsent selection."""
+
+    refresh_selection_id: str = ""
 
 
 class Interaction(CognitiveWorkflow):
@@ -108,7 +115,7 @@ class Interaction(CognitiveWorkflow):
             if any(owners[key].selection_id != selection_id for key in receipt.source_ids):
                 raise ReplySuperseded("A newer ordinary choice superseded this selected reply.")
 
-    def unsent_reply(self, receipt: InteractionReceipt) -> bool:
+    def unsent_reply(self, receipt: InteractionReceipt, view: Snapshot) -> bool:
         """Only a live pending action can return its old inputs to the selector.
 
         A reply may have deliberately left a question open. Once that action
@@ -120,11 +127,20 @@ class Interaction(CognitiveWorkflow):
         request = receipt.action_request
         if request is None or request.knoxel_id is None:
             raise ValueError("An accepted reply must identify its action.")
-        action = self.ghost.get_knoxel_by_id(request.knoxel_id)
-        if action is None:
+        # A main cycle after restart can admit an older selection into the
+        # recovered history without restoring its executable action. Resolve
+        # the receipt in its own snapshot, then require a live pending action.
+        action = view.get_knoxel_by_id(request.knoxel_id)
+        if not isinstance(action, ActionSchemaRecord):
             raise ValueError(f"Missing action {request.knoxel_id} for accepted selection {receipt.selection_id}.")
         state = ActionMetadata.model_validate(action.metadata)
-        return state.dispatch_status == "pending" and state.public_reply_id is None
+        if state.dispatch_status != "pending" or state.public_reply_id is not None:
+            return False
+        live = self.ghost.get_knoxel_by_id(request.knoxel_id)
+        if live is None:
+            return False
+        current = ActionMetadata.model_validate(live.metadata)
+        return current.dispatch_status == "pending" and current.public_reply_id is None
 
     def refresh_selection(self, selection_id: str) -> None:
         """Queue unresolved original causes when their selected direction becomes stale."""
@@ -138,13 +154,15 @@ class Interaction(CognitiveWorkflow):
                 # A newer accepted selection already owns every original cause.
                 return
             receipt = matches[0]
-            if not self.unsent_reply(receipt):
+            if not self.unsent_reply(receipt, view):
                 return
             pending = [view.get(key) for key in receipt.source_ids
                        if view.get(key).metadata.get("exchange_status") == "pending"]
         for source in pending:
-            self.deliver(new_envelope("user_input", "data", "user.input",
-                str(source.metadata["exchange_correlation"]), {"knoxel_id": source.id}))
+            refresh = _SelectionInput(knoxel_id=source.id, refresh_selection_id=selection_id)
+            self.deliver(new_envelope(self.module_id, "data", "user.input",
+                str(source.metadata["exchange_correlation"]),
+                refresh.model_dump(mode="json")))  # pm-lint: allow PM007 -- typed mailbox envelope boundary
 
     def remaining_inputs(self, batch: list[Envelope]) -> list[Envelope]:
         """Exclude classified Critical inputs and sources already selected by an owner."""
@@ -159,16 +177,22 @@ class Interaction(CognitiveWorkflow):
                        for source_id in state.claimed_ids()}
             result: list[Envelope] = []
             for envelope in batch:
-                source_id = InputSourcePayload.model_validate(envelope.payload).knoxel_id
+                item = _SelectionInput.model_validate(envelope.payload)
+                source_id = item.knoxel_id
                 if source_id in task_sources:
                     continue
                 if view.get(source_id).metadata.get("exchange_status") == "resolved":
                     continue
                 if source_id in receipts:
                     receipt = receipts[source_id]
-                    if not self.unsent_reply(receipt):
+                    if not self.unsent_reply(receipt, view):
                         continue
-                    stale = self.cognitive_control.reconsideration_required()
+                    # The writer can discover a changed fact outside the
+                    # selector's narrower grant. Its explicit rejection must
+                    # survive ordinary duplicate suppression.
+                    if item.refresh_selection_id and item.refresh_selection_id != receipt.selection_id:
+                        continue
+                    stale = bool(item.refresh_selection_id) or self.cognitive_control.reconsideration_required()
                     if not stale:
                         stale = receipt.dependencies.critical_epoch != self.cognitive_control.publication_epoch()
                     if not stale:
@@ -196,7 +220,9 @@ class Interaction(CognitiveWorkflow):
             return
         unique: dict[int, Envelope] = {}
         for envelope in batch:
-            unique[InputSourcePayload.model_validate(envelope.payload).knoxel_id] = envelope
+            item = _SelectionInput.model_validate(envelope.payload)
+            if item.refresh_selection_id or item.knoxel_id not in unique:
+                unique[item.knoxel_id] = envelope
         batch = self.remaining_inputs(list(unique.values()))
         if not batch:
             return
@@ -244,7 +270,7 @@ class Interaction(CognitiveWorkflow):
                 source = view.get(source_id)
                 if source.scope not in scopes or source.metadata.get("exchange_status") != "pending":
                     continue
-                if not self.unsent_reply(receipt):
+                if not self.unsent_reply(receipt, view):
                     continue
                 sources[source_id] = new_envelope(self.module_id, "data", "user.input",
                     str(source.metadata["exchange_correlation"]), {"knoxel_id": source_id})
@@ -333,11 +359,13 @@ class Interaction(CognitiveWorkflow):
             source_dependencies = set(base.evidence.record_fingerprints)
             if base.cycle.shard_window is None:
                 raise ValueError("An ordinary choice needs an authorized shard window.")
-            frame = ChoiceView.capture(view, base.cycle.shard_window.request,
-                                       capabilities.camera if capabilities else None)
-            if frame is not None:
-                base.cycle.choice_view = frame
-                source_dependencies.add(frame.record_id)
+            frames = screenshot_pair(view, base.cycle.shard_window.request, capabilities.camera if capabilities else None,
+                                     previous.workspace.self_shard.latest_screenshot)
+            if frames:
+                base.cycle.choice_view = ChoiceView.preview_of(view, frames[0])
+                if len(frames) == 2:
+                    base.cycle.shard_view = ChoiceView.preview_of(view, frames[1])
+                source_dependencies.update(ref.record_id for ref in frames)
             outcomes = tuple(run.outcome_id for run in base.cycle.managed_runs if run.outcome_id is not None)
             source_dependencies.update(outcomes)
             if selection is not None:
@@ -361,6 +389,12 @@ class Interaction(CognitiveWorkflow):
             intention_ids = [goal.id for goal in active_intentions(view) if goal.scope in dependencies.scopes][:8]
             identity_text += json.dumps([previous.tick_id, intention_ids, dependencies.latest_partner_input_id,
                                          dependencies.later_reply_id])
+            # A refreshed choice needs a distinct idempotency key even if
+            # its narrow selection inputs have exactly the same digest.
+            refresh = {_SelectionInput.model_validate(item.payload).refresh_selection_id for item in batch}
+            refresh.discard("")
+            if refresh:
+                identity_text += ":refresh"
             identity = identity_text.encode("utf-8")
             selection_id = "interaction-" + hashlib.sha256(identity).hexdigest()[:24]
             reply_id = dependencies.later_reply_id
@@ -369,7 +403,7 @@ class Interaction(CognitiveWorkflow):
                                          later_reply=view.get(reply_id).content if reply_id is not None else None)
             self._request: InteractionRequest = request
             self._prepared_selection_id = selection_id
-            if self._rejected_selection_id == selection_id:
+            if self._rejected_selection_id == selection_id or selection_id in refresh:
                 raise UnchangedSelectionConflict(f"Selection {selection_id} still has rejected evidence for {source_ids}.")
             validate_dependencies(self.ghost, dependencies, current_partner_input=True)
         return request.model_dump(mode="json")
@@ -403,13 +437,16 @@ class Interaction(CognitiveWorkflow):
             control = self.cognitive_control
             control.validate_publication(receipt.dependencies.critical_epoch, receipt.dependencies.guidance_tick)
             validate_dependencies(self.ghost, receipt.dependencies, current_partner_input=True)
+            # A previous writer can finish while its unsent question is being
+            # considered together with a follow-up. The frozen selection did
+            # not see that answer. Rebuild it from the still pending inputs.
+            coverage = ReplyCoverage.read(self.ghost, set(receipt.source_ids))
+            if coverage.resolved:
+                raise ReplySuperseded(f"Ordinary inputs {sorted(coverage.resolved)} were answered during selection.")
             current_intentions = [goal.id for goal in active_intentions(self.ghost.recovery_snapshot(capture=False))
                                   if goal.scope in receipt.dependencies.scopes][:8]
             if current_intentions != self._request.intention_ids:
                 raise GhostConflict("Accepted governing intentions changed during ordinary selection.")
-            if all(self.ghost.snapshot({key}).get(key).metadata.get("exchange_status") == "resolved"
-                   for key in receipt.source_ids):
-                raise ReplySuperseded("Every source of this ordinary choice already has a public reply.")
             batch = self.ghost.begin_batch(receipt.selection_id, embed=False)
             batch.start_subtick(receipt.dependencies.guidance_tick)
             batch.preserve_on_recovery()
@@ -433,8 +470,7 @@ class Interaction(CognitiveWorkflow):
                     raise ValueError("An accepted reply must identify its action record.")
                 if prior_id in retired_actions:
                     continue
-                action_state = ActionMetadata.model_validate(self.ghost.snapshot({prior_id}).get(prior_id).metadata)
-                if action_state.dispatch_status == "pending" and action_state.public_reply_id is None:
+                if self.unsent_reply(prior, view):
                     retired_actions.add(prior_id)
             receipt = receipt.model_copy(update={"replaced_reply_ids": tuple(sorted(retired_actions))})
             source_record = view.get(receipt.source_ids[0])

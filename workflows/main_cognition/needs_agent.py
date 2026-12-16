@@ -1,8 +1,8 @@
 """Compile and assess one frozen needs timeline during main appraisal.
 
 The main cycle owns the evidence, clock, and eventual sample. The editable
-mechanism can change the interpretation. The complete timeline and citation
-rules are mandatory, so replay can validate against the exact same packet.
+mechanism can change the interpretation. All new evidence and citation rules
+are mandatory. Older context fits around them before the packet is frozen.
 See :mod:`workflows.main_cognition.host` for ownership of the accepted cycle.
 """
 
@@ -16,10 +16,13 @@ from typing import Self
 from pm_workflows.python_role import RoleContext
 from pydantic import ValidationInfo, model_validator
 
+from pm.context_render.budget import RequiredContextTooLarge
 from pm.context_render.compiler import (
     BuildSnapshot,
     BuiltPrompt,
     Candidate,
+    Plan,
+    PromptInputs,
     ResolvedSpec,
     TaskContract,
 )
@@ -32,7 +35,7 @@ from workflows.main_cognition.needs_contract import (
     NeedsPacket,
     validate_answer,
 )
-from workflows.main_cognition.needs_evidence import render_packet
+from workflows.main_cognition.needs_evidence import render_packet, trim_history
 from workflows.main_cognition.phases.selection_input import cycle_compiler
 
 NEEDS_SPEC = Path(__file__).with_name("needs_appraisal.yaml")
@@ -111,6 +114,33 @@ def needs_snapshot(packet: NeedsPacket, *, captured: BuildSnapshot | None = None
     return snapshot
 
 
+def fit_needs_history(plan: Plan, packet: NeedsPacket) -> NeedsPacket:
+    """Fit whole optional entries against the pinned plan, without model calls.
+
+    The normal plan has two mandatory sources and no external preparation.
+    Search for the smallest omission that fits. The runtime journals only
+    the final attempt, including a real overflow if NEW evidence alone is
+    too large. Historical replays already have their exact displayed packet.
+    """
+    optional = len(packet.events) - len(packet.eligible_ids) + len(packet.recent) + len(packet.situations)
+    if not optional or plan.spec.oracles:
+        return packet
+    inputs = PromptInputs()
+    lower, upper = 0, optional
+    count = 0
+    while lower < upper:
+        candidate = trim_history(packet, count) if count else packet
+        snapshot = needs_snapshot(candidate)
+        try:
+            plan.build(snapshot, inputs.capture(plan, snapshot))
+        except RequiredContextTooLarge:
+            lower = count + 1
+        else:
+            upper = count
+        count = (lower + upper) // 2
+    return trim_history(packet, lower) if lower else packet
+
+
 def assess_needs(
     runtime: CompilerRuntime,
     packet: NeedsPacket,
@@ -137,6 +167,8 @@ def assess_needs(
         plan = runtime.pin(NEEDS_TASK, ResolvedSpec.load(NEEDS_SPEC), binding, packet.ghost_id)
     else:
         plan = runtime.candidate_plan(NEEDS_TASK, recipe, binding)
+    if captured is None:
+        packet = fit_needs_history(plan, packet)
     prompt = runtime.build(plan, needs_snapshot(packet, captured=captured))
     runtime.record_input(prompt, packet)
     if not set(NEEDS_TASK.required_sources).issubset(prompt.presentation.displayed_keys):

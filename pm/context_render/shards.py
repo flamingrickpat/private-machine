@@ -2,10 +2,10 @@
 from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from pm.context_render.budget import TokenEstimator, evidence_excerpt
-from pm.context_render.images import resolve_media, ImageCatalog
+from pm.context_render.images import rendered_image_ids, resolve_media, ImageCatalog
 from pm.context_render.prompt import EvidenceDecision, RenderSettings, RenderedPrompt, require_rendered_prompt
 from pm.context_render.turns import Content, Role, TemplateValues, Turn, format_content
-from pm.records.media import RecordImage
+from pm.records.media import RecordImage, image_ids
 from pm.context_render.story import RecordView, ShardLabels, shard_block_text, shard_name, story_shards
 from pm.context_render.window import ShardContextWindow
 from pm.records.workspace import GlobalWorkspace, ShardKey
@@ -113,6 +113,7 @@ class ShardPromptInput:
     optional_ceiling: int = 0
     images: tuple[RecordImage, ...] = ()
     window: ShardContextWindow | None = None
+    camera_lines: tuple[str, ...] = ()
 
     def guidance_text(self, displayed: frozenset[int]) -> str:
         """Check the fitted receipt, since a candidate can be omitted or excerpted."""
@@ -179,10 +180,18 @@ def shard_prompt_turns(input: ShardPromptInput, selected: frozenset[int]) -> tup
         feeling=input.feeling,
         situational_guidance=input.guidance_text(displayed),
         new=input.new_events)).text.strip()
+    # Keep dated pictures outside the excerpts that shrink when fitting the frame.
+    if input.camera_lines:
+        story += "\n" + "\n".join(input.camera_lines)
     turns = (Turn(Role.System, input.system), Turn(Role.User, story), Turn(Role.Assistant, input.acknowledgement))
     if input.instruction:
         turns = (*turns, Turn(Role.User, input.instruction))
-    return resolve_media(turns, ImageCatalog(input.images))
+    resolved = resolve_media(turns, ImageCatalog(input.images))
+    if input.camera_lines:
+        required = {key for line in input.camera_lines for key in image_ids(line)}
+        if not required.issubset(rendered_image_ids(resolved)):
+            raise ValueError("A required camera preview is missing from the shard prompt.")
+    return resolved
 
 
 def fit_story_frame(input: ShardPromptInput, settings: RenderSettings) -> ShardPromptInput:

@@ -4,8 +4,12 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
+from pm.memory.semantic_clusters import semantic_clusters
+from pm.memory.visual_index import ImageVectors
 from pm.records.media import MEDIA_KEY, RecordImage, image_ids, metadata_media
+from pm.shard_constants import VISUAL_CLUSTER_CANDIDATES
 from workflows.public_speech.dependencies import InteractionContextChanged
+from workflows.public_speech.visual_guidance import picture_source
 
 if TYPE_CHECKING:
     from pm.memory.store import MemoryStore
@@ -36,8 +40,9 @@ def resolve_public_images(ghost: MemoryStore, context: PublicContext, texts: Ite
             tagged = wanted.intersection(image_ids(record.content))
             if tagged:
                 for image in metadata_media(record.metadata).images:
-                    if image.id in tagged:
-                        images.setdefault(image.id, image)
+                    if image.id in tagged and image.id not in images:
+                        images[image.id] = image
+                        context.picture_sources[image.id] = picture_source(record, image, incoming=True)
 
         for item in context.observations:
             tags = set(image_ids(item.text))
@@ -51,7 +56,10 @@ def resolve_public_images(ghost: MemoryStore, context: PublicContext, texts: Ite
                 raise InteractionContextChanged(f"Observation {key} changed before image resolution.")
             for image in metadata_media(record.metadata).images:
                 if image.id in tags:
-                    images.setdefault(image.id, image)
+                    if image.id not in images:
+                        images[image.id] = image
+                        context.picture_sources[image.id] = picture_source(
+                            record, image, current_view=item.lane == "current_observation")
                     tags.remove(image.id)
             if tags:
                 raise ValueError(f"Observation {key} lacks its own image attachments {sorted(tags)}.")
@@ -67,8 +75,9 @@ def resolve_public_images(ghost: MemoryStore, context: PublicContext, texts: Ite
                         or window is not None and not window.request.visible(record)):
                     continue
                 for image in metadata_media(record.metadata).images:
-                    if image.id in wanted:
-                        images.setdefault(image.id, image)
+                    if image.id in wanted and image.id not in images:
+                        images[image.id] = image
+                        context.picture_sources[image.id] = picture_source(record, image)
                 if wanted == images.keys():
                     break
         for tag in sorted(wanted - images.keys()):
@@ -77,4 +86,14 @@ def resolve_public_images(ghost: MemoryStore, context: PublicContext, texts: Ite
             if legacy is None:
                 raise ValueError(f"Prompt references missing image {tag}.")
             images[tag] = legacy
+    # A tag carried in shard prose can bypass the observation planner. Group
+    # these too, but let the final renderer decide which tags actually fit.
+    planned = {tag for item in context.observations for tag in image_ids(item.text)}
+    tools = [key for key, image in images.items() if image.provenance.source == "tool"]
+    if len(tools) > 1 and not planned.issuperset(tools):
+        order = tools[:VISUAL_CLUSTER_CANDIDATES]
+        vectors = ghost.embedding_index.visual.vectors(order)
+        ranked = ImageVectors((key, vectors[key]) for key in order if key in vectors)
+        groups = semantic_clusters(ranked, indistinguishable_distance=0.002)
+        context.picture_clusters = tuple(tuple(keys) for keys in groups if len(keys) > 1)
     return tuple(images[tag].model_copy(deep=True) for tag in sorted(wanted))

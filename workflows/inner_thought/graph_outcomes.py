@@ -22,8 +22,10 @@ from pm.records.cognitive_records import ExpectationRecord, Intention
 from pm.records.memory_records import Feature
 from workflows.cognitive_control.schemas import FocusProposal
 from workflows.entity_context.schemas import PerspectiveRevision
-from workflows.inner_thought.expectations import open_expectation, resolve_expectation
-from workflows.inner_thought.schemas import GraphOutcomeRules, InnerRequest, InquiryGrant, InquiryStep, IntegrationResult
+from workflows.inner_thought.expectations import eligible_observations, open_expectation, resolve_expectation
+from workflows.inner_thought.schemas import (
+    GraphOutcomeRules, InnerRequest, InquiryGrant, InquiryStep, IntegrationResult, ReactionEvidence,
+)
 from workflows.main_cognition.schemas import GoalChange
 
 
@@ -72,7 +74,14 @@ def graph_outcome_rules(view: Snapshot, request: InnerRequest, citable: set[int]
         if record.scope == grant.scope and evidence_role(view, record) in OBSERVED_EVIDENCE_ROLES:
             observed_ids.append(record_id)
     intention_ids = tuple(goal.knoxel_id for goal in request.active_goal_records)
-    return GraphOutcomeRules(observed_source_ids=tuple(observed_ids), intention_ids=intention_ids)
+    reactions: list[ReactionEvidence] = []
+    for item in request.pending_expectations:
+        target = view.get(item.knoxel_id)
+        if isinstance(target, ExpectationRecord):
+            reactions.append(ReactionEvidence(expectation_id=target.id,
+                observation_ids=eligible_observations(view, target, observed_ids)))
+    return GraphOutcomeRules(observed_source_ids=tuple(observed_ids), intention_ids=intention_ids,
+                             reactions=tuple(reactions))
 
 
 def capture_graph_outcome(grant: InquiryGrant, step: InquiryStep,

@@ -7,6 +7,12 @@ It has one self shard, one shard for each entity, and one shard for each workflo
 Each shard holds items and a tail.
 The items come from attention. The tail is the newest stream of the shard, for example the latest dialogue.
 
+An entity shard can also hold a [conversation context](ordinary-interaction.md#open-questions-and-quiet).
+One view concerns one partner in one reality and frame. It carries references to recent public speech
+and short interpretations of unresolved questions. A selector can still consider an older question
+after the opening line has fallen out of its usual tail. A new snapshot refreshes this view.
+Self and workflow shards keep their existing shared dialogue windows.
+
 After the codelets, two structure builders bind the content of the current situational model (CSM) into structures.
 Attention rates every structure for each shard that the cycle updates.
 Python then changes each shard in place.
@@ -87,7 +93,9 @@ Larger allowances increase input cost and can displace optional evidence at the 
 Each block includes its heading and attribution. An oversized newest entry gets a marked excerpt. If even the labeled excerpt cannot fit, generation fails.
 
 The window receipt keeps its policy, read boundary, source IDs, revisions and omissions.
-Triage and fast selection can read only records admitted by their recovery snapshot. The final live writer can see a newer committed thought.
+Triage and fast selection can read only records admitted by their recovery snapshot.
+Each shard also carries a [reference to the latest screenshot](multimodal-records.md#visual-observations) from the accepted main cycle.
+A fast writer can add a newer authorized picture while keeping the original dialogue and private thought boundary.
 The [Minecraft context owner][workflows.minecraft.host.MinecraftContextOwner] refreshes the persona at launch, resume and new child or specialist sessions.
 An uninterrupted model turn keeps the input it started with.
 

@@ -10,13 +10,13 @@ from pm.context_render.budget import StoryTokenEstimator, TokenEstimator, eviden
 from pm.context_render.correction import render_regeneration_feedback
 from pm.llm.generation import GenerationSettings, ToolSchema
 from pm.llm.protocol_context import reserve_protocol
-from pm.context_render.images import ImageBudget
+from pm.context_render.images import ImageBudget, ImageGuidance
 from pm.context_render.prompt import RenderSettings, RenderedPrompt, EvidenceDecision, require_rendered_prompt
 from pm.context_render.turns import Text, Media, MediaKind, Role, Turn
 from pm.records.media import RecordImage, image_ids
 from workflows.dialogue_assistant.schemas import AssistantRequest, AssistantMessage, AssistantToolCall, AssistantFunctionCall, ToolReceipt
 from workflows.public_speech.public_context import MemoryLaneTemplate
-from workflows.public_speech.visual_guidance import SPEECH_VISION
+from workflows.public_speech.visual_guidance import SPEECH_VISION, speech_vision
 
 
 class AssistantPrompts(TypedDict):
@@ -49,6 +49,7 @@ class AssistantContinuationInput:
     rejected_answer: str = ""
     director_notes: tuple[str, ...] = ()
     priority_image_ids: tuple[str, ...] = ()
+    vision: ImageGuidance = SPEECH_VISION
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,8 +84,9 @@ def select_assistant_prompt(input: AssistantRenderInput, settings: RenderSetting
     from workflows.dialogue_assistant.steps import build_messages, completion_turns
     estimator = StoryTokenEstimator(estimate_factor=settings.estimate_factor)
     context = request.public_context
+    vision = speech_vision(context)
     images = ImageBudget(request.images, estimator, settings.input_ceiling, assistant_image_priority(request),
-                         guidance=SPEECH_VISION)
+                         max_tool_images=2 + len(vision.required_ids), guidance=vision)
     selected_context = context.model_copy() if context is not None else None
     if selected_context is not None:
         selected_context.evidence = []
@@ -215,6 +217,7 @@ def select_assistant_prompt(input: AssistantRenderInput, settings: RenderSetting
                 selected, turns = trial, trial_turns
                 groups.append(f"plain-memory:{memory.position}")
     rendered = require_rendered_prompt("assistant dialogue", turns, settings, tuple(decisions), selected_groups=tuple(groups))
+    vision.verify(turns)
     return AssistantPrompt(selected, rendered)
 
 
@@ -240,9 +243,10 @@ def render_assistant_continuation(input: AssistantContinuationInput, settings: R
         effective_settings = effective_settings.without_correction_reserve()
     estimator = TokenEstimator(estimate_factor=settings.estimate_factor)
     images = ImageBudget(input.images, estimator, effective_settings.input_ceiling, input.priority_image_ids,
-                         guidance=SPEECH_VISION)
+                         max_tool_images=2 + len(input.vision.required_ids), guidance=input.vision)
     turns = images.resolve((*completion_turns(input.messages), *correction), fit_required=True)
     if estimator.estimate(turns) <= effective_settings.input_ceiling:
+        input.vision.verify(turns)
         return require_rendered_prompt("assistant tool continuation", turns, effective_settings)
     # Fold completed call/result pairs into attributed observations. Signed provider
     # reasoning and tool arguments remain intact in the durable transcript.
@@ -262,6 +266,7 @@ def render_assistant_continuation(input: AssistantContinuationInput, settings: R
                 compact.append(Turn(message.role, message.content))
         turns = images.resolve((*compact, *correction), fit_required=True)
         if estimator.estimate(turns) <= effective_settings.input_ceiling or retained == 0:
+            input.vision.verify(turns)
             return require_rendered_prompt("assistant tool continuation", turns, effective_settings,
                 selected_groups=("completed tool transcript with bounded excerpts",))
         retained //= 2

@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Protocol
 from fastmcp import FastMCP
 from pm_workflows.working_target import WorkingEnvironment
 
-from pm import vclock
 from pm.bus.envelopes import Envelope
 from pm.context_render.turns import Role
 from pm.host.mcp_listeners import McpServerDescriptor
@@ -185,8 +184,7 @@ class AssistantDialogue(PublicDialogue):
             partner_name=public.partner_name,
             character_card=self.ghost.get_simple_character_story_block(),
             abilities="\n".join(ability_lines(public)),
-            time="\n".join(time_lines((public.shard_window.request.as_of_utc if public.shard_window else vclock.utcnow()).isoformat(),
-                                      history, load_prompts(), names)),
+            time="\n".join(time_lines(public.writer_time().isoformat(), history, load_prompts(), names)),
             feelings=public.feelings,
             prior_dialogue=self._prior_dialogue(history, public),
             current_user_message=current, acknowledged_task=acknowledged,

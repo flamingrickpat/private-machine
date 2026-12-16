@@ -5,6 +5,7 @@ utterance in accepted recovery. Consumers deduplicate by utterance ID.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from threading import Event
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -48,6 +49,36 @@ class _ExchangeLifecycle(BaseModel):
     model_config = ConfigDict(extra="ignore")
     exchange_status: Literal["pending", "resolved"] | None = None
     public_reply_id: int | None = None
+
+
+@dataclass(slots=True)
+class ReplyCoverage:
+    """Resolution of the exact selected questions, independent of the dispatch correlation."""
+
+    pending: set[int] = field(default_factory=set[int])
+    resolved: set[int] = field(default_factory=set[int])
+    reply_ids: set[int] = field(default_factory=set[int])
+
+    @classmethod
+    def read(cls, ghost: MemoryStore, targets: set[int]) -> ReplyCoverage:
+        """Check lifecycle in one snapshot. A single utterance may cover several questions."""
+        view = ghost.snapshot(targets, capture=False)
+        coverage = cls()
+        for key in targets:
+            lifecycle = _ExchangeLifecycle.model_validate(view.get(key).metadata)
+            if lifecycle.exchange_status == "resolved":
+                coverage.resolved.add(key)
+                if lifecycle.public_reply_id is not None:
+                    coverage.reply_ids.add(lifecycle.public_reply_id)
+            else:
+                coverage.pending.add(key)
+        return coverage
+
+    def reject_partial(self) -> None:
+        """The old draft answers a changed set of questions. Its owner must choose again."""
+        if self.resolved and self.pending:
+            raise InteractionContextChanged(
+                f"Already answered {sorted(self.resolved)}. Reconsider pending questions {sorted(self.pending)}.")
 
 
 class _PublicActionLifecycle(BaseModel):
@@ -232,19 +263,16 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
                 reminders = cognitive_control.report_reminders(exchange.id)
                 covered_ids.update(reminders)
         if origin != "task_reply" and covered_ids:
-            reply_ids: set[int] = set()
-            unresolved = False
-            for record_id in covered_ids:
-                source = ghost.snapshot({record_id}).get(record_id)
-                lifecycle = _ExchangeLifecycle.model_validate(source.metadata)
-                if lifecycle.exchange_status != "resolved":
-                    unresolved = True
-                elif lifecycle.public_reply_id is not None:
-                    reply_ids.add(lifecycle.public_reply_id)
-            if not unresolved:
+            coverage = ReplyCoverage.read(ghost, covered_ids)
+            if explicit_targets:
+                # Without an explicit list the stimuli may include prior
+                # conversation that was already resolved at selection time.
+                coverage.reject_partial()
+            if not coverage.pending:
                 if action is not None:
-                    retire_answered_action(ghost, action, reply_ids)
+                    retire_answered_action(ghost, action, coverage.reply_ids)
                 return None
+            covered_ids = coverage.pending
         reject_classifier_report(text)
         validate_public_speech(text)
         volunteered_at_tick: int | None = None
@@ -307,6 +335,11 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
         if observation is not None:
             observation.scope = utterance_scope
             batch.create(observation)
+        responding_to_ids: list[int] = []
+        if reminders or explicit_targets:
+            responding_to_ids = sorted(covered_ids)
+        elif context is not None:
+            responding_to_ids = [key for key in context.stimulus_user_ids if key in covered_ids]
         reply = batch.create(Feature(
             content=text, feature_type=FeatureType.Dialogue, interlocus=InterlocusType.Public,
             scope=utterance_scope,
@@ -322,8 +355,7 @@ def commit_public_reply(ghost: MemoryStore, text: str, correlation: str, *, comm
                       "generation_state_tick": context.state_tick if context is not None else None,
                       "generation_source_revisions": dict(context.revisions) if context is not None else {},
                       "answered_matter_ids": list(context.answered_matter_ids) if context is not None else [],
-                      "responding_to_ids": (sorted(covered_ids) if reminders or explicit_targets else
-                                            list(context.stimulus_user_ids) if context is not None else []),
+                      "responding_to_ids": responding_to_ids,
                       "executed_at": vclock.now_aware().isoformat()},
         ))
         for key in covered_ids:
@@ -408,4 +440,4 @@ def acknowledge_reply(ghost: MemoryStore, reply_id: int) -> None:
         ghost.commit(batch)
 
 
-__all__ = ["acknowledge_reply", "commit_public_reply", "exchange_record", "publish_reply", "validate_public_context"]
+__all__ = ["ReplyCoverage", "acknowledge_reply", "commit_public_reply", "exchange_record", "publish_reply", "validate_public_context"]

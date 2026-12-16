@@ -83,6 +83,7 @@ from workflows.main_cognition.cycle_commits import active_intentions
 from workflows.main_cognition.catalogue import WorkflowCatalogue
 from workflows.main_cognition.cycle_work import CycleRequest
 from workflows.main_cognition.host import dialogue_partner
+from workflows.main_cognition.run_outcomes import include_outcomes, partner_runs, recent_runs
 from workflows.main_cognition.schemas import PendingDispatch, ShardStream, Stimulus, TriageResult
 from pm.memory.dependencies import SourceDependency, source_fingerprint
 from pm.memory.evidence import evidence_role
@@ -205,7 +206,8 @@ class InputTriage(CognitiveWorkflow):
         view = self.last_environment.ghost_view
         assert view is not None, "Early triage requires a frozen memory snapshot."
         tracing = RuleCapture((REPOSITORY / "workflows/entity_context/projection.py",))
-        request = build_input_request(self.ghost, view, batch, run_id=self.invocation_id or "", tracing=tracing)
+        request = build_input_request(self.ghost, view, batch, run_id=self.invocation_id or "", tracing=tracing,
+                                      check_prior_tasks=self.workflow_catalogue is not None)
         request.renderer_returns = tuple(tracing.returns)
         request.tracing_warning = tracing.warning
         heads = set(request.evidence.current_head_ids)
@@ -274,7 +276,8 @@ class InputTriage(CognitiveWorkflow):
                                  event.model_dump(mode="json")))  # pm-lint: allow PM007 -- bus event serialization
 
 def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope], *,
-                        run_id: str, tracing: RuleCapture | None = None) -> InputTriageRequest:
+                        run_id: str, tracing: RuleCapture | None = None,
+                        check_prior_tasks: bool = False) -> InputTriageRequest:
     """Freeze attributed input and accepted guidance for triage or ordinary selection."""
     with ghost.lock:
         companion = ghost.get_companion_name()
@@ -419,6 +422,16 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
             situational_guidance=guidance,
         )
         evidence_ids = set(records.keys())
+        # A follow-up can arrive after the worker finished but before the
+        # companion spoke about it. Bind the report to this dispatch decision.
+        if check_prior_tasks and direct_partner is not None and len(set(source_scopes)) == 1:
+            scope = source_scopes[0]
+            runs = partner_runs(ghost, direct_partner, scope, view)
+            for run in include_outcomes(view, recent_runs(runs), scope):
+                if run.outcome_id is not None:
+                    cycle.managed_runs.append(run)
+                    cycle.records[run.outcome_id] = record_view(view.get(run.outcome_id))
+                    evidence_ids.add(run.outcome_id)
         evidence_ids.update(identity.source_ids())
         for conversation in conversations:
             evidence_ids.update(conversation.source_ids())

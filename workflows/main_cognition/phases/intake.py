@@ -85,6 +85,9 @@ def start(request: CycleRequest) -> CycleWork:
     # Copy, so the request keeps the previous state for the appraise phase.
     previous = request.previous_state
     state = deepcopy(previous) if previous is not None else CycleState(tick_id=0)
+    # Fast turns refresh dialogue tails separately and retain this main-cycle boundary.
+    for shard in state.workspace.all_shards():
+        shard.latest_screenshot = request.latest_screenshot
     state.csm.decay_step()
     decay_registry(state.codelets)
     state.stimulus_groups = group_stimuli(request)

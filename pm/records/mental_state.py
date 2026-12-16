@@ -231,7 +231,7 @@ class AppraisalSocial(MentalState):
     embarrassment: float = Field(0.0, ge=0.0, le=1.0, description="Self-conscious discomfort due to social exposure or norm violation.", json_schema_extra={"vector_position": 58})
     admiration: float = Field(0.0, ge=0.0, le=1.0, description="Positive evaluation of others’ excellence, competence, or virtue.", json_schema_extra={"vector_position": 59})
     contempt: float = Field(0.0, ge=0.0, le=1.0, description="Disdain or moral disapproval toward others seen as violating shared standards.", json_schema_extra={"vector_position": 60})
-    romantic_interest: float = Field(0.0, ge=-1.0, le=1.0, json_schema_extra={"vector_position": 61},
+    romantic_interest: float = Field(default=0.0, ge=-1.0, le=1.0, json_schema_extra={"vector_position": 61},
         description="Companion's own romantic aversion through attraction toward this partner, when newly evidenced.")
 
 class StateNeurochemical(MentalState):

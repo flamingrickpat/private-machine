@@ -18,7 +18,6 @@ from __future__ import annotations
 from workflows.public_speech.images import resolve_public_images
 from workflows.public_speech.public_context import order_dialogue
 
-from pm import vclock
 from pm.memory.reconsolidation.assessment import MemoryWorkReader
 
 from collections.abc import Sequence
@@ -171,7 +170,7 @@ class StoryDialogue(PublicDialogue):
             supported_capabilities=[str(item) for item in self.ghost.ghost_config.supported_capabilities],
             unsupported_capabilities=[str(item) for item in self.ghost.ghost_config.unsupported_capabilities],
             capability_notes=[str(item) for item in self.ghost.ghost_config.capability_notes],
-            now=planned.shard_window.request.as_of_utc.isoformat() if planned.shard_window else vclock.utcnow().isoformat(),
+            now=public.writer_time().isoformat(),
             prior_dialogue=prior_dialogue,
             current_user_message=current_message,
             current_message_id=spoken[-1].knoxel_id if spoken else None,

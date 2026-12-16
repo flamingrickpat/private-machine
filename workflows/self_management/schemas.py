@@ -9,7 +9,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from workflows.main_cognition.schemas import ActionArguments
+from workflows.main_cognition.schemas import ActionArguments, Stimulus
+from workflows.public_speech.public_context import ActionOrigin
 
 
 class ManagementArguments(ActionArguments):
@@ -26,6 +27,20 @@ class ManagementAction(BaseModel):
     action_id: str = ""
     content: str = ""
     arguments: ManagementArguments = Field(default_factory=ManagementArguments)
+    action_origin: ActionOrigin | None = None
+    stimuli: list[Stimulus] = Field(default_factory=list[Stimulus])
+
+    def inherits_workflow_correlation(self, workflow: str, correlation: str) -> bool:
+        """A new main-cycle order triggered solely by that workflow's own events."""
+        return (
+            self.action_origin == "main"
+            and not self.arguments.run_id
+            and not self.arguments.related_run_id
+            and self.arguments.change_source_id is None
+            and any(item.correlation_id == correlation for item in self.stimuli)
+            and all(item.kind == "workflow.event" and item.source == workflow for item in self.stimuli)
+        )
+
 
 class SelfManagementRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")

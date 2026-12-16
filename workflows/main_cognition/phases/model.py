@@ -68,7 +68,7 @@ def grounding_turn(work: CycleWork, *, emotion: bool, capabilities: bool = False
 
 
 def complete(context: RoleContext, messages: Sequence[TurnInput], schema: type[Result], *,
-             validation_context: BaseModel | None = None) -> Result:
+             validation_context: BaseModel | None = None, require_valid_json: bool = False) -> Result:
     """Call the model for one phase and return the validated answer.
 
     ``grounded`` inserts the private grounding turn at index ``grounding_at``
@@ -86,6 +86,7 @@ def complete(context: RoleContext, messages: Sequence[TurnInput], schema: type[R
     turns = normalize_turns(messages)
     session = role_model(context.runtime)
     return complete_json(session, turns, schema, validation_context=validation_context, cancel=session.cancel,
+                         require_valid_json=require_valid_json,
                          settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
 
 
