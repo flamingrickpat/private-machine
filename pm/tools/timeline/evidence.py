@@ -288,7 +288,8 @@ class EvidenceStore:
                 return cached
             root = self.run_root(run_id)
             state = RunState.model_validate(read_json_object(root / "state.json"))
-            plan_path = root / "plan.json"
+            parameters = root / "parameters" if (root / "parameters").is_dir() else root
+            plan_path = parameters / "plan.json"
             plan = PlanView.model_validate(read_json_object(plan_path)) if plan_path.is_file() else PlanView()
             attempts = [self._attempt_summary(run_id, number, state) for number in _attempt_dirs(root)]
             summary = self._summary(root, state)

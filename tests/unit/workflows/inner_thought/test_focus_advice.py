@@ -23,7 +23,8 @@ from workflows.inner_thought.schemas import (
     FocusAdviceRequest, InnerRequest, InquiryGrant, InquiryOrigin, InquiryProgress, InquiryStep, IntegrationResult,
     ThoughtCandidate, ThoughtJudgments,
 )
-from workflows.inner_thought.stages.integrate.steps import build_messages, load_prompts
+from pm.context_render.prompt import RenderSettings
+from workflows.inner_thought.stages.integrate.rendering import IntegrationEnvelope, load_prompts, render_integration
 
 
 class FocusAdviceTests(unittest.TestCase):
@@ -86,23 +87,23 @@ class FocusAdviceTests(unittest.TestCase):
                                               evidence_ids=(), goal_changes=()).focus)
 
     def test_only_a_deliberate_integration_prompt_offers_the_focus_field(self) -> None:
+        settings = RenderSettings(context_window=65536, input_fraction=0.8, reserved_output_tokens=4096)
         prompts = load_prompts()
-        request = InnerRequest(companion_name="Spamuel").model_dump(mode="json")
-        spontaneous = build_messages(dict(request), prompts)
-        spontaneous_text = "\n".join(str(turn.content) for turn in spontaneous)
+        request = InnerRequest(companion_name="Spamuel")
+        spontaneous = render_integration(IntegrationEnvelope(request=request), prompts, settings).turns
+        spontaneous_text = "\n".join(turn.content.text for turn in spontaneous)
         self.assertNotIn("promote_ids", spontaneous_text)
         self.assertNotIn("deliberate mental work", spontaneous_text)
-        deliberate_request = dict(request)
-        deliberate_request["focus_advice"] = FocusAdviceRequest(instruction="Compare the two endings.",
-            citable_ids=(self.source.id,)).model_dump(mode="json")
-        deliberate = build_messages(deliberate_request, prompts)
+        advice = FocusAdviceRequest(instruction="Compare the two endings.", citable_ids=(self.source.id,))
+        envelope = IntegrationEnvelope(request=request, focus_advice=advice)
+        deliberate = render_integration(envelope, prompts, settings).turns
         # The system turn and the start of the user turn stay identical.
-        self.assertEqual(str(deliberate[0].content), str(spontaneous[0].content))
-        deliberate_user = str(deliberate[1].content)
-        self.assertTrue(deliberate_user.startswith(str(spontaneous[1].content)))
-        added = deliberate_user[len(str(spontaneous[1].content)):]
+        self.assertEqual(deliberate[0].content.text, spontaneous[0].content.text)
+        deliberate_user = deliberate[1].content.text
+        self.assertTrue(deliberate_user.startswith(spontaneous[1].content.text))
+        added = deliberate_user[len(spontaneous[1].content.text):]
         self.assertIn("Compare the two endings.", added)
-        self.assertIn(f"may only use these IDs: [{self.source.id}]", added)
+        self.assertIn(f"may only use these IDs: {self.source.id}", added)
         self.assertIn('"promote_ids"', added)
 
     def test_deliberate_step_reads_the_text_of_the_sources_its_action_named(self) -> None:

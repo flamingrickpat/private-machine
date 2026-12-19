@@ -5,9 +5,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from pm.host.cognition_profiler import ProfileEvent, SpanEvidence
+from pm.records.cognition_profile import ProfileEvent, SpanEvidence
 from pm.tools.timeline.timeline import ParticipantView
 
 
@@ -29,6 +29,12 @@ class ProfileBar(BaseModel):
     span_id: str = ""
     elapsed_seconds: float | None = None
     parent_span_id: str = ""
+    process_id: int | None = None
+    thread_id: int | None = None
+    thread_name: str = ""
+    input_topics: list[str] = Field(default_factory=list[str])
+    correlations: list[str] = Field(default_factory=list[str])
+    recorded_invocation: str = ""
 
 
 def profile_bars(view: ParticipantView) -> list[ProfileBar]:
@@ -86,6 +92,9 @@ def read_workflow_spans(participant: str, path: Path) -> list[ProfileBar]:
                     operation=event.operation, start=event.wall_at, end=None, outcome="open",
                     kind="workflow", target_id=invocation, invocation_id=invocation, parent_span_id=event.evidence.parent,
                     inputs=event.input_envelope_ids, evidence=event.evidence, span_id=event.span_id,
+                    process_id=int(process_id) if process_id.isdigit() else None, thread_id=event.thread_id,
+                    thread_name=event.thread_name, input_topics=event.input_topics, correlations=event.correlation_ids,
+                    recorded_invocation=event.invocation_id,
                 )
             else:
                 span = spans[event.span_id]

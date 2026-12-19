@@ -17,6 +17,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from statistics import median
+from pydantic import TypeAdapter
 
 from pm.records.memory_records import Feature
 from pm.records.enums import FeatureType, InterlocusType
@@ -26,11 +28,15 @@ from workflows.companion import build_app
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.activation import ChatClient, ModelActivation
 from pm.llm.http_client import ModelError
-from pm.llm.config import LlmPreset, load_config, resolve_connection
+from pm.llm.config import LlmPreset, ModelConfig, resolve_connection
+from pm.llm.completion import AnswerAttemptsExhausted
+from pm.llm.prompt_compiler import CompilerRuntime
+from pm.llm.session import ModelSession
+from tests.live.conversation_review import (ConversationGradeRequest, GradingPersona, LegacyReplyScore, ReplyScore, SavedExchange, ScenarioGrades,
+    Scope, W7Score, W7Summary, W7Unscored, W7_TASK, grade_saved)
 from tests.support import Recorder, fresh_ghost, load_seed_state
 
 HERE = Path(__file__).resolve().parent
-EVALUATOR_PROMPT = HERE / "conversation_evaluator.yaml"
 REQUIRED_GOOD = 7
 
 
@@ -298,6 +304,10 @@ def run_scenario(
     result = ScenarioResult(name=scenario.name)
     root.mkdir(parents=True, exist_ok=True)
     ghost = fresh_ghost(load_seed_state())
+    # Capture the actual grading frame before the scenario changes the store.
+    persona = GradingPersona(user_name=ghost.get_user_name(), companion_name=ghost.get_companion_name(),
+                            character_card_story=ghost.get_simple_character_story_block())
+    (root / "persona.json").write_text(persona.model_dump_json(indent=2), encoding="utf-8")
     ghost.checkpoint = root / "ghost.pickle"
     app = build_app(
         None, root / "runtime", ghost=ghost, cognition="real",
@@ -360,243 +370,82 @@ def run_scenario(
 # -------------------------------------------------------------- evaluator
 
 
-def load_evaluator_prompt(path: Path = EVALUATOR_PROMPT) -> dict:
-    import yaml
-    return yaml.safe_load(path.read_text(encoding="utf-8"))
-
-
-def render_transcript(transcript: list[dict]) -> str:
-    return "\n".join(f'{turn["speaker"]}: {turn["text"]}' for turn in transcript)
-
-
-def render_recent(transcript: list[dict], limit: int = 6, clip: int = 1200) -> str:
-    """Bound the evaluator context so one long reply cannot overflow it."""
-    return render_bounded(transcript[-limit:], clip=clip)
-
-
-def render_bounded(transcript: list[dict], clip: int = 1200) -> str:
-    """Render every turn, clipping each so the whole trajectory fits."""
-    def clipped(text: str) -> str:
-        text = str(text)
-        return text if len(text) <= clip else text[: clip - 1] + "\u2026"
-    return "\n".join(f'{turn["speaker"]}: {clipped(turn["text"])}' for turn in transcript)
-
-
-def _extract_json(text: str) -> dict:
-    import json as _json
-    import re
-    match = re.search(r"\{.*\}", text or "", re.DOTALL)
-    if match is None:
-        raise ValueError("The evaluator returned no JSON object.")
-    return _json.loads(match.group(0))
-
-
-async def _evaluate_once(
-    evaluator: ChatClient, prompt: dict, user: str, *, attempts: int = 4,
-) -> dict:
-    """One evaluator call with a bounded empty-content/malformed retry."""
-    last: BaseException | None = None
-    for attempt in range(attempts):
-        try:
-            result = await evaluator.complete(
-                [
-                    {"role": "system", "content": prompt["system_prompt"]},
-                    {"role": "user", "content": user},
-                ],
-                temperature=0.2,
-            )
-            text = result.choices[0].message.content or ""
-            score = _extract_json(text)
-            if type(score.get("scale")) is not int or score["scale"] not in {-1, 0, 1}:
-                raise ValueError("The evaluator scale must be -1, 0, or 1.")
-            return score
-        except (ModelError, ValueError) as error:
-            last = error
-            if attempt == attempts - 1:
-                raise
-            await asyncio.sleep(0.5 * (attempt + 1))
-    raise last if last is not None else ValueError("The evaluator returned no result.")
-
-
-async def evaluate_trajectory(
-    evaluator: ChatClient,
-    *,
-    scenario: Scenario,
-    transcript: str,
-    prompt: dict,
-) -> dict:
-    """Score the complete trajectory from the saved transcript."""
-    user = prompt["trajectory_user_template"].format(
-        scenario=scenario.name, transcript=transcript,
-    )
-    return await _evaluate_once(evaluator, prompt, user)
-
-
-async def evaluate_reply(
-    evaluator: ChatClient,
-    *,
-    scenario: Scenario,
-    transcript: str,
-    reply: str,
-    prompt: dict,
-) -> dict:
-    """Score one reply against a bounded recent context."""
-    user = prompt["user_template"].format(
-        scenario=scenario.name,
-        transcript=transcript,
-        reply=reply or "(no committed reply)",
-    )
-    return await _evaluate_once(evaluator, prompt, user)
+def generation_complete(summary: W7Summary) -> bool:
+    return (summary.execution_path == "application"
+        and set(summary.scenarios) == {case.name for case in SCENARIOS} and len(summary.scenarios) == 10
+        and summary.exchanges_per_scenario == 20 and summary.completed_exchanges == 200
+        and not summary.infrastructure_errors and not summary.hard_violations)
 
 
 def run_evaluation(
     run_root: Path,
     *,
-    config,
+    config: ModelConfig,
     owner: ModelActivation,
     selected: list[str] | None = None,
     trajectory_only: bool = False,
-) -> dict:
-    """Score every saved scenario under ``run_root`` and write the summary.
-
-    Generation is never re-run. This is the separate evaluator phase.
-    ``trajectory_only`` re-scores only the whole-trajectory judgment and keeps
-    the saved per-reply evaluations.
-    """
-    import statistics as _statistics
-
-    evaluator_connection = resolve_connection(config, preset=LlmPreset.UnitTestEvaluator)
-    asyncio.run(owner.activate(evaluator_connection, live_test=True))
-    evaluator = ChatClient(evaluator_connection, owner, live_test=True)
-    prompt = load_evaluator_prompt()
-
-    evaluations: list[dict] = []
-    trajectory_scores: list[int | None] = []
-    evaluator_errors: list[str] = []
-    names = selected or [
-        path.name[len("scenario-"):] for path in sorted(run_root.glob("scenario-*"))
-    ]
+) -> W7Summary:
+    """Score only saved public exchanges and write per-scenario and whole-run receipts."""
+    connection = resolve_connection(config, preset=LlmPreset.UnitTestEvaluator)
+    session = ModelSession(LazyStageModel(connection, owner, live_test=True))
+    database = run_root / "w7-review.sqlite"
+    evaluations: list[ScenarioGrades] = []
+    errors: list[str] = []
+    names = selected or [path.name[len("scenario-"):] for path in sorted(run_root.glob("scenario-*"))]
     for name in names:
-        scenario = scenario_by_name(name)
-        scenario_dir = run_root / f"scenario-{name}"
-        exchanges = json.loads((scenario_dir / "exchanges.json").read_text(encoding="utf-8"))
-        transcript_turns = public_from_exchanges(exchanges)
-        full = evaluation_context(exchanges, clip=700)
-        scenario_evaluations: list[dict] = []
-        if trajectory_only and (scenario_dir / "evaluations.json").is_file():
-            scenario_evaluations = json.loads(
-                (scenario_dir / "evaluations.json").read_text(encoding="utf-8")
-            )
+        folder = run_root / f"scenario-{name}"
+        exchanges = TypeAdapter(tuple[SavedExchange, ...]).validate_json((folder / "exchanges.json").read_bytes())
+        persona = GradingPersona.load(folder, exchanges)
+        saved_replies = folder / "evaluations.json"
+        if trajectory_only and saved_replies.is_file():
+            replies = TypeAdapter(list[ReplyScore]).validate_json(saved_replies.read_bytes())
         else:
+            replies: list[ReplyScore] = []
             for position, exchange in enumerate(exchanges):
-                reply = exchange.get("companion", "")
-                recent = evaluation_context(exchanges[max(0, position - 3):position + 1])
+                request = ConversationGradeRequest(scope=Scope.Reply, persona=persona, exchanges=exchanges[:position+1])
                 try:
-                    score = asyncio.run(evaluate_reply(
-                        evaluator, scenario=scenario, transcript=recent,
-                        reply=reply, prompt=prompt,
-                    ))
-                except Exception as error:
-                    score = {"error": f"{type(error).__name__}: {error}"}
-                    evaluator_errors.append(f"{name} exchange {exchange.get('index')}: {score['error']}")
-                scenario_evaluations.append({"index": exchange.get("index"), **score})
+                    score = grade_saved(CompilerRuntime(session, database, embedding=config.embedding), request)
+                except (AnswerAttemptsExhausted, ModelError) as error:
+                    score = W7Unscored(index=exchange.index, error=f"{type(error).__name__}: {error}")
+                if isinstance(score, W7Unscored):
+                    errors.append(f"{name} exchange {exchange.index}: {score.error}")
+                replies.append(score)
+            saved_replies.write_bytes(TypeAdapter(list[ReplyScore]).dump_json(replies, indent=2, exclude_none=True))
+        request = ConversationGradeRequest(scope=Scope.Trajectory, persona=persona, exchanges=exchanges)
         try:
-            trajectory = asyncio.run(evaluate_trajectory(
-                evaluator, scenario=scenario, transcript=full, prompt=prompt,
-            ))
-            score = trajectory.get("scale")
-            trajectory_scores.append(int(score) if isinstance(score, int) else None)
-            if not isinstance(score, int):
-                evaluator_errors.append(f"{name} trajectory: no scale in the evaluator result")
-        except Exception as error:
-            trajectory = {"error": f"{type(error).__name__}: {error}"}
-            trajectory_scores.append(None)
-            evaluator_errors.append(f"{name} trajectory: {trajectory['error']}")
-        evaluations.append({
-            "scenario": name, "trajectory": trajectory, "replies": scenario_evaluations,
-        })
-        (scenario_dir / "evaluations.json").write_text(
-            json.dumps(scenario_evaluations, indent=2, ensure_ascii=False), encoding="utf-8",
-        )
+            trajectory = grade_saved(CompilerRuntime(session, database, embedding=config.embedding), request)
+        except (AnswerAttemptsExhausted, ModelError) as error:
+            trajectory = W7Unscored(error=f"{type(error).__name__}: {error}")
+        if isinstance(trajectory, W7Unscored):
+            errors.append(f"{name} trajectory: {trajectory.error}")
+        evaluations.append(ScenarioGrades(scenario=name, trajectory=trajectory, replies=replies))
 
-    valid = [score for score in trajectory_scores if score is not None]
-    good = sum(1 for score in valid if score == 1)
     summary_path = run_root / "summary.json"
-    summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
-    summary.update({
-        "evaluated": True,
-        "trajectory_scores": trajectory_scores,
-        "evaluated_trajectories": len(valid),
-        "good_trajectories": good,
-        "required_good": REQUIRED_GOOD,
-        "passed": good >= REQUIRED_GOOD and len(valid) >= REQUIRED_GOOD and generation_complete(summary),
-        "evaluator_model": evaluator_connection.model,
-        "rubric_version": str(prompt["version"]),
-        "evaluator_shares_backend": config.evaluator_shares_backend(),
-        "evaluator_errors": evaluator_errors,
-        "median_reply_scores": int(_statistics.median(
-            [score for item in evaluations for score in
-             [s.get("scale") for s in item["replies"] if isinstance(s.get("scale"), int)]]
-        )) if any(isinstance(s.get("scale"), int) for item in evaluations for s in item["replies"]) else None,
-    })
-    (run_root / "evaluations.json").write_text(
-        json.dumps(evaluations, indent=2, ensure_ascii=False), encoding="utf-8",
-    )
-    summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    summary = W7Summary.model_validate_json(summary_path.read_bytes()) if summary_path.is_file() else W7Summary()
+    summary.evaluated = True
+    summary.trajectory_scores = [case.trajectory.scale if isinstance(case.trajectory, W7Score) else None for case in evaluations]
+    summary.evaluated_trajectories = sum(score is not None for score in summary.trajectory_scores)
+    summary.good_trajectories = summary.trajectory_scores.count(1)
+    summary.required_good = REQUIRED_GOOD
+    summary.passed = generation_complete(summary) and summary.good_trajectories >= REQUIRED_GOOD
+    summary.evaluator_model = connection.model
+    summary.rubric_version = W7_TASK.contract_version
+    summary.evaluator_shares_backend = config.evaluator_shares_backend()
+    summary.evaluator_errors = errors
+    reply_scores = [reply.scale for case in evaluations for reply in case.replies if isinstance(reply, (W7Score, LegacyReplyScore))]
+    summary.median_reply_scores = int(median(reply_scores)) if reply_scores else None
+    (run_root / "evaluations.json").write_bytes(TypeAdapter(list[ScenarioGrades]).dump_json(evaluations, indent=2, exclude_none=True))
+    summary_path.write_text(summary.model_dump_json(indent=2, exclude_unset=True), encoding="utf-8")
     return summary
 
 
-def evaluation_context(exchanges: list[dict], clip: int = 1200) -> str:
-    """Keep each reply with its own user turn and execution evidence."""
-    parts = []
-    for exchange in exchanges:
-        parts.append(render_bounded(public_from_exchanges([exchange]), clip=clip))
-        if exchange.get("error"):
-            parts.append("Exchange error: " + exchange["error"])
-        evidence = {key: exchange.get(key, []) for key in ("tool_receipts", "receipts")}
-        parts.append("Execution evidence: " + json.dumps(evidence, ensure_ascii=False, default=str))
-    return "\n".join(parts)
-
-
-def generation_complete(summary: dict) -> bool:
-    return (
-        summary.get("execution_path") == "application"
-        and set(summary.get("scenarios", [])) == {s.name for s in SCENARIOS}
-        and len(summary.get("scenarios", [])) == 10
-        and summary.get("exchanges_per_scenario") == 20
-        and summary.get("completed_exchanges") == 200
-        and not summary.get("infrastructure_errors")
-        and not summary.get("hard_violations")
-    )
-
-
-def public_from_exchanges(exchanges: list[dict], user_name: str = "Jesse", companion_name: str = "Spamuel") -> list[dict]:
-    """Rebuild the public transcript from saved exchange records."""
-    turns: list[dict] = []
-    for exchange in exchanges:
-        jesse = exchange.get("jesse")
-        if jesse:
-            turns.append({"speaker": user_name, "text": jesse})
-        companion = exchange.get("companion")
-        if companion:
-            turns.append({"speaker": companion_name, "text": companion})
-    return turns
-
-
 __all__ = [
-    "EVALUATOR_PROMPT",
     "REQUIRED_GOOD",
     "SCENARIOS",
     "Scenario",
     "ScenarioResult",
-    "evaluate_reply",
-    "evaluate_trajectory",
     "jesse_next_line",
-    "load_evaluator_prompt",
-    "public_from_exchanges",
     "public_transcript",
-    "render_recent",
-    "render_transcript",
     "run_evaluation",
     "run_scenario",
     "scenario_by_name",

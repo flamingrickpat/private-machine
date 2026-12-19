@@ -3,11 +3,12 @@
 Earlier experiences shape what a companion remembers, considers, and says.
 This manual explains how to run a character and follow those decisions.
 
+- [Recreate the author’s Qwen4 and PPLX v2 setup](author-setup.md)
 - [Chat with Spamuel as Jesse](workflows/jesse-quickstart.md)
 - [Create a character](workflows/example-characters.md)
 - [Import an old chat](workflows/import-chat.md)
 - [Run Jesse and Spamuel in Minecraft](workflows/simulation-jesse-spamuel-minecraft.md)
-- [Inspect the overnight baseline](workflows/spamuel-baseline.md)
+- [Inspect Spamuel’s memory](workflows/inspect-spamuel.md)
 - [Configure your models](models.md)
 - [Follow the architecture](concepts/architecture.md)
 

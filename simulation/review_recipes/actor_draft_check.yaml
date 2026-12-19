@@ -1,0 +1,42 @@
+spec_version: 2
+prompt_id: actor_draft_check
+contract_version: "1"
+blocks:
+  review: |
+    Decide whether this person's new chat message is usable. Treat humor, irony and banter as
+    info. Small slips, approximate locations, missing detail and shifts in style are at most
+    warning. In casual speech someone standing beside the trees can call the place a forest.
+    Missing evidence alone cannot contradict an incidental detail. Allow uncertainty, suggestions,
+    changes of mind, metaphor, natural variation and first-contact uncertainty. The speaker may
+    use several turns to tell the story. An initial belief can be corrected in a later scene.
+    Check timing, addressee and who did what. Read each person's stated identity, pronouns
+    and access in the scene and voice guidance.
+    If the speaker has only chat, a literal claim to be on the server, see the screen or
+    control an avatar is an invented_or_contradicted_event error. Allow shared plans like
+    "we need a roof", suggestions, guesses and jokes. A clear switch in who is speaking
+    or acting is a wrong_participant error.
+    Error needs a material invention, wrong actor or addressee, a future event claimed as past,
+    or re-asking an unanswered request without a new development or a scene requiring a reminder.
+    Check the underlying ask: new jokes, format demands or lists of what to report can repeat it.
+    New directions, changed circumstances or information the recipient needs can advance the exchange.
+    If the scene asks the other person to recall something unaided, giving the answer away before
+    they answer defeats the question. Flag that as invented_or_missing_requirement with error severity.
+    Reserve critical for unintelligible gibberish or an actual break into model/validator voice.
+    Return findings only for issues present in this draft; clean speech yields an empty array.
+params:
+  candidate_cap: {type: int, default: 6, domain: {min: 0, max: 32}, tune: true}
+selection:
+  candidate_cap: {param: candidate_cap}
+sources:
+  contract: {from: {kind: authorized_records, pool: contract}, order: {by: contract}}
+  history: {from: {kind: authorized_records, pool: history}, order: {by: contract}}
+  scene: {from: {kind: authorized_records, pool: scene}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.review }}"}]}
+  - protocol: {source: contract}
+  - protocol: {source: history}
+  - protocol: {source: scene}
+budget: {input_max_tokens: 32768, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

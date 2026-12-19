@@ -9,6 +9,9 @@ import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from threading import Event
+
+from pydantic import JsonValue
 
 from pm.records.cycle_state import PersonaConfig
 from pm.memory.store import MemoryStore
@@ -85,7 +88,7 @@ class ManagedRunTests(unittest.TestCase):
             "                return (await client.call_tool('memory_search', {'query': 'copper lantern'})).data\n"
             "        with serve_services({'memory': memory.server()}) as endpoints:\n"
             "            result = asyncio.run(read(endpoints['memory']['url']))\n"
-            "        with context.runtime.managed_boundary.memory_guard(memory.accessed):\n"
+            "        with context.runtime.managed_boundary.memory_guard(memory.inspected_sources()):\n"
             "            report = {'search_text': result, 'read_ids': list(memory.accessed)}\n"
             "            context.runtime.environment.write_text('outbox/report.yaml', yaml.safe_dump(report))\n"
             "    return {'status': 'done', 'summary': 'Read the accepted owner.'}\n", encoding="utf-8")
@@ -115,8 +118,9 @@ class ManagedRunTests(unittest.TestCase):
         )
         self.clock_value = 1000.0
         self.events: list[dict] = []
+        self.checkpoint = Event()
         self.supervisor = ManagedRunSupervisor(
-            self.ghost,
+            self.ghost, checkpoint=self.checkpoint,
             runtime_root=self.root / "runtime",
             workflows={
                 "local_task": WorkflowSpec(
@@ -305,6 +309,34 @@ class ManagedRunTests(unittest.TestCase):
         self.assertIn("the blue artifact", observations)
         self.assertEqual(self.supervisor.status(run_id)["answer"], "the blue artifact")
 
+    def test_pre_freeze_revision_that_parks_late_continues_once_on_thaw(self) -> None:
+        self.supervisor.workflows["late_question"] = WorkflowSpec(
+            LOCAL_TASK / "local_task_question.workflow.md", namespace="late_question", resumable=True,
+        )
+
+        def redirect_at_start(message: dict[str, JsonValue]) -> None:  # pm-lint: allow PM004 -- workflow event wire format
+            if message["event"] == "started":
+                self.supervisor.update(str(message["run_id"]), "New direction", request_id="redirect")
+                self.checkpoint.set()
+
+        self.supervisor.event_sink = redirect_at_start  # pm-lint: allow PM003 -- deterministic interleaving via supervisor event sink
+        receipt = self.supervisor.start(action_id="late", workflow_name="late_question", instructions="First",
+                                        arguments={"wait_for_cancel": True})  # pm-lint: allow PM005 -- local task request
+        run_id = receipt["run_id"]
+        self.supervisor.join(run_id, timeout=5)
+        self.assertEqual(self.supervisor.status(run_id)["state"], "waiting_for_input")
+        self.assertTrue(self.supervisor.idle())
+        self.checkpoint.clear()
+        self.supervisor.resume_checkpoint_answers()
+        self.supervisor.resume_checkpoint_answers()
+        self.assertFalse(self.supervisor.idle())
+        self.assertEqual(self.supervisor.status(run_id)["answer"], "New direction")
+        recorded = self.supervisor.status(run_id)["events"]
+        self.assertEqual(sum(event["message"]["event"] == "answered" for event in recorded), 1)
+        self.supervisor.terminate(run_id)
+        self.supervisor.join(run_id, timeout=5)
+        self.assertTrue(self.supervisor.idle())
+
     def test_instruction_update_resumes_a_parked_resumable_workflow(self) -> None:
         self.supervisor.workflows["resumable_question"] = WorkflowSpec(
             LOCAL_TASK / "local_task_question.workflow.md", namespace="resumable_question", resumable=True,
@@ -312,6 +344,14 @@ class ManagedRunTests(unittest.TestCase):
         receipt = self.supervisor.start(action_id="revised-question", workflow_name="resumable_question")
         run_id = receipt["run_id"]
         self.assertTrue(_wait_for(lambda: self.supervisor.status(run_id)["state"] == "waiting_for_input"))
+        self.checkpoint.set()
+        with self.assertRaisesRegex(ManagedRunError, "saving"):
+            self.supervisor.update(run_id, "late update", request_id="revision-one")
+        with self.assertRaisesRegex(ManagedRunError, "saving"):
+            self.supervisor.answer(run_id, self.supervisor.status(run_id)["question_id"], "late answer")
+        self.assertEqual(self.supervisor.status(run_id)["state"], "waiting_for_input")
+        self.assertEqual(self.supervisor.status(run_id)["revision"], 0)
+        self.checkpoint.clear()
         self.supervisor.update(run_id, "the revised artifact", request_id="revision-one")
         repeated = self.supervisor.update(run_id, "the revised artifact", request_id="revision-one")
         self.assertEqual(repeated["revision"], 1)

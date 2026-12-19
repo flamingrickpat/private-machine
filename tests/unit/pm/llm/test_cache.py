@@ -1,15 +1,120 @@
 """Request identity and durable replay against the configured chat endpoint."""
 import asyncio
-from contextlib import closing
 import json
-from pathlib import Path
 import sqlite3
-from tempfile import TemporaryDirectory
 import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+
+from pydantic import JsonValue
 
 from pm.llm import cache
+from pm.llm.call_receipt import CallReceipt
 from pm.llm.config import load_config, resolve_connection
-from pm.llm.http_client import JsonClient
+from pm.llm.http_client import JsonClient, prepare_prompt, save_completion
+
+
+class PromptStorageTests(unittest.IsolatedAsyncioTestCase):
+    """Hold real rollback-journal locks across asynchronous local storage attempts."""
+
+    def setUp(self) -> None:
+        folder = self.enterContext(TemporaryDirectory())
+        self.path = Path(folder) / "ghost.db"
+        self.owner = self.enterContext(closing(sqlite3.connect(self.path, timeout=0)))
+
+    async def test_completion_survives_busy_update_and_busy_commit(self) -> None:
+        for lock in ("BEGIN IMMEDIATE", "BEGIN"):
+            with self.subTest(lock=lock):
+                await prepare_prompt(self.path, lock, "local test", None)
+                self.owner.execute(lock)
+                self.owner.execute("SELECT completion FROM prompts").fetchall()
+                # A reader permits the UPDATE but prevents COMMIT. A writer blocks the UPDATE.
+                with self.assertLogs("pm.llm.call_receipt", level="WARNING") as logs:
+                    saving = asyncio.create_task(save_completion(self.path, lock, b"finished", None))
+                    await asyncio.sleep(0)
+                    self.assertFalse(saving.done())
+                    self.owner.rollback()
+                    await asyncio.wait_for(saving, 2)
+                self.assertIn("saving completion", logs.output[0])
+                row = self.owner.execute("SELECT completion FROM prompts WHERE hash=?", (lock,)).fetchone()
+                self.assertEqual(row, (b"finished",))
+
+    async def test_duplicate_preparation_keeps_one_prompt_and_one_media_row(self) -> None:
+        self.owner.execute("BEGIN IMMEDIATE")
+        image = "data:image/png;base64,iVBORw0KGgo="
+        with self.assertLogs("pm.llm.call_receipt", level="WARNING"):
+            first = asyncio.create_task(prepare_prompt(self.path, "same", image, None))
+            second = asyncio.create_task(prepare_prompt(self.path, "same", image, None))
+            await asyncio.sleep(0)
+            self.assertFalse(first.done() or second.done())
+            self.owner.rollback()
+            self.assertEqual(await asyncio.wait_for(asyncio.gather(first, second), 2), [None, None])
+        self.assertEqual(self.owner.execute("SELECT COUNT(*) FROM prompts").fetchone(), (1,))
+        self.assertEqual(self.owner.execute("SELECT COUNT(*) FROM media").fetchone(), (1,))
+        await save_completion(self.path, "same", b"saved", None)
+        self.assertEqual(await prepare_prompt(self.path, "same", image, None), b"saved")
+
+    async def test_cached_call_retries_receipt_start_without_posting(self) -> None:
+        connection = resolve_connection(base_url="http://127.0.0.1:1/v1", model="storage", api_key="")
+        client = JsonClient(connection, transient_retries=0)
+        client.database = self.path
+        wire_payload: dict[str, JsonValue] = {"messages": []}  # pm-lint: allow PM004 -- exact wire request
+        key = cache.completion_hash(connection.base_url, wire_payload)  # pm-lint: allow PM005 -- wire request identity
+        await prepare_prompt(self.path, key, wire_payload, None)  # pm-lint: allow PM005 -- SQLite wire request
+        await save_completion(self.path, key, b'{"saved":true}', None)
+        self.owner.execute("BEGIN IMMEDIATE")
+        with self.assertLogs("pm.llm.call_receipt", level="WARNING"):
+            task = asyncio.create_task(client.request("POST", "chat/completions", payload=wire_payload))  # pm-lint: allow PM005 -- exact wire request
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            self.owner.rollback()
+            saved = await asyncio.wait_for(task, 15)
+            self.assertIs(saved["saved"], True)
+        self.assertEqual((client.request_count, client.cache_hits), (0, 1))
+        rows = self.owner.execute("SELECT status, request_hash, response FROM model_call_instances").fetchall()
+        self.assertEqual(rows, [("cached", key, b'{"saved":true}')])
+
+    async def test_receipt_commit_retries_without_repeating_the_call(self) -> None:
+        receipt = CallReceipt(self.path, "storage")
+        await receipt.__aenter__()
+        receipt.request_hash = "sample"
+        receipt.response = b"original"
+        self.owner.execute("BEGIN")
+        self.owner.execute("SELECT * FROM model_call_instances").fetchall()
+        with self.assertLogs("pm.llm.call_receipt", level="WARNING"):
+            finish = asyncio.create_task(receipt.__aexit__(None, None, None))
+            await asyncio.sleep(0)
+            self.assertFalse(finish.done())
+            self.owner.rollback()
+            await asyncio.wait_for(finish, 2)
+        rows = self.owner.execute("SELECT id, status, response FROM model_call_instances").fetchall()
+        self.assertEqual(rows, [(receipt.id, "completed", b"original")])
+
+    async def test_cancelled_write_releases_locks_and_keeps_cancellation_primary(self) -> None:
+        cancel = Event()
+        await prepare_prompt(self.path, "sample", "prompt", None)
+        async with asyncio.timeout(2):
+            with (self.assertLogs("pm.llm.call_receipt", level="WARNING"),
+                  self.assertRaises(asyncio.CancelledError) as caught):
+                async with CallReceipt(self.path, "storage", cancel=cancel):
+                    self.owner.execute("BEGIN IMMEDIATE")
+                    task = asyncio.create_task(save_completion(self.path, "sample", b"saved", cancel))
+                    await asyncio.sleep(0)
+                    self.assertFalse(task.done())
+                    cancel.set()
+                    await task
+        self.assertIn("Could not finish model receipt", caught.exception.__notes__[0])
+        self.owner.rollback()
+        self.assertIsNone(await prepare_prompt(self.path, "sample", "prompt", None))
+
+    async def test_storage_errors_other_than_busy_propagate(self) -> None:
+        with self.assertRaisesRegex(sqlite3.OperationalError, "no such table"):
+            await asyncio.wait_for(save_completion(self.path, "missing", b"result", None), 2)
+        await prepare_prompt(self.path, "sample", "prompt", None)
+        with self.assertRaisesRegex(RuntimeError, "Missing prompt"):
+            await save_completion(self.path, "missing", b"result", None)
 
 
 class CacheTests(unittest.TestCase):

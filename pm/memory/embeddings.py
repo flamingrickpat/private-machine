@@ -1,4 +1,4 @@
-"""Embed text directly. SQLite stores and searches durable FP16 vectors."""
+"""Encode text and pixels independently in the same searchable vector space."""
 from __future__ import annotations
 
 
@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 from pm.llm.http_client import JsonClient, ModelError, ModelRequestRejected, cancellable, EndpointRetry
 from pm.llm.config import Connection, EmbeddingConfig
 from pm.llm.workflow_sessions import serving_context
-from pm.records.media import alt_text_view, image_ids, media_lookup
+from pm.records.media import IMAGE_TAG, RecordImage, alt_text_view, image_ids, media_lookup
 
 
 # A token cannot represent less than one UTF-8 byte. Inputs below this byte
@@ -267,6 +267,18 @@ class EmbeddingResponse(BaseModel):
         return [valid_vector(rows[index].embedding, config.dimensions) for index in range(count)]
 
 
+class EmbeddingUsage(BaseModel):
+    total_tokens: int | None = None
+    cost: float | None = None
+
+
+class EmbeddingReceipt(BaseModel):
+    """Non-secret provider receipt for a metered batch. Missing usage stays unknown."""
+    id: str | None = None
+    model: str
+    usage: EmbeddingUsage | None = None
+
+
 def parse_embedding_response(response: dict[str, JsonValue], config: EmbeddingConfig) -> list[float]:
     """Read a single provider vector and validate its configured model alias."""
     try:
@@ -281,6 +293,13 @@ class IndexPlan:
     missing: list[int]
 
 
+def document_text(record: RecordBase) -> str:
+    """Camera pixels have their own index. Avoid a caption request per live frame."""
+    if record.metadata.get("kind") == "visual_observation":
+        return IMAGE_TAG.sub("", record.content).strip() or "Camera observation"
+    return record.content or record.get_story_element()
+
+
 class EmbeddingService:
     """The one embedding endpoint of a run. Records own the vectors it returns."""
 
@@ -290,6 +309,7 @@ class EmbeddingService:
         self.dimensions = config.dimensions
         self.tokenizer_route = TokenizerRoute()
         self.last_response_model: str | None = None
+        self.last_receipt: EmbeddingReceipt | None = None
 
     async def embed(self, text: str, *, cancel: Event | None = None) -> list[float]:
         """Embed text without a cache. Complete image alt text before inference.
@@ -330,12 +350,68 @@ class EmbeddingService:
                 vectors.extend(await self.request_vectors([text], cancel))
             return vectors
 
-    async def request_vectors(self, inputs: list[str], cancel: Event | None) -> list[list[float]]:
-        """Send fitted texts and validate the provider's batch indices and dimensions."""
-        batch: list[JsonValue] = list(inputs)
+    async def check_image_support(self) -> None:
+        """Check the encoder before converting a ghost with a new profile.
+
+        A text-only endpoint can accept a media object but ignore the bytes.
+        Two plain color swatches should then return the same stored vector.
+        """
+        from io import BytesIO
+        from PIL import Image
+        import numpy as np
+        from pm.records.media import image_from_bytes
+
+        swatches: list[RecordImage] = []
+        for color in ("red", "blue"):
+            buffer = BytesIO()
+            Image.new("RGB", (96, 96), color).save(buffer, format="PNG")
+            swatches.append(image_from_bytes(buffer.getvalue()))
+        vectors = np.asarray(await self.embed_images(swatches), dtype="<f2").astype(np.float64)
+        norms = np.linalg.norm(vectors, axis=1)
+        if (not np.all(np.isfinite(norms) & (norms > 0))
+                or np.allclose(vectors[0] / norms[0], vectors[1] / norms[1])):
+            raise EmbeddingQualityError("The configured embedding endpoint did not distinguish different pictures.")
+
+    async def embed_images(self, images: Sequence[RecordImage], *, cancel: Event | None = None,
+                           max_edge: int = 1024) -> list[list[float]]:
+        """One pixel document per image. Keep the original in memory, bound network input."""
+        from pm.context_render.images import preview_image
+        if not images:
+            return []
+        inputs: list[JsonValue] = []
+        for image in images:
+            if not image.data_b64:
+                raise ValueError(f"Image {image.id} has no bytes to encode.")
+            picture = preview_image(image, max_edge)
+            inputs.append({"content": [{"type": "image_url", "image_url": {"url": picture.data_url()}}]})
+        try:
+            return await self.request_vectors(inputs, cancel)
+        except ModelRequestRejected as error:
+            if error.status_code == 413 and len(images) == 1 and max_edge > 256:
+                return await self.embed_images(images, cancel=cancel, max_edge=max_edge // 2)
+            if error.status_code not in {400, 413} or len(images) == 1:
+                raise
+            vectors: list[list[float]] = []
+            for image in images:
+                vectors.extend(await self.embed_images([image], cancel=cancel))
+            return vectors
+
+    async def query_vector(self, text: str, *, cancel: Event | None = None) -> list[float]:
+        """Use the retrieval instruction for text-to-document search only."""
+        text = embedding_text(text)
+        if self.tokenizer_route.available and len(text.encode("utf-8")) > _SHORT_TEXT_BYTES:
+            text, _ = await fit_embedding_text(self.client.connection, text, cancel,
+                                               live_test=self.client.live_test, route=self.tokenizer_route)
+        return (await self.request_vectors([text], cancel, query=True))[0]
+
+    async def request_vectors(self, inputs: Sequence[JsonValue], cancel: Event | None, *, query: bool = False) -> list[list[float]]:
+        """Validate the provider's batch indices and dimensions, including single images."""
+        batch = list(inputs)
         payload: dict[str, JsonValue] = {  # pm-lint: allow PM004 -- embedding provider wire payload
-            "model": self.client.connection.model, "input": inputs[0] if len(inputs) == 1 else batch,
+            "model": self.client.connection.model, "input": inputs[0] if len(inputs) == 1 and isinstance(inputs[0], str) else batch,
             "encoding_format": "float"}
+        if "pplx-embed-v2" in self.config.model:
+            payload["input_type"] = "query" if query else "document"
         response = await self.client.request("POST", "embeddings", payload=payload, cancel=cancel)
         try:
             parsed = EmbeddingResponse.model_validate(response)
@@ -343,6 +419,8 @@ class EmbeddingService:
         except ValueError as error:
             raise ModelError("The embedding service returned incompatible vector data.") from error
         self.last_response_model = parsed.model
+        if self.client.study_budget is not None:
+            self.last_receipt = EmbeddingReceipt.model_validate(response)
         return vectors
 
     async def smoke_test(self) -> dict[str, float]:
@@ -384,7 +462,7 @@ class EmbeddingService:
                 stored = record._owner.stored_vector(record.id)
                 if stored:
                     return stored
-        vector = await self.embed(record.content or record.get_story_element(), cancel=cancel)
+        vector = await self.embed(document_text(record), cancel=cancel)
         record.set_embedding(vector, self.config.model)
         return record.embedding
 
@@ -412,7 +490,7 @@ class EmbeddingService:
         async def one(keys: list[int]) -> None:
             nonlocal completed
             async with gate:
-                vectors = await self.embed_many([records[key].content or records[key].get_story_element() for key in keys],
+                vectors = await self.embed_many([document_text(records[key]) for key in keys],
                                                 cancel=cancel)
                 for key, vector in zip(keys, vectors, strict=True):
                     records[key].set_embedding(vector, self.config.model)
@@ -434,7 +512,7 @@ class EmbeddingService:
                                     index: VectorIndex, *, cancel: Event | None = None) -> None:
         for start in range(0, len(keys), 32):
             group = [records[key] for key in keys[start:start + 32]]
-            texts = [record.content or record.get_story_element() for record in group]
+            texts = [document_text(record) for record in group]
             vectors = await self.embed_many(texts, cancel=cancel)
             by_id: RecordVectors = {record.id: vector for record, vector in zip(group, vectors, strict=True)}
             index.replace_stored_vectors(by_id, self.config.model)
@@ -450,8 +528,23 @@ class EmbeddingService:
             missing = index.require_encoding(records, self.config.model, self.dimensions)
             if missing:
                 await self.encode_stored_records(records, missing, index, cancel=cancel)
-            query_vector = await self.embed(query, cancel=cancel) if isinstance(query, str) else query
-            return index.search(query_vector, records)
+            query_vector = await self.query_vector(query, cancel=cancel) if isinstance(query, str) else query
+            ranked = index.search(query_vector, records)
+            if index.visual.profile != self.config.compiler_profile().identity():
+                return ranked
+            owners = index.visual.owners(records)
+            if not owners:
+                return ranked
+            # A record may match through its text or any one of its original images.
+            ids = list(dict.fromkeys(key for images in owners.values() for key in images))
+            visual_scores = index.visual.scores(query_vector, ids)
+            scores = dict(ranked)
+            for record_id, images in owners.items():
+                for key in images:
+                    if key in visual_scores:
+                        scores[record_id] = max(scores[record_id], visual_scores[key])
+            ordered = sorted((-score, key) for key, score in scores.items())
+            return [(key, scores[key]) for _, key in ordered]
         await self.prepare_index(records, cancel=cancel)
         # Historical grants can include versions outside the live head index.
         # Keep their vectors in a private index so model changes stay isolated.
@@ -459,9 +552,11 @@ class EmbeddingService:
             index = VectorIndex()
             index.rebuild(records.values())
         if isinstance(query, str):
-            query_vector = next((record.embedding for record in records.values() if record.content == query), None)
-            if query_vector is None:
-                query_vector = await self.embed(query, cancel=cancel)
+            # A symmetric encoder can reuse an identical stored document.
+            known = None
+            if "pplx-embed-v2" not in self.config.model:
+                known = next((record.embedding for record in records.values() if record.content == query), None)
+            query_vector = known or await self.query_vector(query, cancel=cancel)
         else:
             query_vector = query
         return index.search(query_vector, records)

@@ -27,7 +27,7 @@ from workflows.note_task.steps import NoteRejectionReport, NoteRequest
 class LiveAgentWorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        default = "config.local.yaml" if Path("config.local.yaml").is_file() else "config.example.yaml"
+        default = "config.local.yaml" if Path("config.local.yaml").is_file() else "config.yaml.example"
         cls.connection = resolve_connection(load_config(OperatingSystem.environment.get("PM_MODEL_CONFIG", default)))
         cls.owner = ModelActivation()
         asyncio.run(cls.owner.activate(cls.connection, live_test=True))

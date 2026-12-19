@@ -30,6 +30,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
 
 from pm.context_render.tokens import text_tokens
+from pm.context_render.window import private_thought_text
 from pm.context_render.turns import Content, format_content
 from pm.records.base import RecordBase, persisted_type_name
 from pm.records.codelet_records import CodeletPercept
@@ -70,6 +71,9 @@ class RecordView(BaseModel):
     category: str = ""
     feature_type: str = ""
     addressee_entity_id: int = 0
+    dialogue_partner_id: int | None = None
+    display_content: str | None = None
+    display_source: str | None = None
     embedding: list[float] = Field(default_factory=list[float], repr=False)
 
     def story_line(self) -> str:
@@ -80,6 +84,10 @@ class RecordView(BaseModel):
         embedding in every cycle.
         """
         return f"{self.source or self.kind}: {self.content}"
+
+    def prompt_content(self) -> str:
+        """Return disclosure-aware text for display without changing stored text or embeddings."""
+        return self.content if self.display_content is None else self.display_content
 
 
 class ShardLabels(BaseModel):
@@ -149,6 +157,18 @@ def _entity_facts(record: RecordBase, record_class: str) -> tuple[list[int], str
     return [], ""
 
 
+def feature_source_label(name: str, feature_type: str) -> str:
+    return name if feature_type == FeatureType.Dialogue.value else f"{name} ({feature_type})"
+
+
+def narrative_source_label(category: str, target_name: str) -> str:
+    return f"narrative ({category}) about {target_name}"
+
+
+def expectation_source_label(category: str) -> str:
+    return f"expectation ({category})"
+
+
 def record_view(record: RecordBase) -> RecordView:
     """Return the view of one memory store record. The host and the agent tool call it.
 
@@ -169,20 +189,23 @@ def record_view(record: RecordBase) -> RecordView:
     source = ""
     feature_type = ""
     addressee = 0
+    display_content = None
     if isinstance(record, Feature):
         feature_type = record.feature_type.value
         addressee = record.addressee_entity_id
-        source = record.source if record.feature_type == FeatureType.Dialogue else f"{record.source} ({feature_type})"
+        source = feature_source_label(record.source, feature_type)
+        if record.feature_type == FeatureType.InnerMonologue:
+            display_content = private_thought_text(record, record.source)
     elif isinstance(record, CodeletPercept):
         source = record.codelet_name
     elif isinstance(record, Narrative):
-        source = f"narrative ({category}) about {record.target_name}"
+        source = narrative_source_label(category, record.target_name)
     elif record_class == "ExpectationRecord":
-        source = f"expectation ({category})"
+        source = expectation_source_label(category)
     return RecordView(record_id=record.id, kind=kind, source=source, content=record.content,
                       timestamp=record.timestamp_world_begin, record_class=record_class,
                       entity_ids=entity_ids, category=category, feature_type=feature_type,
-                      addressee_entity_id=addressee, embedding=record.embedding)
+                      addressee_entity_id=addressee, embedding=record.embedding, display_content=display_content)
 
 
 def story_tokens(text: str) -> int:
@@ -210,7 +233,7 @@ def story_line(view: RecordView, *, with_id: bool) -> str:
     """
     when = f"({view.timestamp:%Y-%m-%d %H:%M}) " if view.timestamp is not None else ""
     prefix = f"[id {view.record_id}] " if with_id else ""
-    return f"{prefix}{when}{view.story_line()}"
+    return f"{prefix}{when}{view.display_source or view.source or view.kind}: {view.prompt_content()}"
 
 
 @dataclass(frozen=True, slots=True, order=True)

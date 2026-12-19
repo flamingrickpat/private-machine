@@ -1,5 +1,6 @@
 """Review role: independent review of one plan revision."""
 from __future__ import annotations
+from pm.utils.llm_validation import format_error
 from workflows.minecraft_project.schemas import ProjectPhaseResult
 from workflows.minecraft.runtime import require_minecraft_runtime
 from pm.runs.managed_boundary import BoundaryReadSettings
@@ -18,7 +19,7 @@ from workflows.minecraft_project.evidence_selection import accepted_inputs, depe
 from workflows.minecraft_project.planning.run_context import boundary, identity, project_intent, request, scoped_reads
 from workflows.minecraft_project.planning.context_selection import select_recorded_reads
 from workflows.minecraft_project.planning.decisions import reason
-from workflows.minecraft_project.planning.context_contracts import (ReviewContext, ReviewPolicy, RecordedRead, SurveyEvidence,
+from workflows.minecraft_project.planning.context_contracts import (ReviewContext, ReviewPolicy, RecordedRead, SurveyEvidence, RejectedDecision,
     NodeTopology, ReviewScope, AcceptedInput, PrecedingReview, ProjectCheck, DecisionRole)
 from workflows.minecraft_project.planning.context_sources import decision_identity, decision_intent, read_gameplay_history
 from workflows.minecraft_body.planning_prompt import MinecraftActionTool
@@ -102,11 +103,14 @@ def review(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
         try:
             result = reason(context, store, DecisionRole.Reviewer, PlanReview, scoped, budget)
         except AnswerAttemptsExhausted as error:
+            diagnostic = format_error(error)
+            store.write(store.state["decisions"][-1]["path"] + "/unusable-review.json",
+                        RejectedDecision(text=error.raw_answer, error=diagnostic))
             if mode == "strict":
-                store.state.update(feedback=str(error), review_rejections=budget.used)
+                store.state.update(feedback="Strict plan approval is still outstanding.", review_rejections=budget.used)
                 store.save()
-                return ProjectPhaseResult(status="blocked", summary=f"Strict plan review exhausted: {error}")
-            result = PlanReview(status="good_enough", summary=f"Using the validated plan after review exhaustion: {error}")
+                return ProjectPhaseResult(status="blocked", summary=f"Strict plan review exhausted: {diagnostic}")
+            result = PlanReview(status="good_enough", summary="Plan checks passed. No usable review judgment was available.")
             store.write(store.state["decisions"][-1]["path"] + "/review-fallback.json", result)
             break
         if not boundary(context, store):
@@ -116,19 +120,15 @@ def review(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
         if not review_passes(result.status, mode):
             if result.status in PASSING_REVIEWS:
                 result = PlanReview(status="revise", target_id=node.id,
-                    summary=f"The {mode} review mode requires an accepted judgment. Received {result.status}: {result.summary}")
+                    summary="The selected node must meet the caller's exact requirement.")
             if not result.target_id:
                 result.target_id = node.id
             if result.status in {"refine", "revise"}:
                 store.state["review_rejections"] += budget.used - previous_used
                 if store.state["review_rejections"] >= limit:
-                    if mode == "strict":
-                        store.state["feedback"] = result.summary
-                        store.save()
-                        return ProjectPhaseResult(status="blocked", summary=f"Strict plan review exhausted: {result.summary}")
-                    result = PlanReview(status="good_enough", summary=f"Using the validated plan after review exhaustion: {result.summary}")
-                    store.write(store.state["decisions"][-1]["path"] + "/review-fallback.json", result)
-                    break
+                    store.state["feedback"] = result.summary
+                    store.save()
+                    return ProjectPhaseResult(status="blocked", summary=result.summary)
             store.state["review_target"] = result.target_id
             break
     if not boundary(context, store):

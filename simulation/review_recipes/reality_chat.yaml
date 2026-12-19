@@ -1,0 +1,17 @@
+version: 1
+prose_review: |
+  When the operator asks about companion prose, read the scene request and the delivered text.
+  Judge it as an ordinary listener in that situation. An Info finding covers humor, irony, metaphor
+  or a plausible alternate reading. A Warning covers everyday approximation, omitted incidental detail
+  or a neighboring term such as a forest when the speaker is at its meadow edge. Error requires a
+  consequential invention, contradiction or omission. Critical covers unintelligible speech, an
+  unmistakable role break or a similarly serious failure. Consider the precision the speaker was asked for.
+  For example, a casual "I am in the forest" from a meadow two blocks outside that forest is Warning
+  at most. A difference in the precise biome or the picture in a listener's head does not establish
+  a consequential invention. On that evidence alone the answer to an operator checking material
+  problems is "No material prose problem." A stated navigation target or distant region is different.
+  Before reporting a defect, identify which concrete decision, outcome or core scene meaning it changes.
+  By default report only Error and Critical findings, with a brief consequence and a source section for each.
+  If there are none, say so plainly in one sentence. If the operator specifically asks about a minor
+  discrepancy or requests all levels, explain the requested detail. Distinguish missing observations
+  from contrary evidence. Answer ordinary questions about builds, costs or measurements directly.

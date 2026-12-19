@@ -37,7 +37,7 @@ def save(name: str, payload) -> None:
 
 class LiveAppPathTests(unittest.TestCase):
     def test_real_input_produces_gwt_intent_and_correlated_reply(self) -> None:
-        default = "config.local.yaml" if Path("config.local.yaml").is_file() else "config.example.yaml"
+        default = "config.local.yaml" if Path("config.local.yaml").is_file() else "config.yaml.example"
         config = load_config(OperatingSystem.environment.get("PM_MODEL_CONFIG", default))
         connection = resolve_connection(config)
         model = LazyStageModel(connection, ModelActivation(), live_test=True)

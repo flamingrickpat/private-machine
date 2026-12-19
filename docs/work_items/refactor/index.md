@@ -36,7 +36,10 @@ These decisions were made on 2026-10-12. They are not open.
 
 ```text
 pm_next_v2/
-  main.py                    three-line launcher for pm.app.cli
+  start_pm.py                companion launcher for pm.app.cli
+  start_memory_debugger.py   memory debugger for one character home
+  start_simulator.py         simulation workspace
+  start_optimizer.py         prompt studies for a character home
   pm/                        RUNTIME: APIs and entry points
     paths.py                 REPO_ROOT
     app/                     CLI, operator configuration, lifecycle records, terminal input
@@ -92,7 +95,7 @@ Imports may only point in these directions:
 `tests/test_architecture.py` checks these rules. It parses source only, so it runs without dependencies.
 Memory tools use `pm.context_render` for model-facing record displays. Renderers do not import memory storage.
 `public_speech` builds on accepted cognition state, so libraries may import `main_cognition`.
-Only `main.py`, tests, and gates import `workflows.companion`. The console loads it by name through `pm/console/assembly.py`.
+`start_pm.py` imports `workflows.companion` for the terminal. The console loads it by name through `pm/console/assembly.py`.
 
 Phase 4 removed every runtime violation:
 

@@ -173,7 +173,7 @@ class KernelIndex:
             invocations = {call.invocation_id for call in self.calls.all() if call.invocation_id}
             profile_path = self.evidence_root / "runtime" / "profile" / f"spans-{self.calls.process_id}.jsonl"
             if profile_path.is_file():
-                from pm.host.cognition_profiler import ProfileEvent
+                from pm.records.cognition_profile import ProfileEvent
                 with profile_path.open("rb") as stream:
                     for line in stream:
                         if line.endswith(b"\n"):

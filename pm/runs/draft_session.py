@@ -22,17 +22,18 @@ from fastmcp import FastMCP
 from pm_workflows.runtime import WorkflowRuntime, AgentModel
 from pm_workflows.working_target import AgentTarget
 
+from pm.utils.llm_validation import format_error
 from pm.constants import DEFAULT_VALIDATION_ATTEMPTS
 from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
-from pm.llm.concurrency import connection_admission, inference_admission
-from pm.llm.workflow_sessions import ConfiguredAgentModel
+from pm.llm.concurrency import inference_admission
+from pm.llm.workflow_sessions import ConfiguredAgentModel, native_request_policy
 from pm.host.mcp_listeners import serve_services
 from pm.llm.prompt_log import log_directory
 from pm.memory.agent_tools import MemoryReadSession
 from pm.memory.snapshot import GhostConflict
 
 if TYPE_CHECKING:
-    from pm_coder import SessionStore, Settings
+    from pm_coder import SessionStore, Settings, SkillLibrary
     from pydantic_ai import Agent
 
 T = TypeVar("T")
@@ -72,7 +73,7 @@ class GuardedDraftValidator(Generic[T]):
                 with self.memory.guard():
                     pass
             except GhostConflict as error:
-                return DraftValidation(False, feedback=str(error))
+                return DraftValidation(False, feedback=format_error(error))
         return decision
 
 
@@ -87,6 +88,7 @@ def run_draft_session(
     timeout_seconds: float = 7200,
     enable_write: bool = False,
     memory: MemoryReadSession | None = None,
+    skill_library: SkillLibrary | None = None,
     budget: SampleBudget | None = None,
 ) -> DraftSessionResult[T]:
     """Run scoped MCP tools and validate each completed native turn.
@@ -123,7 +125,7 @@ def run_draft_session(
         config = artifact_dir / "draft-mcp.json"
         config.write_text(json.dumps({"mcpServers": descriptors}, indent=2), encoding="utf-8")
         return asyncio.run(_run(runtime, runtime.agent_model, target, run_id, prompt, guarded_validator, config,
-                                artifact_dir, timeout_seconds, enable_write, budget))
+                                artifact_dir, timeout_seconds, enable_write, budget, skill_library))
 
 
 async def close_native_model(agent: Agent[None, str]) -> None:
@@ -140,24 +142,24 @@ async def close_native_model(agent: Agent[None, str]) -> None:
 
 async def _run(runtime: WorkflowRuntime, connection: AgentModel, target: AgentTarget, run_id: str, prompt: str,
                validator: DraftValidator[T], config: Path, artifact_dir: Path,
-               timeout_seconds: float, enable_write: bool, budget: SampleBudget | None) -> DraftSessionResult[T]:
+               timeout_seconds: float, enable_write: bool, budget: SampleBudget | None,
+               skill_library: SkillLibrary | None) -> DraftSessionResult[T]:
     """Watch cancellation and the deadline even while MCP is reconnecting."""
     from pm_coder import ModelRequestPolicy, SessionStore, build_agent, build_settings, discover_workspace
 
     policy = connection.request_policy
     if policy is None:
         if isinstance(connection, ConfiguredAgentModel):
-            admission = connection_admission(connection.connection)
-            limit = connection.connection.io.validation_attempts
+            policy = native_request_policy(connection.connection, runtime.stop_event)
         else:
-            admission = inference_admission(connection.base_url)
-            limit = DEFAULT_VALIDATION_ATTEMPTS
-        policy = ModelRequestPolicy(admission, runtime.stop_event, limit)
+            policy = ModelRequestPolicy(inference_admission(connection.base_url), runtime.stop_event,
+                                        DEFAULT_VALIDATION_ATTEMPTS)
     budget = budget if budget is not None else SampleBudget(policy.validation_attempts)
     settings = build_settings(cwd=target.cwd, base_url=connection.base_url,
         api_key=connection.api_key, model=connection.model, context_window=connection.context_window,
         enable_thinking=connection.enable_thinking, live_test=connection.live_test,
-        enable_write=enable_write, workspace_discovery=False, mcp_config=config, request_policy=policy)
+        enable_write=enable_write, workspace_discovery=False, mcp_config=config, request_policy=policy,
+        skill_library=skill_library)
     discovery = discover_workspace(settings)
     session = SessionStore.open(settings.cwd, run_id, log_root=log_directory() / "agents")
     session.context_window = settings.context_window
@@ -199,10 +201,10 @@ async def _draft_turns(runtime: WorkflowRuntime, agent: Agent[None, str], settin
                 with (artifact_dir / "draft-turns.jsonl").open("a", encoding="utf-8") as journal:
                     journal.write(json.dumps(  # pm-lint: allow PM007 -- native failure receipt on disk
                         {"attempt": attempts + 1, "session_ref": session.run_id,  # pm-lint: allow PM005 -- final JSONL wire record
-                         "error": str(error), "accepted": decision.accepted, "feedback": decision.feedback}) + "\n")
+                         "error": format_error(error), "accepted": decision.accepted, "feedback": decision.feedback}) + "\n")
                 if decision.accepted:
                     return DraftSessionResult(decision.value, session.run_id, attempts + 1)
-                raise AnswerAttemptsExhausted("", f"{error}. {decision.feedback}") from error
+                raise AnswerAttemptsExhausted("", f"{format_error(error)}. {decision.feedback}") from error
             runtime.check_cancelled()
             decision = validator.validate(turn.response)
             runtime.check_cancelled()

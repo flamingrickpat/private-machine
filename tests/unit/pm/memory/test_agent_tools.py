@@ -8,7 +8,6 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Timer
-from types import SimpleNamespace
 import unittest
 import weakref
 
@@ -17,11 +16,12 @@ from fastmcp import Client
 from pm.utils.operating_system import OperatingSystem
 from pm.host.mcp_listeners import serve_services
 from pm.llm.config import EmbeddingConfig
-from pm.memory.agent_tools import MemoryReadSession, MemoryToolConfig, MemoryView
+from pm.memory.agent_tools import MemoryReadSession, MemoryRefreshScope, MemoryToolConfig, MemoryView
 from pm.memory.embeddings import EmbeddingService
 from pm.memory.snapshot import GhostCancelled, GhostConflict
 from pm.memory.store import MemoryStore
-from pm.memory.store_tools import build_mcp, build_tools
+from pm.memory.store_tools import build_mcp
+from pm.memory.bash_view import MemoryBashEnvironment
 from pm.records.base import RecordScope
 from pm.records.cycle_state import PersonaConfig
 from pm.records.enums import ClusterType, FeatureType, FrameEnum
@@ -46,10 +46,9 @@ class MemoryAgentToolTests(unittest.TestCase):
                              source="Jesse", metadata={"generation_source_revisions": {str(key): 1 for key in range(1000)}})
         with MemoryReadSession(self.config()) as memory:
             page = memory.get(source.id)
-        text = "\n".join(line["text"] for line in page["lines"])
-        self.assertIn(source.content, text)
-        self.assertNotIn("generation_source_revisions", text)
-        self.assertEqual(page["format"], "pm.rendered-record.v1")
+        self.assertIn(source.content, page)
+        self.assertIn(f"Source {source.id} |", page)
+        self.assertNotIn("generation_source_revisions", page)
         self.assertEqual(len(self.store.get_knoxel_by_id(source.id).metadata["generation_source_revisions"]), 1000)
 
     def graph(self):
@@ -65,8 +64,9 @@ class MemoryAgentToolTests(unittest.TestCase):
 
     def test_shared_factory_disabled_and_enabled_over_real_mcp(self):
         source = self.say("A copper lantern marks the return route.")
-        environment = SimpleNamespace(visible_knoxels=self.store.snapshot().serialize_knoxels(), visible_gwt={})
-        self.assertEqual(set(build_tools(environment)), {"ghost_get", "ghost_search", "ghost_gwt"})
+        environment = MemoryBashEnvironment(self.store.snapshot().all_knoxels, {}, "read")
+        names = {tool.name for tool in asyncio.run(build_mcp(environment).list_tools())}
+        self.assertEqual(names, {"ghost_get", "ghost_search", "ghost_gwt"})
         with MemoryReadSession(self.config()) as memory:
             before = self.store.state_dict()
             async def exercise(descriptors):
@@ -75,7 +75,7 @@ class MemoryAgentToolTests(unittest.TestCase):
                     self.assertIn("memory_search", names)
                     self.assertNotIn("memory_neighbors", names)
                     result = await client.call_tool("memory_search", {"query": "copper lantern"})
-                    self.assertEqual(result.data["matches"][0]["record_id"], source.id)
+                    self.assertIn(f"Source {source.id} |", result.data)
                     page = await client.call_tool("memory_get", {"record_id": source.id})
                     self.assertIn(source.content, json.dumps(page.data))
             with serve_services({"scoped": build_mcp(environment, memory=memory)}) as descriptors:
@@ -86,18 +86,17 @@ class MemoryAgentToolTests(unittest.TestCase):
         source, concept, nodes, edge = self.graph()
         with MemoryReadSession(self.config(lexical=False, graph=True)) as memory:
             result = asyncio.run(memory.search("timber", limit=4))
-            ids = {row["record_id"] for row in result["matches"]}
-            self.assertIn(edge.id, ids)
-            self.assertIn(nodes[0].id, ids)
-            self.assertNotIn(source.id, ids)
-            relation = memory.neighbors(nodes[0].id, "outgoing")["relations"][0]
-            self.assertEqual(relation["edge"]["record_id"], edge.id)
-            self.assertEqual(relation["edge"]["invalid_at"], edge.invalid_at.isoformat())
-            self.assertIn(source.id, relation["source_ids"])
-            self.assertEqual(memory.neighbors(nodes[0].id, "incoming")["relations"], [])
-            inspected = memory.sources(edge.id, limit=1)
-            self.assertIsNotNone(inspected["next_offset"])
-            self.assertEqual(memory.get(source.id, length=30)["next_offset"], 30)
+            self.assertIn(f"Source {edge.id} |", result)
+            self.assertIn(f"Source {nodes[0].id} |", result)
+            self.assertNotIn(f"Source {source.id} |", result)
+            outgoing = memory.neighbors(nodes[0].id, "outgoing")
+            self.assertIn(f"Source {edge.id}: {nodes[0].id} --{edge.label}--> {nodes[1].id}", outgoing)
+            self.assertIn(edge.fact_text, outgoing)
+            self.assertNotIn(edge.label, memory.neighbors(nodes[0].id, "incoming"))
+            self.assertIn(f"Source {source.id} (", memory.sources(edge.id))
+            self.assertIn("offset=1", memory.sources(edge.id, limit=1))
+            self.assertIn("offset=30", memory.get(source.id, length=30))
+            # TODO: Check how the model learns that a returned relation expired before it acted.
 
     def test_hidden_source_and_endpoint_cannot_leak_through_any_tool(self):
         source, concept, nodes, edge = self.graph()
@@ -115,11 +114,11 @@ class MemoryAgentToolTests(unittest.TestCase):
             for key in (source.id, edge.id, outer.id, 999999):
                 with self.assertRaisesRegex(ValueError, "unavailable"):
                     memory.get(key)
-            self.assertEqual(asyncio.run(memory.search("Secret"))["matches"], [])
+            self.assertIn("No matching sources.", asyncio.run(memory.search("Secret")))
         config = self.config(graph=True)
         config = replace(config, view=replace(config.view, record_ids=config.view.record_ids - {nodes[1].id}))
         with MemoryReadSession(config) as memory:
-            self.assertEqual(memory.neighbors(nodes[0].id)["relations"], [])
+            self.assertNotIn(edge.label, memory.neighbors(nodes[0].id))
             self.assertNotIn("acceptable_for", json.dumps(memory.view()))
 
     def test_scope_frontier_categories_entities_and_time_apply_before_reads(self):
@@ -139,19 +138,23 @@ class MemoryAgentToolTests(unittest.TestCase):
             target_id=nodes[1].id, source_memory_id=source.id, label="missing", fact_text="An undefined endpoint claim."))
         with MemoryReadSession(self.config(graph=True)) as memory:
             self.assertNotIn(invalid.id, memory.records)
-            self.assertEqual(asyncio.run(memory.search("undefined"))["matches"], [])
+            self.assertIn("No matching sources.", asyncio.run(memory.search("undefined")))
 
     def test_direct_lexical_search_retains_short_specific_names(self):
         oak = self.say("Use oak for the shelter.")
         tea = self.say("I prefer mint tea.")
         with MemoryReadSession(self.config()) as memory:
-            self.assertEqual([row["record_id"] for row in asyncio.run(memory.search("oak"))["matches"]], [oak.id])
-            self.assertEqual([row["record_id"] for row in asyncio.run(memory.search("tea"))["matches"]], [tea.id])
+            oak_results = asyncio.run(memory.search("oak"))
+            self.assertIn(f"Source {oak.id} |", oak_results)
+            self.assertNotIn(f"Source {tea.id} |", oak_results)
+            tea_results = asyncio.run(memory.search("tea"))
+            self.assertIn(f"Source {tea.id} |", tea_results)
+            self.assertNotIn(f"Source {oak.id} |", tea_results)
 
     def test_snapshot_refresh_and_guard_only_inspected_dependencies(self):
         source = self.say("Any wood is acceptable.")
         config = self.config()
-        config = replace(config, refresh_view=lambda: self.config().view)
+        config = replace(config, refresh_scope=MemoryRefreshScope.AcceptedInWorld)
         with MemoryReadSession(config) as memory:
             identity = memory.snapshot_id
             memory.get(source.id)
@@ -218,26 +221,22 @@ class MemoryAgentToolTests(unittest.TestCase):
 
     def test_retained_tools_revoke_reads_after_owner_cleanup(self):
         source = self.say("Any wood is acceptable.")
-        config = replace(self.config(graph=True), refresh_view=lambda: self.config().view)
+        config = replace(self.config(graph=True), refresh_scope=MemoryRefreshScope.AcceptedInWorld)
         memory = MemoryReadSession(config)
-        tools = memory.tools()
+        server = memory.server()
         memory.close()
         memory.close()
-        for name, arguments in (("memory_view", {}), ("memory_get", {"record_id": source.id}),
-                                ("memory_sources", {"record_id": source.id}),
-                                ("memory_neighbors", {"record_id": source.id}), ("memory_refresh", {})):
-            with self.subTest(tool=name), self.assertRaises(GhostCancelled):
-                tools[name](**arguments)
-        with self.assertRaises(GhostCancelled):
-            asyncio.run(tools["memory_search"]("wood"))
-        reference = weakref.ref(memory)
-        del memory
-        gc.collect()
-        self.assertIsNone(reference())
-        with self.assertRaises(GhostCancelled):
-            tools["memory_view"]()
-        with self.assertRaises(GhostCancelled):
-            asyncio.run(tools["memory_search"]("wood"))
+
+        async def verify_revocation() -> None:
+            async with Client(server) as client:
+                for name, arguments in (("memory_view", {}), ("memory_get", {"record_id": source.id}),
+                                        ("memory_sources", {"record_id": source.id}),
+                                        ("memory_neighbors", {"record_id": source.id}),
+                                        ("memory_refresh", {}), ("memory_search", {"query": "wood"})):
+                    with self.subTest(tool=name), self.assertRaisesRegex(Exception, "memory read session is closed"):
+                        await client.call_tool(name, arguments)
+
+        asyncio.run(verify_revocation())
 
     def test_independent_grants_in_separate_client_process_and_listener_cleanup(self) -> None:
         first = self.say("Visible copper lantern.")
@@ -254,7 +253,8 @@ class MemoryAgentToolTests(unittest.TestCase):
                     timeout_seconds=30
                 )
                 reply = json.loads(result.stdout)
-                self.assertEqual([row["record_id"] for row in reply["matches"]], [first.id])
+                self.assertIn(f"Source {first.id} |", reply)
+                self.assertNotIn(f"Source {hidden.id} |", reply)
                 self.assertNotIn(hidden.id, memory.accessed)
             async def closed():
                 async with Client(descriptors["memory"]["url"], timeout=1):
@@ -271,14 +271,13 @@ class MemoryAgentToolTests(unittest.TestCase):
             source.embedding = [1.0, 0.0]
             with MemoryReadSession(self.config(semantic=True, lexical=False, embeddings=service)) as memory:
                 result = asyncio.run(memory.search(source.content))
-                self.assertEqual(result["matches"][0]["record_id"], source.id)
-                self.assertEqual(result["trace"]["effective_method"], "semantic")
-                self.assertEqual(result["trace"]["coverage"]["indexed"], 1)
+                self.assertIn(f"Source {source.id} |", result)
+                self.assertIn("Ranking: semantic.", result)
                 self.assertEqual(service.client.request_count, 0)
             with MemoryReadSession(self.config(semantic=True, lexical=False)) as memory:
                 result = asyncio.run(memory.search("timber"))
-                self.assertEqual(result["trace"]["effective_method"], "lexical")
-                self.assertEqual(result["trace"]["semantic"]["reason"], "embedding_service_not_configured")
+                self.assertIn("Ranking: lexical.", result)
+                self.assertIn(f"Source {source.id} |", result)
 
     def test_view_limits_and_methods_reject_invalid_calls_without_side_effects(self):
         source = self.say("A timber report.")
@@ -300,7 +299,7 @@ class MemoryAgentToolTests(unittest.TestCase):
                     source.embedding = [1.0, 0.0]
             with MemoryReadSession(self.config(semantic=True, embeddings=service)) as memory:
                 result = asyncio.run(memory.search(sources[0].content))
-                self.assertEqual(result["trace"]["coverage"]["missing"], 1)
+                self.assertIn("Archived material", result)
                 self.assertIn(sources[20].id, memory.records)
                 self.assertIn("Archived material", json.dumps(memory.get(sources[20].id)))
                 self.assertGreater(service.client.request_count, 0)
@@ -331,10 +330,9 @@ class MemoryAgentToolTests(unittest.TestCase):
                 cache_dir=Path(directory) / "cache"), live_test=True)
             with MemoryReadSession(self.config(semantic=True, embeddings=service)) as memory:
                 result = asyncio.run(memory.search("timber"))
-                self.assertEqual(result["matches"][0]["record_id"], source.id)
-                self.assertEqual(result["trace"]["semantic"]["status"], "unavailable")
-                self.assertEqual(result["trace"]["semantic"]["fallback"], "lexical")
-                self.assertEqual(result["trace"]["effective_method"], "lexical")
+                self.assertIn(f"Source {source.id} |", result)
+                self.assertGreater(service.client.request_count, 0)
+                self.assertIn("Ranking: lexical.", result)
 
     def test_close_stops_pending_search_without_cancelling_its_parent(self):
         self.say("An uncached timber report.")

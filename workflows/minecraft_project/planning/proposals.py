@@ -5,8 +5,9 @@ from copy import deepcopy
 
 import json
 
-from pydantic import ValidationError
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
+from pm.utils.llm_validation import format_error
 from workflows.minecraft_project.schemas import Condition, Node, PlanProposal, RefinementProposal, TaskTree
 from workflows.minecraft_project.tree_store import TreeStore, digest
 from workflows.minecraft_project.planning.context_contracts import GameplayHistory
@@ -68,17 +69,20 @@ def scoped_rejection(previous: TaskTree | None, document: dict, source: str) -> 
     try:
         candidate = json.loads(text)
     except json.JSONDecodeError as invalid:
-        offset, error = max(0, invalid.pos - 800), str(invalid)
+        offset, error = max(0, invalid.pos - 800), format_error(invalid)
     else:
         if previous is None:
             try:
                 PlanProposal.model_validate(candidate)
             except ValidationError as invalid:
-                errors = invalid.errors(include_url=False, include_input=False, include_context=False)
+                detail = format_error(invalid)
+                raw_issues = invalid.json(include_url=False, include_input=False, include_context=False)
+                errors = TypeAdapter(list[JsonValue]).validate_json(raw_issues)
             else:
+                detail = ""
                 errors = []
             return {"original_receipt": source, "original_digest": digest(document),
-                    "kind": "invalid_model_output", "candidate": candidate, "validation_errors": errors,
+                    "kind": "invalid_model_output", "candidate": candidate, "validation_errors": errors, "error": detail,
                     "repair": "This is rejected output, not an accepted tree. Preserve its concrete operands while repairing the supplied contract errors."}
     return {"original_receipt": source, "original_digest": digest(document), "kind": "invalid_model_output",
             "original_characters": len(text), "error": error, "excerpt_start": offset,

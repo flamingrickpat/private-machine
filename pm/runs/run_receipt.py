@@ -85,6 +85,7 @@ class ManagedRunData(TypedDict):
     singleton_key: str
     blocked_by_run_id: str
     authority_record_id: int | None
+    admitted_through_id: int
     input_record_ids: list[int]
     input_commit_ids: list[str]
     resume_phase: str
@@ -122,6 +123,7 @@ class ManagedRunReceipt:
     singleton_key: str = ""
     blocked_by_run_id: str = ""
     authority_record_id: int | None = None
+    admitted_through_id: int = 0
     input_record_ids: list[int] = field(default_factory=list)
     input_commit_ids: list[str] = field(default_factory=list)
     resume_phase: str = ""
@@ -166,6 +168,7 @@ class ManagedRunReceipt:
             "singleton_key": self.singleton_key,
             "blocked_by_run_id": self.blocked_by_run_id,
             "authority_record_id": self.authority_record_id,
+            "admitted_through_id": self.admitted_through_id,
             "input_record_ids": list(self.input_record_ids),
             "input_commit_ids": list(self.input_commit_ids),
             "resume_phase": self.resume_phase,

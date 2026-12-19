@@ -58,6 +58,8 @@ def run(context: RoleContext) -> dict[str, str]:
     runtime = context.runtime
     assert runtime is not None
     request = CycleRequest.model_validate(yaml_util.safe_load(runtime.environment.read_text("inbox/request.yaml")))
+    if request.shard_window is None:
+        raise ValueError(f"Main cognition run {request.run_id} received no shard context capture.")
     work = intake.start(request)
     work.prepare_stimulus_summaries(role_model(runtime))
     work = run_selected_phases(context, work, list(PHASES))

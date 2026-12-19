@@ -110671,6 +110671,8 @@ knoxels:
     last_accessed: '2026-05-22T16:12:09.775465'
     metadata:
       source_entity_id: '1'
+      identity_evidence:
+      - {claim_key: identity.gender, observer_id: 2, record_id: 51, quote: 'i’m a woman'}
     aliases:
     - Jesse
     - user

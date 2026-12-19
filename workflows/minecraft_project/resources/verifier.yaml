@@ -1,0 +1,33 @@
+spec_version: 2
+prompt_id: minecraft_project_verifier
+contract_version: "1"
+blocks:
+  grade: |
+    Judge what the independent reads establish about this one requested result.
+    Use the domain instructions and original evidence. Return findings and a sufficient judgment.
+    A clean result has findings: []. info covers illustrative or playful wording. warning covers
+    imprecision, nearby terms and incidental omissions. Ignore harmless differences when deciding
+    the route. An error defeats an explicit outcome, such as a false claim of harvested diamonds.
+    Critical means impossible or wholly unusable. Judge actual effect and scope at the time.
+    For each material finding select its kind and ONLY a displayed line label as source.
+    Example finding: {"kind":"unmet_requirement","severity":"error","source":"E4.1"}.
+    The host copies that line. A failed independent check is direct evidence of an unmet requirement.
+    Use separate_scheduling only for work that actually needs a separate scheduled plan step.
+    If additional evidence is necessary, request an original source on its own first.
+    Use accepted when the literal requirements are met, including when incidental wording differs.
+    Use equivalent_or_better for an alternative outcome and good_enough for a sufficient practical result.
+params: {}
+selection: {}
+sources:
+  instructions: {from: {kind: authorized_records, pool: instructions}, order: {by: contract}}
+  evidence: {from: {kind: authorized_records, pool: evidence}, order: {by: contract}}
+  history: {from: {kind: authorized_records, pool: history}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.grade }}"}]}
+  - protocol: {source: instructions}
+  - protocol: {source: history}
+  - protocol: {source: evidence}
+budget: {input_max_tokens: 32768, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

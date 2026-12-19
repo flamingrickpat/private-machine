@@ -24,6 +24,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from pm.memory.store import MemoryStore
+from pm.records.cycle_state import CycleState
 from pm.records.enums import ActionType
 from pm.records.global_workspace import GwtTurnRecord
 from pm.records.memory_records import ActionSchemaRecord
@@ -83,7 +84,7 @@ class LiveMinecraftBodyTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.mcp_url = type(self).mcp_url
-        config_path = OperatingSystem.environment.get("PM_MODEL_CONFIG", "config.local.yaml" if Path("config.local.yaml").is_file() else "config.example.yaml")
+        config_path = OperatingSystem.environment.get("PM_MODEL_CONFIG", "config.local.yaml" if Path("config.local.yaml").is_file() else "config.yaml.example")
         self.model = LazyStageModel(resolve_connection(load_config(config_path)), ModelActivation(), live_test=True)
 
         self.transport = MinecraftTransport(MinecraftTransportSettings(endpoint=self.mcp_url), self.model)
@@ -125,7 +126,7 @@ class LiveMinecraftBodyTests(unittest.TestCase):
                     MANIFEST,
                     namespace="minecraft",
                     resumable=True,
-                    request_context_owner=MinecraftContextOwner(),
+                    dispatch_context_owner=MinecraftContextOwner("minecraft"),
                     runtime_owner=MinecraftRuntimeOwner(self.transport),
                 ),
             },
@@ -146,7 +147,8 @@ class LiveMinecraftBodyTests(unittest.TestCase):
         selection = ghost.begin_batch("main-mining-selection", new_tick=True)
         action = selection.create(ActionSchemaRecord(content="Mine the adjacent block", action_type=ActionType.ToolCall,
             metadata={"action_id": "mc-action-1", "dispatch_status": "pending"}))
-        selection.set_gwt(GwtTurnRecord(tick_id=selection.tick_id, knoxel_ids=[action.id]))
+        selection.set_gwt(GwtTurnRecord(tick_id=selection.tick_id, knoxel_ids=[action.id]),
+                          CycleState(tick_id=selection.tick_id))
         ghost.commit(selection)
         run = supervisor.start(
             action_id="mc-action-1", workflow_name="minecraft",

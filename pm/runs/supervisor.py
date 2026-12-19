@@ -24,6 +24,7 @@ from pm.llm.stage_model import LazyStageModel
 from pm.llm.session import ModelSession
 from pm.runs.role_runtime import PMWorkflowRuntime
 from pm.runs.managed_boundary import ManagedRunBoundary
+from pm.runs.visual_observation import VisualObservation
 from contextlib import contextmanager, nullcontext
 from pm.host.cognition_profiler import CognitionProfiler, SpanEvidence
 from typing import Generator
@@ -53,6 +54,7 @@ from pm.runs.workflow_spec import WorkflowSpec, scoped_children
 from pm.runs.memory_context import ManagedMemoryContext
 from pm.memory.agent_tools import MemoryToolConfig, guard_revisions
 from pm.memory.read_scope import ReadScope, current as current_reads
+from pm.memory.snapshot import GhostConflict
 from pm.memory.store import MemoryStore
 
 
@@ -122,6 +124,8 @@ class ManagedRunSupervisor:
         stage_model: LazyStageModel | None = None,
         profiler: CognitionProfiler | None = None,
         admission_closed: threading.Event | None = None,
+        checkpoint: threading.Event | None = None,
+        worker_stop: threading.Event | None = None,
     ) -> None:
         self.ghost = ghost
         self.runtime_root = Path(runtime_root)
@@ -138,13 +142,15 @@ class ManagedRunSupervisor:
         self.stage_model = stage_model
         self.profiler: CognitionProfiler | None = profiler
         self._lock = threading.RLock()
-        self._stopping = threading.Event()
+        self._stopping = worker_stop if worker_stop is not None else threading.Event()
         self._admission_closed = admission_closed if admission_closed is not None else threading.Event()
+        self._checkpoint = checkpoint if checkpoint is not None else threading.Event()
         self._updates = threading.Condition(self._lock)
         self._cancels: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._retiring_threads: dict[threading.Thread, str] = {}
         self._pending: dict[str, ParkedRunPointer] = {}
+        self._answers_on_thaw: set[str] = set()
         self._worker_locks: dict[str, ProcessLock] = {}
         for run_id, row in ghost.managed_runs.items():
             if row["state"] == "waiting_for_input" and row.get("resume_phase") and row["workflow_name"] in self.workflows:
@@ -170,22 +176,30 @@ class ManagedRunSupervisor:
 
     # ------------------------------------------------------------- table
 
-    def receipts(self) -> dict[str, dict]:
+    def receipts(self) -> dict[str, ManagedRunData]:  # pm-lint: allow PM004 -- receipts keyed by run ID
         """Return every stored row, read under the store lock one run at a time."""
         with self.ghost.lock:
             ids = list(self.ghost.managed_runs)
-        return {run_id: self.get(run_id) for run_id in ids}
+        return {run_id: self.status(run_id) for run_id in ids}  # pm-lint: allow PM005 -- run ID to typed receipt
 
     def idle(self) -> bool:
         """Return True when no managed worker can currently make progress."""
-        with self._lock:
-            return all(not thread.is_alive() or run_id in self._pending
-                       for run_id, thread in self._threads.items())
+        # A parked kernel releases its thread. A resumed worker and a
+        # retiring worker can briefly share an ID and both must drain.
+        return not self.active_worker_ids()
+
+    def admission_closed(self) -> bool:
+        """A reversible checkpoint and a permanent shutdown both fence new work.
+
+        Keep this read lock-free. Catalogue reads also occur under the store
+        lock, which must never wait for the supervisor lock.
+        """
+        return self._checkpoint.is_set() or self._admission_closed.is_set()
 
     def wait_for_stop(self, cancel: threading.Event) -> None:
         """Release a worker that explicitly waits at a stop boundary."""
         while not cancel.wait(.1):
-            if self._admission_closed.is_set():
+            if self.admission_closed():
                 cancel.set()
                 return
 
@@ -225,7 +239,7 @@ class ManagedRunSupervisor:
         # small control file. Reading a run never reloads the whole checkpoint.
         return receipt
 
-    def _control_visible(self, receipt: dict) -> bool:
+    def _control_visible(self, receipt: Mapping[str, JsonValue]) -> bool:  # pm-lint: allow PM004 -- current and legacy control file fields
         """Reject control files from a causally excluded recorded branch.
 
         Legacy controls without a transaction ID keep their protocol. A
@@ -259,7 +273,14 @@ class ManagedRunSupervisor:
                 path, lock = None, None
             try:
                 with self.ghost.lock:
-                    known = receipt.run_id in self.ghost.managed_runs
+                    previous = self.ghost.managed_runs.get(receipt.run_id)
+                    known = previous is not None
+                    # Keep the original action as causal authority. A new epoch
+                    # or instruction can act again on a world that has moved on.
+                    if (receipt.singleton_key and receipt.state in ACTIVE_STATES
+                            and (previous is None or receipt.execution_epoch > previous["execution_epoch"]
+                                 or receipt.revision > previous["revision"])):
+                        receipt.admitted_through_id = max(self.ghost.all_knoxels, default=0)
                 if known and self._read_control(receipt.run_id).get("control_version", 0) > receipt.control_version:
                     raise ManagedRunError("The accepted Ghost control receipt changed. Read it again before writing.")
                 if path is not None and path.exists():
@@ -276,7 +297,13 @@ class ManagedRunSupervisor:
                     lock.close()
 
     def _commit_receipt(self, receipt: ManagedRunReceipt) -> ManagedRunData:
-        """Retry a MemoryStore revision conflict once without launching external work."""
+        """Persist each control revision and mark the action once per terminal outcome.
+
+        Publishing and acknowledging the same outcome retain the preceding receipt
+        as a causal input. They leave the action revision stable for concurrent
+        readers. A resumed epoch can reach the same outcome again. Retry a memory
+        conflict once without repeating external work or replacing a newer control.
+        """
         with self._lock:
             if receipt.authority_record_id is None and receipt.action_id:
                 from pm.records.memory_records import ActionSchemaRecord
@@ -289,23 +316,34 @@ class ManagedRunSupervisor:
                     receipt.input_record_ids = list(view.revisions)
                     receipt.input_commit_ids = sorted(view.commit_ids)
             for _attempt in range(2):
-                batch = self.ghost.begin_batch(
-                    f"managed-run:{receipt.run_id}:{uuid.uuid4().hex}",
-                )
+                write_outcome = receipt.authority_record_id is not None and receipt.state in {"completed", "failed", "cancelled"}
+                with self.ghost.lock:
+                    previous = self.ghost.managed_runs.get(receipt.run_id)
+                    if previous is not None and previous.get("control_version", 0) >= receipt.control_version:
+                        raise ManagedRunError("The accepted Ghost control receipt changed. Read it again before writing.")
+                    batch = self.ghost.begin_batch(f"managed-run:{receipt.run_id}:{uuid.uuid4().hex}")
+                    if (write_outcome and previous is not None and previous["state"] == receipt.state
+                            and previous.get("authority_record_id") == receipt.authority_record_id
+                            and previous.get("execution_epoch", 1) == receipt.execution_epoch):
+                        write_outcome = False
+                        previous_commit = previous.get("causal_commit_id")
+                        if previous_commit and self.ghost.causal_history is not None and self._control_visible(previous):
+                            batch.depend_on_commits([previous_commit])
                 receipt.causal_commit_id = batch.commit_id
-                batch.set_run_receipt(receipt.run_id, receipt.to_dict())
+                accepted = receipt.to_dict()
+                batch.set_run_receipt(receipt.run_id, dict(accepted))  # pm-lint: allow PM005 -- serialize ManagedRunData into the memory journal
                 if receipt.authority_record_id is not None:
                     batch.depend_on(receipt.input_record_ids, authority=receipt.authority_record_id,
-                                    manifest={"kind": "managed_run", "run_id": receipt.run_id,
+                                    manifest={"kind": "managed_run", "run_id": receipt.run_id,  # pm-lint: allow PM005 -- causal journal manifest
                                               "artifact_path": receipt.artifact_path})
                     batch.depend_on_commits(receipt.input_commit_ids)
-                    if receipt.state in {"completed", "failed", "cancelled"}:
+                    if write_outcome:
                         batch.set_lifecycle(receipt.authority_record_id, dispatch_status="admitted",
                                             execution_status=receipt.state, run_id=receipt.run_id)
                 try:
                     self.ghost.commit(batch)
-                    return receipt.to_dict()
-                except Exception:
+                    return accepted
+                except GhostConflict:
                     if _attempt == 1:
                         raise
             raise ManagedRunError("The managed-run table did not accept the receipt.")
@@ -317,7 +355,7 @@ class ManagedRunSupervisor:
         state: str,
         latest_event: str,
         changes: RunTransitionChanges = RunTransitionChanges(),
-    ) -> dict:
+    ) -> ManagedRunData:
         """Move an active run to one state and persist the row before returning.
 
         A terminal row cannot be moved again, so a late worker update cannot
@@ -393,8 +431,8 @@ class ManagedRunSupervisor:
             existing = self._find_by_action(action_id)
             if existing is not None:
                 return ManagedRunReceipt.from_dict(existing).to_dict()
-            if self._admission_closed.is_set():
-                raise ManagedRunError("PM is shutting down and cannot start a new workflow.")
+            if self.admission_closed():
+                raise ManagedRunError("PM is saving or shutting down and cannot start a new workflow.")
             if workflow_name not in self.workflows:
                 receipt = ManagedRunReceipt(
                     run_id=run_id or uuid.uuid4().hex,
@@ -450,10 +488,10 @@ class ManagedRunSupervisor:
                 singleton_key=singleton_key,
             )
             persisted = self._persist(receipt)
-            self._launch(receipt, resume=False, payload=None)
+            self._launch(receipt, answering=False)
             return self.status(run_id) if self.workflows[workflow_name].reservation is not None else persisted
 
-    def _launch(self, receipt: ManagedRunReceipt, *, resume: bool, payload: dict[str, Any] | None) -> None:
+    def _launch(self, receipt: ManagedRunReceipt, *, answering: bool) -> None:
         """Hold the worker fence, then start one worker thread. A stopping app cancels."""
         if self._stopping.is_set():
             self._transition(receipt.run_id, state="cancelled", latest_event="application stopping")
@@ -479,7 +517,7 @@ class ManagedRunSupervisor:
         self._cancels.setdefault(receipt.run_id, threading.Event())
         thread = threading.Thread(
             target=self._worker,
-            args=(receipt, resume, payload),
+            args=(receipt, answering),
             name=f"managed-{receipt.run_id[:8]}",
             daemon=True,
         )
@@ -492,22 +530,22 @@ class ManagedRunSupervisor:
 
     # ----------------------------------------------------------- worker
 
-    def _worker(self, receipt: ManagedRunReceipt, resume: bool, payload: dict[str, Any] | None) -> None:
+    def _worker(self, receipt: ManagedRunReceipt, answering: bool) -> None:
         """Capture worker memory reads across the complete real invocation."""
         from pm.llm.prompt_log import invocation_scope
         with ReadScope(), invocation_scope(receipt.workflow_name, receipt.run_id):
-            self._run_worker(receipt, resume, payload)
+            self._run_worker(receipt, answering)
 
     def _run_root(self, receipt: ManagedRunReceipt) -> Path:
         """Resolve the kernel root of one managed execution epoch."""
         return (self.runtime_root if receipt.execution_epoch == 1 else
                 self.runtime_root / "recovery" / receipt.run_id / f"epoch-{receipt.execution_epoch:04d}")
 
-    def _run_worker(self, receipt: ManagedRunReceipt, resume: bool, payload: dict[str, Any] | None) -> None:
+    def _run_worker(self, receipt: ManagedRunReceipt, answering: bool) -> None:
         """Run one real invocation and record exactly the outcome that happened."""
         cancel = self._cancels[receipt.run_id]
         try:
-            if not resume:
+            if not answering:
                 with self._lock:
                     if cancel.is_set():
                         return
@@ -516,11 +554,14 @@ class ManagedRunSupervisor:
                 started_receipt["events"] = []
                 self._emit(receipt.run_id, "started", fields=RunEventFields(receipt=started_receipt))
             spec = self.workflows[receipt.workflow_name]
+            if self._stopping.is_set():
+                return
             if spec.reservation is not None:
                 spec.reservation.activate(receipt.run_id)
             environment = self._environment(receipt)
-            if payload is None:
-                payload = self._request_payload(receipt)
+            # A resumed kernel reads a new inbox. Capture at the same memory
+            # boundary as a fresh launch, before writing that inbox.
+            payload = self._request_payload(receipt, answering=answering)
             if spec.tools_factory is not None:
                 tools = dict(spec.tools_factory(receipt.run_id, environment))
             elif self.worker_tools is not None:
@@ -556,25 +597,26 @@ class ManagedRunSupervisor:
                 base_dir=self.base_dir,
                 models=self.workflow_models,
             )
-            if resume:
+            if answering:
                 runner.write_answer(
                     receipt.run_id,
-                    str(payload.get("answer", "")),
-                    question_id=str(payload.get("question_id", "")),
-                    resume_phase=str(payload.get("resume_phase", "")),
+                    receipt.answer,
+                    question_id=receipt.question_id,
+                    resume_phase=receipt.resume_phase,
                 )
             runtime.profiler = self.profiler
             scope = self.profiler.operation(receipt.workflow_name, receipt.run_id, SpanEvidence()) if self.profiler is not None else nullcontext(None)
             with scope as workflow_span:
                 if workflow_span is not None:
                     runtime.workflow_span_id = workflow_span.span_id
-                result = runner.invoke(WorkflowRequest(receipt.run_id, payload), runtime, resume=resume)
+                result = runner.invoke(WorkflowRequest(receipt.run_id, payload), runtime, resume=answering)
             current_reads().collecting = False
             self._finish(receipt.run_id, result, environment, receipt.revision)
         except BaseException as exc:
             from pm.llm.http_client import ModelRequestRejected, ProviderCompletionError
             from pm.memory.snapshot import GhostCancelled
-            cancelled = cancel.is_set() and isinstance(exc, (GhostCancelled, asyncio.CancelledError, FutureCancelledError))
+            cancelled = (cancel.is_set() or self._stopping.is_set()) and isinstance(
+                exc, (GhostCancelled, asyncio.CancelledError, FutureCancelledError))
             from pm.runs.errors import TaskServiceError
             service_failed = isinstance(exc, (TaskServiceError, BodyBusy, ModelRequestRejected, ProviderCompletionError))
             outcome = "failed" if service_failed else "interrupted"
@@ -610,7 +652,7 @@ class ManagedRunSupervisor:
             try:
                 resource = self.workflows[receipt.workflow_name].reservation
                 if resource is not None and self.get(receipt.run_id)["state"] != "waiting_for_input":
-                    resource.finish(receipt.run_id, cancel.is_set(), Path(receipt.artifact_path))
+                    resource.finish(receipt.run_id, cancel.is_set() or self._stopping.is_set(), Path(receipt.artifact_path))
             finally:
                 with self._lock:
                     # An answer can hand the worker fence to the next thread before this one exits.
@@ -623,7 +665,7 @@ class ManagedRunSupervisor:
 
     def _notify_terminal(self, run_id: str) -> None:
         """Offer one terminal receipt to the optional consolidation hook."""
-        if self.on_terminal is None:
+        if self.on_terminal is None or (self._stopping.is_set() and self._checkpoint.is_set()):
             return
         try:
             self.on_terminal(self.get(run_id))
@@ -659,25 +701,23 @@ class ManagedRunSupervisor:
             return self.environment_factory(receipt.run_id)
         return FolderEnvironment(Path(receipt.artifact_path), "bash")
 
-    def _request_payload(self, receipt: ManagedRunReceipt) -> dict[str, Any]:
+    def _request_payload(self, receipt: ManagedRunReceipt, *, answering: bool) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- kernel request serialization
         """Compose the kernel request from the run identity and its declared context."""
-        payload = {
+        payload: dict[str, JsonValue] = {  # pm-lint: allow PM004 -- kernel request serialization
             **dict(receipt.arguments),
             "run_id": receipt.run_id,
             "instruction": receipt.instructions,
             "artifact_path": receipt.artifact_path,
-            "answer": "",
+            "answer": receipt.answer if answering else "",
         }
-        spec = self.workflows.get(receipt.workflow_name)
-        if spec is not None and spec.request_context_owner is not None:
-            with self.ghost.lock:
-                captured_request = spec.request_context_owner.capture(self.ghost)
-                payload.update(captured_request.model_dump(mode="json", by_alias=True))
-        if spec is not None and spec.dispatch_context_owner is not None:
+        if answering:
+            payload.update(question_id=receipt.question_id, resume_phase=receipt.resume_phase)
+        spec = self.workflows[receipt.workflow_name]
+        if spec.dispatch_context_owner is not None:
             with self.ghost.lock:
                 dispatch_context = spec.dispatch_context_owner.capture(self.ghost, receipt.arguments)
                 payload.update(dispatch_context.model_dump(mode="json", by_alias=True))
-        return payload
+        return payload  # pm-lint: allow PM005 -- kernel request serialization
 
     def _finish(self, run_id: str, result: WorkflowResult, environment: WorkingEnvironment, started_revision: int) -> None:
         """Record the terminal outcome of one kernel invocation.
@@ -707,8 +747,7 @@ class ManagedRunSupervisor:
                 self._transition(run_id, state="waiting_for_input", latest_event=f"waiting for answer: {result.question}", changes=RunTransitionChanges(question_id=str(result.question_id or ""), resume_phase=str(result.resume_phase or ""), parked_state=TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_python(saved)))
                 self._emit(run_id, "waiting_for_input", fields=RunEventFields(question_id=result.question_id, question=result.question))
                 parked = ManagedRunReceipt.from_dict(self.get(run_id))
-                if (not self._admission_closed.is_set() and spec.resumable
-                        and parked.revision > max(parked.applied_revision, started_revision)):
+                if spec.resumable and parked.revision > max(parked.applied_revision, started_revision):
                     self._resume_with_answer(parked, parked.question_id, parked.instructions,
                                              automatic=True)
                 return
@@ -743,6 +782,10 @@ class ManagedRunSupervisor:
     def _emit(self, run_id: str, event: str, fields: RunEventFields = RunEventFields()) -> None:
         """Commit an event before publication. Consumers acknowledge its identity."""
         with self._lock:
+            # Keep the terminal receipt, without manufacturing a new stimulus
+            # to replay when a stopped simulation resumes.
+            if self._stopping.is_set() and self._checkpoint.is_set():
+                return
             current = ManagedRunReceipt.from_dict(self.get(run_id))
             identity = f"{run_id}:{current.execution_epoch}:{len(current.events) + 1}"
             message: dict[str, JsonValue] = {
@@ -762,6 +805,14 @@ class ManagedRunSupervisor:
                 row["published"] = True
                 self._persist(current)
 
+    def publish_observation(self, folder: Path, capture: VisualObservation) -> int | None:
+        """Fence the short file-to-memory commit against cancellation and instruction changes."""
+        with self.dispatch_authorization(capture.run_id, capture.execution_epoch, capture.instruction_revision) as active:
+            if not active:
+                return None
+            run = ManagedRunReceipt.from_dict(self.status(capture.run_id))
+            return capture.publish(self.ghost, run, folder)
+
     def milestone(self, run_id: str, epoch: int, key: str, summary: str, evidence: str, observed_at: datetime | None = None) -> None:
         """Publish one retained attempt boundary to cognition with stable identity.
 
@@ -769,6 +820,8 @@ class ManagedRunSupervisor:
         new progress. A milestone reports evidence, never verified completion.
         """
         with self._lock:
+            if self._stopping.is_set() and self._checkpoint.is_set():
+                return
             current = ManagedRunReceipt.from_dict(self.get(run_id))
             if current.execution_epoch != epoch or current.state != "running":
                 raise ManagedRunError("This worker no longer owns progress publication.")
@@ -799,6 +852,13 @@ class ManagedRunSupervisor:
         """Return the latest durable receipt of one run."""
         return ManagedRunReceipt.from_dict(self.get(run_id)).to_dict()
 
+    @staticmethod
+    def _amend_instructions(original: str, latest: str) -> str:
+        """Keep the original goal and give a new direction priority over it."""
+        if not latest.strip() or latest.strip() == original.strip():
+            return original
+        return f"{original}\nLatest player instruction (supersedes earlier directions where they conflict): {latest}"
+
     def update(self, run_id: str, instructions: str, *, request_id: str = "",
                expected_epoch: int | None = None, amend: bool = False) -> ManagedRunData:
         """Queue one instruction revision. Duplicate request IDs are idempotent."""
@@ -806,6 +866,8 @@ class ManagedRunSupervisor:
             current = ManagedRunReceipt.from_dict(self.get(run_id))
             if request_id and request_id in current.request_ids:
                 return current.to_dict()
+            if self.admission_closed():
+                raise ManagedRunError("PM is saving or shutting down and cannot revise a workflow.")
             if expected_epoch is not None and current.execution_epoch != expected_epoch:
                 raise ManagedRunError(f"Run {run_id} changed epoch before the instruction could be updated.")
             if current.state not in ACTIVE_STATES:
@@ -822,7 +884,7 @@ class ManagedRunSupervisor:
                     return self._persist(current)
                 return current.to_dict()
             if amend:
-                instructions = f"{current.instructions}\nLatest player instruction (supersedes earlier directions where they conflict): {instructions}"
+                instructions = self._amend_instructions(current.instructions, instructions)
             current.instructions = instructions
             current.revision += 1
             current.latest_event = f"instruction revision {current.revision} queued"
@@ -850,7 +912,7 @@ class ManagedRunSupervisor:
                 while (not self._cancels[run_id].is_set()
                        and self.get(run_id)["state"] != "cancelled"
                        and self.get(run_id)["revision"] <= self.get(run_id)["applied_revision"]):
-                    if self._admission_closed.is_set():
+                    if self.admission_closed():
                         self._cancels[run_id].set()
                         break
                     self._updates.wait(0.1)
@@ -879,8 +941,8 @@ class ManagedRunSupervisor:
             root = Path(self.get(run_id)["artifact_path"])
             lock = ProcessLock(root / "control.lock").acquire(wait=True)
             try:
-                current = self.get(run_id)
-                if current["state"] == "cancelled" or current.get("execution_epoch", 1) != epoch:
+                current = self.status(run_id)
+                if self._stopping.is_set() or current["state"] == "cancelled" or current["execution_epoch"] != epoch:
                     from pm_workflows.runtime import WorkflowTerminated
                     raise WorkflowTerminated()
                 yield current["revision"] == revision
@@ -893,6 +955,8 @@ class ManagedRunSupervisor:
         This read consumes no instruction revision. A control accepted by a
         different process still reaches the active worker's stop watcher.
         """
+        if self._stopping.is_set():
+            return True
         with self._lock:
             current = self.get(run_id)
             cancelled = current["state"] == "cancelled" or current.get("execution_epoch", 1) != epoch
@@ -900,7 +964,8 @@ class ManagedRunSupervisor:
                 self._cancels[run_id].set()
             return cancelled
 
-    def resume(self, run_id: str, *, request_id: str = "") -> dict:
+    def resume(self, run_id: str, *, request_id: str = "", instructions: str = "",
+               expected_epoch: int | None = None) -> ManagedRunData:
         """Explicitly resume retained body intent with a new worker epoch.
 
         Cancelled, failed, and interrupted body runs retain their identity.
@@ -911,8 +976,10 @@ class ManagedRunSupervisor:
             current = ManagedRunReceipt.from_dict(self.get(run_id))
             if request_id and request_id in current.resume_requests:
                 return current.to_dict()
-            if self._admission_closed.is_set():
-                raise ManagedRunError("PM is shutting down and cannot resume a workflow.")
+            if self.admission_closed():
+                raise ManagedRunError("PM is saving or shutting down and cannot resume a workflow.")
+            if expected_epoch is not None and current.execution_epoch != expected_epoch:
+                raise ManagedRunError(f"Run {run_id} changed epoch before this resume request.")
             spec = self.workflows.get(current.workflow_name)
             retained_dispatch = spec is not None and spec.dispatch_reservation is not None and spec.dispatch_reservation.owner() == run_id
             if spec is None or not (spec.resumable or retained_dispatch):
@@ -939,6 +1006,12 @@ class ManagedRunSupervisor:
                         resource.authorize_resume(run_id)
                     except BodyBusy as error:
                         raise ManagedRunError(str(error)) from error
+                # Commit the revision and the new epoch together. A follow-up
+                # update could otherwise race the first physical action.
+                revised = self._amend_instructions(current.instructions, instructions)
+                if revised != current.instructions:
+                    current.instructions = revised
+                    current.revision += 1
                 current.interrupted_from = current.state
                 current.singleton_key = self._singleton_key(current.workflow_name)
                 current.state, current.updates_open = "accepted", True
@@ -950,26 +1023,41 @@ class ManagedRunSupervisor:
                 receipt = self._persist(current)
                 self._cancels[run_id] = threading.Event()
                 self._worker_locks[run_id] = lock
-                self._launch(current, resume=False, payload=None)
+                self._launch(current, answering=False)
                 return receipt
             except BaseException:
                 lock.close()
                 self._worker_locks.pop(run_id, None)
                 raise
 
-    def answer(self, run_id: str, question_id: str, answer: str) -> dict:
+    def answer(self, run_id: str, question_id: str, answer: str) -> ManagedRunData:
         """Deliver a correlated answer and resume the suspended run."""
         with self._lock:
             current = ManagedRunReceipt.from_dict(self.get(run_id))
             return self._resume_with_answer(current, question_id, answer)
 
+    def resume_checkpoint_answers(self) -> None:
+        """Finish revisions accepted before freeze if this process thaws.
+
+        A cold start deliberately never replays executable work. A question
+        with no accepted revision is still waiting for a real player answer.
+        """
+        with self._lock:
+            for run_id in tuple(self._answers_on_thaw):
+                current = ManagedRunReceipt.from_dict(self.status(run_id))
+                self._answers_on_thaw.discard(run_id)
+                if current.state == "waiting_for_input" and current.revision > current.applied_revision:
+                    self._resume_with_answer(current, current.question_id, current.instructions, automatic=True)
+
     def _resume_with_answer(self, current: ManagedRunReceipt, question_id: str, answer: str,
-                            *, automatic: bool = False) -> dict:
+                            *, automatic: bool = False) -> ManagedRunData:
         """Commit the answer and any new instruction together while holding the supervisor lock."""
-        if self._admission_closed.is_set():
+        if self.admission_closed():
             if automatic:
+                if self._checkpoint.is_set():
+                    self._answers_on_thaw.add(current.run_id)
                 return current.to_dict()
-            raise ManagedRunError("PM is shutting down and cannot resume a parked workflow.")
+            raise ManagedRunError("PM is saving or shutting down and cannot resume a parked workflow.")
         run_id = current.run_id
         pending = self._pending.get(run_id)
         if current.state != "waiting_for_input" or pending is None:
@@ -985,20 +1073,13 @@ class ManagedRunSupervisor:
         current.latest_event = "answer received; resuming"
         current.updated_at = self.clock()
         receipt = self._persist(current)
-        payload = {
-            **dict(current.arguments),
-            "run_id": run_id,
-            "instruction": current.instructions,
-            "artifact_path": current.artifact_path,
-            "answer": answer,
-            "question_id": current.question_id,
-            "resume_phase": pending["resume_phase"],
-        }
-        self._launch(current, resume=True, payload=payload)
+        self._pending.pop(run_id)
+        self._answers_on_thaw.discard(run_id)
+        self._launch(current, answering=True)
         self._emit(run_id, "answered", fields=RunEventFields(question_id=current.question_id))
         return receipt
 
-    def terminate(self, run_id: str, *, request_id: str = "", expected_epoch: int | None = None) -> dict:
+    def terminate(self, run_id: str, *, request_id: str = "", expected_epoch: int | None = None) -> ManagedRunData:
         """Cancel through the owned signal and retain a stable request ID.
 
         Replaying an acknowledged cancel must not cancel a later resumed epoch.

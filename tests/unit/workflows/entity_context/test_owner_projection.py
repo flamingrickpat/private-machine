@@ -6,6 +6,7 @@ The separate real workflow gate exercises extraction and character choices.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,17 +16,22 @@ import unittest
 
 from pydantic import ValidationError
 
+from pm.context_render.prompt import RenderSettings
+from pm.context_render.story import record_view
+from pm.context_render.window import ShardContextRequest, capture_shard_context
 from pm.memory.dependencies import capture_source
 from pm.memory.reconsolidation.entity_claims import EntityMemoryClaims, outdated_entity_memories
 from pm.memory.retrieval import scoped_records
 from pm.memory.snapshot import GhostConflict
 from pm.memory.store import MemoryStore
 from pm.records.base import Provenance, RecordScope
+from pm.records.cycle_records import StimulusGroup
 from pm.records.cycle_state import PersonaConfig
 from pm.records.enums import EntityClass, FeatureType, FrameEnum, InterlocusType, SourceKind
 from pm.records.global_workspace import GwtTurnRecord
 from pm.records.media import RecordImage, attach_images, image_from_bytes
 from pm.records.memory_records import Entity, Feature, SemanticRecord
+from pm.records.workspace import ShardKey
 from tests.unit.pm.records.test_media import png
 from workflows.entity_context.owner import EntityContextOwner, active_claims, claim_identity
 from workflows.entity_context.projection import (
@@ -36,6 +42,11 @@ from workflows.entity_context.schemas import (
     EntityClaimDraft, EntityClaimEvidence, EntityContextClaim, EntityContextKey, EntityContextProposal,
     EntityContextView, EntityExtractionDraft, EntityProjectionQuery, EntityUpdateResult, InteractionClaim,
 )
+from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
+from workflows.main_cognition.entity_shards import add_entity_context_records, reserve_entity_context
+from workflows.main_cognition.rendering import render_cognition_story
+from workflows.main_cognition.story_prefix import StoryPrefix
+from workflows.public_speech.situational_guidance import build_situational_guidance
 
 
 class EntityContextStoreTests(unittest.TestCase):
@@ -111,6 +122,77 @@ class EntityContextStoreTests(unittest.TestCase):
             include_interaction=True, token_budget=3000)
         return project_entity_context(self.store.snapshot(capture=False), query=query,
                                       as_of_utc=as_of_utc if as_of_utc is not None else self.now)
+
+    def partner_prefix(self) -> StoryPrefix:
+        """Supply the accepted projection and the live dialogue window to an ordinary decision."""
+        view = self.store.snapshot(capture=False)
+        window = capture_shard_context(view, ShardContextRequest(companion_name="Spamuel", user_name="Jesse",
+            as_of_utc=self.now, main_tick=1, partner_entity_id=self.partner.id, native_entity=True))
+        situation = build_situational_guidance(view, as_of_utc=self.now, companion_name="Spamuel",
+                                               user_name="Jesse", partner_entity_id=self.partner.id)
+        cycle = CycleRequest(companion_name="Spamuel", user_name="Jesse", user_entity_id=self.partner.id,
+                             cycle_time=self.now, situational_guidance=[situation], shard_window=window)
+        work = CycleWork(request=cycle)
+        group = ShardKey(kind="entity", ref=str(self.partner.id))
+        work.state.stimulus_groups = [StimulusGroup(key=group)]
+        for source_id in window.source_ids:
+            work.records[source_id] = record_view(view.get(source_id))
+        add_entity_context_records(view, work.records, cycle.situational_guidance)
+        reserve_entity_context(work.state.workspace, work.records, cycle.situational_guidance, tick=1)
+        settings = RenderSettings(context_window=32000, reserved_output_tokens=4096, input_fraction=0.8)
+        return StoryPrefix(work, group=group, settings=settings)
+
+    def test_decision_renders_claim_once_with_or_without_the_optional_receipt(self) -> None:
+        source = self.report("the four logs, still in hand after all day?")
+        result = self.accept(self.proposal(source, "inventory", claim_key="jesse_checks_four_logs", ability=None))
+        head = result.staged_receipt_id
+        assert head is not None
+        claim = self.context(claim_keys=["jesse_checks_four_logs"]).claims[0].claim
+        prefix = self.partner_prefix()
+        self.assertIn(head, prefix.prefix_record_ids)
+        # Exclude every optional workspace item while retaining the independent guidance budget.
+        tight = render_cognition_story(replace(prefix.render_input, optional_ceiling=1), prefix.settings)
+        self.assertNotIn(head, tight.visible_source_ids)
+        self.assertIn(source.id, tight.visible_source_ids)
+        for text in (prefix.story_text, prefix.ask("Choose the local move.")[1].content.text, tight.raw_text):
+            self.assertEqual(text.count(f"[claim {claim.claim_id};"), 1)
+            self.assertIn(f"Jesse (User), record {source.id}", text)
+            self.assertIn(f"reality {self.key.scope.reality_id}/in_world", text)
+            self.assertIn("confidence 0.90; current", text)
+            self.assertEqual(text.count("Jesse: " + source.content), 1)
+        self.assertIn(claim.statement, prefix.render_input.records[head].content)
+
+    def test_correction_and_contested_reports_keep_distinct_attribution(self) -> None:
+        original = self.report("I am away.")
+        self.accept(self.proposal(original, "away"))
+        old_id = self.context().claims[0].claim.claim_id
+        update = self.report("I can answer now.")
+        self.accept(self.proposal(update, "back", ability="can", retract_claim_ids=(old_id,)))
+        contradiction = self.report("Jesse cannot answer yet.", speaker=self.peer)
+        self.accept(self.proposal(contradiction, "peer"))
+        prefix = self.partner_prefix()
+        text = prefix.ask("Choose the local move.")[1].content.text
+        self.assertIn("Jesse: I am away.", text)
+        self.assertNotIn(old_id, text)
+        self.assertIn(f"Jesse (User), record {update.id}", text)
+        self.assertIn(f"Mara (Agent), record {contradiction.id}", text)
+        self.assertEqual(text.count("current; contested"), 2)
+        self.assertIn("Current ability to respond: unknown", text)
+        for row in self.context().claims:
+            self.assertEqual(text.count(row.claim.claim_id), 1)
+
+        # A visible head can carry a shorter projection. Only the matching claim is covered.
+        projection = self.context()
+        head = projection.head_receipt_id
+        assert head is not None
+        records = prefix.render_input.records.copy()
+        records[head] = records[head].model_copy()
+        records[head].display_content = render_entity_context(projection, claim_limit=1)
+        fitted = render_cognition_story(replace(prefix.render_input, records=records), prefix.settings)
+        self.assertIn(head, fitted.visible_source_ids)
+        for row in projection.claims:
+            self.assertEqual(fitted.raw_text.count(row.claim.claim_id), 1)
+        self.assertEqual(fitted.raw_text.count("current; contested"), 2)
 
     def test_private_append_survives_clean_checkpoint_and_reuses_identity(self) -> None:
         source = self.report("I cannot answer for a while.")

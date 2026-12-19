@@ -246,7 +246,7 @@ def rejection_text(rejected: RejectedProposal) -> str:
         lines.append("Rejected external model candidate: " + foreign_operands_text(rejected.candidate))
     if rejected.changed_nodes:
         lines.append("Rejected external node edits: " + foreign_operands_text(list(rejected.changed_nodes)))
-    if rejected.validation_errors:
+    if rejected.validation_errors and not rejected.error:
         lines.append("Validation errors: " + foreign_operands_text(list(rejected.validation_errors)))
     if rejected.excerpt:
         lines.append(f"Original output characters {rejected.original_characters}, excerpt at {rejected.excerpt_start}:\n{rejected.excerpt}")

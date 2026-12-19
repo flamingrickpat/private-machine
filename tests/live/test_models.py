@@ -34,7 +34,7 @@ def record_evidence(name: str, payload: dict):
 
 class LiveModelTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        default = "config.local.yaml" if Path("config.local.yaml").is_file() else "config.example.yaml"
+        default = "config.local.yaml" if Path("config.local.yaml").is_file() else "config.yaml.example"
         self.config = load_config(OperatingSystem.environment.get("PM_MODEL_CONFIG", default))
 
     async def test_actual_spamuel_vector_survives_pickle_without_another_request(self):

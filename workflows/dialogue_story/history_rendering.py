@@ -1,17 +1,21 @@
+"""Fit the Story timeline and verify what its displayed memories quote from public speech."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from collections.abc import Sequence
 
 from pm.context_render.budget import TokenEstimator
-from pm.context_render.images import ImageCatalog, resolve_media
+from pm.context_render.images import ImageBudget
+from pm.context_render.prompt import RenderedPrompt
 from pm.context_render.turns import Role, Turn
+from pm.memory.retrieval import distinctive_terms
 from pm.memory.temporal_context import (TemporalCoverageProblem, TemporalHistoryInput, TemporalHistoryItem,
     TemporalCoverageSelection, TemporalSelectionSettings)
 from pm.records.enums import FeatureType
 from workflows.dialogue_story.schemas import StoryRequest, StoryPrompts
 from workflows.public_speech.public_context import DialogueTurn, EvidenceItem, PublicContext, order_dialogue, plain_memory_text
+from workflows.dialogue_story.media import split_story_attachments
 from workflows.public_speech.story_rendering import dialogue_lines
 
 
@@ -33,6 +37,104 @@ class ChronologicalHistoryUnit:
     item: TemporalHistoryItem = field(compare=False)
 
 
+def historical_speakers(request: StoryRequest) -> set[str]:
+    """Names available when an older capture does not retain per-record provenance."""
+    names = {request.companion_name, request.partner_name}
+    if request.current_message_speaker:
+        names.add(request.current_message_speaker)
+    names.update(turn.speaker for turn in request.prior_dialogue if turn.kind == "speech")
+    return names
+
+
+def historical_utterance(item: TemporalHistoryItem, known_speakers: set[str]) -> bool:
+    if item.kind != "feature" or item.feature_type != FeatureType.Dialogue:
+        return False
+    if item.public_utterance is not None:
+        return item.public_utterance
+    # Earlier captures retained the name and evidence role, without the
+    # original feature's visibility or provenance. Use the known cast only.
+    return item.source in known_speakers and item.evidence_role in ("", "user_report", "companion_utterance")
+
+
+def quoted_passages(speech: str, memory: str) -> list[str]:
+    """Keep contiguous whole sentences shared verbatim. Never join across an omitted clause."""
+    passages: list[str] = []
+    start: int | None = None
+    for sentence in re.finditer(r"\S.*?(?:[.!?](?=\s|$)|(?=\n|$))", speech):
+        if sentence.group() not in memory:
+            start = None
+            continue
+        if start is not None and speech[start:sentence.end()] in memory:
+            passages[-1] = speech[start:sentence.end()]
+        else:
+            start = sentence.start()
+            passages.append(sentence.group())
+    return passages
+
+
+def recall_terms(text: str) -> set[str]:
+    """Allow a possessive in a quoted memory to match the same noun in a draft."""
+    return set(distinctive_terms(re.sub(r"['’]s\b", "", text.casefold())))
+
+
+def review_with_recall(request: StoryRequest, rendered: RenderedPrompt, conversation: list[DialogueTurn],
+                       draft: str) -> list[DialogueTurn]:
+    """Give the reviewer up to two pertinent quotes without enlarging its dialogue budget.
+
+    A derived memory is a lead only. The partner, direct source, public status,
+    verbatim passage and writer visibility must all agree. Keep the question
+    last and the quoted source's original time so later corrections still win.
+    """
+    context = request.public_context
+    if context is None or context.temporal_history is None or rendered.temporal_history is None:
+        return conversation
+    if not conversation or not request.current_user_message or conversation[-1].speaker != request.partner_name:
+        return conversation
+    shown = set(rendered.visible_source_ids)
+    sources = {item.record_id: item for item in context.temporal_history.items
+               if item.kind == "feature" and item.feature_type == FeatureType.Dialogue
+               and item.public_utterance and item.evidence_role == "user_report"
+               and item.source == request.partner_name and item.record_id != request.current_message_id}
+    statements = [recall_terms(part) for part in re.split(r"(?<=[.!?])\s+|\n+", draft)]
+    matches: list[tuple[float, datetime, int, str]] = []
+    for memory in rendered.temporal_history.items:
+        if (memory.record_id not in shown or memory.feature_type != FeatureType.StateUpdate
+                or memory.evidence_role != "derived" or memory.source != request.partner_name):
+            continue
+        for key in memory.source_ids:
+            source = sources.get(key)
+            if source is None or source.started_at > memory.started_at:
+                continue
+            for passage in quoted_passages(source.content, memory.content):
+                terms = recall_terms(passage)
+                if not terms or passage not in rendered.raw_text:
+                    continue
+                # Jaccard similarity per statement keeps a short answer competitive
+                # when the rest of the draft talks about several other topics.
+                relevance = max(len(terms & line) / len(terms | line) for line in statements)
+                if relevance:
+                    matches.append((relevance, source.started_at, key, passage))
+    if not matches:
+        return conversation
+    excerpts: dict[int, DialogueTurn] = {}  # pm-lint: allow PM004 -- selected quote by original speech ID
+    for _, moment, key, passage in sorted(matches, reverse=True):
+        if key in excerpts:
+            continue
+        excerpts[key] = DialogueTurn(speaker=request.partner_name, text=passage, knoxel_id=key,
+                                     timestamp=moment.isoformat(), recalled_excerpt=True)
+        if len(excerpts) == 2:  # pm-lint: allow PM005 -- bound the number of prioritized source IDs
+            break
+    earlier: list[DialogueTurn] = []
+    for turn in conversation[:-1]:
+        if turn.knoxel_id is not None and turn.knoxel_id in excerpts:
+            # A full spoken turn already fitted. Give it the same priority and retain its surrounding context.
+            excerpts.pop(turn.knoxel_id)
+            turn = turn.model_copy()
+            turn.recalled_excerpt = True
+        earlier.append(turn)
+    return [*order_dialogue([*earlier, *excerpts.values()]), conversation[-1]]
+
+
 def history_evidence(item: TemporalHistoryItem) -> EvidenceItem:
     private = item.feature_type in {FeatureType.Thought, FeatureType.InnerMonologue}
     if item.kind == "summary":
@@ -41,22 +143,26 @@ def history_evidence(item: TemporalHistoryItem) -> EvidenceItem:
         kind = "speculation"
     elif item.evidence_role == "internal_state":
         kind = "internal_state"
-    elif item.feature_type == FeatureType.Dialogue:
+    elif item.public_utterance:
         kind = "utterance"
+    elif item.feature_type == FeatureType.Dialogue:
+        kind = "attributed_record"
     else:
         kind = "interpretation" if item.evidence_role == "interpretation" else "observation"
     moment = item.started_at.strftime("%d %b %Y %H:%M")
     if item.kind == "summary":
         ending = item.ended_at.strftime("%d %b %Y %H:%M")
         text = f"Recollection ({moment} to {ending}): {item.content}"
-    elif item.feature_type == FeatureType.Dialogue:
+    elif item.public_utterance:
         text = f"{item.source} said: {item.content}"
+    elif item.feature_type == FeatureType.Dialogue:
+        text = f"Earlier dialogue record ({moment}): {item.content}"
     else:
         private_label = "private " if item.evidence_role in {"interpretation", "internal_state"} else ""
         feature_name = item.feature_type.value if item.feature_type is not None else "experience"
         text = f"Earlier {private_label}{feature_name} ({moment}): {item.content}"
     return EvidenceItem(knoxel_id=item.record_id, text=text, memory_kind=kind,
-        source_ids=list(item.source_ids), timestamp=item.started_at.isoformat(),
+        source_ids=list(item.source_ids), timestamp=item.ended_at.isoformat(),
         evidence_role=item.evidence_role or ("derived" if item.kind == "summary" else "interpretation"), lane="history")
 
 
@@ -73,8 +179,11 @@ def history_review_context(context: PublicContext, items: tuple[TemporalHistoryI
 
 def visible_history_ids(request: StoryRequest, prompts: StoryPrompts) -> set[int]:
     """Identify records actually rendered in Story after duplicate artifact text is filtered."""
-    from workflows.dialogue_story.steps import story_artifact_lines
-    shown = {line.record_id for line in story_artifact_lines(request, prompts)}
+    from workflows.dialogue_story.steps import story_artifact_lines, visible_background_ids
+    shown = visible_background_ids(request)
+    shown.update(line.record_id for line in story_artifact_lines(request, prompts))
+    if request.public_context is not None:
+        shown.update(item.knoxel_id for item in request.public_context.evidence if item.knoxel_id in request.opening_reference_ids)
     shown.update(turn.knoxel_id for turn in request.prior_dialogue if turn.knoxel_id is not None)
     if request.current_message_id is not None and request.current_user_message:
         shown.add(request.current_message_id)
@@ -88,11 +197,12 @@ def history_request(request: StoryRequest, items: tuple[TemporalHistoryItem, ...
     selected = request.model_copy()
     selected_context = context.model_copy()
     dialogue = list(request.prior_dialogue)
+    speakers = historical_speakers(request)
     evidence = {row.knoxel_id: row for row in context.evidence}
     for item in items:
         if item.record_id in represented:
             continue
-        if item.kind == "feature" and item.feature_type == FeatureType.Dialogue:
+        if historical_utterance(item, speakers):
             dialogue.append(DialogueTurn(speaker=item.source, text=item.content, knoxel_id=item.record_id,
                 timestamp=item.started_at.isoformat()))
         else:
@@ -104,39 +214,39 @@ def history_request(request: StoryRequest, items: tuple[TemporalHistoryItem, ...
     return selected
 
 
-def history_turns(request: StoryRequest, prompts: StoryPrompts, repairs: Sequence[Turn]) -> tuple[Turn, ...]:
+def history_turns(request: StoryRequest, prompts: StoryPrompts, images: ImageBudget,
+                  *, fit_required: bool = False) -> tuple[Turn, ...]:
     from workflows.dialogue_story.steps import build_story_messages
-    original = resolve_media(tuple(build_story_messages(request, prompts)), ImageCatalog(request.images))
-    return (*original, *repairs)
+    return images.resolve(tuple(build_story_messages(request, prompts)), fit_required=fit_required)
 
 
-def select_story_history(request: StoryRequest, prompts: StoryPrompts, repairs: Sequence[Turn],
-                         estimator: TokenEstimator) -> StoryHistorySelection:
+def select_story_history(request: StoryRequest, prompts: StoryPrompts,
+                         estimator: TokenEstimator, images: ImageBudget) -> StoryHistorySelection:
     context = request.public_context
     if context is None or context.temporal_history is None or request.input_budget_tokens is None:
         raise ValueError("Story temporal selection requires its frozen lifetime catalog and actual input ceiling.")
-    baseline_turns = history_turns(request, prompts, repairs)
+    baseline_turns = history_turns(request, prompts, images, fit_required=True)
     baseline_tokens = estimator.estimate(baseline_turns)
     represented = visible_history_ids(request, prompts)
     priced: list[TemporalHistoryItem] = []
-    images = ImageCatalog(request.images)
+    speakers = historical_speakers(request)
     for item in context.temporal_history.items:
         if item.record_id in represented:
             cost = 0
-        elif item.kind == "feature" and item.feature_type == FeatureType.Dialogue:
-            line = dialogue_lines([DialogueTurn(speaker=item.source, text=item.content,
-                knoxel_id=item.record_id, timestamp=item.started_at.isoformat())], prompts)[0]
-            cost = estimator.estimate(resolve_media((Turn(Role.Assistant, line.text),), images)) - estimator.estimate(())
+        elif historical_utterance(item, speakers):
+            split = split_story_attachments([DialogueTurn(speaker=item.source, text=item.content,
+                knoxel_id=item.record_id, timestamp=item.started_at.isoformat())])
+            lines = [Turn(Role.Assistant, f'{row.speaker} says: "{row.text}"') for row in dialogue_lines(split.speech)]
+            lines.extend(Turn(Role.User, row.text) for row in split.artifacts)
+            cost = estimator.estimate(images.resolve(lines)) - estimator.estimate(())
         else:
-            cost = estimator.estimate(resolve_media((Turn(Role.User, "- " + plain_memory_text(history_evidence(item).text)),), images)) - estimator.estimate(())
-        priced.append(TemporalHistoryItem(record_id=item.record_id, started_at=item.started_at,
-            ended_at=item.ended_at, kind=item.kind, level=item.level, content=item.content, source=item.source,
-            feature_type=item.feature_type, evidence_role=item.evidence_role, source_ids=item.source_ids,
-            covered_feature_ids=item.covered_feature_ids, relevance=item.relevance, token_cost=cost))
+            entry = Turn(Role.User, "- " + plain_memory_text(history_evidence(item).text))
+            cost = estimator.estimate(images.resolve((entry,))) - estimator.estimate(())
+        priced.append(item.model_copy(update={"token_cost": cost}))  # pm-lint: allow PM005 -- preserve the frozen source when pricing
     problem = TemporalCoverageProblem(TemporalHistoryInput(items=tuple(priced)))
     minimum = problem.minimum_cover()
     minimum_request = history_request(request, minimum.items, represented)
-    minimum_turns = history_turns(minimum_request, prompts, repairs)
+    minimum_turns = history_turns(minimum_request, prompts, images)
     minimum_tokens = estimator.estimate(minimum_turns)
     # Preserve as much chronological coverage as the remaining prompt permits.
     # Spend the smaller raw-detail allowance only after the coarsest cover fits.
@@ -154,7 +264,7 @@ def select_story_history(request: StoryRequest, prompts: StoryPrompts, repairs: 
             coverage = problem.select(TemporalSelectionSettings(max_tokens=token_budget,
                 allow_coverage_omissions=not whole_life_fits))
             selected = history_request(request, coverage.items, represented)
-            turns = history_turns(selected, prompts, repairs)
+            turns = history_turns(selected, prompts, images)
             tokens = estimator.estimate(turns)
         if tokens <= history_ceiling:
             break
@@ -180,7 +290,7 @@ def select_story_history(request: StoryRequest, prompts: StoryPrompts, repairs: 
             ordered = sorted(ChronologicalHistoryUnit(item.started_at, item.record_id, item) for item in trial_items)
             trial_items = tuple(unit.item for unit in ordered)
             trial_request = history_request(request, trial_items, represented)
-            trial_turns = history_turns(trial_request, prompts, repairs)
+            trial_turns = history_turns(trial_request, prompts, images)
             trial_tokens = estimator.estimate(trial_turns)
             attempts += 1
             if trial_tokens <= history_ceiling:

@@ -1,0 +1,18 @@
+{
+  "time": 1791979244.938604,
+  "id": "42e8e17f9ec644368eb279141e5b67ff",
+  "source": "main_cog",
+  "topic": "action.request",
+  "correlation_id": "367aa6320a2f46e7a014394e44375476",
+  "payload": {
+    "knoxel_id": 11304,
+    "gwt_tick": 820,
+    "action_id": "action-d28a88d0cc03",
+    "workflow_name": "minecraft_project",
+    "content": "Update the running minecraft_project task to change the house footprint from 5x5 to 5x7, re-observe the site stability accounting for the new cobblestone marker at x:32, y:105, z:5, retain gathered materials, and report the dimension change.",
+    "arguments": {
+      "run_id": "d21dfc482fa44fb1ba27e386b88a6f13",
+      "instruction": "Change target footprint to 5x7. Re-survey site stability considering the temporary cobblestone marker at {'x': 32, 'y': 105, 'z': 5}. Retain existing inventory. Update plan and confirm dimensions changed."
+    }
+  }
+}

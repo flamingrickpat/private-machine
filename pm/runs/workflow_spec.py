@@ -45,10 +45,6 @@ class WorkflowRuntimeOwner(Protocol):
     def build_runtime(self, runtime: PMWorkflowRuntime, run_id: str) -> PMWorkflowRuntime: ...
 
 
-class RequestContextOwner(Protocol):
-    def capture(self, store: MemoryStore) -> BaseModel: ...
-
-
 class WorkflowReservation(Protocol):
     def owner(self) -> str | None: ...
     def reserve(self, run_id: str) -> None: ...
@@ -70,15 +66,14 @@ class WorkflowSpec:
     namespace: str = ""
     tools_factory: Callable[[str, Any], Mapping[str, Callable]] | None = None
     runtime_owner: WorkflowRuntimeOwner | None = None
-    request_context_owner: RequestContextOwner | None = None
     memory_config_owner: MemoryConfigOwner | None = None
     agent_model: Any = None
     mcp_servers: Mapping[str, Mapping[str, Any]] | None = None
     #: An interrupted, cancelled, or failed run may resume with a new epoch.
     resumable: bool = False
     #: Extra request fields from the memory store and the accepted run arguments.
-    #: The supervisor calls it under the store lock at each launch, after
-    #: ``request_context``. The arguments hold the dispatch identity that the
+    #: The supervisor calls it under the store lock for each new request,
+    #: including answers to a parked workflow. The arguments hold the identity that the
     #: start pinned (for example ``_public_action_schema_id``), so a workflow
     #: can read the context of the cycle that chose the action. Launch-time
     #: context alone cannot name that cycle.

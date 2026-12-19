@@ -39,7 +39,7 @@ Unobserved worker effects remain unverified; reviewers must not infer success fr
 
 ## Packet and source boundaries
 
-[`dev.work_items.a18b.policy.ReviewPacket`][] rejects undeclared fields.
+[`dev.work_items.alpha.a18b.policy.ReviewPacket`][] rejects undeclared fields.
 The editor cannot receive implementation facts.
 Public projection copies only timestamp, speaker, and text, then assigns opaque message IDs.
 `review_from_message` marks where new case messages begin; earlier speech supplies background only.
@@ -61,8 +61,9 @@ Human review and future held-out cases remain necessary.
 
 ## Review protocol
 
-[`dev.work_items.a18b.review.evaluate`][] requests structured JSON and saves the raw completion before validation.
-[`dev.work_items.a18b.policy.validate_review`][] requires each criterion exactly once.
+[`dev.work_items.alpha.a18b.review.evaluate`][] requests structured JSON and saves the raw completion before validation.
+Each audience has an editable recipe and receives its own frozen packet. The model cites its evidence, explains the consequence, and classifies its finding. Python maps supported observations and `info` to `pass`, `warning` to `good_enough`, and `error` or `critical` to `fail`. Insufficient evidence stays uncertain. [Criterion assessment][dev.work_items.alpha.a18b.review_assessment.CriterionObservation].
+[`dev.work_items.alpha.a18b.policy.validate_review`][] requires each criterion exactly once.
 A decided criterion needs a quotation from an allowed source.
 Source IDs must exist; quotation text must match exactly.
 When a new-case boundary exists, every pass also needs a quotation from new Spamuel speech after that boundary.
@@ -94,7 +95,7 @@ There is no reroll because a valid score is low.
 See [output recovery](cognitive-output-recovery.md) for the retained files and result distinctions.
 The terminal runtime receipt stores each packet's hash. Review rejects a changed packet before any model call.
 
-[`dev.work_items.a18b.constants`][] holds the shared 30,000-token test input limit and the review group size, currently one criterion.
+[`dev.work_items.alpha.a18b.constants`][] holds the shared 30,000-token test input limit and the review group size, currently one criterion.
 Jesse, each reviewer group, and each quotation proofreader use that limit.
 The estimate includes the response schema. An oversized input fails explicitly without truncation.
 Reported provider input above the limit also invalidates the result.

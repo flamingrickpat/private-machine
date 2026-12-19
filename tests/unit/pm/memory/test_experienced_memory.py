@@ -16,7 +16,7 @@ from pm.records.memory_records import new_feature
 from workflows.dialogue_story.host import StoryDialogue
 from pm.bus.envelopes import new_envelope
 from pm.memory.snapshot import GhostConflict, Snapshot
-from pm.memory.retrieval import excerpt, record_text
+from pm.memory.retrieval import RetrievalResult, excerpt, record_text
 from pm.memory.store import MemoryStore
 from pm.records.cycle_state import PersonaConfig
 from pm.records.memory_records import ActionSchemaRecord, Feature, MemoryClusterRecord
@@ -33,6 +33,7 @@ from workflows.main_cognition.schemas import AppraisalAffect
 from workflows.main_cognition.cycle_commits import apply_appraisal
 from workflows.dialogue_story.schemas import StoryRequest
 from workflows.dialogue_story.steps import build_story_messages, load_prompts
+from workflows.public_speech.dependencies import capture_conversation_frontier
 
 
 class ExperiencedMemoryTests(unittest.TestCase):
@@ -42,19 +43,24 @@ class ExperiencedMemoryTests(unittest.TestCase):
     def say(self, text, *, source="Jesse", metadata=None):
         return new_feature(self.ghost, text, FeatureType.Dialogue, source=source, metadata=metadata)
 
-    def retrieve(self, query, **kwargs):
-        return asyncio.run(self.ghost.retrieve_experiences(query, **kwargs))
+    def retrieve(self, query: str, *, view: Snapshot | None = None, limit: int = 24,
+                 visible_ids: list[int] | None = None, scopes: set[tuple[int, str]] | None = None,
+                 frontier: tuple[int, int] | None = None) -> RetrievalResult:
+        return asyncio.run(self.ghost.retrieve_experiences(query, view=view, limit=limit, visible_ids=visible_ids,
+                                                          scopes=scopes, frontier=frontier))
 
     def test_story_preserves_selected_action_beside_current_stimulus(self):
         original = self.say("The follow-up email still contained the wrong attachment.")
+        current = self.say("Recall a past failed method.")
+        frontier = capture_conversation_frontier(self.ghost.snapshot(), partner_entity_id=None,
+                                                 partner_name="Jesse", scopes=[current.scope])
         action = self.ghost.store_knoxel(ActionSchemaRecord(
             content=f"Recall the unsuccessful attachment correction reported in original {original.id}.",
             action_type=ActionType.Reply,
         ))
         module = StoryDialogue.__new__(StoryDialogue)
         module.ghost = self.ghost
-        current = self.say("Recall a past failed method.")
-        memory = self.retrieve("wrong attachment", limit=1)["matches"][0]["text"]
+        memory = self.retrieve("wrong attachment", limit=1).matches[0].text
         self.assertIn(original.metadata["executed_at"], memory)
         # The user's shard tail holds the original report. The reply reads
         # it from the shards of the request, not from a new retrieval.
@@ -62,7 +68,7 @@ class ExperiencedMemoryTests(unittest.TestCase):
         from workflows.main_cognition.schemas import ActionRequest, RequestShard, Stimulus
         user_shard = ShardKey(kind="entity", ref="1")
         payload = ActionRequest(
-            knoxel_id=action.id, partner_name="Jesse",
+            knoxel_id=action.id, partner_name="Jesse", conversation_frontier=frontier,
             stimuli=[Stimulus(knoxel_id=current.id, text=str(current.content))],
             shards=[RequestShard(name="self", shard=WorkspaceShard(key=SELF_SHARD)),
                     RequestShard(name="Jesse", shard=WorkspaceShard(key=user_shard, tail_ids=[original.id]))])
@@ -95,7 +101,7 @@ class ExperiencedMemoryTests(unittest.TestCase):
             self.ghost.commit(admitted)
             reopened = MemoryStore.from_checkpoint(self.ghost.checkpoint)
             result = asyncio.run(reopened.retrieve_experiences("project codeword", limit=8))
-            self.assertIn(original.id, [item["knoxel_id"] for item in result["matches"]])
+            self.assertIn(original.id, [item.knoxel_id for item in result.matches])
             self.assertEqual(reopened.get_knoxel_by_id(original.id).content, original.content)
 
     def test_snapshot_scope_frontier_and_hidden_summary(self):
@@ -111,11 +117,11 @@ class ExperiencedMemoryTests(unittest.TestCase):
         ))
         scoped = self.retrieve("copper lantern", visible_ids=[original.id, foreign.id, summary.id],
                                frontier=(original.tick_id, original.sub_tick_id), scopes={(-1, "in_world")})
-        self.assertEqual([item["knoxel_id"] for item in scoped["matches"]], [original.id])
+        self.assertEqual([item.knoxel_id for item in scoped.matches], [original.id])
         view = self.ghost.snapshot([original.id])
         self.say("new concurrent copper lantern")
         frozen = self.retrieve("copper lantern", view=view)
-        self.assertEqual([item["knoxel_id"] for item in frozen["matches"]], [original.id])
+        self.assertEqual([item.knoxel_id for item in frozen.matches], [original.id])
 
     def test_selected_revision_conflict_aborts_whole_batch(self):
         original = self.say("copper lantern")
@@ -188,9 +194,9 @@ class ExperiencedMemoryTests(unittest.TestCase):
         observed = self.ghost.store_knoxel(WorldObjectRecord(content="oak log is at x=5", body_id="body",
                                                            object_key="log", object_kind="oak_log", confidence=1))
         result = self.retrieve("oak log")
-        candidate = next(item for item in result["matches"] if item["knoxel_id"] == observed.id)
-        self.assertTrue(candidate["historical"])
-        self.assertIn("reobserve", candidate["text"])
+        candidate = next(item for item in result.matches if item.knoxel_id == observed.id)
+        self.assertTrue(candidate.historical)
+        self.assertIn("reobserve", candidate.text)
 
     def test_time_range_excludes_background_simulation_and_interval_end(self):
         start, end = datetime(2026, 10, 4, 1), datetime(2026, 10, 4, 2)
@@ -222,8 +228,8 @@ class ExperiencedMemoryTests(unittest.TestCase):
     def test_long_record_excerpt_keeps_the_late_original_evidence(self):
         original = self.say("A long page. " * 800 + "Our project codeword is copper lantern.")
         result = self.retrieve("project codeword", limit=1)
-        self.assertEqual(result["matches"][0]["knoxel_id"], original.id)
-        self.assertIn("copper lantern", result["matches"][0]["text"])
+        self.assertEqual(result.matches[0].knoxel_id, original.id)
+        self.assertIn("copper lantern", result.matches[0].text)
 
     def test_nested_summary_cannot_expose_an_unavailable_original(self):
         hidden = self.say("A hidden private plan.")
@@ -232,13 +238,13 @@ class ExperiencedMemoryTests(unittest.TestCase):
         second = self.ghost.store_knoxel(MemoryClusterRecord(content="Private plan nested summary", level=100,
             cluster_type=ClusterType.Topical, included_cluster_ids=str(first.id)))
         result = self.retrieve("private plan", visible_ids=[first.id, second.id])
-        self.assertEqual(result["matches"], [])
+        self.assertEqual(result.matches, ())
 
     def test_single_result_limit_keeps_relevance_ahead_of_recency(self):
         original = self.say("Our project codeword is copper lantern.")
         self.say("A blue bowl is on my desk.")
         result = self.retrieve("project codeword", limit=1)
-        self.assertEqual([item["knoxel_id"] for item in result["matches"]], [original.id])
+        self.assertEqual([item.knoxel_id for item in result.matches], [original.id])
 
     def test_long_excerpt_retains_rare_evidence_instead_of_common_prefix(self):
         text = "project progress " * 800 + "Our project codeword is copper lantern."
@@ -286,20 +292,19 @@ class ExperiencedMemoryTests(unittest.TestCase):
         appraisal = apply_appraisal(batch, answer, affect, evidence_ids=[source.id], companion_name="Spamuel")
         self.ghost.commit(batch)
         result = self.retrieve("hardware sadness")
-        recalled = next(item for item in result["matches"] if item["knoxel_id"] == appraisal.id)
-        self.assertIn(appraisal.metadata["affect_summary"], recalled["text"])
-        self.assertNotIn("smell", recalled["text"])
+        recalled = next(item for item in result.matches if item.knoxel_id == appraisal.id)
+        self.assertIn(appraisal.metadata["affect_summary"], recalled.text)
+        self.assertNotIn("smell", recalled.text)
         self.assertIn("smell", self.ghost.get_knoxel_by_id(appraisal.id).content)
-        self.assertNotIn("smell", record_text(appraisal.as_payload(include_embedding=False)))
+        self.assertNotIn("smell", record_text(appraisal))
         original_view = self.ghost.snapshot()
-        legacy = original_view.serialize_knoxels()
         legacy_record = original_view.get(appraisal.id).copy_for_edit()
         legacy_record.metadata.pop("memory_kind")
         old_view = Snapshot({**original_view.all_knoxels, appraisal.id: legacy_record}, original_view._gwt, dict(original_view.revisions))
         old_recall = self.retrieve("hardware sadness", view=old_view)
-        old_state = next(item for item in old_recall["matches"] if item["knoxel_id"] == appraisal.id)
-        self.assertEqual(old_state["memory_kind"], "internal_state")
-        self.assertNotIn("smell", old_state["text"])
+        old_state = next(item for item in old_recall.matches if item.knoxel_id == appraisal.id)
+        self.assertEqual(old_state.memory_kind, "internal_state")
+        self.assertNotIn("smell", old_state.text)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from pm.context_render.identity import narrative_version
+from pm.context_render.window import ShardContextRequest, WindowIdentities
 from pm.memory.snapshot import Snapshot
 from pm.memory.evidence import evidence_role
 from pm.records.base import RecordBase, RecordScope
@@ -26,7 +28,7 @@ from pm.records.cognitive_records import BeliefRecord, Intention
 from pm.records.enums import ActionSchemaStatus, EntityClass, FeatureType, FrameEnum, InterlocusType, NarrativeTypes, SourceKind
 from pm.records.memory_records import ActionSchemaRecord, Entity, Feature, Narrative
 from pm.records.workspace import ShardKey
-from pm.constants import WORKSPACE_TAIL_TOKENS
+from pm import shard_constants
 from workflows.entity_context.schemas import EntityContextKey, EntityContextView, EntityProjectionQuery
 from workflows.entity_context.projection import project_entity_context, render_entity_context
 from workflows.entity_context.owner import active_claims
@@ -61,6 +63,8 @@ class RecentMove(BaseModel):
 
     action: SituationSource
     utterance: SituationSource | None = None
+    pending_receipt: tuple[int, int] | None = Field(default=None,
+        description="ID and revision of a committed reply still awaiting publication. Its text is not public evidence.")
     status: Literal["unknown", "selected", "committed", "delivered", "failed"]
 
 
@@ -86,17 +90,26 @@ class SituationalGuidance(BaseModel):
     intentions: list[SituationSource] = Field(default_factory=list[SituationSource])
     recent_moves: list[RecentMove] = Field(default_factory=list[RecentMove])
 
-    def source_revisions(self) -> dict[int, int]:
-        """Return every source dependency, including the partner identity anchor."""
+    def source_revisions(self, *, include_selected_actions: bool = True) -> dict[int, int]:  # pm-lint: allow PM004 -- record IDs to revisions
+        """Collect the sources that require ordinary evidence checks.
+
+        Main cognition guards selected purposes separately. The same record
+        cited by another part of the guidance retains its ordinary guard.
+        """
         sources = list(self.intentions)
         if self.partner is not None:
             sources.extend(self.partner.context)
             sources.extend(self.partner.recent_dialogue)
         for move in self.recent_moves:
-            sources.append(move.action)
+            if include_selected_actions or move.status != "selected":
+                sources.append(move.action)
             if move.utterance is not None:
                 sources.append(move.utterance)
         revisions = {source.record_id: source.revision for source in sources}
+        for move in self.recent_moves:
+            if move.pending_receipt is not None:
+                record_id, revision = move.pending_receipt
+                revisions[record_id] = revision
         if self.partner is not None:
             revisions[self.partner.entity_id] = self.partner.revision
             for context in self.partner.entity_contexts:
@@ -149,6 +162,8 @@ def _dialogue_partner(record: Feature, entities: dict[str, int], companion_id: i
     is_companion = companion_id is not None and speaker_id == companion_id
     if is_companion or record.provenance is not None and record.provenance.source_kind == SourceKind.Self:
         return record.addressee_entity_id or user_id
+    if record.addressee_entity_id and record.addressee_entity_id != companion_id:
+        return None
     return speaker_id
 
 
@@ -156,21 +171,21 @@ def build_situational_guidance(view: Snapshot, *, as_of_utc: datetime, companion
                                user_name: str, partner_entity_id: int | None = None,
                                supported_capabilities: Sequence[str] = (),
                                scopes: Sequence[RecordScope] = (RecordScope(),),
-                               entity_context_tokens: int = WORKSPACE_TAIL_TOKENS) -> SituationalGuidance:
+                               dialogue_before_id: int | None = None,
+                               entity_context_tokens: int = shard_constants.WORKSPACE_TAIL_TOKENS) -> SituationalGuidance:
     """Read one partner's evidence without retrieval, inference, or mutation.
 
     Self and workflow choices use the configured user, matching the existing
     action-request target convention. Entity choices pass their exact partner.
     New stimuli remain in their existing prompt section, not a second event
-    list here. Sparse identity data remains unknown rather than invented.
+    list here. For delayed replies, select the eight most recent turns in
+    world time from records committed before the original request.
+    Sparse identity data remains unknown rather than invented.
     """
-    entities: dict[str, int] = {}
-    for record in view.all_knoxels.values():
-        if isinstance(record, Entity):
-            for name in [record.content, *record.aliases]:
-                entities[name] = record.id
-    companion_id = entities.get(companion_name)
-    user_id = entities.get(user_name)
+    identities = WindowIdentities.from_view(view, ShardContextRequest(companion_name=companion_name,
+        user_name=user_name, as_of_utc=as_of_utc, main_tick=None, scopes=tuple(scopes)))
+    companion_id = identities.companion_id
+    user_id = identities.user_id
     target_id = partner_entity_id if partner_entity_id is not None else user_id
     partner: EntitySituationEvidence | None = None
     if target_id is not None:
@@ -183,20 +198,25 @@ def build_situational_guidance(view: Snapshot, *, as_of_utc: datetime, companion
         for record in view.all_knoxels.values():
             if record.scope not in scopes:
                 continue
-            if isinstance(record, Narrative) and record.entity_id == target_id:
+            if (isinstance(record, Narrative) and record.entity_id == target_id
+                    and not record.tombstone and record.timestamp_world_begin <= as_of_utc
+                    and record.timestamp_world_end <= as_of_utc):
                 previous = narratives.get(record.narrative_type)
-                rank = (record.last_refined_with_tick or -1, record.timestamp_world_begin, record.id)
-                if previous is None or rank > (previous.last_refined_with_tick or -1,
-                                                previous.timestamp_world_begin, previous.id):
+                if previous is None or narrative_version(record) > narrative_version(previous):
                     narratives[record.narrative_type] = record
             elif isinstance(record, BeliefRecord) and record.active and target_id in record.about_entity_ids:
                 beliefs.append(record)
             elif isinstance(record, Feature) and record.feature_type == FeatureType.Dialogue:
+                if record.tombstone or record.timestamp_world_begin > as_of_utc:
+                    continue
+                if dialogue_before_id is not None and record.id >= dialogue_before_id:
+                    continue
                 public_origin = record.provenance is not None and record.provenance.source_kind in {
                     SourceKind.User, SourceKind.Agent, SourceKind.Self}
                 if (public_origin and record.causal and record.interlocus == InterlocusType.Public
+                        and record.metadata.get("publication_status") in (None, "published")
                         and record.scope.frame == FrameEnum.InWorld
-                        and _dialogue_partner(record, entities, companion_id, user_id) == target_id):
+                        and _dialogue_partner(record, identities.names, companion_id, user_id) == target_id):
                     dialogue.append(record)
         # Identity and relationships already have narratives. Select their
         # newest versions rather than letting archived refinements compete.
@@ -233,22 +253,25 @@ def build_situational_guidance(view: Snapshot, *, as_of_utc: datetime, companion
         if action_partner == target_id:
             actions.append(record)
     actions.sort(key=lambda record: (record.timestamp_world_begin, record.id))
-    moves = [recent_move(view, action, scopes=scopes) for action in actions[-4:]]
+    moves = [recent_move(view, action, scopes=scopes, as_of_utc=as_of_utc) for action in actions[-4:]]
     return SituationalGuidance(as_of_utc=as_of_utc, companion_name=companion_name,
         supported_capabilities=list(supported_capabilities), partner=partner,
         intentions=[_source(view, record) for record in intentions[:8]], recent_moves=moves)
 
 
-def recent_move(view: Snapshot, action: ActionSchemaRecord, *, scopes: Sequence[RecordScope]) -> RecentMove:
+def recent_move(view: Snapshot, action: ActionSchemaRecord, *, scopes: Sequence[RecordScope],
+                as_of_utc: datetime | None = None) -> RecentMove:
     """Project one selected action with its actual utterance and delivery status.
 
     ``selected`` means admitted for dispatch, ``failed`` means its execution
-    failed, was cancelled, or was rejected, ``committed`` means a reply was
+    failed, was cancelled or rejected, or its pending reply was discarded
+    on restart. ``committed`` means a reply was
     committed but not yet published, and ``delivered`` means it was published.
     ``scopes`` are the interaction scopes the reply must lie in; a reply outside
     them, or one that is not public dialogue, is a broken record and raises.
-    The situational guidance and main cognition's interval review both read
-    actions through this one projection.
+    Situational guidance supplies the world clock so only delivered lines
+    available by that time can be projected as speech. Interval review reads
+    the underlying commitments, including unpublished text.
     """
     metadata = _MoveMetadata.model_validate(action.metadata)
     utterance: SituationSource | None = None
@@ -263,9 +286,16 @@ def recent_move(view: Snapshot, action: ActionSchemaRecord, *, scopes: Sequence[
             raise TypeError(f"Action {action.id} public reply is not dialogue.")
         if reply.scope not in scopes or reply.interlocus != InterlocusType.Public:
             raise ValueError(f"Action {action.id} public reply contradicts its interaction scope.")
-        utterance = _source(view, reply)
+        if as_of_utc is not None and (reply.tombstone or reply.timestamp_world_begin > as_of_utc):
+            return RecentMove(action=_source(view, action), status=status)
         delivery = _MoveMetadata.model_validate(reply.metadata)
+        if delivery.publication_status == "discarded":
+            return RecentMove(action=_source(view, action), status="failed")
         status = "delivered" if delivery.publication_status == "published" else "committed"
+        if as_of_utc is not None and status == "committed":
+            return RecentMove(action=_source(view, action), status=status,
+                              pending_receipt=(reply.id, view.revisions[reply.id]))
+        utterance = _source(view, reply)
     return RecentMove(action=_source(view, action), utterance=utterance, status=status)
 
 
@@ -276,7 +306,8 @@ def _render_source(source: SituationSource) -> str:
             f"{source.text}")
 
 
-def render_situational_guidance(guidance: SituationalGuidance) -> str:
+def render_situational_guidance(guidance: SituationalGuidance, *, include_utterances: bool = True,
+                                identity_ids: frozenset[int] = frozenset()) -> str:
     """Present evidence for generic situational reasoning without deciding an action."""
     lines = ["Current situational grounding", f"Runtime world time: {guidance.as_of_utc.isoformat()} UTC.",
         f"Configured character: {guidance.companion_name}. Actual available capabilities: "
@@ -297,17 +328,18 @@ def render_situational_guidance(guidance: SituationalGuidance) -> str:
         lines.append("Current observer-specific entity context:")
         lines.extend(render_entity_context(context) for context in partner.entity_contexts)
         lines.append("Legacy interpretive priors (up to four; current attributed claims and corrections take precedence):")
-        lines.extend(_render_source(source) for source in partner.context)
-        lines.append("Recent interaction (up to eight actual lines, oldest first; not a complete history):")
-        lines.extend(_render_source(source) for source in partner.recent_dialogue)
-        if not partner.recent_dialogue:
-            lines.append("No recent partner interaction is available; current receptivity remains unknown.")
+        lines.extend(_render_source(source) for source in partner.context if source.record_id not in identity_ids)
+        if include_utterances:
+            lines.append("Recent interaction (up to eight actual lines, oldest first; not a complete history):")
+            lines.extend(_render_source(source) for source in partner.recent_dialogue)
+            if not partner.recent_dialogue:
+                lines.append("No recent partner interaction is available; current receptivity remains unknown.")
     lines.append("Accepted active intentions (up to eight, highest salience first):")
     lines.extend(_render_source(source) for source in guidance.intentions)
     lines.append("Recent selected purposes and observed delivery (up to four, oldest first):")
     for move in guidance.recent_moves:
         lines.append(f"{move.status}: {_render_source(move.action)}")
-        if move.utterance is not None:
+        if include_utterances and move.utterance is not None:
             lines.append("Actual utterance: " + _render_source(move.utterance))
     lines.append("A selected purpose is not an executed effect; delivered text does not establish that the partner read it or can respond.")
     return "\n".join(lines)

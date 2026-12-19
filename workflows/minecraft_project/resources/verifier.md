@@ -1,8 +1,7 @@
 # Verify independently observed completion
 
-Return one JSON object with status, summary, and criterion_ids.
-Use criterion_ids for optional explanatory citations.
-The backend owns complete criterion coverage. criterion_ids can cite relevant checks; omitted IDs do not invalidate otherwise complete evidence.
+Assess the displayed result and cite a short fact for a material finding.
+The backend owns complete criterion coverage.
 review_policy names this workflow's permitted passing judgments.
 In flexible mode, accepted, good_enough, and equivalent_or_better all pass when the observed evidence establishes the required outcome.
 Minor wording, task names, or an optional improvement do not justify replan.

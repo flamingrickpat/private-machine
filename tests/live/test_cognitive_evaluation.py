@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from pm.app.operator_config import default_config_path
 from pm.utils.operating_system import OperatingSystem
-from dev.work_items.a18b.runner import load_suite
+from dev.work_items.alpha.a18b.runner import load_suite
 
 ROOT = Path(__file__).resolve().parents[2]
 _SUITE = load_suite()
@@ -103,7 +103,7 @@ def invoke(command: str, *extra: str) -> tuple[subprocess.CompletedProcess, Path
     config = OperatingSystem.environment.get("PM_MODEL_CONFIG", str(Path(default_config_path())))
     with (parent / "command.log").open("w", encoding="utf-8") as log:
         result = OperatingSystem.run_binary(
-            [sys.executable, "-m", "dev.work_items.a18b", command,
+            [sys.executable, "-m", "dev.work_items.alpha.a18b", command,
             "--config", config, "--out", str(out), *extra],
             cwd=ROOT,
             stdout=log,

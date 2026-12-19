@@ -231,7 +231,7 @@ def main() -> int:
         "Heuristics do not resolve cross-module types, arbitrary aliases, or prove call-stack hierarchy. "
         "Pair with strict Pyright and source review. --staged checks entire staged files, including existing violations.",
     )
-    parser.add_argument("paths", nargs="*", type=Path, help="Python files/directories; default: pm workflows simulation main.py")
+    parser.add_argument("paths", nargs="*", type=Path, help="Python files/directories; default: pm workflows simulation start_pm.py")
     parser.add_argument("--staged", action="store_true", help="Read staged Python blobs, never stash or modify the working tree")
     arguments = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
@@ -254,7 +254,7 @@ def main() -> int:
     else:
         paths: list[Path] = arguments.paths
         if not paths:
-            paths = [root / "pm", root / "workflows", root / "simulation", root / "main.py"]
+            paths = [root / "pm", root / "workflows", root / "simulation", root / "start_pm.py"]
         files: set[Path] = set()
         for path in paths:
             if not path.exists():

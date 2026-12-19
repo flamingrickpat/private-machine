@@ -1,5 +1,6 @@
 """Retention role: keep valid accepted work across a revised plan."""
 from __future__ import annotations
+from pm.utils.llm_validation import format_error
 from workflows.minecraft_project.schemas import ProjectPhaseResult
 from workflows.minecraft.runtime import require_minecraft_runtime
 from pm.runs.managed_boundary import BoundaryReadSettings
@@ -50,9 +51,10 @@ def retain(context: RoleContext, store: TreeStore, observation: dict | None = No
             return ProjectPhaseResult(status="unchanged", summary="Project instructions changed before historical restoration.")
         store.revise(proposed)
     except ValueError as error:
-        store.state["retention_feedback"] = str(error)
+        diagnostic = format_error(error)
+        store.state["retention_feedback"] = diagnostic
         store.save()
-        return ProjectPhaseResult(status="invalid", summary="Native historical restoration was rejected: " + str(error))
+        return ProjectPhaseResult(status="invalid", summary="Native historical restoration was rejected: " + diagnostic)
     current = require_minecraft_runtime(context.runtime).instructions()
     store.state.update(instruction_revision=current["revision"],
                        goal=current["instruction"] or request(context).goal or request(context).instruction,

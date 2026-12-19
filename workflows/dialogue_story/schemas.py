@@ -10,13 +10,14 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal, NotRequired
 
-from pm.records.media import RecordImage
+from pm.records.media import IMAGE_TAG, RecordImage
 from pm.llm.generation import GenerationSettings
 from pydantic import BaseModel, ConfigDict, Field, with_config
 from pm.context_render.budget import SelectionReceipt
+from pm.context_render.identity import IdentityContext
 from pm.memory.dependencies import SourceDependency
 from pm.memory.reconsolidation.assessment import StoryHistoryObservation
-from workflows.public_speech.public_context import DialogueTurn, MemoryLaneTemplate, PublicContext, TimeTemplates
+from workflows.public_speech.public_context import DialogueTurn, MemoryLaneTemplate, PublicContext, ShardStoryLine, TimeTemplates
 from workflows.public_speech.story_rendering import DialogueTemplates
 from workflows.public_speech.speech_review import SpeechReview
 
@@ -48,10 +49,11 @@ class StoryPrompts(TimeTemplates, DialogueTemplates):
     context_end: str
     continue_directive: str
     story_instruction: str
-    regeneration_title: str
+    # Archived recipes contain these fields. The host now appends only typed director notes.
+    regeneration_title: NotRequired[str]
     reply_prefix: str
-    empty_completion_recovery: str
-    rejected_reply_recovery: str
+    empty_completion_recovery: NotRequired[str]
+    rejected_reply_recovery: NotRequired[str]
     generation: NotRequired[GenerationSettings]
 
 
@@ -64,13 +66,6 @@ class StorySituation(BaseModel):
     prior_dialogue: list[DialogueTurn] = Field(default_factory=list[DialogueTurn])
 
 
-class EvaluationPrompts(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    version: str
-    system_prompt: str
-    user_template: str
-
-
 class StoryGuidance(BaseModel):
     """Accepted main guidance anchored to the evidence it actually observed.
 
@@ -81,15 +76,28 @@ class StoryGuidance(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     tick_id: int
-    through_record_id: int = Field(description="Last record in the main cycle's frozen input view.")
+    through_record_id: int = Field(description="Highest allocated record in the main cycle's frozen input view.")
+    later_ids: frozenset[int] | None = Field(default=None,
+        description="Sources committed after that view and visible at selection. Older captures omit this field.")
     observed_at_utc: datetime
     shard_story: str
+    shard_story_ids: tuple[int, ...] = ()
+    shard_lines: tuple[ShardStoryLine, ...] = ()
     workspace: str
     feelings: str
     regulation: str
     goals: tuple[str, ...]
     selected_action: str
     sources: tuple[SourceDependency, ...] = Field(description="Exact historical meanings; no current-head authority.")
+
+    def with_workspace_lines(self, lines: tuple[ShardStoryLine, ...]) -> StoryGuidance:
+        """Fit only background from this frame, never transplanting a more recent workspace."""
+        return StoryGuidance(tick_id=self.tick_id, through_record_id=self.through_record_id, later_ids=self.later_ids,
+            observed_at_utc=self.observed_at_utc, workspace=self.workspace,
+            shard_story="\n".join(line.text for line in lines), shard_lines=lines,
+            shard_story_ids=tuple(line.record_id for line in lines),
+            feelings=self.feelings, regulation=self.regulation, goals=self.goals,
+            selected_action=self.selected_action, sources=self.sources)
 
 
 class StoryRequest(BaseModel):
@@ -102,6 +110,8 @@ class StoryRequest(BaseModel):
     companion_name: str = Field(min_length=1)
     partner_name: str = Field(min_length=1)
     character_card_story: str
+    identity: IdentityContext | None = Field(default=None,
+        description="Identity evidence available to the trial grader at this reply's original capture.")
     supported_capabilities: list[str] = Field(default_factory=list)
     unsupported_capabilities: list[str] = Field(default_factory=list)
     capability_notes: list[str] = Field(default_factory=list)
@@ -111,6 +121,9 @@ class StoryRequest(BaseModel):
     prior_dialogue: list[DialogueTurn] = Field(default_factory=list[DialogueTurn])
     current_user_message: str
     current_message_id: int | None = None
+    current_message_speaker: str | None = Field(default=None, min_length=1, description="Actual speaker of the newest accepted utterance.")
+    current_message_timestamp: str | None = Field(default=None, description="Original world time of the accepted input.")
+    opening_reference_ids: tuple[int, ...] = Field(default=(), description="Stable facts and self-narratives in the authorized evidence.")
     # Accepted feelings in words, for example "strong fear and mild guilt".
     feelings: str = ""
     regulation: str = ""
@@ -126,6 +139,29 @@ class StoryRequest(BaseModel):
     public_context: PublicContext | None = None
     input_budget_tokens: int | None = Field(default=None, gt=0, description="Conservative ceiling for the complete rendered prompt, when supplied by the runtime.")
     required_evidence_ids: tuple[int, ...] = Field(default=(), description="Evidence the reviewer must retain because it was supplied to speech generation.")
+
+    @property
+    def pending_work(self) -> str:
+        """Recover the private proposal without turning its words into a media grant."""
+        if self.public_context is not None and self.public_context.deferred_action:
+            return IMAGE_TAG.sub("[picture reference]", self.public_context.deferred_action)
+        if self.workflow_deferred:
+            # Earlier Story captures saved only the split between work and speech.
+            return "The proposed work in this exchange"
+        return ""
+
+
+def _unseeded(value: int | None) -> bool:
+    return value is None
+
+
+class StoryReplayRequest(BaseModel):
+    """Run one frozen Story request with an explicit trial copy of its prompt settings."""
+
+    model_config = ConfigDict(extra="forbid")
+    request: StoryRequest
+    prompts: StoryPrompts
+    study_seed: int | None = Field(default=None, ge=0, lt=2**31, exclude_if=_unseeded)  # pm-lint: allow PM003 -- preserve existing replay payloads
 
 
 class OntologyViolation(BaseModel):
@@ -157,6 +193,10 @@ class StoryAttempt(BaseModel):
     avoid: str = ""
     blocked: bool = False
     message_roles: list[str] = Field(default_factory=list)
+    rendered_image_ids: tuple[str, ...] = Field(default=(),
+        description="Original image IDs in the fitted writer call, in provider order.")
+    rendered_image_sizes: dict[str, int] = Field(default_factory=dict[str, int],  # pm-lint: allow PM004 -- original ID to displayed size
+        description="Longest displayed edge in pixels per original image ID, including any downsampling.")
     generation_error: str = ""
     history_observation: StoryHistoryObservation | None = Field(default=None,
         description="Temporal coverage measured on this generation attempt, before speech review.")

@@ -7,6 +7,7 @@ dependency fingerprints, proposal identities, claim identities, and clocks.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from operator import not_
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -119,6 +120,8 @@ class EntityProjectionQuery(BaseModel):
     key: EntityContextKey
     claim_keys: list[str] = Field(default_factory=list[str], description="Exact relevant proposition keys; an empty list selects no non-interaction claims.")
     include_interaction: bool = Field(default=True, description="Retain receive/respond estimates, including explicit unknown when support is absent.")
+    require_identity: bool = Field(default=False, exclude_if=not_,
+        description="Retain self-report correction targets for incoming speakers, even when optional context is full.")
     token_budget: int = Field(gt=0, description="Caller-supplied text token allowance for complete claims and minimum grounding.")
 
 

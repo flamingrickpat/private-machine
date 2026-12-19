@@ -59,7 +59,7 @@ class PlayerGameplayTests(unittest.TestCase):
         assert target is not None
         root = Path(".runtime/live-minecraft-player") / uuid4().hex
         home = root / "persona"
-        canon_home(home)
+        canon_home(home, config=source)
         config = root / "model.yaml"
         copy_simulation_config(source, config, SimulationConfigOverrides(body_url=stack.mcp_url,
                                                                        participant_runtime=home / "runtime"))

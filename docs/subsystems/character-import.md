@@ -16,16 +16,19 @@ Related: [experience consolidation](memory-consolidation.md), [structures, atten
 
 ## Quick start
 
+First [configure the model endpoints](../models.md). For a complete example
+with a sample character and CSV, see [Import an old chat](../workflows/import-chat.md).
+
 1. Write the character card into a Markdown file, for example `card.md`.
    The card can use the placeholders `{companion_name}` and `{user_name}`.
-2. Optional: write the traits into `personality.json`.
+2. Optionally write traits into `personality.json`. Omit `--personality personality.json` below if you have no trait file.
 3. Export the chat log as CSV (see [CSV format](#csv-format)).
 4. Run the commands:
 
 ```powershell
 uv run --locked python -m pm.app.character_cli init --home homes/ava --companion-name Ava --user-name Bob --card card.md --personality personality.json
 uv run --locked python -m pm.app.character_cli import --home homes/ava --csv chat.csv --config config.yaml
-uv run --locked python main.py --home homes/ava --config config.yaml
+uv run --locked python start_pm.py --home homes/ava --config config.yaml
 ```
 
 `init` refuses a folder that exists and is not empty.

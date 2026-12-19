@@ -40,7 +40,7 @@ The repository manual must explain the resulting recovery boundary.
 
 ## Observed live result
 
-The acceptance tool is `dev/work_items/k002/mcp_recovery.py`.
+The acceptance tool is `dev/work_items/alpha/k002/mcp_recovery.py`.
 It runs the production memory MCP service over the canonical source without changing that source.
 A transparent TCP relay forwards real requests and responses, then resets one tool response connection.
 It supplies no fabricated service or model answer.

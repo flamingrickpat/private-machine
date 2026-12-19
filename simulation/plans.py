@@ -19,6 +19,9 @@ from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from simulation.actor_writer import ActorWriterRecipe
+from simulation.actors import DeliveryEvidence
+
 
 class ActorPacing(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -54,10 +57,18 @@ class FactKind(StrEnum):
     Commitment = "commitment"
 
 
+class SceneCompletion(StrEnum):
+    """A director judges scenario facts; a fixed conversation ends on its last delivered turn."""
+
+    Director = "director"
+    MessageCount = "message_count"
+
+
 class DirectorSettings(BaseModel):
     """Owner guidance for daily planning and natural actor behavior."""
 
     model_config = ConfigDict(extra="forbid")
+    actor_writer_recipe: ActorWriterRecipe | None = Field(default=None, description="Optional writer recipe frozen with this plan.")
     duration_days: int = Field(default=1, ge=1, le=366)
     scenes_per_day: int = Field(default=3, ge=1, le=24)
     minimum_turns_per_scene: int = Field(default=2, ge=1)
@@ -83,7 +94,7 @@ class Fact(BaseModel):
     id: str = Field(min_length=1)
     text: str = Field(min_length=1)
     kind: FactKind = Field(description="Whether evidence establishes an event or a continuing actor commitment.")
-    at: datetime | None = Field(default=None, description="Exact scenario time when the brief states one, including its UTC offset.")
+    at: datetime | None = Field(default=None, description="Leave null for an ordinary scene goal. Set only for a delivery required at this exact instant by the brief.")
 
 
 class Step(BaseModel):
@@ -99,6 +110,17 @@ class Step(BaseModel):
     speaker: str = "Jesse"
     review_body_stop: bool = False
     minimum_turns: int = Field(default=1, ge=1, description="Minimum actor turns before the director can finish this scene.")
+    completion_mode: SceneCompletion = SceneCompletion.Director
+    message_interval_seconds: int = Field(default=60, gt=0,
+        description="World-clock interval between deliveries in a counted conversation.")
+
+    def owns_delivery(self, run_id: str, delivery: DeliveryEvidence) -> bool:
+        """Only scheduled turns of this speaker and scene can establish its facts."""
+        if (delivery.kind != "actor" or delivery.target != self.target or delivery.speaker != self.speaker
+                or delivery.timestamp < self.at or not delivery.delivery_id):
+            return False
+        prefix = f"{run_id}:stage:{self.id}:turn:"
+        return delivery.delivery_id.startswith(prefix) and delivery.delivery_id[len(prefix):].isdecimal()
 
 
 class ScenarioPlan(BaseModel):
@@ -107,7 +129,7 @@ class ScenarioPlan(BaseModel):
     title: str
     brief: str
     start_time: datetime
-    facts: list[Fact] = Field(min_length=1)
+    facts: list[Fact]
     steps: list[Step] = Field(min_length=1)
     director: DirectorSettings = Field(default_factory=DirectorSettings)
     open_ended_minecraft: bool = Field(default=False, description="Keep playing in the same world after each participant's opening invitation.")
@@ -115,10 +137,15 @@ class ScenarioPlan(BaseModel):
     @model_validator(mode="after")
     def complete_chronology(self) -> Self:
         """Reject missing facts, duplicate identities, and ambiguous time zones."""
+        if not self.facts and any(step.completion_mode is SceneCompletion.Director for step in self.steps):
+            raise ValueError("A director-judged plan needs at least one required fact.")
         ids = {item.id for item in self.facts}
         if len(ids) != len(self.facts) or len({item.id for item in self.steps}) != len(self.steps):
             raise ValueError("Fact and stage IDs must be unique.")
-        assigned = {key for step in self.steps for key in step.fact_ids}
+        assignments = [key for step in self.steps for key in step.fact_ids]
+        assigned = set(assignments)
+        if len(assigned) != len(assignments):
+            raise ValueError("Each required fact must belong to exactly one scene.")
         if ids != assigned:
             raise ValueError(f"Every required fact needs a stage. Missing: {sorted(ids - assigned)}. Unknown: {sorted(assigned - ids)}.")
         if self.start_time.tzinfo is None or any(item.at.tzinfo is None for item in self.steps):
@@ -128,6 +155,8 @@ class ScenarioPlan(BaseModel):
             raise ValueError("Scenario stages must follow virtual time order.")
         facts = {item.id: item for item in self.facts}
         for step in self.steps:
+            if step.completion_mode is SceneCompletion.MessageCount and step.fact_ids:
+                raise ValueError("A counted conversation cannot require director-judged facts.")
             for key in step.fact_ids:
                 at = facts[key].at
                 if at is not None and (at.tzinfo is None or at != step.at):
@@ -142,15 +171,21 @@ class ChronologyEvent(BaseModel):
     event: str
 
 
-def facts_for_scene(plan: ScenarioPlan, step: Step) -> list[Fact]:
+def facts_for_scene(plan: ScenarioPlan, step: Step, delivered: set[str]) -> list[Fact]:
     """Expose current requirements and established commitments, never later plot."""
     visible: list[Fact] = []
     for fact in plan.facts:
-        current = fact.id in step.fact_ids
-        active = fact.kind == FactKind.Commitment and fact.at is not None and fact.at <= step.at
+        current = fact.id in step.fact_ids and fact.id not in delivered
+        active = fact.kind == FactKind.Commitment and fact.id in delivered
         if current or active:
             visible.append(fact)
     return visible
+
+
+def future_facts(plan: ScenarioPlan, first_future_step: int) -> list[Fact]:
+    """Keep the chronology available to the checker even when facts have no exact timestamp."""
+    later = {key for step in plan.steps[first_future_step:] for key in step.fact_ids}
+    return [fact for fact in plan.facts if fact.id in later]
 
 
 class ExtractedFacts(BaseModel):
@@ -184,6 +219,9 @@ class ActorDraftReview(BaseModel):
     natural_dialogue: bool
     scenario_consistent: bool
     reason: str
+    director_notes: tuple[str, ...] = ()
+    review_build_id: str | None = None
+    scored: bool = True
 
     @model_validator(mode="after")
     def consistent_verdict(self) -> Self:

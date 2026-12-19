@@ -1,0 +1,37 @@
+spec_version: 2
+prompt_id: codelet_percept_conversion
+identity:
+  companion: {character_card: intro, narratives: [EmotionalTriggers]}
+  participants: {established_identity: true, narratives: [PsychologicalAnalysis], relationship: true}
+contract_version: "1"
+blocks:
+  conversion: |-
+    Find the reaction worth carrying into the companion's attention.
+    Read the final recommendation for an impulse, feeling, judgment or unresolved possibility.
+    If it only reports the scene, choose quiet. Even a small joke or hesitation can be a real cue.
+    For each distinct cue, select a passage that keeps its subject, emotional turn and any doubt.
+    Copy it directly from the final recommendation. Check the first and last words against it,
+    keeping names, pronouns, punctuation and emphasis exactly as written. Never join fragments.
+    Match the passage to an offered kind by its meaning. Leave unused kinds out.
+    Use earlier M lines only for attribution and endorse only directly relevant lines.
+    Set intensity and emotional sign for the companion's reaction. Keep appraisals sparse.
+params:
+  candidate_cap: {type: int, default: 4, domain: {min: 0, max: 12}, tune: true}
+  lexical_weight: {type: float, default: 1.0, domain: {min: 0, max: 1}, tune: true}
+selection:
+  candidate_cap: {param: candidate_cap}
+  lexical_weight: {param: lexical_weight}
+  salience_weight: 0
+sources:
+  contract: {from: {kind: authorized_records, pool: contract}, order: {by: contract}}
+  mind: {from: {kind: authorized_records, pool: mind}, order: {by: contract}}
+  recommendation: {from: {kind: authorized_records, pool: recommendation}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.conversion }}"}]}
+  - protocol: {source: contract}
+  - chronological: {sources: [mind]}
+  - protocol: {source: recommendation}
+budget: {input_max_tokens: 8192, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

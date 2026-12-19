@@ -1,6 +1,10 @@
 """Expose live schemas through a leased, journaled Minecraft MCP gateway."""
 from __future__ import annotations
 
+from collections import deque
+from datetime import datetime
+import hashlib
+
 from pm.utils.operating_system import OperatingSystem
 import asyncio
 import base64
@@ -9,10 +13,11 @@ import math
 import threading
 import time
 
-from pm_workflows.runtime import WorkflowRuntime
+from pm import vclock
 from pm.runs.role_runtime import PMWorkflowRuntime
 from pm.host.cognition_profiler import SpanEvidence, SpanKind
-from workflows.minecraft.runtime import MinecraftWorkflowRuntime, require_minecraft_runtime
+from pm.host.folder_target import FolderEnvironment
+from workflows.minecraft.runtime import MinecraftWorkflowRuntime
 from pm.runs.managed_boundary import BoundaryInstructions, BoundaryReadSettings
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,11 +26,13 @@ from pm_workflows.working_target import WorkingEnvironment
 from fastmcp import FastMCP
 from fastmcp.tools import Tool, ToolResult
 from jsonschema.validators import validator_for
-from pydantic import ConfigDict, Field, JsonValue
+from mcp.types import ImageContent
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from workflows.minecraft_body.lease import BodyEpoch, StaleEpoch
 from workflows.minecraft_body.call_outcomes import GameplayEvidence
 from workflows.minecraft_body.journal import read_actor_journal
+from workflows.minecraft_body.episode_artifact import CaptureCall, ObservationReceipt
 
 
 READ_TOOLS = frozenset({
@@ -105,6 +112,45 @@ class ActorBoundary(BoundaryInstructions):
     body_owner: str | None
 
 
+class WorkerFrame(BaseModel):
+    """A frame returned as an MCP image block in the worker's own tool loop."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", ser_json_bytes="base64", val_json_bytes="base64")
+    sequence: int = Field(gt=0)
+    revision: int = Field(ge=0)
+    media_type: str
+    data: bytes = Field(min_length=1, repr=False)
+
+    def image_block(self) -> ImageContent:
+        return ImageContent(type="image", mimeType=self.media_type, data=base64.b64encode(self.data).decode("ascii"))
+
+
+class SavedScreenshot(BaseModel):
+    """Local reference in one actor tool receipt."""
+
+    path: str
+    media_type: str
+
+
+class CameraDelivery(BaseModel):
+    """Read only the screenshots named by this completed dispatch."""
+
+    journal_sequence: int
+    instruction_revision: int
+    images: tuple[SavedScreenshot, ...]
+
+    def read_frames(self, environment: WorkingEnvironment) -> tuple[WorkerFrame, ...]:
+        if not isinstance(environment, FolderEnvironment):
+            raise TypeError("The Minecraft worker requires its task folder to read screenshots.")
+        frames: list[WorkerFrame] = []
+        for image in self.images:
+            environment.check_file_boundary(image.path, "screenshots")
+            path = environment.root / environment.canonical_relative_path(image.path)
+            frames.append(WorkerFrame(sequence=self.journal_sequence, revision=self.instruction_revision,
+                                      media_type=image.media_type, data=path.read_bytes()))
+        return tuple(frames)
+
+
 class BodyGateway:
     """Serialize actions, retain receipts, and apply instructions before dispatch.
 
@@ -125,6 +171,9 @@ class BodyGateway:
         self.environment, self.runtime = environment, runtime
         self.transport = runtime.minecraft_transport
         self.visual = visual
+        # Direct host observations and saved screenshots never enter this queue.
+        # A report repair can inspect the most recent pair from this worker.
+        self.worker_frames: deque[WorkerFrame] = deque(maxlen=2)
         self.tool_schemas = self.transport.tool_schema_wire()
         self._argument_schemas = {row["name"]: row["parameters"] for row in self.tool_schemas}
         self._tool_names = frozenset(row["name"] for row in self.tool_schemas) - {"minecraft_execute_typescript", "minecraft_suicide"}
@@ -146,6 +195,27 @@ class BodyGateway:
         current = runtime.instructions()
         self.instruction: str = current["instruction"]
         self.revision: int = current["revision"]
+        # A same-execution restart can close the gap between a flushed journal
+        # and a Ghost commit. Explicit resume requires new observations.
+        if runtime.managed_boundary is not None and isinstance(environment, FolderEnvironment):
+            for entry in self.previous:
+                if (entry["event"] == "result" and entry.get("ok") and entry.get("observation")
+                        and entry["revision"] == self.revision
+                        and entry.get("execution_epoch", 1) == runtime.managed_boundary.epoch):
+                    for capture in CaptureCall.model_validate(entry).observations():
+                        runtime.managed_boundary.publish_observation(environment.root, capture)
+
+    def camera_guidance(self) -> str:
+        """Describe only the image channel offered to this worker."""
+        if not self.visual:
+            return ("This worker has text tools only. Use numeric observations and report their scope. "
+                    "Leave visual details unknown. Do not request or open image files.")
+        return ("Use minecraft_screenshot or minecraft_observe with include_image=true for visual questions. "
+                "Inspect the attached picture. Frame IDs, nearby scans and successful tool calls alone cannot "
+                "show appearance. Keep the requested viewpoint and distinguish what is visible from what is "
+                "inferred or hidden. Compare motion only across separate images from the same angle. "
+                "If the image is missing or unclear, say which detail you could not see. "
+                "Use include_image=false for routine numeric checks. Do not search the filesystem for screenshots.")
 
     def boundary(self) -> ActorBoundary:
         """Return the current instruction and revision without a world call."""
@@ -156,7 +226,7 @@ class BodyGateway:
         return ActorBoundary(instruction=current["instruction"], revision=current["revision"],
                              body_owner=self.transport.leases.owner(self.endpoint))
 
-    def call(self, name: str, arguments: dict, *, close: bool = False) -> dict:
+    def call(self, name: str, arguments: dict[str, JsonValue], *, close: bool = False) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- external MCP arguments and reply
         """Reject overlapping actor plans and wait for a direct read boundary."""
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("Another actor call is still active.")
@@ -212,7 +282,8 @@ class BodyGateway:
             # Reject known contract errors before recording a dispatch. The
             # upstream service cannot have changed the world through this call.
             self._append({"event": "arguments_rejected", "tool": name, "arguments": arguments,
-                          "errors": errors, "time": time.time()})
+                          "errors": errors, "time": time.time(), "revision": self.revision,
+                          "session": self.token.session if self.token else None})
             return {"ok": False, "reason": "invalid_arguments", "errors": errors,
                     "message": "No action was sent. Correct the operands using the live tool schema."}
         if name not in READ_TOOLS:
@@ -231,7 +302,8 @@ class BodyGateway:
         rejected = self.gameplay.guard(name, arguments)
         if rejected:
             self._append({"event": "gameplay_rejected", "tool": name, "arguments": arguments,
-                          "reason": rejected["reason"], "time": time.time()})
+                          "reason": rejected["reason"], "time": time.time(), "revision": self.revision,
+                          "session": self.token.session if self.token else None})
             return rejected
         self.runtime.check_cancelled()
         self.sequence += 1
@@ -242,6 +314,7 @@ class BodyGateway:
                  "session": self.token.session if self.token else None}
         managed = self.runtime.managed_boundary if isinstance(self.runtime, PMWorkflowRuntime) else None
         if managed is not None:
+            start["execution_epoch"] = managed.epoch
             with managed.authorize(self.revision) as authorized:
                 if authorized:
                     self._append(start)
@@ -264,6 +337,7 @@ class BodyGateway:
                 result = self.transport.fenced_call(name, arguments, self.token)
             else:
                 result = self.transport.call(name, arguments)
+            world_time = vclock.utcnow()
         except Exception as error:
             self._append({**start, "event": "uncertain", "error": f"{type(error).__name__}: {error}"})
             self.runtime.stop_event.set()
@@ -272,16 +346,40 @@ class BodyGateway:
             finished.set()
             if watcher is not None:
                 watcher.join()
-        images = []
+        images: list[dict[str, str]] = []  # pm-lint: allow PM004 -- saved paths and media types in the actor journal
+        digests: list[str] = []
         for index, frame in enumerate(result.get("images") or []):
+            if not isinstance(self.environment, FolderEnvironment):
+                raise TypeError("Saving camera observations requires the actor's task folder.")
             suffix = "png" if "png" in frame["media_type"] else "jpg"
             path = f"screenshots/call-{seq:05d}-{index}.{suffix}"
-            self.environment.write_binary(path, base64.b64decode(frame["base64"]))
-            images.append({"path": path, "media_type": frame["media_type"]})
+            raw = base64.b64decode(frame["base64"], validate=True)
+            self.environment.write_binary(path, raw)
+            images.append({"path": path, "media_type": frame["media_type"]})  # pm-lint: allow PM005 -- on-disk actor receipt
+            digests.append(hashlib.sha256(raw).hexdigest())
         receipt = {**start, "event": "result", "time": time.time(),
                    "ok": result["ok"], "result": result["result"], "images": images}
+        if managed is not None and images and result["ok"]:
+            with self.transport.read_lock:
+                latest = self.transport.latest
+                body_session = latest.observation.body_session if latest is not None else ""
+            observed = result["result"]
+            observed_session = observed.get("body_session") if isinstance(observed, dict) else None
+            if isinstance(observed_session, str):
+                body_session = observed_session
+            observation = ObservationReceipt(
+                run_id=managed.run_id, execution_epoch=managed.epoch, body_session=body_session,
+                received_at=datetime.fromisoformat(result["observed_at"]), world_time=world_time, digests=tuple(digests))
+            receipt["observation"] = observation.model_dump(mode="json")  # pm-lint: allow PM007 -- durable actor journal
         self.receipts.append(receipt)
         self._append(receipt)
+        if managed is not None and "observation" in receipt:
+            if not isinstance(self.environment, FolderEnvironment):
+                raise TypeError("Publishing visual observations requires a managed task folder.")
+            if self.token is not None:
+                self.transport.leases.validate(self.endpoint, self.token)
+            for capture in CaptureCall.model_validate(receipt).observations():
+                managed.publish_observation(self.environment.root, capture)
         if name == "minecraft_observe" and result["ok"]:
             self.observed_epoch = True
         return {**result, "images": images, "instruction_revision": self.revision,
@@ -303,8 +401,15 @@ class BodyGateway:
             atomic_json(self.environment._path("scratch/decision-evidence.json"), self.gameplay.decision_snapshot())
 
     def diagnose(self, diagnosis: str, evidence_sequences: list[int], next_tool: str,
-                 next_arguments: dict, recovery_action: bool = False) -> dict:
+                 next_arguments: dict[str, JsonValue],  # pm-lint: allow PM004 -- live MCP arguments by tool parameter
+                 recovery_action: bool = False) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- diagnostic tool response
         """Bind fresh diagnostic evidence to one concrete next action.
+
+        After the latest failure call minecraft_observe and copy its
+        journal_sequence into evidence_sequences. A turn, jump, build or
+        failed walk is an action and cannot supply a read sequence. Make
+        any preparations first. After approval, immediately call next_tool
+        with exactly next_arguments.
 
         This private tool sends no world command. Recovery actions require an
         explicit safety reason. The journal retains both failures and diagnosis.
@@ -383,12 +488,14 @@ class BodyGateway:
         reads = [self.call("minecraft_inspect_block", {"position": point}) for point in positions.values()]
         if any(not observed_target(row, point) for row, point in zip(reads, positions.values())):
             raise RuntimeError("An interrupted action target could not be observed. Do not resume mutation.")
-        receipt = {"schema": "pm.body-reconciliation.v1", "epoch": self.token.epoch if self.token else None,
-                   "instruction_revision": self.revision, "observation_seq": next(
-                       row["seq"] for row in reversed(self.receipts) if row["tool"] == "minecraft_observe"),
-                   "uncertain_world_effects": uncertain,
-                   "retained_actions": pending, "target_reads": reads, "automatic_mutation_replay": False,
-                   "time": time.time()}
+        receipt: dict[str, JsonValue] = {  # pm-lint: allow PM004 -- reconciliation wire record
+            "schema": "pm.body-reconciliation.v1", "epoch": self.token.epoch if self.token else None,
+            "instruction_revision": self.revision, "observation_seq": next(
+                row["seq"] for row in reversed(self.receipts) if row["tool"] == "minecraft_observe"),
+            "uncertain_world_effects": [*uncertain],
+            "retained_actions": [*pending], "target_reads": [*reads], "automatic_mutation_replay": False,
+            "time": time.time(),
+        }
         atomic_json(self.environment._path(f"scratch/reconciliation-{receipt['epoch']}.json"), receipt)
         return receipt
 
@@ -410,8 +517,11 @@ class BodyGateway:
             server.add_tool(GatewayTool(name=schema["name"], description=schema["description"],
                                       parameters=schema["parameters"], gateway=self))
         if not isinstance(self, SessionBodyGateway):
-            server.add_tool(Tool.from_function(self.boundary, name="actor_instructions"))
-        server.add_tool(Tool.from_function(self.diagnose, name="actor_diagnose"))
+            # Sustained actors get separate private context blocks on local responses.
+            server.add_tool(Tool.from_function(self.boundary, name="actor_instructions", output_schema=None))
+            server.add_tool(Tool.from_function(self.diagnose, name="actor_diagnose", output_schema=None))
+        else:
+            server.add_tool(Tool.from_function(self.diagnose, name="actor_diagnose"))  # pm-lint: allow PM003 -- FastMCP registers the bound method
         return server
 
 
@@ -493,7 +603,7 @@ class GatewayTool(Tool):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     gateway: BodyGateway = Field(exclude=True)
 
-    async def run(self, arguments: dict) -> ToolResult:
+    async def run(self, arguments: dict[str, JsonValue]) -> ToolResult:  # pm-lint: allow PM004 -- external MCP arguments by tool parameter
         """Await external cleanup even if the MCP caller disconnects."""
         task = asyncio.create_task(asyncio.to_thread(self.gateway.call, self.name, arguments))
         try:
@@ -502,14 +612,14 @@ class GatewayTool(Tool):
             await task
             raise
         content = {key: value for key, value in result.items() if key != "images"}
-        # A text actor gets metadata and paths. Pixels stay in separate files.
+        # Only the MCP response can supply pixels to the worker. A saved path
+        # or a direct host read is insufficient evidence of image delivery.
         blocks = [self.convert_result(content).content[0]]
-        if self.gateway.visual:
-            from mcp.types import ImageContent
-            for frame in result.get("images", []):
-                data = self.gateway.environment._path(frame["path"]).read_bytes()
-                blocks.append(ImageContent(type="image", mimeType=frame["media_type"],
-                                           data=base64.b64encode(data).decode("ascii")))
+        if self.gateway.visual and result.get("images"):
+            delivery = CameraDelivery.model_validate(result)
+            for image in delivery.read_frames(self.gateway.environment):
+                blocks.append(image.image_block())
+                self.gateway.worker_frames.append(image)
         if isinstance(self.gateway, SessionBodyGateway):
             wire = result.get("result", content)
             blocks[0] = self.convert_result(wire).content[0]

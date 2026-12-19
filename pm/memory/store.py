@@ -31,6 +31,7 @@ from uuid import uuid4
 
 from pydantic import JsonValue
 
+from pm.memory.database import open_ghost_database
 from pm.memory.membership import RecordMembership, RecordSequence, StoredRecord
 from pm.memory.snapshot import GhostCancelled, GhostConflict, Snapshot
 from pm.memory.dependencies import SourceDependency, source_fingerprint
@@ -38,7 +39,7 @@ from pm.memory.write_batch import WriteBatch
 from pm.memory.record_index import RecordIndex
 from pm.memory.references import check_references
 from pm.memory.references import referenced_ids
-from pm.memory.causal import CausalHistory, Transaction
+from pm.memory.causal import CausalHistory, SubTickIndex, Transaction
 from copy import deepcopy
 from pm.memory.read_scope import current as current_reads
 from pm.records.immutable import freeze_record
@@ -46,16 +47,17 @@ from pm.records.codelet_records import ModuleOutput
 from pm.records.cycle_state import CycleState, CycleStateModel, PersonaConfig
 from pm.records.global_workspace import GwtTurnRecord
 from pm.records.base import RecordBase, RecordKind
-from pm.records.memory_records import Entity
+from pm.records.memory_records import Entity, Feature
 from pm.records.enums import RecordSubtypeBase
 from pm.memory.yaml_codec import ghost_state_to_dict, load_ghost_state_from_yaml
 from pm.memory.vector_index import RecordVectors, VectorIndex
 from pm.memory.embeddings import EmbeddingService, run_embedding_work
+from pm.memory.echo_calibration import calibrate_echoes, dataset_digest
 from pm.memory.checkpoint import CommitReceipt, Checkpoint, append_commit, copy_database, promote_input_roots, store_position, read_checkpoint, write_checkpoint
 from pm.records.media import MEDIA_KEY, RecordImage, merge_alt_text, metadata_media
 
 if TYPE_CHECKING:
-    from pm.memory.retrieval import RetrievalResult
+    from pm.memory.retrieval import RecallPolicy, RetrievalResult
     from pm.memory.bash_view import MemoryBashTarget
     from pm.memory.retrieval import ActivitySummary
 
@@ -71,6 +73,27 @@ class DialogueTurn(TypedDict):
     tick_id: int | None
 
 
+def read_dialogue_turns(database: sqlite3.Connection, visible_ids: Iterable[int], companion_name: str,
+                        user: str | None) -> list[DialogueTurn]:
+    """Project public turns within the caller's exact checkpoint membership and transaction."""
+    rows = database.execute("""
+        with visible(id) as (select value from json_each(?))
+        select k.id, coalesce(nullif(k.payload ->> '$.data.override_source',''),
+                        e.payload ->> '$.data.content', 'Unknown') as speaker,
+               k.payload ->> '$.data.content', k.payload ->> '$.data.timestamp_world_begin',
+               k.payload ->> '$.data.timestamp_creation', k.payload ->> '$.data.tick_id'
+        from knoxels k
+        left join knoxels e on e.id = k.payload ->> '$.data.entity_id'
+                         and e.id in visible and e.payload ->> '$.__type__' = 'Entity'
+        where k.id in visible and k.subtype = 'Dialogue' and k.payload ->> '$.__type__' = 'Feature'
+              and k.payload ->> '$.data.interlocus' = 1
+        order by coalesce(k.payload ->> '$.data.timestamp_world_begin',k.payload ->> '$.data.timestamp_creation'), k.id
+        """, (json.dumps(list(visible_ids)),))
+    return [DialogueTurn(id=key, speaker=speaker, text=text, timestamp=world or wall, wall_at=wall, tick_id=tick)
+            for key, speaker, text, world, wall, tick in rows
+            if user is None or speaker in (user, companion_name)]
+
+
 @dataclass(slots=True)
 class _RecoveryRecords:
     """Accepted payloads, current heads, and workspace ticks from one ledger view."""
@@ -78,6 +101,7 @@ class _RecoveryRecords:
     records: Mapping[int, RecordBase]
     head_ids: set[int]
     ticks: set[int]
+    lifecycle_sequences: dict[int, int]  # pm-lint: allow PM004 -- latest applied lifecycle sequence by record ID
 
 
 class MemoryStore(RecordIndex):
@@ -195,6 +219,32 @@ class MemoryStore(RecordIndex):
             self._observe_ticks(item.tick_id for item in states)
             return states
 
+    def main_state_at(self, view: Snapshot, tick: int) -> CycleState:
+        """Read a specific accepted main workspace and track its creating transaction.
+
+        A snapshot can outlive a rollback. A missing projection must invalidate
+        that read, even when an older workspace would still be available.
+        Callers that update tails or initialize partners must take a copy.
+        """
+        with self.lock:
+            turn = view.gwt_turns.get(tick)
+            if turn is None or turn.slot_id != "main":
+                raise ValueError(f"Main workspace tick {tick} is not a visible main turn in this snapshot.")
+            if self.gwt_turns.get(tick) != turn:
+                raise GhostConflict(f"Main workspace tick {tick} changed after snapshot capture.")
+            for projected_cycle in reversed(self.states):
+                if projected_cycle.tick_id == tick:
+                    self._observe_ticks([tick])
+                    return projected_cycle
+            raise RuntimeError(f"Main workspace tick {tick} has a visible turn but no projected cycle state.")
+
+    def latest_main_state(self, view: Snapshot) -> CycleState | None:
+        """Return the last main state visible at capture, or None before first acceptance."""
+        tick = max((key for key, turn in view.gwt_turns.items() if turn.slot_id == "main"), default=None)
+        if tick is None:
+            return None
+        return self.main_state_at(view, tick)
+
     def read_workspace_turns(self) -> dict[int, GwtTurnRecord]:
         """Read workspace history without depending on unrelated new messages."""
         with self.lock:
@@ -213,6 +263,13 @@ class MemoryStore(RecordIndex):
         self._baseline_needs_save = False
         self._restart_commit_id: str | None = None
         self._live_transactions: set[str] = set()
+        self._subticks = SubTickIndex()
+        # Snapshots share this append-only index. Their frozen revisions bound
+        # lookups, and a new projection installs a separate index.
+        self._producer_sequences: dict[int, int] = {}  # pm-lint: allow PM004 -- record IDs to creating transaction sequences
+        # A caption can finish while an identical new frame is still in a write batch.
+        self._model_captions: dict[str, str] = {}  # pm-lint: allow PM004 -- image digest to derived description
+        self._lifecycle_sequences: dict[int, int] = {}  # pm-lint: allow PM004 -- latest lifecycle sequence per record
         super().__init__(None, config)
         self.embedding_index = VectorIndex()
         self.embeddings: EmbeddingService | None = None
@@ -303,9 +360,10 @@ class MemoryStore(RecordIndex):
         ghost = cls.from_state(data.state, checkpoint=None)
         lazy = path is not None and not data.state.knoxels and bool(data.revisions)
         if lazy:
+            assert path is not None
             ghost._all_knoxels = RecordMembership(ghost, path, {key: StoredRecord(key, {}) for key in data.revisions})
             ghost.current_knoxel_id = max(data.revisions)
-            with closing(sqlite3.connect(path)) as db:
+            with closing(open_ghost_database(path)) as db:
                 latest_tick, = db.execute("select coalesce(max(json_extract(payload,'$.data.tick_id')),0) from knoxels").fetchone()
             ghost.current_tick_id = max(ghost.current_tick_id, latest_tick)
             ghost.embedding_index = VectorIndex(path)
@@ -370,6 +428,11 @@ class MemoryStore(RecordIndex):
             # A fresh import baseline no longer has the old transactions.
             # Snapshots must not advertise those commit IDs as dependencies.
             self._live_transactions = set()
+            self._subticks = SubTickIndex(current_basis=max(
+                (key for key, turn in self.gwt_turns.items() if turn.slot_id == "main"), default=None))
+            self._producer_sequences = {}
+            self._model_captions.clear()
+            self._lifecycle_sequences = {}
 
     def accept_import(self) -> None:
         """Make an explicit persona import the recovery baseline and save it.
@@ -431,8 +494,9 @@ class MemoryStore(RecordIndex):
             # Validate the projection before publishing a clean artifact.
             cleaned = self._restore(data, None)
             write_checkpoint(destination, cleaned.checkpoint_data())
+            self.embedding_index.export_similarity(destination)
             if self.checkpoint is not None and self.checkpoint.is_file():
-                with closing(sqlite3.connect(destination)) as db, db:
+                with closing(open_ghost_database(destination)) as db, db:
                     db.execute("attach database ? as original", (str(self.checkpoint),))
                     db.execute("insert into prompts select * from original.prompts")
                     db.execute("insert or ignore into media select * from original.media")
@@ -441,52 +505,44 @@ class MemoryStore(RecordIndex):
     def _recovery_records(self, accepted: set[str]) -> _RecoveryRecords:
         """Project ledger records without changing the live store or raw payloads."""
         history = self.causal_history
-        history.producers()
-        public_commits = {item.publication_commit_id for item in history.published_replies()}
-        ids = dict.fromkeys(history.baseline_ids)
-        heads = set(ids)
-        ticks = set(history.baseline_ticks)
-        lifecycle: dict[int, dict[str, JsonValue]] = {}
-        for transaction in history.transactions.values():
-            if transaction.commit_id not in accepted:
-                continue
-            is_published = transaction.commit_id in public_commits
-            if not is_published and any(key not in ids for key in transaction.input_ids):
-                raise ValueError(f"Missing causal input in {transaction.commit_id!r}.")
-            for record_id in transaction.created_ids:
-                ids[record_id] = None
-            heads.difference_update(transaction.superseded_ids)
-            heads.update(transaction.created_ids)
-            heads.difference_update(transaction.tombstone_ids)
-            for key, fields in transaction.lifecycle.items():
-                if is_published and key not in ids:
-                    continue
-                lifecycle.setdefault(key, {}).update(fields)
-            if transaction.main or transaction.manifest.get("gwt"):
-                ticks.add(transaction.tick_id)
+        membership = history.record_membership(accepted)
+        ids = membership.record_ids
+        heads = membership.head_ids
+        ticks = membership.ticks
+        lifecycle = membership.lifecycle
         if isinstance(self._history, RecordMembership):
             records = self._history.select(ids)
             for key, fields in lifecycle.items():
                 records.members[key] = StoredRecord(key, fields)
-            return _RecoveryRecords(records=records, head_ids=heads, ticks=ticks)
+            return _RecoveryRecords(records=records, head_ids=heads, ticks=ticks,  # pm-lint: allow PM005 -- recovered records keyed by ID
+                                    lifecycle_sequences=membership.lifecycle_sequences)
         records = {key: self._history[key] for key in ids}
         for key, fields in lifecycle.items():
             record = records[key].copy_for_edit()
             record.metadata = {**record.metadata, **deepcopy(fields)}
             freeze_record(record)
             records[key] = record
-        return _RecoveryRecords(records=records, head_ids=heads, ticks=ticks)
+        return _RecoveryRecords(records=records, head_ids=heads, ticks=ticks,  # pm-lint: allow PM005 -- recovered records keyed by ID
+                                lifecycle_sequences=membership.lifecycle_sequences)
 
     def _project(self, *, raw: bool = False) -> None:
         """Install a recovery view while retaining raw records and maximum counters."""
         history = self.causal_history
+        assert history is not None
         accepted = set(history.transactions) if raw else history.accepted()
         projection = self._recovery_records(accepted)
         self._live_transactions = accepted
+        self._subticks = SubTickIndex(current_basis=max(
+            (key for key in history.baseline_ticks if key in self._raw_gwt and self._raw_gwt[key].slot_id == "main"),
+            default=None))
+        self._producer_sequences = {key: item.sequence for item in history.transactions.values()
+                                    for key in item.created_ids}
+        self._lifecycle_sequences = projection.lifecycle_sequences
         runs = deepcopy(history.baseline_runs)
         consolidations = deepcopy(history.baseline_consolidations)
         for transaction in history.transactions.values():
             if transaction.commit_id in accepted:
+                self._subticks.observe(transaction)
                 runs.update(deepcopy(transaction.runs))
                 consolidations.update(deepcopy(transaction.consolidations))
         self._visible_history = projection.records
@@ -499,11 +555,14 @@ class MemoryStore(RecordIndex):
         self.applied_commits = {key: self._raw_commits[key] for key in history.baseline_commit_ids}
         for item in sorted(history.transactions.values(), key=lambda row: row.sequence):
             if item.commit_id in accepted:
-                key = item.manifest.get("logical_commit_id", item.commit_id)
-                self.applied_commits[key] = self._raw_commits[item.commit_id].model_copy(update={"commit_id": key})
+                logical_id = item.manifest.get("logical_commit_id", item.commit_id)
+                if not isinstance(logical_id, str):
+                    raise ValueError(f"Invalid logical commit ID on {item.commit_id!r}.")
+                self.applied_commits[logical_id] = self._raw_commits[item.commit_id].model_copy(
+                    update={"commit_id": logical_id})  # pm-lint: allow PM005 -- restore the original receipt identity
         if isinstance(self._all_knoxels, RecordMembership):
             from pm.memory.yaml_codec import KNOXEL_TYPE_REGISTRY
-            with closing(sqlite3.connect(self._all_knoxels.path)) as db:
+            with closing(open_ghost_database(self._all_knoxels.path)) as db:
                 rows = db.execute("select id,json_extract(payload,'$.__type__'),subtype,feature_subtype from knoxels order by id")
                 for key, type_name, subtype, feature_subtype in rows:
                     if key not in self._all_knoxels:
@@ -523,16 +582,22 @@ class MemoryStore(RecordIndex):
             self.rebuild_knoxel_indexes()
             self.embedding_index.rebuild(self._all_knoxels.values())
 
-    def recovery_snapshot(self, visible_ids: Iterable[int] | None = None, *, capture: bool = True) -> Snapshot:
+    def recovery_snapshot(self, visible_ids: Iterable[int] | None = None, *, capture: bool = True,
+                          through_commits: frozenset[str] | None = None) -> Snapshot:
         """Read the default clean projection without replacing live runtime state.
 
         Explicit recovery roots remain visible. Unaccepted branches and their
         lifecycle overlays do not enter. Persistent vector reads use the IDs of this projection. IDs and counters remain
-        unchanged. Capture records only the projected record and commit IDs.
+        unchanged. A resumed choice can request its original accepted commit
+        set, including the lifecycle overlays and heads at that boundary.
         """
         with self.lock:
             self._ensure_history()
             accepted = self.causal_history.accepted()
+            if through_commits is not None:
+                if not through_commits.issubset(accepted):
+                    raise GhostConflict("The original choice includes commits that are no longer accepted.")
+                accepted = set(through_commits)
             projection = self._recovery_records(accepted)
             ids = projection.head_ids if visible_ids is None else visible_ids
             if isinstance(projection.records, RecordMembership):
@@ -549,8 +614,10 @@ class MemoryStore(RecordIndex):
             if capture and reads is not None:
                 reads.observe(self, records, accepted)
             return Snapshot(records, gwt, {key: self.revisions[key] for key in allowed},
-                            embedding_index=self.embedding_index if self.embedding_index.path else None,
-                            commit_ids=frozenset(accepted), historical_records=historical)
+                            embedding_index=self.embedding_index if self.embedding_index.path or self.embedding_index.visual.profile else None,
+                            commit_ids=frozenset(accepted), historical_records=historical,
+                            _producer_sequences=self._producer_sequences,
+                            _lifecycle_sequences=projection.lifecycle_sequences)
 
     def state(self, records: Mapping[int, RecordBase] | None = None, cycles: list[CycleState] | None = None) -> CycleStateModel:
         """Return typed state with shared records. This method copies no record values."""
@@ -609,7 +676,8 @@ class MemoryStore(RecordIndex):
             gwt = {tick: turn for tick, turn in view.gwt_turns.items()
                    if tick in projection.ticks and set(turn.knoxel_ids).issubset(allowed)}
             return Snapshot(records, gwt, {key: view.revisions[key] for key in allowed},
-                self.embedding_index if self.embedding_index.path else None, frozenset(accepted), historical)
+                self.embedding_index if self.embedding_index.path else None, frozenset(accepted), historical,  # pm-lint: allow PM005 -- historical versions by record ID
+                _producer_sequences=self._producer_sequences, _lifecycle_sequences=projection.lifecycle_sequences)
 
     def snapshot(self, visible_ids: Iterable[int] | None = None, *, capture: bool = True) -> Snapshot:
         """Capture membership and revisions while sharing the central record instances.
@@ -640,7 +708,10 @@ class MemoryStore(RecordIndex):
                    if set(record.knoxel_ids).issubset(allowed)}
             snapshot = Snapshot(records, gwt, {key: self.revisions[key] for key in allowed}, self.embedding_index,
                                 frozenset(self._live_transactions), historical,
-                                tuple(key for key in self._knoxels_by_class[Entity] if key in records))
+                                tuple(key for key in self._knoxels_by_class[Entity] if key in records),
+                                tuple(key for key in self._knoxels_by_class[Feature] if key in records),
+                                _producer_sequences=self._producer_sequences,
+                                _lifecycle_sequences=self._lifecycle_sequences)
             logging.getLogger(__name__).info(
                 "Memory snapshot knoxels=%s historical=%s gwt=%s seconds=%.3f",
                 len(records), len(historical), len(gwt), _time.monotonic() - _started)
@@ -648,7 +719,7 @@ class MemoryStore(RecordIndex):
 
     def record_access_time(self, record: RecordBase) -> None:
         if isinstance(self._history, RecordMembership) and record.id in self._history:
-            with closing(sqlite3.connect(self._history.path)) as db, db:
+            with closing(open_ghost_database(self._history.path)) as db, db:
                 db.execute("update knoxels set payload=json_set(payload,'$.data.last_accessed',?) where id=?",
                            (record.last_accessed.isoformat(), record.id))
 
@@ -700,6 +771,8 @@ class MemoryStore(RecordIndex):
         """
         self.embeddings = embeddings
         self.check_embeddings(embeddings)
+        if self.checkpoint is not None or self.embedding_index.echo_calibration is not None:
+            run_embedding_work(embeddings.check_image_support())
         records = self.snapshot().all_knoxels
         if isinstance(records, RecordMembership):
             completed = 0
@@ -716,32 +789,53 @@ class MemoryStore(RecordIndex):
         embedded = self.embedding_index.count_vectors(records)
         if self.checkpoint is not None:
             self.save()
+        if self.checkpoint is not None or self.embedding_index.echo_calibration is not None:
+            # An offline scratch index can be rebuilt without starting cognition.
+            self.initialize_similarity(embeddings)
         return embedded
 
-    def initialize_embeddings(self, embeddings: EmbeddingService) -> None:
+    def initialize_similarity(self, embeddings: EmbeddingService, *, defer_images: bool = False) -> None:
+        """A fork inherits the finished fit. Changing labels only refits the rule."""
+        previous = self.embedding_index.read_calibration()
+        if previous is not None and previous.matches(embeddings, dataset_digest()):
+            self.embedding_index.echo_calibration = previous
+        else:
+            self.embedding_index.save_calibration(run_embedding_work(calibrate_echoes(embeddings)))
+        visual = self.embedding_index.visual
+        visual.initialize(embeddings, self.snapshot(capture=False).all_knoxels)
+        if not defer_images and visual.available.is_set():
+            run_embedding_work(visual.encode_pending(embeddings))
+
+    def initialize_embeddings(self, embeddings: EmbeddingService, *, defer_images: bool = False) -> None:
         """Embed all missing records on load. Save once when vectors or the format change.
 
-        The endpoint probe runs first, so a store never absorbs vectors from a
-        broken encoder. A model change or a dimension change drops the old
-        vectors, and the vector index rebuilds itself at the new size.
+        A changed model or dimension invalidates the affected rows. A new
+        deployment revision under the same name also needs a fresh encoding.
+        Live companions leave pending images to their cancellable worker.
         """
         self.embeddings = embeddings
-        self.check_embeddings(embeddings)
+        previous = self.embedding_index.read_calibration()
+        different_space = previous is not None and previous.profile != embeddings.config.compiler_profile().identity()
+        if previous is None or different_space:
+            self.check_embeddings(embeddings)
+            run_embedding_work(embeddings.check_image_support())
         records = self.snapshot().all_knoxels
         if isinstance(records, RecordMembership):
-            missing_ids = self.embedding_index.require_encoding(records, embeddings.config.model, embeddings.dimensions)
+            missing_ids = (list(records) if different_space else
+                           self.embedding_index.require_encoding(records, embeddings.config.model, embeddings.dimensions))
             if missing_ids:
                 run_embedding_work(embeddings.encode_stored_records(records, missing_ids, self.embedding_index))
             changed_model = self.previous_emb_model != embeddings.config.model
             self.previous_emb_model = embeddings.config.model
             if missing_ids or changed_model or self._restart_commit_id is not None:
                 self.save(accept_pending_inputs=False)
+            self.initialize_similarity(embeddings, defer_images=defer_images)
             return
         changed_model = bool(self.previous_emb_model and self.previous_emb_model != embeddings.config.model)
         for record in records.values():
             if not record.embedding_model and record.embedding:
                 record.embedding_model = self.previous_emb_model
-            if (changed_model or record.embedding_model != embeddings.config.model
+            if (different_space or changed_model or record.embedding_model != embeddings.config.model
                     or len(record.embedding) != embeddings.dimensions):
                 record.embedding = []
         missing = any(not record.embedding for record in records.values())
@@ -750,6 +844,7 @@ class MemoryStore(RecordIndex):
         if self.checkpoint is not None:
             if missing or changed_model or not self.checkpoint.exists():
                 self.save()
+        self.initialize_similarity(embeddings, defer_images=defer_images)
 
     def checkpoint_data(self) -> Checkpoint:
         """Collect all typed records for an explicit export."""
@@ -800,7 +895,7 @@ class MemoryStore(RecordIndex):
                         self._restart_commit_id = None
                     persona = self.ghost_config.model_dump(mode="json")
                     persona["previous_emb_model"] = self.previous_emb_model
-                    with closing(sqlite3.connect(self.checkpoint)) as db, db:
+                    with closing(open_ghost_database(self.checkpoint)) as db, db:
                         if accept_pending_inputs:
                             promote_input_roots(db, self._pending_input_roots)
                         store_position(db, self.current_knoxel_id, self.current_tick_id, self._reserved_tick_id)
@@ -809,8 +904,16 @@ class MemoryStore(RecordIndex):
                         self._pending_input_roots.clear()
                     return
                 write_checkpoint(self.checkpoint, self.checkpoint_data())
-                self.embedding_index = VectorIndex(self.checkpoint)
+                rebind = self.embedding_index.path != self.checkpoint
+                if rebind:
+                    old_index = self.embedding_index
+                    if old_index.echo_calibration is not None:
+                        old_index.export_similarity(self.checkpoint)
+                    self.embedding_index = VectorIndex(self.checkpoint)
+                    self.embedding_index.echo_calibration = old_index.echo_calibration
                 self._bind_memberships(self.checkpoint)
+                if rebind and self.embeddings is not None and self.embedding_index.echo_calibration is not None:
+                    self.embedding_index.visual.initialize(self.embeddings, self._all_knoxels)
                 self._baseline_needs_save = False
                 self._restart_commit_id = None
 
@@ -848,23 +951,8 @@ class MemoryStore(RecordIndex):
         """
         view = self.snapshot(visible_ids)
         if isinstance(view.all_knoxels, RecordMembership):
-            with closing(sqlite3.connect(view.all_knoxels.path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-                rows = db.execute("""
-                    with visible(id) as (select value from json_each(?))
-                    select k.id, coalesce(nullif(k.payload ->> '$.data.override_source',''),
-                                    e.payload ->> '$.data.content', 'Unknown') as speaker,
-                           k.payload ->> '$.data.content', k.payload ->> '$.data.timestamp_world_begin',
-                           k.payload ->> '$.data.timestamp_creation', k.payload ->> '$.data.tick_id'
-                    from knoxels k
-                    left join knoxels e on e.id = k.payload ->> '$.data.entity_id'
-                                     and e.id in visible and e.payload ->> '$.__type__' = 'Entity'
-                    where k.id in visible and k.subtype = 'Dialogue' and k.payload ->> '$.__type__' = 'Feature'
-                          and k.payload ->> '$.data.interlocus' = 1
-                    order by coalesce(k.payload ->> '$.data.timestamp_world_begin',k.payload ->> '$.data.timestamp_creation'), k.id
-                    """, (json.dumps(list(view.all_knoxels)),))
-                return [DialogueTurn(id=key, speaker=speaker, text=text, timestamp=world or wall, wall_at=wall, tick_id=tick)
-                        for key, speaker, text, world, wall, tick in rows
-                        if user is None or speaker in (user, self.ghost_config.companion_name)]
+            with closing(view.all_knoxels.open_reader()) as db:
+                return read_dialogue_turns(db, view.all_knoxels, self.ghost_config.companion_name, user)
         records = view.serialize_knoxels()
         names = {key: raw["data"]["content"] for key, raw in records.items() if raw["__type__"] == "Entity"}
         result = []
@@ -884,7 +972,8 @@ class MemoryStore(RecordIndex):
                                    view: Snapshot | None = None, visible_ids: Iterable[int] | None = None,
                                    frontier: tuple[int, int] | None = None,
                                    scopes: set[tuple[int, str]] | None = None,
-                                   limit: int = 24, cancel: Event | None = None) -> RetrievalResult:
+                                   limit: int = 24, cancel: Event | None = None,
+                                   recall: RecallPolicy | None = None) -> RetrievalResult:
         """Retrieve from the supplied stable view or a fresh permitted snapshot.
 
         Scope and frontier filters run before embedding calls. The returned
@@ -892,7 +981,7 @@ class MemoryStore(RecordIndex):
         """
         from pm.memory.retrieval import retrieve
         return await retrieve(view if view is not None else self.snapshot(visible_ids), query,
-                              embeddings, frontier=frontier, scopes=scopes, limit=limit, cancel=cancel)
+                              embeddings, frontier=frontier, scopes=scopes, limit=limit, cancel=cancel, recall=recall)
 
     def activity_summary(self, start: str | datetime, end: str | datetime, *,
                          visible_ids: Iterable[int] | None = None) -> ActivitySummary:
@@ -949,6 +1038,12 @@ class MemoryStore(RecordIndex):
                            if item.manifest.get("gwt") and key in self._live_transactions]
                 reads.observe(self, [], commits)
             return any(record_id in turn.trace.causal_percept_ids for turn in self.gwt_turns.values())
+
+    @property
+    def current_main_tick_id(self) -> int | None:
+        """Return the active main basis independently of private workspace ticks."""
+        with self.lock:
+            return self._subticks.current_basis
 
     def begin_batch(self, commit_id: str, *, visible_ids: Iterable[int] | None = None,
                     new_tick: bool = False, cancel: Event | None = None,
@@ -1033,12 +1128,18 @@ class MemoryStore(RecordIndex):
                 check_references(batch._cycle, allowed_ids)
 
             self._ensure_history()
+            assert self.causal_history is not None
+            subtick = batch.assign_subtick(self._subticks)
             for record in batch._new.values():
                 if record.supersedes_id is not None:
                     merge_alt_text(record.metadata, self.get_knoxel_by_id(record.supersedes_id).metadata)
+                if MEDIA_KEY in record.metadata and self._model_captions:
+                    self._retain_caption(record)
             records = {key: self._all_knoxels[key] for key in batch._lifecycle if key not in batch._new}
             records.update({key: record for key, record in batch._new.items() if not record.tombstone})
+            lifecycle_ids: list[int] = []
             for key, fields in batch._lifecycle.items():
+                lifecycle_ids.append(key)
                 record = records[key].copy_for_edit()
                 record.metadata = {**record.metadata, **deepcopy(fields)}
                 records[key] = record
@@ -1071,14 +1172,20 @@ class MemoryStore(RecordIndex):
                 raise ValueError(f"Causal inputs are outside the live view: {sorted(missing)}")
             if not batch._input_commits.issubset(self._live_transactions):
                 raise ValueError("A transaction dependency is outside the live view.")
-            # A later read of a delivered utterance depends on the witnessed
-            # speech. A direct read of any other output of its producer still
-            # depends on the producer and its generation inputs.
+            # Delivered speech is witnessed by its acknowledgement. Other
+            # outputs normally depend on the generation inputs. If recovery
+            # discarded those inputs, reading a retained observation must
+            # never pull the abandoned branch back into accepted history.
             observed_publications: dict[str, str] = {}  # pm-lint: allow PM004 -- acknowledgement commit IDs by publication commit ID
             for item in self.causal_history.published_replies():
                 if item.acknowledgement_commit_id in self._live_transactions:
                     observed_publications[item.publication_commit_id] = item.acknowledgement_commit_id
                     producers[item.reply_id] = item.acknowledgement_commit_id
+                    publication = self.causal_history.transactions[item.publication_commit_id]
+                    if ((publication.authority is not None and publication.authority not in self._live_transactions)
+                            or any(key not in self._live_transactions for key in publication.dependencies)):
+                        for record_id in publication.created_ids:
+                            producers[record_id] = item.acknowledgement_commit_id
             dependencies = {producers[key] for key in inputs if key in producers}
             dependencies.update(observed_publications.get(key, key) for key in batch._input_commits)
             authority = producers.get(batch._authority)
@@ -1101,6 +1208,7 @@ class MemoryStore(RecordIndex):
                 transaction_id = f"{transaction_id}:branch:{uuid4().hex}"
             transaction = Transaction(
                 commit_id=transaction_id, thread_name=batch.thread_name, sequence=max((item.sequence for item in self.causal_history.transactions.values()), default=0) + 1,
+                subtick=subtick,
                 input_ids=tuple(sorted(inputs)), dependencies=tuple(sorted(dependencies)),
                 created_ids=tuple(batch._new), superseded_ids=tuple(batch._superseded),
                 tombstone_ids=tuple(key for key, record in batch._new.items() if record.tombstone),
@@ -1181,14 +1289,36 @@ class MemoryStore(RecordIndex):
             self._raw_cycles = raw_cycles
             self._raw_commits = raw_commits
             self._live_transactions.add(transaction_id)
+            self._subticks.observe(transaction)
+            for record_id in transaction.created_ids:
+                self._producer_sequences[record_id] = transaction.sequence
+            if lifecycle_ids:
+                # Older snapshots keep their exact delivery boundary.
+                self._lifecycle_sequences = self._lifecycle_sequences.copy()
+                for record_id in lifecycle_ids:
+                    self._lifecycle_sequences[record_id] = transaction.sequence
             if not isinstance(self._visible_history, RecordMembership):
                 self._visible_history = {**self._visible_history, **batch._new, **{key: records[key] for key in batch._lifecycle}}
             self.applied_commits = {**self.applied_commits, batch.commit_id: receipt}
             batch._closed = True
+            self.embedding_index.visual.enqueue(records[key] for key in receipt.added_ids if key in records)
             import logging
             logging.getLogger(__name__).debug("Memory commit id=%s tick=%s added=%s updated=%s", receipt.commit_id,
                                               receipt.tick_id, len(receipt.added_ids), len(receipt.updated_ids))
             return receipt
+
+    def _retain_caption(self, record: RecordBase) -> None:
+        """Only reuse model descriptions of identical bytes. Keep the new frame's provenance."""
+        media = metadata_media(record.metadata)
+        changed = False
+        for image in media.images:
+            caption = self._model_captions.get(image.sha256)
+            if caption and not image.alt_text:
+                image.alt_text = caption
+                image.alt_text_source = "model"
+                changed = True
+        if changed:
+            record.metadata[MEDIA_KEY] = media.model_dump(mode="json")  # pm-lint: allow PM007 -- persisted media document
 
     def find_image(self, image_id: str) -> RecordImage | None:
         """Return the image with this id from the newest accepted record that holds it.
@@ -1204,6 +1334,8 @@ class MemoryStore(RecordIndex):
                     continue
                 for image in metadata_media(metadata).images:
                     if image.id == image_id:
+                        if image.sha256 and image.alt_text and image.alt_text_source == "model":
+                            self._model_captions[image.sha256] = image.alt_text
                         return image
         return None
 
@@ -1246,12 +1378,14 @@ class MemoryStore(RecordIndex):
                 for image in media.images:
                     if image.id == image_id and not image.alt_text:
                         image.alt_text, image.alt_text_source = alt_text, source
+                        if source == "model" and image.sha256:
+                            self._model_captions[image.sha256] = alt_text
                         hit = True
                 if hit:
                     object.__setattr__(record, "metadata", {**record.metadata, MEDIA_KEY: media.model_dump(mode="json")})
                     freeze_record(record)
                     if isinstance(self._history, RecordMembership):
-                        with closing(sqlite3.connect(self._history.path)) as db, db:
+                        with closing(open_ghost_database(self._history.path)) as db, db:
                             payload, = db.execute("select payload from knoxels where id=?", (record_id,)).fetchone()
                             data = json.loads(payload)
                             for image_row in data["data"]["metadata"][MEDIA_KEY]["images"]:
@@ -1285,7 +1419,7 @@ class MemoryStore(RecordIndex):
                 if dependency.current_head:
                     return False
                 current = self._visible_history.get(key)
-            return current is not None and source_fingerprint(current) == dependency.fingerprint
+            return current is not None and dependency.matches(current)
 
     def get_knoxel_by_id(self, knoxel_id: int) -> RecordBase | None:
         """Return a live head or an exact historical record, and guard the read."""

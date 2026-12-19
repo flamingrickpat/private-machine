@@ -27,6 +27,10 @@ from workflows.public_speech.context_trace import ContextPlanningTrace, ContextL
 from workflows.public_speech.public_context import order_dialogue
 
 from pm import vclock
+from pm.context_render.window import (
+    ShardContextRequest, ShardContextWindow, WindowIdentities,
+    native_private_feature, private_thought_text, public_line,
+)
 
 from array import array
 from collections.abc import Mapping, Sequence
@@ -43,6 +47,7 @@ from pm.records.base import RecordBase
 from pm.records.memory_records import ActionSchemaRecord, Feature
 from pm.memory.context_plan import Focus, PlanSpec, WeightedFocusText, WeightedFocusVector, plan_context
 from pm.memory.temporal_context import TemporalHistoryInput, TemporalHistoryItem
+from pm.memory.observations import CameraContinuity, VisualQuery, plan_observations
 from pm.memory.cluster_membership import ClusterMembership, is_episode_cluster
 from pm.records.memory_records import MemoryClusterRecord
 from pm.records.enums import FeatureType, ClusterType
@@ -51,14 +56,14 @@ from pm.context_render.memory_tool import render_memory_record, MemoryRecordRend
 from pm.context_render.tokens import text_tokens
 from pm.memory.retrieval import candidate, memory_kind, record_text, scoped_records, utc_time
 from pm.memory.evidence import evidence_role
-from workflows.public_speech.public_context import DialogueTurn, EvidenceItem
+from workflows.public_speech.public_context import DialogueTurn, EvidenceItem, ShardStoryLine
+from workflows.public_speech.utterances import public_utterance
 
 if TYPE_CHECKING:
     from pm.memory.embeddings import EmbeddingService
     from pm.memory.snapshot import Snapshot
 
 PLANS_FILE = Path(__file__).resolve().parent / "context_plans.yaml"
-THOUGHT_TYPES = {"Thought", "InnerMonologue"}
 _ENCODING = tiktoken.get_encoding("o200k_base")
 
 
@@ -73,6 +78,10 @@ class FocusInput(BaseModel):
     exclude_ids: list[int] = Field(default_factory=list[int])
     current_ids: tuple[int, ...] = ()
     selected_action_id: int | None = None
+    audience: ShardContextRequest | None = None
+    camera: CameraContinuity | None = None
+    permitted_runs: frozenset[str] | None = None
+    outcome_ids: tuple[int, ...] = ()
 
 
 class PlannedContext(BaseModel):
@@ -87,7 +96,11 @@ class PlannedContext(BaseModel):
 
     dialogue: list[DialogueTurn] = Field(default_factory=list[DialogueTurn])
     evidence: list[EvidenceItem] = Field(default_factory=list[EvidenceItem])
+    observations: tuple[EvidenceItem, ...] | None = None
     story: str = ""
+    story_ids: tuple[int, ...] = ()
+    shard_lines: tuple[ShardStoryLine, ...] = ()
+    shard_window: ShardContextWindow | None = None
     trace: ContextPlanningTrace = Field(default_factory=ContextPlanningTrace)
     temporal_history: TemporalHistoryInput | None = None
 
@@ -118,14 +131,6 @@ def _scopes(view: Snapshot, ids: Sequence[int]) -> set[tuple[int, str]]:
     return scopes or {(-1, "in_world")}
 
 
-def _turn(view: Snapshot, key: int, record: RecordBase) -> DialogueTurn:
-    """Render one record as a transcript line, marked as speech or thought."""
-    kind = "thought" if isinstance(record, Feature) and record.feature_type.value in THOUGHT_TYPES else "speech"
-    speaker = record.source if isinstance(record, Feature) else "unknown"
-    return DialogueTurn(speaker=speaker, text=" ".join(record.content.split()), knoxel_id=key,
-                        timestamp=record.timestamp_world_begin.isoformat(), kind=kind)
-
-
 class EmbeddedFocus(NamedTuple):
     """The existing weighted vector contract and its named trace boundary."""
 
@@ -143,7 +148,7 @@ async def _embed_focus(
         return EmbeddedFocus([], SemanticContextTrace(status="disabled"))
     vectors: list[WeightedFocusVector] = []
     for query in queries:
-        vector = await embeddings.embed(query.text, cancel=cancel)
+        vector = await embeddings.query_vector(query.text, cancel=cancel)
         vectors.append(WeightedFocusVector(weight=query.weight, vector=vector))
     return EmbeddedFocus(vectors, SemanticContextTrace(status="ready", model=embeddings.config.model))
 
@@ -176,6 +181,7 @@ def freeze_temporal_history(view: Snapshot, records: dict[int, RecordBase], focu
         if record_id in focus.current_ids:
             continue
         covered_feature_ids: tuple[int, ...] = ()
+        public_dialogue = False
         if isinstance(record, Feature):
             if not record.causal:
                 continue
@@ -185,10 +191,18 @@ def freeze_temporal_history(view: Snapshot, records: dict[int, RecordBase], focu
             source = record.override_source or ""
             if not source and record.entity_id in view.revisions:
                 source = view.get(record.entity_id).content
+            if record.feature_type == FeatureType.Dialogue:
+                utterance = public_utterance(view, record)
+                if utterance is not None:
+                    public_dialogue = True
+                    source = utterance.speaker
             content = record.content if record.feature_type == FeatureType.Dialogue else render_memory_record(
                 record, MemoryRecordRenderSettings(include_identity=False))
             if memory_kind(record) == "internal_state":
                 content = record_text(record)
+            if record.feature_type == FeatureType.InnerMonologue:
+                companion = focus.audience.companion_name if focus.audience is not None else record.source
+                content = private_thought_text(record, companion)
             evidence_ids = referenced_ids(record)
         elif isinstance(record, MemoryClusterRecord) and (
                 record.cluster_type == ClusterType.Temporal or is_episode_cluster(record)):
@@ -221,7 +235,7 @@ def freeze_temporal_history(view: Snapshot, records: dict[int, RecordBase], focu
         items.append(TemporalHistoryItem(record_id=record_id, started_at=utc_time(record.timestamp_world_begin),
             ended_at=utc_time(record.timestamp_world_end), kind=kind, level=level, content=content, source=source,
             feature_type=feature_type, evidence_role=evidence_role(view, record),
-            source_ids=tuple(sorted(evidence_ids)), covered_feature_ids=covered_feature_ids, relevance=relevance,
+            public_utterance=public_dialogue, source_ids=tuple(sorted(evidence_ids)), covered_feature_ids=covered_feature_ids, relevance=relevance,
             token_cost=max(1, text_tokens(content))))
     return TemporalHistoryInput(items=tuple(items))
 
@@ -241,6 +255,30 @@ async def plan_reply_context(view: Snapshot, plan_name: str, focus: FocusInput,
     # current stimuli establish which realities and frames may supply history.
     scope_ids = focus.current_ids or focus.exclude_ids
     records, _ = scoped_records(view, scopes=_scopes(view, scope_ids))
+    if focus.audience is not None:
+        # The lifetime catalog and the ranked lanes must honor the same
+        # addressee boundary as the transcript, including mixed summaries.
+        identities = WindowIdentities.from_view(view, focus.audience)
+        hidden: set[int] = set(focus.outcome_ids)
+        from workflows.main_cognition.run_outcomes import hidden_report
+        for key, record in records.items():
+            if hidden_report(record, focus.permitted_runs):
+                hidden.add(key)
+            if not isinstance(record, Feature):
+                continue
+            if record.feature_type == FeatureType.Dialogue:
+                if public_line(view, record, focus.audience, identities) is None:
+                    hidden.add(key)
+            elif record.feature_type in (FeatureType.InnerMonologue, FeatureType.Thought):
+                if (not focus.audience.visible(record)
+                        or not native_private_feature(record, focus.audience.companion_name, identities.companion_id)):
+                    hidden.add(key)
+        membership = ClusterMembership.from_snapshot(view)
+        for key, record in records.items():
+            if isinstance(record, MemoryClusterRecord) and not hidden.isdisjoint(membership.source_ids(record)):
+                hidden.add(key)
+        for key in hidden:
+            records.pop(key)
     from pm.llm.token_estimate import record_tokens
     token_costs = {key: record_tokens(record_text(record)) for key, record in records.items()}
     # The optimizer needs one entry per candidate and tolerates a missing vector,
@@ -257,32 +295,26 @@ async def plan_reply_context(view: Snapshot, plan_name: str, focus: FocusInput,
 
     queries = focus_queries(focus)
     embedded_focus = await _embed_focus(embeddings, queries, cancel)
-    temporal_history = freeze_temporal_history(view, records, focus, embedded_focus, vectors)
-    spec = spec.model_copy(deep=True)
-    spec.lanes = [lane for lane in spec.lanes if lane.name != "history"]
-    spec.priority = [name for name in spec.priority if name != "history"]
+    temporal_history = None
+    if any(lane.name == "history" for lane in spec.lanes):
+        temporal_history = freeze_temporal_history(view, records, focus, embedded_focus, vectors)
+        spec.lanes = [lane for lane in spec.lanes if lane.name != "history"]
+        spec.priority = [name for name in spec.priority if name != "history"]
     focus_model = Focus(texts=queries, vectors=embedded_focus.vectors, required_ids=focus.required_ids, exclude_ids=focus.exclude_ids)
     now = now or vclock.utcnow()
     plan = plan_context(records, spec, focus_model, vectors=vectors, token_costs=token_costs, now=now,
                         total_tokens=total_tokens)
     embedded = 0
-    dialogue_lanes = [lane for lane in spec.lanes if lane.select == "recent"]
-    dialogue_names = {lane.name for lane in dialogue_lanes}
-    dialogue = [_turn(view, key, records[key]) for lane in plan.lanes if lane.name in dialogue_names for key in lane.ids]
+    dialogue: list[DialogueTurn] = []
     evidence: list[EvidenceItem] = []
     for lane in plan.lanes:
-        if lane.name in dialogue_names:
-            continue
         for key in lane.ids:
             rec = records[key]
-            # A real spoken utterance belongs in the assistant dialogue, not as
-            # a memory artifact. Thoughts, summaries, facts, and narratives stay
-            # in evidence (the user turns). memory_kind separates them cleanly:
-            # only Dialogue features are "utterance"; Thought/InnerMonologue are
-            # "speculation" and never join the spoken transcript.
-            if memory_kind(rec) == "utterance":
-                dialogue.append(_turn(view, key, rec))
-                continue
+            if isinstance(rec, Feature):
+                utterance = public_utterance(view, rec)
+                if utterance is not None:
+                    dialogue.append(utterance)
+                    continue
             item = candidate(view, key, rec, score=lane.scores.get(key, 0.0))
             item.lane = lane.name
             evidence.append(item)
@@ -291,7 +323,16 @@ async def plan_reply_context(view: Snapshot, plan_name: str, focus: FocusInput,
         rounds=tuple(plan.rounds), lanes=tuple(ContextLaneTrace(name=lane.name, budget=lane.budget,
             used=lane.used, selected=len(lane.ids), candidates=lane.candidates, exhausted=lane.exhausted,
             competing=tuple(lane.competing[:4])) for lane in plan.lanes))
-    return PlannedContext(dialogue=dialogue, evidence=evidence, trace=trace, temporal_history=temporal_history)
+    result = PlannedContext(dialogue=dialogue, evidence=evidence, trace=trace, temporal_history=temporal_history)
+    if focus.audience is not None and view.embedding_index is not None and view.embedding_index.visual.profile:
+        # Reuse the planner's existing current-message vector. The writer
+        # and its reviewer receive this fixed selection across retries.
+        vector_index = 1 if focus.workspace.strip() and focus.current_message.strip() else 0
+        vector = embedded_focus.vectors[vector_index].vector if embedded_focus.vectors else []
+        result.observations = plan_observations(view, VisualQuery(
+            permitted=records.keys(), audience=focus.audience, text=focus.current_message, vector=vector,
+            selected=frozenset(item.knoxel_id for item in evidence), camera=focus.camera))
+    return result
 
 
 __all__ = ["FocusInput", "PlannedContext", "focus_queries", "load_plan", "plan_reply_context"]

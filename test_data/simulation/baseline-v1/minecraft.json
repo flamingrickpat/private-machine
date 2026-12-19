@@ -2,7 +2,8 @@
   "worlds": [
     {
       "scenario": "two-spamuels-minecraft",
-      "seed": 798112,
+      "seed": 8860404904505513277,
+      "spawn": {"x": -5, "y": 68, "z": 9},
       "bodies": [
         {
           "participant": "spamuel-1",
@@ -20,7 +21,8 @@
     },
     {
       "scenario": "jesse-spamuel-minecraft",
-      "seed": 798112,
+      "seed": 8860404904505513277,
+      "spawn": {"x": -5, "y": 68, "z": 9},
       "bodies": [
         {
           "participant": "primary",

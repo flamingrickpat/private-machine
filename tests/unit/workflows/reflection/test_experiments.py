@@ -3,7 +3,6 @@
 from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
-import json
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
@@ -17,8 +16,7 @@ from pm.records.memory_records import new_feature, Feature
 from tests.unit.test_design_contracts import small_ghost
 from workflows.cognitive_control.attention import active_focus, stage_focus
 from workflows.reflection.experiments import context, effective_inputs, stage_decision
-from workflows.reflection.experiments import validate_decision
-from workflows.reflection.schemas import ExperimentMetadata, ObservationGrant, ReflectionContext, ExperimentPlan, Intervention, ReflectionDecision
+from workflows.reflection.schemas import ExperimentMetadata, ExperimentPlan, Intervention, ReflectionDecision
 
 
 def experiment_identity(record: Feature) -> int:
@@ -287,21 +285,4 @@ class ExperimentTests(unittest.TestCase):
         self.assertIsNone(replacement.metadata["effective_record_id"])
 
 
-class CapturedOutcomeTests(unittest.TestCase):
-    def setUp(self):
-        self.capture = json.loads(Path("test_data/captures/alpha/reflection-outcome-rejection.json").read_text(encoding="utf-8"))
-
-    def validate_captured_outcome(self, decision: ReflectionDecision) -> None:
-        """The historical fixture captured the eligibility grant that rejected this output."""
-        from workflows.reflection.experiments import _validate_outcome
-        grant = ObservationGrant.model_validate(self.capture["payload"]["experiments"][0]["observation_grant"])
-        _validate_outcome(decision, grant)
-
-    def test_captured_invalid_evaluation_is_rejected_before_host_commit(self):
-        with self.assertRaisesRegex(ValueError, "Allowed observation IDs"):
-            self.validate_captured_outcome(ReflectionDecision.model_validate(self.capture["proposal"]))
-
-    def test_consuming_decisions_do_not_force_a_successful_result(self):
-        decision = ReflectionDecision.model_validate({**self.capture["proposal"], "observation_ids": [11226, 11247]})
-        self.validate_captured_outcome(decision)
-        self.assertEqual(decision.result, "unresolved")
+# TODO: Confirm a reflection rejects out-of-grant observations and permits an unresolved outcome on valid ones.

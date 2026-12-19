@@ -21,6 +21,7 @@ from typing import TypeVar
 from pm_workflows.python_role import RoleContext
 from pydantic import BaseModel, ValidationError
 
+from pm.utils.llm_validation import format_error
 from pm.constants import Sampler
 from pm.context_render.turns import Role, Turn
 from pm.llm.prompt_encoding import TurnInput, normalize_turns
@@ -67,7 +68,7 @@ def grounding_turn(work: CycleWork, *, emotion: bool, capabilities: bool = False
 
 
 def complete(context: RoleContext, messages: Sequence[TurnInput], schema: type[Result], *,
-             validation_context: BaseModel | None = None) -> Result:
+             validation_context: BaseModel | None = None, require_valid_json: bool = False) -> Result:
     """Call the model for one phase and return the validated answer.
 
     ``grounded`` inserts the private grounding turn at index ``grounding_at``
@@ -85,6 +86,7 @@ def complete(context: RoleContext, messages: Sequence[TurnInput], schema: type[R
     turns = normalize_turns(messages)
     session = role_model(context.runtime)
     return complete_json(session, turns, schema, validation_context=validation_context, cancel=session.cancel,
+                         require_valid_json=require_valid_json,
                          settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
 
 
@@ -112,9 +114,9 @@ def optional_answer(context: RoleContext, messages: Sequence[TurnInput], schema:
                     retained = schema.model_validate(remaining, context=validation_context)  # pm-lint: allow PM005 -- revalidate the retained external JSON
                 except ValidationError:
                     continue
-                logger.warning("Retained %s after omitting optional field %s: %s", schema.__name__, name, error)
+                logger.warning("Retained %s after omitting optional field %s: %s", schema.__name__, name, format_error(error))
                 return retained
-        logger.warning("Omitting %s for phase %s after validation: %s", schema.__name__, context.phase, error)
+        logger.warning("Omitting %s for phase %s after validation: %s", schema.__name__, context.phase, format_error(error))
         return None
 
 

@@ -1,0 +1,8 @@
+extends: compiler_authored_local.yaml
+sources:
+  optional_context:
+    rank:
+      inputs: [{kind: citation_prior, revision: reviewed-v1, weight: 0.25}]
+    explore: {kind: uniform_one, keep_top: 1, frame_cap: 3, seed: 7}
+    pack:
+      diversity: {kind: cluster, per_cluster_cap: 2, representative: selection}

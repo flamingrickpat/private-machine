@@ -125,21 +125,6 @@ class CodeletJobTemplateValues:
 
 
 @dataclass(frozen=True, slots=True)
-class CodeletConversionTemplateValues:
-    schema: Content | str
-    targets: Content | str
-
-    def field_value(self, name: str) -> Content | str | int | float:
-        match name:
-            case "schema":
-                return self.schema
-            case "targets":
-                return self.targets
-            case _:
-                raise KeyError(f"Unknown CodeletConversionTemplateValues field: {name}")
-
-
-@dataclass(frozen=True, slots=True)
 class CodeletSelectionTemplateValues:
     candidates: Content | str
     echoes: Content | str
@@ -158,7 +143,6 @@ class CodeletSelectionTemplateValues:
 class DecisionTemplateValues:
     part: Content | str
     stimuli: Content | str
-    affect: Content | str
     regulation_words: Content | str
     experience: Content | str
     impulses: Content | str
@@ -172,8 +156,6 @@ class DecisionTemplateValues:
                 return self.part
             case "stimuli":
                 return self.stimuli
-            case "affect":
-                return self.affect
             case "regulation_words":
                 return self.regulation_words
             case "experience":
@@ -191,33 +173,6 @@ class DecisionTemplateValues:
 
 
 @dataclass(frozen=True, slots=True)
-class InhibitionTemplateValues:
-    companion_name: Content | str
-    character: Content | str
-    situation: Content | str
-    stimuli: Content | str
-    proposals: Content | str
-    managed_runs: Content | str
-
-    def field_value(self, name: str) -> Content | str | int | float:
-        match name:
-            case "companion_name":
-                return self.companion_name
-            case "character":
-                return self.character
-            case "situation":
-                return self.situation
-            case "stimuli":
-                return self.stimuli
-            case "proposals":
-                return self.proposals
-            case "managed_runs":
-                return self.managed_runs
-            case _:
-                raise KeyError(f"Unknown InhibitionTemplateValues field: {name}")
-
-
-@dataclass(frozen=True, slots=True)
 class ExperienceTemplateValues:
     entered: Content | str
 
@@ -232,7 +187,6 @@ class ExperienceTemplateValues:
 @dataclass(frozen=True, slots=True)
 class GoalsTemplateValues:
     interval_review: Content | str
-    affect: Content | str
     regulation_words: Content | str
     current_goals: Content | str
     appraisal: Content | str
@@ -245,8 +199,6 @@ class GoalsTemplateValues:
         match name:
             case "interval_review":
                 return self.interval_review
-            case "affect":
-                return self.affect
             case "regulation_words":
                 return self.regulation_words
             case "current_goals":
@@ -263,30 +215,6 @@ class GoalsTemplateValues:
                 return self.deliberate_proposals
             case _:
                 raise KeyError(f"Unknown GoalsTemplateValues field: {name}")
-
-
-@dataclass(frozen=True, slots=True)
-class RetrievalTemplateValues:
-    state_summary: Content | str
-    appraisal_summary: Content | str
-    active_goals: Content | str
-    memory_candidates: Content | str
-    guidance: Content | str
-
-    def field_value(self, name: str) -> Content | str | int | float:
-        match name:
-            case "state_summary":
-                return self.state_summary
-            case "appraisal_summary":
-                return self.appraisal_summary
-            case "active_goals":
-                return self.active_goals
-            case "memory_candidates":
-                return self.memory_candidates
-            case "guidance":
-                return self.guidance
-            case _:
-                raise KeyError(f"Unknown RetrievalTemplateValues field: {name}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,27 +251,6 @@ class RouteTemplateValues:
                 return self.wait_default_seconds
             case _:
                 raise KeyError(f"Unknown RouteTemplateValues field: {name}")
-
-
-@dataclass(frozen=True, slots=True)
-class StructureTemplateValues:
-    view: Content | str
-    broadcasts: Content | str
-    max_structures: Content | str
-    targets: Content | str
-
-    def field_value(self, name: str) -> Content | str | int | float:
-        match name:
-            case "view":
-                return self.view
-            case "broadcasts":
-                return self.broadcasts
-            case "max_structures":
-                return self.max_structures
-            case "targets":
-                return self.targets
-            case _:
-                raise KeyError(f"Unknown StructureTemplateValues field: {name}")
 
 
 @dataclass(frozen=True, slots=True)

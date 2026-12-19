@@ -38,14 +38,14 @@ The default configuration is `config.yaml`.
 
 ```powershell
 uv run --locked python -m unittest tests.unit.dev.test_cognitive_evaluation tests.unit.pm.llm.test_http_retries -b
-uv run --locked python -m dev.work_items.a18b list
+uv run --locked python -m dev.work_items.alpha.a18b list
 uv run --locked python -m unittest tests.live.test_cognitive_evaluation.LiveA18BCalibrationTests -b
 ```
 
 Generate one selected conversation:
 
 ```powershell
-uv run --locked python -m dev.work_items.a18b run `
+uv run --locked python -m dev.work_items.alpha.a18b run `
   --case ordinary_project --out .runtime/alpha/NEW-a18b-ordinary --register
 ```
 
@@ -64,21 +64,21 @@ The gate uses the cache and prompt-log settings in its selected YAML.
 Read [runtime files and recovery](runtime-files.md) for the cache layout.
 Source-relative startup scripts and the read-only legacy cache keep their original resolved paths.
 `CASE/effective-config-origin.json` records the original and effective configuration hashes.
-[`dev.work_items.a18b.runner.case_config`][] owns this configuration projection.
+[`dev.work_items.alpha.a18b.runner.case_config`][] owns this configuration projection.
 Minecraft cases own the real server and MCP ports, reset the world, and stop their services afterward.
 Keep other Minecraft fixtures stopped while these cases run.
 
 Review frozen evidence after a reviewer change:
 
 ```powershell
-uv run --locked python -m dev.work_items.a18b review-saved `
+uv run --locked python -m dev.work_items.alpha.a18b review-saved `
   --source .runtime/alpha/PREVIOUS-a18b --out .runtime/alpha/NEW-a18b-review
 ```
 
 Inspect saved results without inference:
 
 ```powershell
-uv run --locked python -m dev.work_items.a18b show --out .runtime/alpha/NEW-a18b-review --problems
+uv run --locked python -m dev.work_items.alpha.a18b show --out .runtime/alpha/NEW-a18b-review --problems
 ```
 
 Open the printed `report.html` path.
@@ -166,7 +166,7 @@ Each pass uses a fresh call for each criterion.
 A call has one fixed criterion ID and exactly one judgment.
 Calls receive the original admissible evidence, never another call's judgments or summary.
 The host joins the exact results. A missing group leaves its panel incomplete.
-[`dev.work_items.a18b.constants`][] sets the shared 30,000-token input allowance for all test agents.
+[`dev.work_items.alpha.a18b.constants`][] sets the shared 30,000-token input allowance for all test agents.
 Larger future trajectories need explicit scene windows, not silent history truncation or an arbitrary context increase.
 At least 13 of 16 cases must meet nine criteria.
 At least 12 of the 14 normal cases must also meet that level.
@@ -204,7 +204,7 @@ Do not copy them into public reviewer packets.
 
 ## Code links
 
-See [`dev.work_items.a18b.runner.run_case`][], [`dev.work_items.a18b.cli.review_case`][],
-[`dev.work_items.a18b.policy.score_suite`][], [`dev.work_items.a18b.identity.saved_suite`][],
-[`dev.work_items.a18b.supervision.run_worker`][], [`dev.work_items.a18b.review.evaluate_panel`][],
-[`dev.work_items.a18b.review.input_budget`][], and [`dev.work_items.a18b.report.render`][].
+See [`dev.work_items.alpha.a18b.runner.run_case`][], [`dev.work_items.alpha.a18b.cli.review_case`][],
+[`dev.work_items.alpha.a18b.policy.score_suite`][], [`dev.work_items.alpha.a18b.identity.saved_suite`][],
+[`dev.work_items.alpha.a18b.supervision.run_worker`][], [`dev.work_items.alpha.a18b.review.evaluate_panel`][],
+[`dev.work_items.alpha.a18b.review.input_budget`][], and [`dev.work_items.alpha.a18b.report.render`][].

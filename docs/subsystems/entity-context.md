@@ -58,6 +58,9 @@ flowchart LR
 ```
 
 Early triage extracts immediate entity proposals alongside classification.
+The original dialogue preserves passing remarks and routine questions. Triage can propose
+no claims when a turn adds nothing useful for later interactions. Corrections, boundaries,
+commitments and availability changes still matter when expressed casually.
 The host supplies source fingerprints, clocks, observer identity, and parent identities from the frozen evidence.
 Cognitive control stages accepted entity receipts and classification in the same recovery-preserved batch.
 A deferred required immediate update keeps classification acceptance pending for refreshed evidence.

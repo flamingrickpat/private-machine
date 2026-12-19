@@ -7,8 +7,8 @@ accuracy or companion quality. Test discovery does not run live cases.
 from copy import deepcopy
 import unittest
 
-from dev.work_items.a18b.policy import score_suite
-from dev.work_items.a18b.runner import load_suite
+from dev.work_items.alpha.a18b.policy import score_suite
+from dev.work_items.alpha.a18b.runner import load_suite
 from tests.live import test_cognitive_evaluation as live_selection
 
 

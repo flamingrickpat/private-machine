@@ -1,0 +1,16 @@
+extends: compiler.yaml
+description: Retrieve earlier events that help interpret the incoming message.
+params:
+  embedding_weight: {type: float, default: 0.4, domain: {min: 0, max: 1}, tune: true}
+sources:
+  dialogue:
+    rank: &hybrid
+      # Each ranked source uses this fixed mix and limit before global packing.
+      candidate_cap: 10
+      rank_constant: 1
+      inputs:
+        - {kind: bm25, weight: 0.45}
+        - {kind: salience, weight: 0.55}
+        - {kind: embedding, prefilter: bm25, max_candidates: 24, weight: {param: embedding_weight}}
+  workspace:
+    rank: *hybrid

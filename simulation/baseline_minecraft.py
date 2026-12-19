@@ -16,9 +16,18 @@ class BodySetup(BaseModel):
     endpoint: str
 
 
+class WorldSpawn(BaseModel, frozen=True):
+    """Dry starting patch in the selected seed, in overworld block coordinates."""
+
+    x: int
+    y: int
+    z: int
+
+
 class WorldSetup(BaseModel):
     scenario: str
     seed: int
+    spawn: WorldSpawn | None = None
     bodies: list[BodySetup]
 
 

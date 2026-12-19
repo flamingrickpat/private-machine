@@ -1,12 +1,16 @@
 """Measure visible waiting time and provider-reported usage from saved run receipts."""
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime
 import math
 from pathlib import Path
+import sqlite3
 
 from pydantic import BaseModel
-from pm.host.cognition_profiler import ProfileEvent, SpanKind
+from pm.records.cognition_profile import ProfileEvent, SpanKind
 
 
 class PublicEvent(BaseModel):
@@ -18,6 +22,7 @@ class PublicEvent(BaseModel):
 
 class ConversationReceipt(BaseModel):
     timeline: list[PublicEvent]
+    created_at: datetime | None = None
 
 
 class EndpointReceipt(BaseModel):
@@ -52,6 +57,58 @@ class BaselineMetrics(BaseModel):
     worst_minecraft_tool_seconds: float | None
 
 
+def minecraft_spans(home: Path, pid: int, since: str) -> Iterator[ProfileEvent]:
+    """Read the process that served this participant. Archived attempts have per-PID streams."""
+    database = home / "ghost.db"
+    if database.is_file():
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            has_spans = db.execute("SELECT 1 FROM sqlite_master WHERE name='cognition_spans'").fetchone()
+            if has_spans:
+                rows = db.execute("""SELECT started,ended FROM cognition_spans WHERE process_id=?
+                    AND started ->> '$.wall_at' >= ? AND started ->> '$.evidence.kind'='minecraft'""", (pid,since))
+                for start,end in rows:
+                    yield ProfileEvent.model_validate_json(start)
+                    if end is not None:
+                        yield ProfileEvent.model_validate_json(end)
+    trace = home / "runtime/profile" / f"spans-{pid}.jsonl"
+    if trace.is_file():
+        with trace.open("rb") as stream:
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                span = ProfileEvent.model_validate_json(line)
+                if span.evidence.kind == SpanKind.Minecraft:
+                    yield span
+
+
+@dataclass(frozen=True, slots=True)
+class CallCost:
+    call_id: str
+    reported_usd: float | None
+
+
+def ghost_call_costs(home: Path, pid: int, since: str) -> Iterator[CallCost]:
+    """Attribute ghost receipts to this run's process, including older calls with a recorded workflow owner."""
+    database = home / "ghost.db"
+    if not database.is_file():
+        return
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "model_call_instances" not in tables:
+            return
+        columns = {name for name, in db.execute("SELECT name FROM pragma_table_info('model_call_instances')")}
+        process = "i.process_id" if "process_id" in columns else "NULL"
+        ownership = f"{process}=?1"
+        if "cognition_spans" in tables:
+            ownership += f""" OR ({process} IS NULL AND i.invocation != '' AND i.invocation IN (
+                SELECT started ->> '$.invocation_id' FROM cognition_spans WHERE process_id=?1))"""
+        rows = db.execute(f"""SELECT i.id,CASE WHEN i.status='cached' THEN 0
+            WHEN json_valid(i.response) THEN i.response ->> '$.usage.cost' END
+            FROM model_call_instances i WHERE i.started_at>=?2 AND ({ownership})""", (pid,since))
+        for key,cost in rows:
+            yield CallCost(call_id=key, reported_usd=cost)
+
+
 def measure_run(root: Path) -> BaselineMetrics:
     receipt = ConversationReceipt.model_validate_json((root / "state.json").read_bytes())
     waiting: dict[str, datetime] = {}  # pm-lint: allow PM004 -- pending wait by participant ID
@@ -73,6 +130,7 @@ def measure_run(root: Path) -> BaselineMetrics:
     tool_times: list[float] = []
     tool_failures = 0
     processed: set[Path] = set()
+    since = receipt.created_at.isoformat() if receipt.created_at is not None else ""
     for endpoint in sorted(root.glob("attempts/*/*-endpoint.json")):
         pid = EndpointReceipt.model_validate_json(endpoint.read_bytes()).pid
         participant = endpoint.name.removesuffix("-endpoint.json")
@@ -82,23 +140,17 @@ def measure_run(root: Path) -> BaselineMetrics:
         if ledger in processed:
             continue
         processed.add(ledger)
-        trace = home / "runtime/profile" / f"spans-{pid}.jsonl"
-        if trace.is_file():
-            with trace.open("rb") as stream:
-                for line in stream:
-                    if not line.endswith(b"\n"):
-                        break
-                    span = ProfileEvent.model_validate_json(line)
-                    if span.evidence.kind != SpanKind.Minecraft:
-                        continue
-                    if span.outcome == "started":
-                        tool_starts[span.span_id] = span.monotonic_ns
-                    else:
-                        elapsed_ns = span.monotonic_ns - tool_starts.pop(span.span_id)
-                        tool_times.append(elapsed_ns / 1_000_000_000)
-                        if span.outcome != "finished" or span.evidence.tool_succeeded is False:
-                            tool_failures += 1
+        for span in minecraft_spans(home, pid, since):
+            if span.outcome == "started":
+                tool_starts[span.span_id] = span.monotonic_ns
+            else:
+                elapsed_ns = span.monotonic_ns - tool_starts.pop(span.span_id)
+                tool_times.append(elapsed_ns / 1_000_000_000)
+                if span.outcome != "finished" or span.evidence.tool_succeeded is False:
+                    tool_failures += 1
         if not ledger.is_file():
+            for measured in ghost_call_costs(home, pid, since):
+                costs[measured.call_id] = measured.reported_usd
             continue
         with ledger.open("rb") as stream:
             for line in stream:

@@ -13,13 +13,14 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 from typing import Self
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import yaml
 
 from pm.paths import REPO_ROOT
 from pm.utils.operating_system import OperatingSystem
-from simulation.baseline_minecraft import WorldSetup
+from simulation.baseline_minecraft import WorldSetup, WorldSpawn
 
 
 EXAMPLES = REPO_ROOT / "simulation/setup"
@@ -27,6 +28,24 @@ EXAMPLES = REPO_ROOT / "simulation/setup"
 
 class SetupError(ValueError):
     """An installation or local configuration needs an owner correction."""
+
+
+def publish_server_directory(staged: Path, server: Path) -> None:
+    """Let Windows release freshly copied files before publishing the installation.
+
+    Retry the rename alone for up to two seconds. A competing destination or
+    permanent access failure belongs to the caller.
+    """
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            staged.rename(server)
+            return
+        except PermissionError as error:
+            if (os.name != "nt" or error.winerror not in {5, 32, 33}
+                    or server.exists() or time.monotonic() >= deadline):
+                raise
+            time.sleep(0.1)
 
 
 class Settings(BaseModel):
@@ -72,6 +91,7 @@ class ServiceReceipt(BaseModel):
 
     world: Path
     seed: int
+    spawn: WorldSpawn | None = None
     game_port: int
     rcon_port: int
     server_pid: int
@@ -104,11 +124,11 @@ class PortReservation:
     port: int
 
     @classmethod
-    def available(cls) -> PortReservation:
+    def available(cls, port: int = 0) -> PortReservation:
         listener = socket.socket()
         try:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            listener.bind(("0.0.0.0", 0))
+            listener.bind(("0.0.0.0", port))
             return cls(listener, listener.getsockname()[1])
         except BaseException:
             listener.close()
@@ -196,14 +216,14 @@ class LocalWorld:
                     source = self.installation / name
                     if source.is_dir():
                         shutil.copytree(source, staged / name)
-                staged.rename(server)
+                publish_server_directory(staged, server)
         (server / "config").mkdir(exist_ok=True)
         for name in ("agentic_babymode.json", "pickup-range-server.json"):
             shutil.copyfile(self.root / name, server / "config" / name)
         return server
 
-    def reserve(self) -> PortReservation:
-        reservation = PortReservation.available()
+    def reserve(self, port: int = 0) -> PortReservation:
+        reservation = PortReservation.available(port)
         self.reservations.append(reservation)
         return reservation
 
@@ -220,11 +240,38 @@ class LocalWorld:
             if child.poll() is not None:
                 raise SetupError(f"Service exited with code {child.returncode}. Open {log}. Edit settings in {self.root}.")
 
+    def set_world_spawn(self, spawn: WorldSpawn, log: Path, deadline: float) -> None:
+        """Set a small starting patch on the new server before any player joins."""
+        console = self.children[0].stdin
+        if console is None:
+            raise SetupError(f"Fabric console unavailable while setting spawn. Open {log}.")
+        console.write(f"setworldspawn {spawn.x} {spawn.y} {spawn.z}\ngamerule spawnRadius 1\n")
+        console.flush()
+        confirmation = f"Set the world spawn point to {spawn.x}, {spawn.y}, {spawn.z} "
+        while True:
+            self.check_processes()
+            output = log.read_text(encoding="utf-8", errors="replace")
+            if confirmation in output and "Gamerule spawnRadius is now set to: 1" in output:
+                return
+            if time.monotonic() >= deadline:
+                raise SetupError(f"Fabric did not confirm spawn {spawn} and radius 1. Open {log}.")
+            time.sleep(0.1)
+
     def start(self) -> None:
         """Boot the copied server before starting each local MCP with its own body and viewer."""
         server = self.stage_server()
         server_path = self.root / "config_minecraft_server.yaml"
         settings = ServerSettings.read(server_path)
+        receipt_path = self.work_root / "services.json"
+        existing_world = (server / "simulation-world" / "level.dat").is_file()
+        previous_players: dict[str, PlayerService] = {}
+        if receipt_path.is_file():
+            previous = ServiceReceipt.model_validate_json(receipt_path.read_bytes())
+            previous_players = {player.participant: player for player in previous.players}
+            if existing_world:
+                # The saved level owns its seed and spawn even if the defaults changed.
+                self.layout.seed = previous.seed
+                self.layout.spawn = previous.spawn
         game, rcon = self.reserve(), self.reserve()
         password = secrets.token_hex(24)
         (server / "server.properties").write_text(self.properties(game.port, rcon.port, password), encoding="ascii")
@@ -239,11 +286,12 @@ class LocalWorld:
                 hashes[jar.name] = hashlib.file_digest(stream, "sha256").hexdigest()
         revision = subprocess.run(["git", "-C", str(self.checkout), "rev-parse", "HEAD"],
                                   capture_output=True, text=True)
-        receipt = ServiceReceipt(world=server / "simulation-world", seed=self.layout.seed, game_port=game.port,
+        receipt = ServiceReceipt(world=server / "simulation-world", seed=self.layout.seed, spawn=self.layout.spawn,
+                                 game_port=game.port,
                                  mcp_revision=revision.stdout.strip() if revision.returncode == 0 else None,
                                  rcon_port=rcon.port, server_pid=self.children[0].pid, mod_hashes=hashes)  # pm-lint: allow PM005 -- map of mod filenames to SHA-256
-        receipt_path = self.work_root / "services.json"
-        receipt.save(receipt_path)
+        if not previous_players:
+            receipt.save(receipt_path)
         print(f"Waiting for Fabric on port {game.port}. Server log: {log}", flush=True)
         deadline = time.monotonic() + settings.startup_timeout_seconds
         while "Done (" not in log.read_text(encoding="utf-8", errors="replace"):
@@ -251,10 +299,19 @@ class LocalWorld:
             if time.monotonic() >= deadline:
                 raise SetupError(f"Server startup timed out. Open {log}. Settings: {server_path}")
             time.sleep(0.5)
+        if not existing_world and self.layout.spawn is not None:
+            self.set_world_spawn(self.layout.spawn, log, deadline)
         body_path = self.root / "config_pm_minecraft.yaml"
         settings_body = BodySettings.read(body_path)
         for body in self.layout.bodies:
-            mcp, http, viewer = self.reserve(), self.reserve(), self.reserve()
+            previous_player = previous_players.get(body.participant)
+            mcp_port = 0
+            if previous_player is not None:
+                saved_port = urlsplit(previous_player.mcp_endpoint).port
+                if saved_port is None:
+                    raise SetupError(f"Missing MCP port in {receipt_path}")
+                mcp_port = saved_port
+            mcp, http, viewer = self.reserve(mcp_port), self.reserve(), self.reserve()
             home = self.work_root / "players" / body.participant
             home.mkdir(parents=True, exist_ok=True)
             env_path = home / "body.env"
@@ -281,7 +338,6 @@ class LocalWorld:
             receipt.players.append(PlayerService(participant=body.participant, username=body.username, home=home,
                                    mcp_endpoint=body.endpoint, body_port=http.port, viewer_port=viewer.port,
                                    process_id=self.children[-1].pid))
-            receipt.save(receipt_path)
             print(f"Waiting for {body.username} at {body.endpoint}. MCP log: {home / 'mcp.log'}", flush=True)
             deadline = time.monotonic() + settings.startup_timeout_seconds
             while True:
@@ -293,6 +349,8 @@ class LocalWorld:
                     if time.monotonic() >= deadline:
                         raise SetupError(f"MCP startup timed out. Open {home / 'mcp.log'}. Settings: {body_path}")
                     time.sleep(.5)
+
+        receipt.save(receipt_path)
 
     def record_run_setup(self, run_root: Path) -> None:
         """Keep the effective rules and port receipt in exported evidence. The RCON password stays local."""

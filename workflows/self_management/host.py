@@ -20,6 +20,7 @@ from pm.records.memory_records import ActionSchemaRecord
 from pm.records.enums import ActionType
 from pm.bus.envelopes import Envelope
 from workflows.self_management.schemas import ManagementAction, SelfManagementRequest, SelfManagementReport
+from workflows.main_cognition.schemas import change_request_id
 from workflows.public_speech.publication import exchange_record
 from pm.bus.envelopes import new_envelope
 from pm.runs.workflow_module import CognitiveWorkflow
@@ -62,14 +63,17 @@ class SelfManagement(CognitiveWorkflow):
         for envelope in batch:
             selected = ManagementAction.model_validate(envelope.payload)
             operation = selected.arguments.operation
-            body_update = operation == "update" and selected.arguments.expected_epoch is not None
-            if self.steward is None or envelope.target != self.module_id or (operation not in {"status", "terminate"} and not body_update):
+            body_revision = operation in {"update", "resume"} and selected.arguments.expected_epoch is not None
+            if self.steward is None or envelope.target != self.module_id or (operation not in {"status", "terminate"} and not body_revision):
                 super().handle_batch([envelope])
                 continue
             supervisor = self.steward.supervisor
             run_id = selected.arguments.run_id
             try:
-                if body_update:
+                if operation == "resume":
+                    receipt = supervisor.resume(run_id, instructions=selected.arguments.instructions,
+                                                request_id=selected.action_id, expected_epoch=selected.arguments.expected_epoch)
+                elif operation == "update":
                     receipt = supervisor.update(run_id, selected.arguments.instructions, request_id=selected.action_id,
                                                 expected_epoch=selected.arguments.expected_epoch, amend=True)
                 else:
@@ -156,8 +160,13 @@ class SelfManagement(CognitiveWorkflow):
             request.operation = args.operation.strip() or ("update" if args.run_id else "start")
             if request.operation == "start":
                 request.arguments = args.payload()
+        # Both start routes can inherit reply routing from a previous task.
+        # Its original wording would give Minecraft the old goal again.
+        if (request.operation == "start" and request.workflow_name == "minecraft"
+                and selected.inherits_workflow_correlation(request.workflow_name, envelope.correlation_id)):
+            original = None
         if request.operation == "update" and args.change_source_id is not None:
-            request.request_id = f"change:{request.run_id}:{args.change_source_id}"
+            request.request_id = change_request_id(request.run_id, args.change_source_id)
         request.arguments["_public_reply_requested"] = isinstance(action, ActionSchemaRecord) and action.action_type == ActionType.ToolCallAndReply
         request.arguments["_public_action_schema_id"] = action.id if action else None
         request.arguments["_public_original_request"] = original.content if original else ""

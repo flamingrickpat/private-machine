@@ -7,15 +7,10 @@ inventory hash. Repeating the request returns the original receipt instead of
 duplicating memories. A failed read or commit preserves the artifacts and
 leaves no partial accepted state.
 
-Screenshots use the shared record media (``pm.records.media``). A body
-episode stores every screenshot of its run as a :class:`RecordImage` in its
-metadata, with ``provenance.source="tool"``, the MCP server name, the tool
-name from the actor journal, the run id, and the artifact path. Its content
-ends with the tags of the newest ``BODY_EPISODE_TAGGED_IMAGES`` screenshots.
-The embedding path writes their alt text; prompts show them as real images
-under the last-N rule. ``evidence["images"]`` keeps the links to the source
-files (path, digest, image id), without base64. Base64 never enters
-``content``.
+The producer describes each episode's images in ``outbox/world.yaml``.
+This reader attaches all referenced files through shared record media,
+substituting content-addressed tags for the producer's selected paths.
+Image bytes never enter the episode text or its evidence links.
 """
 from __future__ import annotations
 
@@ -26,16 +21,18 @@ import hashlib
 import mimetypes
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, TypedDict
+
+from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 
 from pm.runs.run_receipt import ManagedRunReceipt
-from pm.constants import BODY_EPISODE_TAGGED_IMAGES, MINECRAFT_MCP_SERVER
+from pm.runs.visual_observation import published_observation
+from pm.constants import BODY_EPISODE_TAGGED_IMAGES
 from pm.records.media import MediaProvenance, RecordImage, attach_images, image_from_bytes, with_tags
 from pm.utils import yaml_util
-from workflows.minecraft_body.journal import read_actor_journal
 
 from pm.records.memory_records import Feature
-from pm.records.base import Provenance
+from pm.records.base import Provenance, RecordScope
 from pm.records.world_records import BodyEpisodeRecord, WorldObjectRecord, WorldPlaceRecord
 from pm.records.enums import FeatureType, InterlocusType, SourceKind
 
@@ -46,6 +43,46 @@ TEXT_SUFFIXES = frozenset({".md", ".txt", ".yaml", ".yml", ".json"})
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _TEXT_DIRECTORIES = ("outbox", "scratch")
 _IMAGE_DIRECTORIES = ("screenshots", "frames", "images")
+
+
+class TextArtifact(TypedDict):
+    """A saved report or observation from the run directory."""
+
+    path: str
+    text: str
+    sha256: str
+
+
+class ImageArtifact(TypedDict):
+    """Image in the inventory prior to conversion to shared record media."""
+
+    artifact_root: str
+    path: str
+    media_type: str
+    sha256: str
+    size: int
+    observed_at: float
+    base64: str
+
+
+class EpisodeArtifact(BaseModel):
+    """Portable episode with optional ordered captions keyed by relative image path.
+
+    An explicit empty selection keeps all files in memory without tagging any.
+    Older producers that omit the selection get the most recent images.
+    """
+
+    body_id: str = "body"
+    goal: str | None = None
+    outcome: str = "observed"
+    action_count: int = 0
+    content: str = ""
+    instruction_revision: int = Field(default=0, ge=0)
+    execution_epoch: int = Field(default=1, ge=1)
+    images: list[str] | None = None
+    image_labels: dict[str, str] | None = None  # pm-lint: allow PM004 -- selected captions by relative image path
+    image_sources: dict[str, MediaProvenance] = Field(default_factory=dict)  # pm-lint: allow PM004 -- media provenance by relative path
+    evidence: dict[str, JsonValue] = Field(default_factory=dict)  # pm-lint: allow PM004 -- producer-owned evidence by key
 
 
 @dataclass
@@ -97,10 +134,10 @@ class Consolidator:
             return self.clock.utc().timestamp()
         return self.clock.monotonic()
 
-    def inventory(self, artifact_path: str | Path) -> list[dict]:
+    def inventory(self, artifact_path: str | Path) -> list[TextArtifact]:
         """Return the real text artifacts with their content hashes."""
         root = Path(artifact_path)
-        items: list[dict] = []
+        items: list[TextArtifact] = []
         for directory in _TEXT_DIRECTORIES:
             base = root / directory
             if not base.is_dir():
@@ -118,10 +155,10 @@ class Consolidator:
                 })
         return items
 
-    def image_inventory(self, artifact_path: str | Path) -> list[dict]:
+    def image_inventory(self, artifact_path: str | Path) -> list[ImageArtifact]:
         """Return real image artifacts with media type, hash, and base64."""
         root = Path(artifact_path)
-        items: list[dict] = []
+        items: list[ImageArtifact] = []
         for directory in _IMAGE_DIRECTORIES:
             base = root / directory
             if not base.is_dir():
@@ -155,7 +192,7 @@ class Consolidator:
                 })
         return items
 
-    def _key(self, run_id: str, inventory: list[dict], images: list[dict]) -> str:
+    def _key(self, run_id: str, inventory: list[TextArtifact], images: list[ImageArtifact]) -> str:
         digest = hashlib.sha256(
             "\n".join(
                 [*(f"{item['path']}:{item['sha256']}" for item in inventory),
@@ -169,8 +206,8 @@ class Consolidator:
     def proposals(
         self,
         run_id: str,
-        inventory: list[dict],
-        images: list[dict] | None = None,
+        inventory: list[TextArtifact],
+        images: list[ImageArtifact] | None = None,
         root: Path | None = None,
     ) -> list[Any]:
         """Convert the inventory into typed knoxels. No model is involved.
@@ -186,10 +223,18 @@ class Consolidator:
                     "memory_kind": "artifact_report", "factual_promotion": False}
         proposals: list[Any] = []
 
+        with self.ghost.lock:
+            run = self.ghost.managed_runs.get(run_id)
+            active_epoch = run.get("execution_epoch", 1) if run is not None else 1
         report = by_path.get("outbox/report.yaml")
         from workflows.tool_call.consolidation import is_tool_call_report, tool_call_outcome
         if report is not None and root is not None and is_tool_call_report(self._parsed(report["text"])):
-            proposals.append(tool_call_outcome(run_id, report["text"], root))
+            # Resumed tool sessions retain the prior outbox. The report's
+            # content-addressed copies cannot prove when a camera call occurred.
+            published = frozenset(item["sha256"] for item in images
+                                  if published_observation(self.ghost, run_id, item["path"], item["sha256"]) is not None
+                                  or active_epoch > 1)
+            proposals.append(tool_call_outcome(run_id, report["text"], root, published_digests=published))
         elif report is not None:
             summary = self._report_summary(report["text"])
             proposals.append(Feature(
@@ -221,23 +266,24 @@ class Consolidator:
                 metadata={**metadata, "kind": "experience"},
             ))
 
-        proposals.extend(self._spatial_proposals(run_id, by_path, images))
+        world = by_path.get("outbox/world.yaml")
+        proposals.extend(self._spatial_proposals(run_id, world["text"] if world else None, images, active_epoch))
         return proposals
 
-    def _spatial_proposals(self, run_id: str, by_path: dict, images: list[dict]) -> list[Any]:
-        world = by_path.get("outbox/world.yaml")
-        if world is None and not images:
+    def _spatial_proposals(self, run_id: str, world_text: str | None, images: list[ImageArtifact],
+                           active_epoch: int) -> list[WorldPlaceRecord | WorldObjectRecord | BodyEpisodeRecord]:
+        if world_text is None and not images:
             return []
         data = {}
-        if world is not None:
+        if world_text is not None:
             try:
-                data = yaml_util.safe_load(world["text"]) or {}
+                data = yaml_util.safe_load(world_text) or {}
             except yaml_util.YAMLError:
                 data = {}
         if not isinstance(data, dict):
             data = {}
 
-        proposals: list[Any] = []
+        proposals: list[WorldPlaceRecord | WorldObjectRecord | BodyEpisodeRecord] = []
         for place in data.get("places", []) or []:
             proposals.append(WorldPlaceRecord(
                 content=str(place.get("content") or place.get("place_key") or "known place"),
@@ -262,80 +308,72 @@ class Consolidator:
             ))
 
         images_by_path = {item["path"]: item for item in images}
-        episodes = list(data.get("episodes", []) or [])
+        episodes = TypeAdapter(list[EpisodeArtifact]).validate_python(data.get("episodes") or [])
         if not episodes and images:
-            episodes = [{
-                "body_id": str(data.get("body_id", "body")),
-                "goal": str(data.get("goal", "")),
-                "outcome": str(data.get("outcome", "observed")),
-                "action_count": 0,
-                "images": [item["path"] for item in images],
-            }]
+            episodes = [EpisodeArtifact(
+                body_id=str(data.get("body_id", "body")),
+                goal=str(data.get("goal", "")),
+                outcome=str(data.get("outcome", "observed")),
+                images=[item["path"] for item in images],
+            )]
         for episode in episodes:
-            gameplay = episode.get("gameplay", {})
-            recent = gameplay.get("recent_outcomes", [])
-            failures = [row for row in recent if row.get("unsuccessful")]
-            consequence = (f" Retained {gameplay.get('outcome_count', 0)} gameplay outcomes."
-                           f" Latest failure: {failures[-1].get('reason')}." if failures else "")
-            if gameplay.get("recovery"):
-                consequence += f" Recovery remains active: {gameplay['recovery']['causes']}."
-            attached = [
-                self._image_evidence(images_by_path[path])
-                for path in (episode.get("images") or [])
-                if path in images_by_path
-            ]
-            if not attached and images:
-                attached = [self._image_evidence(item) for item in images]
-            media = self._record_images(run_id, [images_by_path[item["source_artifact"]] for item in attached])
-            metadata = {"run_id": run_id, "kind": "episode"}
-            tags = attach_images(metadata, media)[-BODY_EPISODE_TAGGED_IMAGES:] if media else []
-            for item, image in zip(attached, media):
-                item["image_id"] = image.id
-            proposals.append(BodyEpisodeRecord(
-                content=with_tags(self._clip(
-                    f"Body episode for {episode.get('body_id', 'body')}: "
-                    f"{episode.get('outcome', 'observed')}. {episode.get('goal', '')}{consequence}"
-                ), tags),
-                body_id=str(episode.get("body_id", "body")),
-                goal=episode.get("goal"),
-                outcome=str(episode.get("outcome", "unknown")),
-                action_count=int(episode.get("action_count", 0)),
-                evidence={"images": attached, "run_id": run_id, "gameplay": episode.get("gameplay", {})},
-                metadata=metadata,
-            ))
+            paths = episode.images or list(images_by_path)
+            attached: list[dict[str, JsonValue]] = []  # pm-lint: allow PM004 -- durable per-file evidence links
+            media: list[RecordImage] = []
+            retained_paths: list[str] = []
+            for path in paths:
+                item = images_by_path[path]
+                # The live record owns the timestamp and pixels. A finished
+                # task links that exact occurrence without making it look new.
+                observation_id = published_observation(self.ghost, run_id, path, item["sha256"])
+                if observation_id is not None:
+                    attached.append({  # pm-lint: allow PM005 -- portable link to the original observation
+                        "media_type": item["media_type"], "source_artifact": path,
+                        "sha256": item["sha256"], "observation_id": observation_id,
+                    })
+                    continue
+                if active_epoch > 1 and (episode.execution_epoch != active_epoch or path not in (episode.image_labels or ())):
+                    # Preserve the file reference. A retained folder or an old
+                    # world document cannot supply pixels for a fresh execution.
+                    attached.append({  # pm-lint: allow PM005 -- portable link to retained evidence
+                        "media_type": item["media_type"], "source_artifact": path, "sha256": item["sha256"],
+                    })
+                    continue
+                retained_paths.append(path)
+                source = episode.image_sources.get(path) or MediaProvenance(source="tool")
+                provenance = source.model_copy(update={"run_id": run_id, "artifact_path": path})  # pm-lint: allow PM005 -- actual artifact identity
+                image = image_from_bytes(base64.b64decode(item["base64"], validate=True), provenance=provenance)
+                media.append(image)
+                attached.append({  # pm-lint: allow PM005 -- persistent evidence without the image bytes
+                    "media_type": item["media_type"], "source_artifact": path,
+                    "sha256": item["sha256"], "observed_at": item["observed_at"], "image_id": image.id,
+                })
+            caption = episode.content or f"Body episode for {episode.body_id}: {episode.outcome}. {episode.goal or ''}"
+            record = BodyEpisodeRecord(
+                content=self._clip(caption),
+                body_id=episode.body_id,
+                goal=episode.goal,
+                outcome=episode.outcome,
+                action_count=episode.action_count,
+                evidence={**episode.evidence, "images": attached, "run_id": run_id},
+                metadata={"run_id": run_id, "kind": "episode", "instruction_revision": episode.instruction_revision,
+                          "execution_epoch": episode.execution_epoch},
+            )
+            # The same bytes can be observed twice. Preserve both file links
+            # while attributing shared pixels to the latest selected view.
+            preferred = {image.id: image for image in media
+                         if episode.image_labels is None or image.provenance.artifact_path in episode.image_labels}
+            ordered = [preferred.get(image.id, image) for image in media]
+            tags = attach_images(record.metadata, ordered) if ordered else []
+            if episode.image_labels is None:
+                lines = tags[-BODY_EPISODE_TAGGED_IMAGES:] if BODY_EPISODE_TAGGED_IMAGES else []
+            else:
+                tags_by_path = dict(zip(retained_paths, tags, strict=True))
+                lines = [f"{label} {tags_by_path[path]}".strip() for path, label in episode.image_labels.items()
+                         if path in tags_by_path]
+            record.content = with_tags(record.content, lines)
+            proposals.append(record)
         return proposals
-
-    def _image_evidence(self, item: dict) -> dict:
-        """Return the link from a record to one screenshot file. The pixels go to the record media."""
-        return {
-            "media_type": item["media_type"],
-            "source_artifact": item["path"],
-            "sha256": item["sha256"],
-            "observed_at": item["observed_at"],
-        }
-
-    @staticmethod
-    def _image_tools(root: Path) -> dict[str, str]:
-        """Map each screenshot path of the actor journal to the tool call that produced it.
-
-        The body gateway writes one result row per call, with the tool name
-        and the paths of its images. Files that no row names map to nothing.
-        """
-        return {frame["path"]: row["tool"] for row in read_actor_journal(root / "scratch" / "actor-journal.jsonl")
-                if row["event"] == "result" for frame in row["images"]}
-
-    def _record_images(self, run_id: str, items: list[dict]) -> list[RecordImage]:
-        """Return the screenshots as record images with tool provenance.
-
-        The magic bytes decide the MIME type, so a WebP file that the gateway
-        named ``.jpg`` still gets ``image/webp``. Invalid image data raises
-        ValueError: a screenshot that is not an image is a body tool bug.
-        """
-        tools = self._image_tools(Path(items[0]["artifact_root"])) if items else {}
-        return [image_from_bytes(base64.b64decode(item["base64"]), provenance=MediaProvenance(
-                    source="tool", server=MINECRAFT_MCP_SERVER, tool=tools.get(item["path"], ""),
-                    run_id=run_id, artifact_path=item["path"]))
-                for item in items]
 
     @staticmethod
     def _parsed(text: str) -> object:
@@ -371,7 +409,7 @@ class Consolidator:
         artifact_path: str | Path,
         *,
         source_event_ids: list[int] | None = None,
-    ) -> dict:
+    ) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- JSON receipt returned to the workflow
         """Commit one evidence-backed consolidation, or reuse its receipt."""
         inventory = self.inventory(artifact_path)
         images = self.image_inventory(artifact_path)
@@ -383,12 +421,15 @@ class Consolidator:
 
         batch = self.ghost.begin_batch(f"consolidation:{key}", new_tick=True)
         batch.guard_consolidation_run(run_id)
-        # Artifact memories inherit the action that authorized the managed run.
+        # A dependency records causality. Each record must separately inherit
+        # the reality and frame of the action that authorized the run.
+        authority_scope: RecordScope | None = None
         with self.ghost.lock:
             run_row = self.ghost.managed_runs.get(run_id)
             if run_row is not None:
                 run = ManagedRunReceipt.from_dict(run_row)
                 if run.authority_record_id is not None:
+                    authority_scope = batch.view().get(run.authority_record_id).scope
                     batch.depend_on(source_event_ids or [], authority=run.authority_record_id,
                                     manifest={"operation": "consolidate_artifacts", "run_id": run_id})
                     batch.depend_on_commits([run.causal_commit_id])
@@ -398,6 +439,8 @@ class Consolidator:
         memory_ids: list[int] = []
         memory_keys: list[str] = []
         for proposal in proposals:
+            if authority_scope is not None:
+                proposal.scope = authority_scope
             kind = proposal.metadata.get("kind", "")
             paths = {"outcome": ["outbox/report.yaml"], "observation": ["scratch/observations.md"],
                      "experience": ["scratch/result.md"], "place": ["outbox/world.yaml"],
@@ -406,6 +449,8 @@ class Consolidator:
                        for item in inventory if item["path"] in paths]
             if kind == "episode":
                 sources.extend({"path": item["path"], "sha256": item["sha256"]} for item in images)
+                batch.depend_on(item["observation_id"] for item in proposal.evidence["images"]
+                                if "observation_id" in item)
             # Identity includes the typed payload and its exact artifact hashes.
             # Unchanged report and observation files survive progress snapshots
             # without producing another memory of the same material.
@@ -471,5 +516,6 @@ def build_consolidation_tools(consolidator: Consolidator) -> dict[str, Callable[
 __all__ = [
     "ConsolidationReceipt",
     "Consolidator",
+    "EpisodeArtifact",
     "build_consolidation_tools",
 ]

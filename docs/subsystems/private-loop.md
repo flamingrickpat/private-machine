@@ -12,7 +12,7 @@ The application binds its timer to nomination, shared attention selection, and b
 An unrelated ordinary message no longer discards a private step that is already calculating.
 Actual-store checks and recorded scenario replays cover storage, recovery, and that continuity boundary.
 They do not establish generated thought quality.
-The <a href="../../dev/work_items/beta-b05.md">B05 engineering record</a> contains current verification results and their limits.
+The <a href="../../dev/work_items/beta/beta-b05.md">B05 engineering record</a> contains current verification results and their limits.
 
 The canonical owner is [`workflows.inner_thought.host.PrivateThoughtLoop`][].
 The parent architecture is the [cognitive pipeline](cognition.md).
@@ -35,6 +35,13 @@ The parent manifest remains `workflows/inner_thought/inner_thought.workflow.md`.
 Its injected `run_private_inquiry` tool calls [`workflows.inner_thought.graph_execution.run_graph_opportunity`][].
 Child stages use the existing workflow kernel and configured model transport.
 Private stages receive a frozen read-only memory environment, without the public grounding block.
+
+### Other activities during a thought
+
+[Private preparation][workflows.inner_thought.host.PrivateThoughtLoop.prepare_input] captures recent attributed dialogue in the observer's reality and the body's latest available reading.
+The [shared allowance][pm.context_render.recent_experience.recent_experience] covers four items and 512 tokens, including attribution.
+Already offered candidates keep their own space. The private operation reads this same context across its steps, including repairs.
+A later message reaches the next opportunity. This passive context supplies no trigger, task authority or additional source for a citation.
 
 ## Execution flow
 
@@ -313,6 +320,8 @@ No attention decision grants public contact or external action authority.
 
 ## Noticing its own thinking
 
+The [activity summary][workflows.inner_thought.metacognition.thought_activity] uses the progress accepted by the inquiry host. Reading a source already supplied to the episode can help the character think, but it does not add new evidence. The original model claim remains available in the step for inspection.
+
 The companion can notice that its thinking is dwelling, without that noticing becoming the very dwelling it notices.
 The trigger policy reports a **repeated concern** when several recent steps return to one source without progress (`repeated_concern`, [`_repeated_source`][workflows.inner_thought.triggers._repeated_source]).
 Nomination and shared attention can then admit a noticing step: `rumination_notice` or `attention_drift_notice`.
@@ -432,7 +441,13 @@ A changed expectation target rejects that projection without refreshing its old 
 
 Both loops use the same keyed GWT map.
 The `slot_id` is `main` for main cognition and `inner` for private cognition.
-The private loop reads recent main turns and accepted mental state before execution.
+When [preparing a private request][workflows.inner_thought.host.PrivateThoughtLoop.prepare_input],
+the loop takes the frame and background feelings from the same visible main cycle.
+The displayed age counts world time since that appraisal. Thinking about the
+same concern for another minute makes the appraisal a minute older, even when
+the private loop has just sampled its [felt-state channels](#felt-state-channels).
+Before the first main appraisal, a character with imported history keeps the
+last imported feelings and their original age.
 It never writes the main workspace or changes accepted mental state directly.
 
 `begin_batch(new_tick=True)` reserves ticks under the store lock.

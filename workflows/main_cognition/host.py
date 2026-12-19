@@ -22,9 +22,10 @@ actions. This module is the canonical subsystem overview.
 
 **Inputs.** One bus batch of stimuli, plus the committed state that the batch
 was admitted against. The host materializes workflow questions and workflow
-events as ``WorldEvent`` records, resolves every stimulus against the frozen
-invocation view, retrieves memory candidates by embedding, and records the
-revisions it read.
+events as ``WorldEvent`` records. A managed receipt keeps its original record
+when a cycle is interrupted or the supervisor redelivers it. The host resolves
+each stimulus against the frozen invocation view, retrieves memory candidates
+by embedding, and records the revisions it read.
 
 **Execution boundary.** The application supplies one completion callable.
 :func:`build_main_cognition_tools` binds it as the ``llm_complete`` tool of
@@ -39,7 +40,10 @@ turn, and the cycle state in one batch. Original source meaning and current
 authority remain guarded; bookkeeping revisions alone can preserve meaning.
 Entity proposals use the shared staging owner at final acceptance. A stale
 entity parent produces an explicit deferred proposal while valid historical
-appraisal can commit. Current actions separately compare the entity meaning
+appraisal can commit. A compatible private expectation resolution keeps
+its own evidence and replaces only the redundant forecast write. Selected
+tool purposes can survive a first run binding. Outcome claims still need
+their original evidence. Current actions separately compare the entity meaning
 that governed their selection, including changes staged by this cycle.
 Conversational replies also compare the partner's conversation against the
 frozen input view. New partner input or a committed reply can obsolete a
@@ -66,11 +70,14 @@ lifecycle; the ``phases`` package holds the cognitive work of each phase.
 """
 from __future__ import annotations
 
+from pm.utils.llm_validation import format_error
 from workflows.cognitive_control.schemas import WaitRequest
 from contextlib import AbstractContextManager, nullcontext
 from pm.host.cognition_profiler import ProfileEvent, SpanEvidence, SpanKind
 
-from pm.memory.retrieval import RetrievalTrace
+from pm.memory.retrieval import MEMORY_TYPES, RecallPolicy, RecallSources, RetrievalTrace, candidate, scoped_records
+from pm.memory.conversation import conversation_context
+from pm.records.conversation import ConversationContext
 from pm.memory.reconsolidation.assessment import MemoryWorkReader
 
 from workflows.minecraft_body.capabilities import CapabilitySnapshotOwner
@@ -84,7 +91,7 @@ import json
 import threading
 import traceback
 from collections.abc import Iterable, Sequence, Mapping
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from dataclasses import dataclass
 from pm.host.application import Application
@@ -99,10 +106,13 @@ from typing import TYPE_CHECKING, Callable
 from pydantic import BaseModel, JsonValue, ValidationError
 
 from pm.bus.envelopes import Envelope, new_envelope, new_id
+from pm import shard_constants
+from pm.context_render.identity import capture_identity
+from pm.context_render.window import (
+    PublicLine, ShardContextCandidates, ShardContextRequest, native_private_feature,
+)
 from pm.constants import (
-    WORKSPACE_TAIL_TOKENS,
     CCQ_LENGTH, CSM_RECENT_DIALOGUE_TURNS, CYCLE_RETRY_DELAY_SECONDS, CYCLE_RETRY_MAX_DELAY_SECONDS,
-    WORKSPACE_TAIL_CANDIDATES,
 )
 from pm.llm.stage_model import LazyStageModel
 from pm.host.mcp_listeners import McpServerDescriptor
@@ -112,6 +122,9 @@ from pm.memory.dependencies import SourceDependency, capture_source
 from pm.llm.http_client import ModelError
 from pm.llm.prompt_encoding import TurnInput
 from pm.memory.snapshot import GhostCancelled, Snapshot
+from pm.memory.observations import ChoiceView, latest_screenshot
+from workflows.main_cognition.run_outcomes import include_outcomes, managed_history, partner_runs, recent_runs
+from pm.memory.read_scope import ReadScope
 from pm.memory.store import MemoryStore
 from pm.memory.write_batch import WriteBatch
 from pm.records.base import Provenance, RecordBase, RecordScope
@@ -132,6 +145,7 @@ from workflows.inference_settings import REASONING
 from workflows.main_cognition.action_request import partner_key, request_shards
 from workflows.main_cognition.catalogue import WorkflowCatalogue
 from workflows.main_cognition.codelet_agent import CodeletAgent
+from workflows.input_triage.schemas import InputSourcePayload
 from workflows.main_cognition.csm_view import record_view
 from workflows.main_cognition.cycle_work import CycleRequest, CycleWork, provisional_tick
 from workflows.main_cognition.experience import consolidate_cycle, update_beliefs
@@ -142,10 +156,13 @@ from workflows.main_cognition.entity_updates import (
 )
 from workflows.entity_context.owner import EntityContextOwner, active_claims
 from workflows.entity_context.projection import EntityContextChanged, project_entity_context, validate_entity_context
-from workflows.entity_context.schemas import EntityProjectionQuery, EntityUpdateResult
+from workflows.entity_context.schemas import EntityContextProposal, EntityProjectionQuery, EntityUpdateResult
 from workflows.main_cognition.expectations import SOURCE_REF as EXPECTATION_SOURCE
-from workflows.main_cognition.expectations import is_observed, offered_expectations
+from workflows.inner_thought.expectations import guard_effect, prediction_tick
+from workflows.main_cognition.expectations import concurrent_resolution, is_observed, offered_expectations
 from workflows.main_cognition.interval_review import build_interval_review
+from workflows.public_speech.speech_slip import STIMULUS_KIND as SLIP_STIMULUS, pending_slips
+from workflows.main_cognition.needs_history import capture_history, capture_purpose_source, guard_needs_record, review_versions
 from pm.llm.structured import ModelFormatError
 from pm.llm.completion import AnswerAttemptsExhausted
 from workflows.main_cognition.phases.codelets import RECOMMENDATION
@@ -160,8 +177,6 @@ from workflows.main_cognition.schemas import (
     ManagedRunView,
     MemoryCandidate,
     MentalProposal,
-    OpenExpectation,
-    PendingDispatch,
     RecordView,
     ShardStream,
     Stimulus,
@@ -171,9 +186,12 @@ from workflows.main_cognition.story_prefix import shard_label
 from workflows.main_cognition.cycle_commits import (
     active_goal_texts, active_intentions, apply_appraisal, apply_goal_changes,
 )
+from workflows.public_speech.minecraft_history import MinecraftHistorySelection, select_minecraft_history
 from workflows.public_speech.public_context import build_public_context
-from workflows.public_speech.dependencies import latest_partner_input
-from workflows.public_speech.situational_guidance import build_situational_guidance
+from workflows.public_speech.dependencies import (
+    PartnerFrontierChanged, capture_conversation_frontier, is_public_player_dialogue,
+)
+from workflows.public_speech.situational_guidance import SituationalGuidance, build_situational_guidance
 
 if TYPE_CHECKING:
     # The embedding service loads model configuration on first use. Import it
@@ -187,16 +205,12 @@ ACTION_BY_NAME = {member.value: member for member in ActionType}
 
 
 
-class WorkflowQuestionPayload(BaseModel):
-    """The payload of a ``workflow.question`` telemetry message."""
-
-    question: str = ""
-
-
 class WorkflowEventPayload(BaseModel):
-    """The payload fields of a ``workflow.event`` message that cognition reads."""
+    """Fields read from workflow telemetry. Only the supervisor supplies a durable event ID."""
 
     run_id: str = ""
+    event_id: str = ""
+    question: str = ""
     workflow_name: str = ""
     event: str = ""
     detail: str = ""
@@ -227,19 +241,16 @@ def dialogue_partner(feature: Feature, entity_ids: dict[str, int], user_entity_i
                      self_entity_id: int | None) -> int | None:
     """Return the entity that the companion talks with in one dialogue line.
 
-    Only a companion reply names an addressee (``addressee_entity_id``), so
-    a reply belongs to the entity that it answers. Another line belongs to
-    its speaker: ``feature.entity_id``, or the entity of the source name in
-    ``entity_ids`` (entity names and aliases). A line of the user, of the
-    companion without an addressee, or of an unknown speaker belongs to the
-    user, so dialogue without a partner stays in the user's shard.
+    Incoming messages can name the companion as listener. Only outgoing
+    messages are grouped by their listener. Archived outgoing messages
+    without a listener belong to the original user conversation.
     """
-    if feature.addressee_entity_id:
-        return int(feature.addressee_entity_id)
     speaker = feature.entity_id or (entity_ids[feature.source] if feature.source in entity_ids else 0)
-    if speaker and speaker not in {self_entity_id, user_entity_id}:
-        return int(speaker)
-    return user_entity_id
+    if speaker and speaker == self_entity_id:
+        return feature.addressee_entity_id or user_entity_id
+    if feature.addressee_entity_id and feature.addressee_entity_id != self_entity_id:
+        return None
+    return speaker or None
 
 
 def seconds_since_user_input(ghost: MemoryStore, exclude_ids: Iterable[int]) -> float | None:
@@ -345,7 +356,7 @@ class MainCogLoop(CognitiveWorkflow):
         self._focus_family_revisions: dict[int, int] = {}
         self._focus_source_revisions: dict[int, int] = {}
         self._batch_correlation = ""
-        self._memory_view = None
+        self._memory_view: Snapshot | None = None
         self._control_generation = 0
         self._private_only = False
         self._critical_interrupted = threading.Event()
@@ -406,8 +417,12 @@ class MainCogLoop(CognitiveWorkflow):
         # group correlation and action attribution on the latest message.
         batch = list(batch)
         user_positions = [index for index, item in enumerate(batch) if item.topic == "user.input"]
-        user_envelopes = sorted((batch[index] for index in user_positions),
-                                key=lambda item: KnoxelPayload.model_validate(item.payload).knoxel_id)
+        user_envelopes = [batch[index] for index in user_positions]
+        if len(user_envelopes) > 1:
+            ids = [InputSourcePayload.model_validate(item.payload).knoxel_id for item in user_envelopes]
+            order = self.ghost.snapshot(ids, capture=False)
+            ranked = sorted((order.commit_order(key), index) for index, key in enumerate(ids))
+            user_envelopes = [user_envelopes[index] for _, index in ranked]
         for index, envelope in zip(user_positions, user_envelopes, strict=True):
             batch[index] = envelope
         with self.ghost.lock:
@@ -486,7 +501,7 @@ class MainCogLoop(CognitiveWorkflow):
                 return
             except (ModelFormatError, ModelError) as error:
                 diagnostic = {"invocation_id": self.invocation_id, "error_type": type(error).__name__,
-                              "reason": str(error), "traceback": traceback.format_exc()}
+                              "reason": format_error(error), "traceback": traceback.format_exc()}
                 path = self.runtime_root / "kernel" / self.invocation_id / "model-output-rejection.json"
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(json.dumps(diagnostic, indent=2), encoding="utf-8")
@@ -497,7 +512,7 @@ class MainCogLoop(CognitiveWorkflow):
                     format_rejections += 1
                     assert self.stage_model is not None
                     if format_rejections >= self.stage_model.connection.io.validation_attempts:
-                        raise AnswerAttemptsExhausted("", str(error)) from error
+                        raise AnswerAttemptsExhausted("", "Main cognition exhausted its format retries.") from error
                 # No report reached publication. Retain the original input and
                 # its event records while the next invocation reads fresh state.
                 # A failed parallel call sets run_stop to join its siblings.
@@ -529,24 +544,11 @@ class MainCogLoop(CognitiveWorkflow):
             return list(self.workflow_catalogue)
         return self.workflow_catalogue_owner.options()
 
-    def partner_managed_runs(self, partner_entity_id: int | None, scope: RecordScope) -> list[ManagedRunView]:
+    def partner_managed_runs(self, partner_entity_id: int | None, scope: RecordScope,
+                             view: Snapshot | None = None) -> list[ManagedRunView]:
         """Project recent runs whose original dispatch names this partner."""
-        if partner_entity_id is None:
-            return []
-        runs: list[ManagedRunView] = []
-        for row in self.ghost.read_run_receipts().values():
-            authority_id = row["arguments"].get("_public_action_schema_id")
-            if not isinstance(authority_id, int):
-                continue
-            authority = self.ghost.get_knoxel_by_id(authority_id)
-            if not isinstance(authority, ActionSchemaRecord) or authority.scope != scope:
-                continue
-            request = PendingDispatch.model_validate(authority.metadata).dispatch_payload
-            if request.partner_entity_id == partner_entity_id:
-                runs.append(ManagedRunView.model_validate(row))
-        recent = runs[-16:]
-        active = [run for run in runs[:-16] if run.state in {"accepted", "running", "waiting_for_input"}]
-        return [*active, *recent]
+        selected = recent_runs(partner_runs(self.ghost, partner_entity_id, scope, view or self.ghost.snapshot(capture=False)))
+        return include_outcomes(view, selected, scope) if view is not None else selected
 
     def can_admit_routine_workflow(self, dispatch: ActionDispatch, partner_entity_id: int | None,
                                    scope: RecordScope) -> bool:
@@ -563,6 +565,8 @@ class MainCogLoop(CognitiveWorkflow):
             return False
         args = dispatch.arguments
         if {"parent_correlation", "request_id"}.intersection(args.model_extra or {}):
+            return False
+        if catalogue.dispatch_refusal(dispatch, []) is not None:
             return False
         if dispatch.workflow_name == "self_management":
             if args.operation not in {"status", "update", "terminate"} or not args.run_id:
@@ -588,7 +592,13 @@ class MainCogLoop(CognitiveWorkflow):
         A user message first goes through the query rewrite provider, when the
         application supplies one.
         """
-        frontier = max(((item.tick_id, item.sub_tick_id) for item in sources), default=None)
+        # A late auxiliary result keeps its original basis and turn number.
+        # Only the producer sequence orders it against a different basis.
+        # Host events created after capture can lie outside this frozen grant.
+        order = memory_view
+        if any(source.id not in memory_view.revisions for source in sources):
+            order = self.ghost.snapshot([source.id for source in sources], capture=False)
+        through_sequence = max((order.commit_order(source.id).sequence for source in sources), default=None)
         scopes = {(item.scope.reality_id, item.scope.frame.value) for item in sources} or None
         if self.embedding_config_path and self._embeddings is None:
             from pm.memory.embeddings import EmbeddingService
@@ -601,32 +611,23 @@ class MainCogLoop(CognitiveWorkflow):
             rewrite = QueryRewrite(query=original_query)
         retrieval = asyncio.run(self.ghost.retrieve_experiences(
             rewrite.query, self._embeddings, view=memory_view,
-            frontier=frontier, scopes=scopes, cancel=self.run_stop,
+            scopes=scopes, cancel=self.run_stop,
+            recall=RecallPolicy(current_event_ids=frozenset(item.knoxel_id for item in stimuli),
+                through_sequence=through_sequence,
+                observer_entity_id=self.ghost.get_entity_id(self.ghost.get_companion_name()),
+                event_evidence=rewrite.evidence_use == "event"),
         ))
         trace = retrieval.trace
         trace.original_query = original_query
         trace.query_rewrite = rewrite
-        matches = list(retrieval.matches)
-        if rewrite.evidence_use == "event":
-            from pm.memory.retrieval import evidence_role
-            selected_sources = {key for item in matches for key in item.source_ids if key in memory_view.revisions}
-            original_sources = {key for key in selected_sources
-                                if evidence_role(memory_view, memory_view.get(key)) in {"user_report", "runtime_event", "world_observation"}}
-            # An answer to a recall question cannot become event evidence for
-            # its repetition. Keep speech available for explicit speech recall.
-            rejected_ids = {item.knoxel_id for item in matches
-                            if item.evidence_role in {"companion_utterance", "intent", "imagined", "interpretation"}
-                            or item.evidence_role == "derived" and not original_sources.intersection(item.source_ids)}
-            matches = [item for item in matches if item.knoxel_id not in rejected_ids]
-            trace.speech_only_excluded_ids = tuple(sorted(rejected_ids))
-        return MainRetrieval(tuple(matches), trace)
+        return MainRetrieval(retrieval.matches, trace)
 
-    def prepare_input(self, batch: list[Envelope]) -> dict:
+    def prepare_input(self, batch: list[Envelope]) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- workflow envelope serialized from CycleRequest
         """Build the typed cycle request from the batch and committed state.
 
-        Side effects: event stimuli become new store records (see
-        ``_stimulus_from``). The method records the revisions that the cycle
-        read, so the commit can reject the cycle when one of them changed.
+        Each workflow receipt supplies one stimulus, even if a requeued
+        delivery and its replay meet in this batch. The method records the
+        revisions read by the cycle so a change can reject a stale commit.
         """
         if self._critical_interrupted.is_set():
             self.run_stop.set()
@@ -641,6 +642,8 @@ class MainCogLoop(CognitiveWorkflow):
         for envelope in batch:
             knoxel_id, text, kind = self._stimulus_from(envelope)
             if knoxel_id is None:
+                continue
+            if kind in {"workflow.event", "workflow.question"} and knoxel_id in self._stimulus_revisions:
                 continue
             source_name = envelope.source
             if envelope.topic == "workflow.event":
@@ -661,18 +664,31 @@ class MainCogLoop(CognitiveWorkflow):
             self._stimulus_dependencies[knoxel_id] = capture_source(source_view, knoxel_id, current_head=True)
             if not correlation:
                 correlation = envelope.correlation_id
-        self._stimulus_ids = [item.knoxel_id for item in stimuli]
         # A queued task event cannot take the cause of a newer user request.
         # Individual stimuli retain their own correlation for attribution.
         user_correlations = [item.correlation_id for item in stimuli if item.source == "user_input"]
         if user_correlations:
             correlation = user_correlations[-1]
         self._batch_correlation = correlation
-        sources = [memory_view.get_knoxel_by_id(item.knoxel_id) or self.ghost.get_knoxel_by_id(item.knoxel_id)
-                   for item in stimuli]
-        self_entity_id = self.ghost.get_entity_id(self.ghost.get_companion_name())
+        sources: list[RecordBase] = []
+        for item in stimuli:
+            record = memory_view.get_knoxel_by_id(item.knoxel_id) or self.ghost.get_knoxel_by_id(item.knoxel_id)
+            if record is None:
+                raise KeyError(f"Missing stimulus source {item.knoxel_id}.")
+            sources.append(record)
+        self_entity_id = memory_view.entity_id_for_content(self.ghost.get_companion_name(), include_aliases=True)
         for stimulus, source in zip(stimuli, sources, strict=True):
-            stimulus.entity_id = self._speaker_entity(stimulus, source, self_entity_id)
+            stimulus.entity_id = self._speaker_entity(stimulus, source, self_entity_id, memory_view)
+            stimulus.scope = source.scope
+        # A delivered slip can ride an ordinary cycle. It never wakes a worker,
+        # borrows an exchange correlation or asks anyone to answer a user again.
+        for cue, details in pending_slips(memory_view, {item.scope for item in sources} or {RecordScope()}):
+            stimuli.append(Stimulus(knoxel_id=cue.id, source="self", kind=SLIP_STIMULUS, text=cue.content,
+                                    entity_id=details.partner_entity_id, scope=cue.scope))
+            sources.append(cue)
+            self._stimulus_revisions[cue.id] = memory_view.revisions[cue.id]
+            self._stimulus_dependencies[cue.id] = capture_source(memory_view, cue.id, current_head=True)
+        self._stimulus_ids = [item.knoxel_id for item in stimuli]
         retrieved = self._retrieve(stimuli, memory_view, sources)
         matches = list(retrieved.matches)
         trace = retrieved.trace
@@ -698,7 +714,7 @@ class MainCogLoop(CognitiveWorkflow):
                 # Old generated records can predate validation at the producer.
                 # Preserve them as evidence and reject only their proposal.
                 self.bus.put(new_envelope(self.module_id, "telemetry", "mental.rejected", correlation,
-                    {"record_id": source.id, "reason": str(error)}))
+                    {"record_id": source.id, "reason": format_error(error)}))
                 continue
             if plan.disposition != "propose":
                 continue
@@ -713,7 +729,7 @@ class MainCogLoop(CognitiveWorkflow):
                 focus_proposals.append(FocusProposalRef(record_id=source.id, focus=advice))
         # Deliberate recall can introduce sources that a literal stimulus
         # query missed. They remain original, revisioned memory candidates.
-        focus_ids = set(focus.promote_ids + focus.reduce_ids) if focus is not None else set()
+        focus_ids: set[int] = set(focus.promote_ids + focus.reduce_ids) if focus is not None else set()
         focus_ids.update(reflection.source_ids)
         for item in mental_proposals:
             focus_ids.update(item.evidence_ids)
@@ -721,20 +737,22 @@ class MainCogLoop(CognitiveWorkflow):
             focus_ids.update(item.focus.promote_ids + item.focus.reduce_ids)
         self._focus_source_revisions = {}
         present = {item.knoxel_id for item in matches}
-        from pm.memory.retrieval import evidence_role, memory_kind
-        for key in sorted(focus_ids):
-            if key not in memory_view.revisions:
-                continue
-            record = memory_view.get(key)
+        for key in focus_ids.intersection(present):
             self._focus_source_revisions[key] = memory_view.revisions[key]
-            if key not in present:
-                matches.append(MemoryCandidate(knoxel_id=key, text=record.content,
-                    revision=memory_view.revisions[key], source_ids=[key],
-                    memory_kind=memory_kind(record), evidence_role=evidence_role(memory_view, record),
-                    reasons=["deliberate mental recall"]))
-        previous = next((state for state in reversed(self.ghost.read_cycles())
-                         if state.tick_id in memory_view.gwt_turns
-                         and memory_view.gwt_turns[state.tick_id].slot_id == "main"), None)
+        extra_focus = focus_ids.intersection(memory_view.all_knoxels).difference(present, self._stimulus_ids)
+        if extra_focus:
+            # Deliberate recall can add a missed record, but cannot undo the
+            # observer, scope, current-event or attribution restrictions.
+            scoped = scoped_records(memory_view, frontier=trace.frontier, through_sequence=trace.through_sequence,
+                scopes=set(trace.scopes) if trace.scopes is not None else None,
+                record_types=MEMORY_TYPES.union(memory_view.get(key).type.value for key in extra_focus))
+            RecallSources().filter(memory_view, scoped, RecallPolicy(current_event_ids=frozenset(self._stimulus_ids),
+                observer_entity_id=self_entity_id, event_evidence=trace.query_rewrite is not None
+                and trace.query_rewrite.evidence_use == "event"))
+            for key in sorted(extra_focus.intersection(scoped.records)):
+                self._focus_source_revisions[key] = memory_view.revisions[key]
+                matches.append(candidate(memory_view, key, scoped.records[key], reasons=["deliberate mental recall"]))
+        previous = self.ghost.latest_main_state(memory_view)
         # The appraise phase computes the EMA mental state from this history.
         # It reads the live store, like ``previous``: the cycle state and the
         # features that produced it come from the same committed ticks.
@@ -747,45 +765,113 @@ class MainCogLoop(CognitiveWorkflow):
                     key=lambda item: (item.timestamp_world_begin, item.id), default=None)
         capabilities = self.capability_owner.snapshot() if self.capability_owner is not None else None
         public = build_public_context(self.ghost, ActionRequest(stimuli=stimuli), capabilities=capabilities)
-        user_entity_id = self.ghost.get_entity_id(self.ghost.get_user_name())
+        user_entity_id = memory_view.entity_id_for_content(self.ghost.get_user_name(), include_aliases=True)
         keys = [group_key(item, CycleRequest(user_entity_id=user_entity_id)) for item in stimuli]
         group_entities = sorted({int(key.ref) for key in keys if key.kind == "entity"})
-        entity_names = {entity_id: self.ghost.get_entity_name(entity_id) or f"entity {entity_id}"
+        entity_names = {entity_id: memory_view.get_entity_name(entity_id)
                         for entity_id in group_entities}
         cycle_time = vclock.utcnow()
-        guidance_partners = list(dict.fromkeys([*group_entities, *([user_entity_id] if user_entity_id is not None else [])]))
+        # A self or workflow group can reach out to the configured user.
+        # An unrelated speaker alone gives no access to that relationship.
+        guidance_scopes: dict[int, list[RecordScope]] = {}  # pm-lint: allow PM004 -- scopes by actual group recipient
+        for key, source in zip(keys, sources, strict=True):
+            recipient = int(key.ref) if key.kind == "entity" else user_entity_id
+            if recipient is not None and source.scope not in guidance_scopes.get(recipient, ()):
+                guidance_scopes.setdefault(recipient, []).append(source.scope)
         situational_guidance = [build_situational_guidance(memory_view, as_of_utc=cycle_time,
             companion_name=self.ghost.get_companion_name(), user_name=self.ghost.get_user_name(),
             partner_entity_id=entity_id, supported_capabilities=self.ghost.ghost_config.supported_capabilities,
-            scopes=tuple(source.scope for stimulus, source in zip(stimuli, sources, strict=True)
-                         if stimulus.entity_id == entity_id) or (RecordScope(),))
-            for entity_id in guidance_partners]
-        open_expectations = self._open_expectations(memory_view)
+            scopes=tuple(scopes)) for entity_id, scopes in sorted(guidance_scopes.items())]
         # The previous accepted main state holds the review frontier. A cycle
         # that is not accepted leaves it unchanged, so the next one re-reads
         # the same interval.
         interval_review = build_interval_review(memory_view,
-            after_record_id=previous.interval_reviewed_through if previous is not None else None)
+            after_record_id=previous.interval_reviewed_through if previous is not None else None,
+            after_sequence=previous.interval_reviewed_sequence if previous is not None else None,
+            pending_action_ids=previous.interval_pending_action_ids if previous is not None else ())
         observed_stimulus_ids = self._observed_stimulus_ids(memory_view, stimuli, sources)
-        narrative_ids = self._narrative_ids(memory_view, [*([self_entity_id] if self_entity_id else []),
-                                                          *group_entities])
+        open_expectations = offered_expectations(memory_view, tuple(observed_stimulus_ids))
         known = [shard.key for shard in previous.workspace.all_shards()] if previous is not None else [SELF_SHARD]
         # The user's shard always gets a tail, so a reply to the user after a
         # thought or a workflow event still reads the latest dialogue.
         user_key = [ShardKey(kind="entity", ref=str(user_entity_id))] if user_entity_id is not None else []
+        window_request = ShardContextRequest(
+            companion_name=self.ghost.get_companion_name(), user_name=self.ghost.get_user_name(),
+            main_tick=previous.tick_id if previous is not None else None, as_of_utc=cycle_time,
+            scopes=tuple(dict.fromkeys(source.scope for source in sources)) or (RecordScope(),),
+            excluded_ids=frozenset(self._stimulus_ids))
+        candidates = ShardContextCandidates.read(memory_view, window_request)
+        window = candidates.capture()
+        screenshot = latest_screenshot(memory_view, window_request, capabilities.camera if capabilities else None)
+        # A speaker can appear through recall, a recent line or a retained
+        # workspace item even when the new stimulus concerns a different task.
+        recent_dialogue = [line.record_id for line in candidates.dialogue[-CSM_RECENT_DIALOGUE_TURNS:]]
+        relevant = {line.record_id for line in window.dialogue}
+        relevant.update(recent_dialogue)
+        relevant.update(item.knoxel_id for item in matches)
+        if previous is not None:
+            relevant.update(previous.csm.items)
+            relevant.update(previous.workspace.item_ids())
+        audiences = {key: set(scopes) for key, scopes in guidance_scopes.items()}
+        for line in candidates.dialogue:
+            if line.partner_id is not None and line.record_id in relevant:
+                audiences.setdefault(line.partner_id, set()).add(line.scope)
+        partner_identity_scopes = {key: tuple(scope for scope in window_request.scopes if scope in allowed)
+                                   for key, allowed in audiences.items()}
+        identity = capture_identity(memory_view, audience=window_request,
+            character_card=self.ghost.ghost_config.character_card_story,
+            partner_scopes=partner_identity_scopes)  # pm-lint: allow PM005 -- scopes indexed by partner ID
+        narrative_ids = identity.narrative_ids()
+        conversation_audience = window_request.model_copy(update={"excluded_ids": frozenset()})  # pm-lint: allow PM005 -- include current stimuli in the typed grant
+        conversations: list[ConversationContext] = []
+        for partner_id, partner_scopes in sorted(guidance_scopes.items()):
+            if len(partner_scopes) == 1:
+                conversations.append(conversation_context(memory_view, partner_entity_id=partner_id,
+                    scope=partner_scopes[0], audience=conversation_audience))
+        dialogue = candidates.dialogue
+        # Older cycles or an explicit recall can bring in a rejected branch
+        # independently of the current native tail. Apply the same boundary
+        # before any compiler can present it as a remembered thought.
+        eligible_dialogue = {line.record_id for line in dialogue}
+        inspected = {match.knoxel_id for match in matches}
+        if previous is not None:
+            inspected.update(previous.workspace.item_ids())
+            inspected.update(previous.csm.items)
+        excluded: set[int] = set()
+        for record_id in inspected:
+            record = memory_view.get(record_id)
+            if not isinstance(record, Feature):
+                continue
+            if record.feature_type == FeatureType.Dialogue and record_id not in eligible_dialogue:
+                excluded.add(record_id)
+            elif record.feature_type in (FeatureType.Thought, FeatureType.InnerMonologue):
+                if (not window_request.visible(record)
+                        or not native_private_feature(record, window_request.companion_name, self_entity_id)):
+                    excluded.add(record_id)
+        matches = [match for match in matches if match.knoxel_id not in excluded]
+        if previous is not None:
+            previous = deepcopy(previous)
+            for record_id in excluded:
+                previous.csm.items.pop(record_id, None)
+            for shard in previous.workspace.all_shards():
+                shard.items = [item for item in shard.items if item.record_id not in excluded]
         streams = self._streams(memory_view, list(dict.fromkeys([*known, *user_key, *keys])),
-                                user_entity_id, self_entity_id)
+                                window_request, dialogue)
         workspace_ids = ([*previous.workspace.item_ids(), *previous.workspace.tail_ids()]
                          if previous is not None else [])
-        extra = [*narrative_ids, *workspace_ids, *(key for stream in streams for key in stream.record_ids),
+        extra = [*window.source_ids, *narrative_ids, *workspace_ids, *(key for stream in streams for key in stream.record_ids),
                  *(int(item.id) for item in active_intentions(memory_view)[:8]),
                  *(item.record_id for item in open_expectations)]
         if world is not None:
             extra.append(world.id)
-        records, recent_dialogue = self._record_views(memory_view, sources, matches, previous, extra)
+        records = self._record_views(memory_view, sources, matches, previous, [*extra, *recent_dialogue])
+        for line in dialogue:
+            if line.record_id in records:
+                records[line.record_id].dialogue_partner_id = line.partner_id
+                if line.partner_id is not None and line.partner_id not in entity_names:
+                    entity_names[line.partner_id] = memory_view.get_entity_name(line.partner_id)
         add_entity_context_records(memory_view, records, situational_guidance)
         if previous is not None:
-            previous = deepcopy(previous)
             reserve_entity_context(previous.workspace, records, situational_guidance, tick=previous.tick_id)
         interaction_sources: list[int] = []
         task_sources: set[int] = set()
@@ -826,7 +912,18 @@ class MainCogLoop(CognitiveWorkflow):
         memory_work = None
         if any(option.name == "memory_reconsolidation" for option in available_workflows):
             memory_work = self.memory_work_reader.assess(memory_view, source_scopes, cycle_time)
+        runs = managed_history(self.ghost, memory_view)
+        histories: list[MinecraftHistorySelection] = []
+        for stimulus in stimuli:
+            if stimulus.source == "user_input" and stimulus.knoxel_id in memory_view.revisions:
+                allowed_runs = frozenset(run.run_id for run in runs if run.run_id and run.audience_id is not None
+                                         and run.audience_id == stimulus.entity_id and run.authority_scope == stimulus.scope)
+                history_selection = select_minecraft_history(memory_view, stimulus.knoxel_id, allowed_runs)
+                if history_selection is not None:
+                    histories.append(history_selection)
         request = CycleRequest(
+            minecraft_histories=tuple(histories),
+            conversations=tuple(conversations),
             images=tuple(captured_images[key] for key in sorted(captured_images)),
             interaction_source_ids=interaction_sources,
             workflow_request_source_ids=sorted(task_sources),
@@ -847,7 +944,7 @@ class MainCogLoop(CognitiveWorkflow):
                 and memory_view.gwt_turns[state.tick_id].slot_id == "main"
                 for source_id in state.claimed_ids()} & {item.knoxel_id for item in stimuli}),
             personality=PersonalityProfile.init_from_vector(self.ghost.ghost_config.personality_profile),
-            active_goals=active_goal_texts(self.ghost)[:8],
+            active_goals=active_goal_texts(memory_view)[:8],
             stimuli=stimuli,
             early_triage=control.triage_result([item.knoxel_id for item in stimuli if item.source == "user_input"])
                          if control is not None else None,
@@ -867,8 +964,7 @@ class MainCogLoop(CognitiveWorkflow):
             available_workflows=available_workflows,
             public_context=public,
             situational_guidance=situational_guidance,
-            managed_runs=[ManagedRunView.model_validate(run)
-                          for run in list(self.ghost.read_run_receipts().values())[-16:]],
+            managed_runs=include_outcomes(memory_view, recent_runs(runs)),
             stimulus_revisions=dict(self._stimulus_revisions),
             active_goal_records=[
                 GoalRecordView(knoxel_id=int(item.id), text=str(item.content),
@@ -881,15 +977,20 @@ class MainCogLoop(CognitiveWorkflow):
             records=records,
             recent_dialogue_ids=recent_dialogue,
             narrative_ids=narrative_ids,
+            identity=identity,
             streams=streams,
+            shard_window=window,
+            latest_screenshot=screenshot,
+            choice_view=ChoiceView.preview_of(memory_view, screenshot) if screenshot else None,
             open_expectations=open_expectations,
             observed_stimulus_ids=observed_stimulus_ids,
             interval_review=interval_review,
         )
+        request.needs_history = capture_history(request, memory_view, sources)
         return request.model_dump(mode="json")
 
     def _speaker_entity(self, stimulus: Stimulus, source: RecordBase,
-                        self_entity_id: int | None) -> int | None:
+                        self_entity_id: int | None, memory_view: Snapshot) -> int | None:
         """Return the entity that spoke a dialogue stimulus, or None.
 
         Only a dialogue stimulus (kind ``user.input``) has a speaker. The
@@ -905,12 +1006,8 @@ class MainCogLoop(CognitiveWorkflow):
             return EntityActionMetadata.model_validate(source.metadata).entity_action_reconsideration.request.partner_entity_id
         if stimulus.kind != "user.input":
             return None
-        entity_id = source.entity_id or self.ghost.get_entity_id(source.source)
+        entity_id = source.entity_id or memory_view.entity_id_for_content(source.source, include_aliases=True)
         return None if entity_id is None or entity_id == self_entity_id else int(entity_id)
-
-    def _open_expectations(self, memory_view: Snapshot) -> list[OpenExpectation]:
-        """Return the expectations this cycle checks (:func:`~workflows.main_cognition.expectations.offered_expectations`)."""
-        return offered_expectations(memory_view)
 
     def _observed_stimulus_ids(self, memory_view: Snapshot, stimuli: list[Stimulus],
                                sources: list[RecordBase]) -> list[int]:
@@ -927,36 +1024,15 @@ class MainCogLoop(CognitiveWorkflow):
                 observed.append(stimulus.knoxel_id)
         return observed
 
-    def _narrative_ids(self, memory_view: Snapshot, entity_ids: list[int]) -> list[int]:
-        """Return the newest narrative of each type for each entity in ``entity_ids``.
-
-        The store keeps every refined version of a narrative. The newest one
-        has the highest refinement tick, then the newest world time, then the
-        highest id. Only records of the frozen view count.
-        """
-        newest: dict[tuple[str, int], tuple[tuple[int, datetime, int], int]] = {}
-        with self.ghost.lock:
-            for record in self.ghost.all_narratives:
-                if record.entity_id not in entity_ids or record.id not in memory_view.revisions:
-                    continue
-                key = (record.narrative_type.value, record.entity_id)
-                rank = (record.last_refined_with_tick or -1, record.timestamp_world_begin, record.id)
-                if key not in newest or rank > newest[key][0]:
-                    newest[key] = (rank, record.id)
-        return [newest[key][1] for key in sorted(newest)]
-
-    def _streams(self, memory_view: Snapshot, keys: list[ShardKey], user_entity_id: int | None,
-                 self_entity_id: int | None) -> list[ShardStream]:
+    def _streams(self, memory_view: Snapshot, keys: list[ShardKey], request: ShardContextRequest,
+                 dialogue: tuple[PublicLine, ...]) -> list[ShardStream]:
         """Return the newest stream records of each shard, oldest first.
 
         - Self shard: the companion's thoughts and experiences (``Thought``,
           ``ExternalThought``, ``InnerMonologue``, and ``SubjectiveExperience``
           features).
-        - Entity shard: the dialogue with that entity
-          (:meth:`_dialogue_partner`). A line of another speaker belongs to
-          the speaker. A companion reply belongs to the entity that it
-          addresses. Lines without a known partner belong to the user, so old
-          dialogue stays in the user's shard.
+        - Entity shard: the partner's eligible dialogue from the same
+          capture as the shared public window, before the 2k limit.
         - Workflow shard: the ``WorldEvent`` features that the workflow
           reported.
 
@@ -965,29 +1041,32 @@ class MainCogLoop(CognitiveWorkflow):
         """
         inner = {FeatureType.Thought, FeatureType.ExternalThought, FeatureType.InnerMonologue,
                  FeatureType.SubjectiveExperience}
-        with self.ghost.lock:
-            features = sorted((item for item in self.ghost.all_features if item.id in memory_view.revisions),
-                              key=lambda item: (item.timestamp_world_begin, item.id))
-            names = {name: entity.id for entity in self.ghost.all_entities
-                     for name in [*entity.aliases, entity.content]}
-            partners = {item.id: dialogue_partner(item, names, user_entity_id, self_entity_id)
-                        for item in features if item.feature_type == FeatureType.Dialogue}
-        streams = []
-        for key in keys:
-            if key.kind == "self":
-                chosen = [item for item in features if item.feature_type in inner]
-            elif key.kind == "entity":
-                chosen = [item for item in features if item.id in partners and partners[item.id] == int(key.ref)]
-            else:
-                chosen = [item for item in features
-                          if item.feature_type == FeatureType.WorldEvent and item.source == key.ref]
-            streams.append(ShardStream(key=key, record_ids=[item.id for item in chosen[-WORKSPACE_TAIL_CANDIDATES:]]))
-        return streams
+        streams = {key: ShardStream(key=key, record_ids=[]) for key in keys}
+        for line in dialogue:
+            partner = ShardKey(kind="entity", ref=str(line.partner_id))
+            if partner in streams:
+                streams[partner].record_ids.append(line.record_id)
+        self_id = memory_view.entity_id_for_content(request.companion_name, include_aliases=True)
+        features = sorted((item for item in memory_view.features()
+                           if item.scope in request.scopes and item.timestamp_world_begin <= request.as_of_utc),
+                          key=lambda item: (item.timestamp_world_begin, item.id))
+        for item in features:
+            if item.feature_type in inner:
+                if not native_private_feature(item, request.companion_name, self_id):
+                    continue
+                streams[SELF_SHARD].record_ids.append(item.id)
+            elif item.feature_type == FeatureType.WorldEvent:
+                workflow = ShardKey(kind="workflow", ref=item.source)
+                if workflow in streams:
+                    streams[workflow].record_ids.append(item.id)
+        for stream in streams.values():
+            stream.record_ids = stream.record_ids[-shard_constants.WORKSPACE_TAIL_CANDIDATES:]
+        return list(streams.values())
 
     def _record_views(self, memory_view: Snapshot, sources: list[RecordBase], matches: list[MemoryCandidate],
                       previous: CycleState | None,
-                      extra_ids: list[int]) -> tuple[dict[int, RecordView], list[int]]:
-        """Return the record views that the CSM can hold, and the recent dialogue ids.
+                      extra_ids: list[int]) -> dict[int, RecordView]:  # pm-lint: allow PM004 -- views keyed by knoxel ID
+        """Return the record views that the CSM and its recent windows can hold.
 
         The views cover the records of the previous CSM, the stimuli, the
         last ``CSM_RECENT_DIALOGUE_TURNS`` dialogue turns before the stimuli,
@@ -1003,75 +1082,76 @@ class MainCogLoop(CognitiveWorkflow):
         hold copies of vectors they may never compare.
         """
         views = {source.id: record_view(source) for source in sources}
-        stimulus_ids = set(views)
-        with self.ghost.lock:
-            dialogue = sorted((item for item in self.ghost.all_features
-                               if item.feature_type == FeatureType.Dialogue and item.id in memory_view.revisions
-                               and item.id not in stimulus_ids),
-                              key=lambda item: (item.timestamp_world_begin, item.id))[-CSM_RECENT_DIALOGUE_TURNS:]
-        recent = [item.id for item in dialogue]
         held = list(previous.csm.items) if previous is not None else []
-        for key in [*recent, *held, *(item.knoxel_id for item in matches), *extra_ids]:
+        for key in [*held, *(item.knoxel_id for item in matches), *extra_ids]:
             if key not in views:
                 views[key] = record_view(memory_view.get(key))
-        return views, recent
+        return views  # pm-lint: allow PM005 -- views keyed by knoxel ID
 
-    def _stimulus_from(self, envelope: Envelope) -> tuple[int | None, str, str]:
-        """Resolve one envelope to ``(record id, text, kind)``.
+    def _workflow_record(self, envelope: Envelope, event: WorkflowEventPayload, content: str) -> int:
+        """Return the WorldEvent ID owned by a supervisor receipt or local delivery.
 
-        The record id is None when the envelope names no record. Workflow
-        questions and workflow events become new ``WorldEvent`` records, with
-        the store write as a side effect. Retrying a rejected cycle must reuse
-        those records, so the result is cached for the handled batch. The cache
-        does not survive restart.
+        A supervisor replay may have a new bus ID and delivery time. Its
+        append-only observation depends only on the persisted receipt, so it
+        survives recovery independently of the interrupted cycle's reads.
+        A local message without that authority keeps its provisional lifetime.
         """
-        cached = self._event_stimuli
-        if envelope.id in cached:
-            return cached[envelope.id]
-        if envelope.topic == "workflow.question" and envelope.kind == "telemetry":
-            question = WorkflowQuestionPayload.model_validate(envelope.payload).question.strip()
-            if not question:
-                return None, "", ""
-            feature = new_feature(
-                self.ghost, f"Workflow question from {envelope.source}: {question}",
-                FeatureType.WorldEvent, source=envelope.source or "workflow",
-                source_kind=SourceKind.Workflow,
-                metadata={"origin": "workflow.question", "correlation_id": envelope.correlation_id},
-            )
-            result = feature.id, question, "workflow.question"
-            self._event_stimuli = {**cached, envelope.id: result}
-            return result
-        if envelope.topic == "workflow.event" and envelope.kind == "telemetry":
-            event = WorkflowEventPayload.model_validate(envelope.payload)
-            run_id = event.run_id.strip()
-            state = event.event.strip()
-            if not run_id or not state:
-                return None, "", ""
-            # Keep progress detail and evidence so the cycle can judge the task.
-            detail = (event.detail or event.message).strip()
+        commit_id = (f"workflow-receipt:{event.event_id}" if event.event_id
+                     else f"workflow-delivery:{envelope.id}")
+        with self.ghost.lock:
+            receipt = self.ghost.applied_commits.get(commit_id)
+        if receipt is None:
             artifact = event.artifact_path.strip()
             # The Minecraft worker journals live progress. Its terminal hook
             # owns artifact consolidation after the final body checkpoint.
-            if artifact and event.workflow_name != "minecraft":
-                self.consolidator.consolidate(run_id, artifact)
-            text = f"Managed run {run_id} {state}"
-            if detail:
-                text += f": {detail}"
-            feature = new_feature(
-                self.ghost, text, FeatureType.WorldEvent, source=event.workflow_name or envelope.source or "workflow",
-                source_kind=SourceKind.Workflow,
-                metadata={
-                    "origin": "workflow.event",
-                    "correlation_id": envelope.correlation_id,
-                    "run_id": run_id,
-                    "event": state,
-                    "artifact_path": artifact,
-                    "evidence": dict(envelope.payload),
-                    "executed_at": event.executed_at or vclock.utcnow().isoformat(),
-                },
-            )
-            result = feature.id, text, "workflow.event"
-            self._event_stimuli = {**cached, envelope.id: result}
+            if envelope.topic == "workflow.event" and artifact and event.workflow_name != "minecraft":
+                self.consolidator.consolidate(event.run_id.strip(), artifact)
+            with ReadScope() if event.event_id else nullcontext():
+                changes = self.ghost.begin_batch(commit_id)
+                if event.event_id:
+                    changes.preserve_on_recovery()
+                new_feature(
+                    self.ghost, content, FeatureType.WorldEvent, changes=changes,
+                    source=event.workflow_name or envelope.source or "workflow", source_kind=SourceKind.Workflow,
+                    metadata={  # pm-lint: allow PM005 -- serialize the original envelope at the WorldEvent storage boundary
+                        "origin": envelope.topic,
+                        "correlation_id": envelope.correlation_id,
+                        "run_id": event.run_id.strip(),
+                        "event": event.event.strip(),
+                        "artifact_path": artifact,
+                        "evidence": dict(envelope.payload),
+                        "executed_at": event.executed_at or vclock.utcnow().isoformat(),
+                    },
+                )
+                receipt = self.ghost.commit(changes)
+        record_id, = receipt.added_ids
+        record = self.ghost.get_knoxel_by_id(record_id)
+        if (not isinstance(record, Feature) or record.content != content
+                or record.metadata["origin"] != envelope.topic or record.metadata["run_id"] != event.run_id.strip()):
+            raise ValueError(f"Workflow receipt {commit_id} conflicts with its original observation {record_id}.")
+        return record_id
+
+    def _stimulus_from(self, envelope: Envelope) -> tuple[int | None, str, str]:
+        """Resolve a bus stimulus. Keep this batch's workflow references available for inspection."""
+        if envelope.topic in {"workflow.question", "workflow.event"} and envelope.kind == "telemetry":
+            event = WorkflowEventPayload.model_validate(envelope.payload)
+            if envelope.topic == "workflow.question":
+                text = event.question.strip()
+                if not text:
+                    return None, "", ""
+                content = f"Workflow question from {envelope.source}: {text}"
+            else:
+                run_id = event.run_id.strip()
+                state = event.event.strip()
+                if not run_id or not state:
+                    return None, "", ""
+                detail = (event.detail or event.message).strip()
+                text = f"Managed run {run_id} {state}"
+                if detail:
+                    text += f": {detail}"
+                content = text
+            result = self._workflow_record(envelope, event, content), text, envelope.topic
+            self._event_stimuli[envelope.id] = result
             return result
         knoxel_id = KnoxelPayload.model_validate(envelope.payload).knoxel_id
         if knoxel_id is None:
@@ -1082,6 +1162,13 @@ class MainCogLoop(CognitiveWorkflow):
         kind = "user.input"
         if envelope.topic == "minecraft.world":
             kind = "minecraft.world"
+            catalogue = self.workflow_catalogue_owner
+            later = catalogue.subsequent_body_run(knoxel_id) if catalogue is not None else None
+            if later is not None:
+                text = (f"Earlier observation, before body run {later.run_id} ({later.state}). "
+                        "A failed task may still have changed the world. Check the outcome or a fresh view "
+                        f"before acting again.\n{knoxel.content}")
+                return knoxel_id, text, kind
         elif knoxel.feature_type in {FeatureType.Thought, FeatureType.InnerMonologue}:
             kind = "thought.created"
         elif knoxel.feature_type == FeatureType.SystemMessage:
@@ -1106,9 +1193,9 @@ class MainCogLoop(CognitiveWorkflow):
         schema per released dispatch with its expectations, the expectation
         check results, the GWT turn with the shard changes, and the cycle
         state. An enabled backup follows the commit and precedes all bus events.
-        A backup error propagates after memory acceptance. A stale source, a
-        concurrently changed expectation, or a concurrent focus change aborts
-        the whole batch.
+        A backup error propagates after memory acceptance. A stale source,
+        incompatible expectation resolution or concurrent focus change
+        aborts the whole batch.
         """
         if self.stop_event.is_set() or self.run_stop.is_set():
             return
@@ -1125,19 +1212,42 @@ class MainCogLoop(CognitiveWorkflow):
         changes.depend_on_commits(self.last_environment.ghost_view.commit_ids)
         tick = changes.tick_id
         view = changes.view()
+        if request.shard_window is None:
+            raise RuntimeError(f"Main cognition tick {tick} has no captured shard context.")
+        if self._memory_view is None:
+            raise RuntimeError(f"Main cognition tick {tick} lost its input snapshot.")
+        conversation_ids = {key for context in request.conversations for key in context.source_ids()}
+        if request.latest_screenshot is not None:
+            conversation_ids.add(request.latest_screenshot.record_id)
+        if request.identity is not None:
+            conversation_ids.update(request.identity.source_ids())
+        for source_id in set(request.shard_window.source_revisions()).union(conversation_ids):
+            changes.expect_source(capture_source(self._memory_view, source_id, current_head=True))
         changes.expect_metadata_version("control_kind", "attention_focus", self._focus_family_revisions)
+        if request.needs_history is not None:
+            if work.needs_review is None:
+                raise ValueError("A main appraisal must return the needs specialist's receipt.")
+            if request.interval_review is None:
+                raise ValueError("A needs appraisal requires its frozen action interval.")
+            changes.expect_metadata_version("needs_appraisal", True, review_versions(self._memory_view))
+            selected = frozenset(entry.move.action.record_id for entry in request.interval_review.moves
+                                 if entry.move.status == "selected")
+            for grant in request.needs_history.granted:
+                if grant.key.record_id not in self._stimulus_dependencies:
+                    guard_needs_record(changes, self._memory_view, grant, request.interval_review.pending_action_ids,
+                                       selected_purpose_ids=selected)
+            for grant in request.needs_history.context:
+                if grant.key.record_id not in self._stimulus_dependencies:
+                    guard_needs_record(changes, self._memory_view, grant, request.interval_review.pending_action_ids)
         for dependency in self._stimulus_dependencies.values():
             changes.expect_source(dependency)
+        for selection in request.minecraft_histories:
+            for record in selection.records:
+                changes.expect_source(capture_source(self._memory_view, record.record_id, current_head=False))
         for source_id, revision in self._focus_source_revisions.items():
             changes.expect_revision(source_id, revision)
-        # Guidance presents current interpretations and purposes. A historical
-        # predecessor still exists after a correction, but must not govern a
-        # newly accepted choice once its authoritative head has changed.
         for guidance in request.situational_guidance:
-            for source_id, revision in guidance.source_revisions().items():
-                changes.expect_source(capture_source(self._memory_view, source_id, current_head=True))
-        for outcome in work.expectations:
-            changes.expect_revision(outcome.record_id, outcome.revision)
+            guard_guidance(changes, self._memory_view, guidance)
         for memory in work.selected_memories:
             changes.expect_source(capture_source(self._memory_view, memory.knoxel_id,
                                                  current_head=memory.knoxel_id in self._memory_view.all_knoxels))
@@ -1152,9 +1262,16 @@ class MainCogLoop(CognitiveWorkflow):
         # appraisal affect and the EMA mental state; the commit stores them.
         assert request.memory_trace is not None
         memory_trace = request.memory_trace.model_copy(deep=True)
+        memory_trace.fitted_ids = work.context.fitted_ids
         memory_trace.context_selected_ids = tuple(item.knoxel_id for item in work.selected_memories)
+        memory_trace.retained_ids = work.context.retained_ids
+        memory_trace.pruned_ids = work.context.pruned_ids
+        memory_trace.activated_goals = tuple(work.context.active_goals)
+        if any(phase.name == "goals" for phase in work.phases):
+            memory_trace.goal_context_ids = tuple(work.context.candidate_ids)
         appraisal_feature = apply_appraisal(
             changes, work.appraisal, work.affect,
+            needs_review=work.needs_review,
             evidence_ids=list(self._stimulus_ids),
             companion_name=self.ghost.get_companion_name(),
             memory_trace=memory_trace,
@@ -1177,7 +1294,7 @@ class MainCogLoop(CognitiveWorkflow):
                 raise ValueError("Main entity maintenance requires the configured companion identity.")
             entity_updates = prepare_entity_beliefs(self.entity_context_owner, self._memory_view,
                 work.context.belief_updates, observer_entity_id=request.self_entity_id,
-                permitted_source_ids=set(self._stimulus_ids))
+                permitted_source_ids=set(self._stimulus_ids), checks=work.context.correction_checks)
             generic_beliefs = entity_updates.generic_updates
             perspective_updates = prepare_perspective_revisions(self.entity_context_owner, self._memory_view,
                 self._stimulus_ids, observer_entity_id=request.self_entity_id)
@@ -1257,17 +1374,15 @@ class MainCogLoop(CognitiveWorkflow):
                     topic_hints=list(lineage.topic_hints), reality=lineage.reality)))
             created_order.append(accepted_focus.id)
         memory_evidence = [item.model_dump(mode="json") for item in work.selected_memories]
-        # The check results come first, so a superseded expectation keeps
-        # its checked fulfillment.
-        apply_expectation_outcomes(changes, view, work)
         stimuli = {item.knoxel_id: item for item in request.stimuli}
         published: list[tuple[ActionDispatch, int, ActionRequest]] = []
-        rejected = []
+        rejected: list[ActionDispatch] = []
         queued = []
         duplicates = []
         reserved_sources = request.reserved_selection_sources()
         for dispatch in work.dispatches:
-            if reserved_sources.intersection(dispatch.stimulus_ids):
+            if (reserved_sources.intersection(dispatch.stimulus_ids)
+                    or reserved_sources.intersection(dispatch.answer_ids or ())):
                 rejected.append(dispatch.model_copy(update={"status": "rejected",
                     "rejection_reason": "Another workflow owns selection for this input."}))
                 continue
@@ -1281,11 +1396,29 @@ class MainCogLoop(CognitiveWorkflow):
             if terminal_context.rejection_reason is not None:
                 rejected.append(dispatch.model_copy(update={"status": "rejected", "rejection_reason": terminal_context.rejection_reason}))
                 continue
-            if terminal_context.request is not None and terminal_context.only_terminal_cause and dispatch.action_type != "Reply":
+            action_stimuli = [stimuli[key] for key in dispatch.stimulus_ids]
+            if dispatch.action_type != "Reply" and any(item.kind == SLIP_STIMULUS for item in action_stimuli):
+                action_stimuli = [item for item in action_stimuli if item.kind != SLIP_STIMULUS]
+                if not action_stimuli:
+                    rejected.append(dispatch.model_copy(update={"status": "rejected", "rejection_reason":
+                        "A doubt about an earlier line can prompt a correction or stay private. It grants no task."}))
+                    continue
+            terminal_reply = terminal_context.request
+            if terminal_reply is not None and not terminal_context.only_terminal_cause:
+                action_stimuli = [item for item in action_stimuli if item.kind != "entity.action_reconsider"]
+                terminal_reply = None
+            if terminal_reply is not None and dispatch.action_type != "Reply":
                 rejected.append(dispatch.model_copy(update={"status": "rejected", "rejection_reason":
                     "Terminal task reply reconsideration can revise speech or remain quiet; it cannot restart the task."}))
                 continue
-            terminal_reply = terminal_context.request if dispatch.action_type == "Reply" else None
+            if self.workflow_catalogue_owner is not None:
+                refusal = self.workflow_catalogue_owner.dispatch_refusal(dispatch, action_stimuli)
+                if refusal is not None:
+                    refused = dispatch.model_copy()
+                    refused.status = "rejected"
+                    refused.rejection_reason = refusal
+                    rejected.append(refused)
+                    continue
             active_run = self._active_managed_request(dispatch, dispatch.correlation_id, batch)
             if active_run is not None:
                 rejected.append(dispatch.model_copy(update={"status": "rejected", "rejection_reason":
@@ -1304,20 +1437,31 @@ class MainCogLoop(CognitiveWorkflow):
             partner = partner_key(dispatch.group, request.user_entity_id)
             action_request = ActionRequest(
                 action_id=dispatch.action_id, workflow_name=dispatch.workflow_name, gwt_tick=tick,
+                answer_ids=dispatch.answer_ids if terminal_reply is None else None,
                 content=dispatch.content, arguments=dispatch.arguments, group=dispatch.group,
                 partner_entity_id=int(partner.ref) if partner is not None else None,
                 partner_name=shard_label(partner, request) if partner is not None else request.user_name,
-                stimuli=[stimuli[key] for key in dispatch.stimulus_ids],
+                stimuli=action_stimuli,
+                shard_window=request.shard_window if dispatch.workflow_name in {"assistant", "tool_call"}
+                             or dispatch.arguments.workflow_name in {"assistant", "tool_call"} else None,
+                workspace_receipt=request.shard_window.receipt(),
                 shards=request_shards(work.state.workspace, dispatch.group, partner,
                                       {key: shard_label(key, request) for key in (SELF_SHARD, dispatch.group, partner) if key is not None},
                                       hidden=experience.hidden_for(dispatch.group)),
-                presentation=presentation, workspace="\n".join((request.runtime_orientation, experience.text_for(dispatch.group))),
+                plan=dispatch.plan, presentation=presentation,
+                workspace="\n".join((request.runtime_orientation, experience.text_for(dispatch.group))),
                 affect=work.affect.felt, regulation=work.affect.regulation,
                 task_receipt=terminal_reply.task_receipt if terminal_reply is not None else None,
                 action_origin="task_reply" if terminal_reply is not None else "main",
                 entity_contexts=[context for guidance in request.situational_guidance
                     if guidance.partner is not None and guidance.partner.entity_id == (int(partner.ref) if partner is not None else request.user_entity_id)
                     for context in guidance.partner.entity_contexts])
+            if dispatch.action_type == "Reply" and terminal_reply is None:
+                scopes = [context.key.scope for context in action_request.entity_contexts]
+                scopes.extend(view.get(item.knoxel_id).scope for item in action_stimuli)
+                action_request.conversation_frontier = capture_conversation_frontier(
+                    self._memory_view, partner_entity_id=action_request.partner_entity_id or request.user_entity_id,
+                    partner_name=action_request.partner_name, scopes=scopes or [RecordScope()])
             action = changes.create(ActionSchemaRecord(
                 content=dispatch.content,
                 action_type=ACTION_BY_NAME[dispatch.action_type],
@@ -1358,6 +1502,8 @@ class MainCogLoop(CognitiveWorkflow):
             codelet_runs=[CodeletRunRef.model_validate(run.model_dump(include=set(CodeletRunRef.model_fields)))
                           for run in codelets.runs],
             codelet_ratings=dict(codelets.ratings),
+            codelet_similarities={item.codelet: item.vector for item in codelets.scores},  # pm-lint: allow PM005 -- cosine by name
+            codelet_ranking_seed=codelets.ranking_seed,
             selector_patterns=codelets.patterns, echo_ids=list(codelets.echo_ids),
             pathway_boosts=[PathwayBoostRef.model_validate(boost.model_dump(include=set(PathwayBoostRef.model_fields)))
                             for boost in codelets.pathway_boosts],
@@ -1373,7 +1519,8 @@ class MainCogLoop(CognitiveWorkflow):
                 tick_id=tick, stimulus_ids=list(self._stimulus_ids),
                 knoxel_ids=list(dict.fromkeys([*self._stimulus_ids, *created_order,
                                              *(item.knoxel_id for item in work.selected_memories),
-                                             *state.workspace.item_ids(), *state.workspace.tail_ids()])),
+                                             *state.workspace.item_ids(), *state.workspace.tail_ids(),
+                                             *request.shard_window.source_ids])),
                 summary=summary,
                 shard_changes=[deepcopy(change) for change in work.attention.changes],
                 experience_id=experience_feature.id,
@@ -1383,11 +1530,32 @@ class MainCogLoop(CognitiveWorkflow):
         changes.set_gwt(turn, state)
         # Serialize acceptance and outbox enqueue with Critical assessment.
         with self.ghost.lock:
+            if work.expectations:
+                # Private thought can finish even during staging. Consult the
+                # live heads only at acceptance, never as new prompt evidence.
+                apply_expectation_outcomes(changes, self._memory_view, work,
+                                           current=self.ghost.snapshot(capture=False))
             entity_outcomes: list[EntityUpdateResult] = []
+            staged_proposals: list[EntityContextProposal] = []
+            reissued: dict[str, str] = {}  # pm-lint: allow PM004 -- fresh child proposal ID to original deferred ID
             if self.entity_context_owner is not None:
                 for proposal in entity_updates.proposals:
-                    entity_outcomes.append(self.entity_context_owner.stage_update(changes, proposal))
-            selection.metadata["entity_update_proposals"] = [proposal.model_dump(mode="json") for proposal in entity_updates.proposals]
+                    staged_proposals.append(proposal)
+                    outcome = self.entity_context_owner.stage_update(changes, proposal)
+                    entity_outcomes.append(outcome)
+                    if outcome.reason == "stale_parent":
+                        child = self.entity_context_owner.fresh_correction(changes, proposal, outcome)
+                        if child is not None:
+                            reissued[child.proposal_id] = proposal.proposal_id
+                            staged_proposals.append(child)
+                            entity_outcomes.append(self.entity_context_owner.stage_update(changes, child))
+            selection.metadata["correction_checks"] = [
+                check.model_dump(mode="json") for check in work.context.correction_checks  # pm-lint: allow PM007 -- persist individual target reviews
+            ]
+            selection.metadata["entity_correction_origins"] = reissued
+            selection.metadata["entity_update_proposals"] = [
+                proposal.model_dump(mode="json") for proposal in staged_proposals  # pm-lint: allow PM007 -- durable proposals aligned with outcomes
+            ]
             selection.metadata["entity_update_outcomes"] = [outcome.model_dump(mode="json") for outcome in entity_outcomes]
             allowed: list[tuple[ActionDispatch, int, ActionRequest]] = []
             entity_deferred: list[ActionDispatch] = []
@@ -1408,14 +1576,14 @@ class MainCogLoop(CognitiveWorkflow):
             selection.metadata["entity_deferred_actions"] = [dispatch.model_dump(mode="json") for dispatch in entity_deferred]
             allowed_ids = {action_id for _, action_id, _ in published}
             state.dispatches = [reference for reference in state.dispatches if reference.action_id in allowed_ids]
-            for proposal, outcome in zip(entity_updates.proposals, entity_outcomes, strict=True):
+            for proposal, outcome in zip(staged_proposals, entity_outcomes, strict=True):
                 if outcome.disposition != "staged":
                     continue
                 staged_view = changes.view()
                 key = proposal.key
                 query = EntityProjectionQuery(key=key,
                     claim_keys=list(dict.fromkeys(claim.claim_key for claim in active_claims(staged_view, key=key))),
-                    token_budget=WORKSPACE_TAIL_TOKENS)
+                    token_budget=shard_constants.WORKSPACE_TAIL_TOKENS)
                 context = project_entity_context(staged_view, query=query, as_of_utc=vclock.utcnow())
                 situation = next((item for item in request.situational_guidance
                                   if item.partner is not None and item.partner.entity_id == key.subject_entity_id), None)
@@ -1428,6 +1596,8 @@ class MainCogLoop(CognitiveWorkflow):
                     turn.knoxel_ids.append(outcome.staged_receipt_id)
             for source_id in self._stimulus_ids:
                 source = stimulus_record(self._memory_view, self.ghost, source_id)
+                if "speech_slip" in source.metadata:
+                    changes.set_lifecycle(source_id, speech_slip_status="appraised")
                 if "entity_action_reconsideration" in source.metadata:
                     payload = EntityActionMetadata.model_validate(source.metadata).entity_action_reconsideration
                     changes.set_lifecycle(source_id, entity_reconsideration_status="accepted", accepted_by=changes.commit_id)
@@ -1496,14 +1666,16 @@ class MainCogLoop(CognitiveWorkflow):
 
     def _terminal_reconsideration_request(self, dispatch: ActionDispatch) -> TerminalReconsideration:
         """Retain terminal outcome authority when this cause only asks to revise its reply."""
+        if self._memory_view is None:
+            raise RuntimeError(f"Action {dispatch.action_id} has no frozen input for reconsideration.")
         terminal: dict[int, ActionRequest] = {}
-        fresh_input = False
+        dialogue_ids: set[int] = set()
         for source_id in dispatch.stimulus_ids:
             source = stimulus_record(self._memory_view, self.ghost, source_id)
             if "entity_action_reconsideration" not in source.metadata:
                 if (isinstance(source, Feature) and source.feature_type == FeatureType.Dialogue
                         and source.provenance is not None and source.provenance.source_kind in {SourceKind.User, SourceKind.Agent}):
-                    fresh_input = True
+                    dialogue_ids.add(source_id)
                 continue
             original = EntityActionMetadata.model_validate(source.metadata).entity_action_reconsideration.request
             if original.action_origin == "task_reply":
@@ -1514,7 +1686,33 @@ class MainCogLoop(CognitiveWorkflow):
             return TerminalReconsideration(rejection_reason="Distinct terminal task replies require separate public actions; no receipt was discarded.")
         if not terminal:
             return TerminalReconsideration()
-        return TerminalReconsideration(request=next(iter(terminal.values())), only_terminal_cause=not fresh_input)
+        original = next(iter(terminal.values()))
+        return TerminalReconsideration(request=original,
+            only_terminal_cause=dialogue_ids.issubset(item.knoxel_id for item in original.stimuli))
+
+    def _newer_speech_input(self, request: ActionRequest) -> int | None:
+        """Find the actual pending exchange that can replace an obsolete spoken move.
+
+        A new user input already has its own triage and cognition event. Interaction
+        will wait for that assessment, skip Critical or task-owned inputs, and
+        respect any previously selected silence. Never turn a receipt into work.
+        """
+        frontier = request.conversation_frontier
+        if (not self.interaction_enabled or frontier is None or request.action_origin != "main"
+                or request.task_receipt is not None or request.recovery_outcome):
+            return None
+        current = self.ghost.snapshot(capture=False)
+        try:
+            later = frontier.late_partner_lines(current)
+        except PartnerFrontierChanged:
+            # A change in the earlier evidence requires full reconsideration.
+            return None
+        if not later:
+            return None
+        source = current.get(later[-1])
+        if isinstance(source, Feature) and is_public_player_dialogue(source) and source.metadata.get("exchange_correlation"):
+            return source.id
+        return None
 
     def _stage_entity_reconsideration(self, changes: WriteBatch, request: ActionRequest, reason: str) -> Feature:
         """Retain selected intent and terminal task evidence as a new causal event."""
@@ -1522,15 +1720,21 @@ class MainCogLoop(CognitiveWorkflow):
             raise ValueError("A deferred public action requires its durable action identity.")
         action = changes.view().get(request.knoxel_id)
         metadata = ActionMetadata.model_validate(action.metadata)
+        refresh_id = self._newer_speech_input(request)
         payload = EntityActionReconsideration(action_record_id=request.knoxel_id, request=request, reason=reason,
-                                              correlation_id=metadata.dispatch_correlation)
+                                              correlation_id=metadata.dispatch_correlation, refresh_input_id=refresh_id)
         task_evidence = ""
         if request.task_receipt:
             from workflows.public_speech.task_receipts import render_task_receipt
             task_evidence = "\nThe task already has this terminal receipt; do not execute it again:\n" + render_task_receipt(
                 request.task_receipt)
-        return changes.create(Feature(content=f"A selected public action awaits reconsideration: {reason}\n"
-            f"Original selected move: {request.content}{task_evidence}",
+        if refresh_id is not None:
+            content = f"An unsent reply expired. The next choice belongs to the conversation at #{refresh_id}."
+        elif request.action_origin == "main" and request.conversation_frontier is not None:
+            content = f"An unsent reply expired. {reason} Consider the partner's current wishes and any open question."
+        else:
+            content = f"A selected public action awaits reconsideration: {reason}\nOriginal selected move: {request.content}{task_evidence}"
+        return changes.create(Feature(content=content,
             feature_type=FeatureType.StateUpdate, interlocus=InterlocusType.PrivateInternal, causal=True,
             scope=action.scope, provenance=Provenance(source_kind=SourceKind.System, source_ref="entity.action_reconsider"),
             metadata={"entity_action_reconsideration": payload.model_dump(mode="json")},
@@ -1538,11 +1742,20 @@ class MainCogLoop(CognitiveWorkflow):
                 operation="entity.action_reconsider", parent_record_ids=[request.knoxel_id])))
 
     def _publish_entity_reconsideration(self, feature: Feature) -> None:
-        """Queue one distinct failure-of-direction cause, never the original input again."""
+        """Wake the newer exchange's owner or send the unresolved cause back to main."""
         if feature.id in self._published_entity_reconsiderations:
             return
         payload = EntityActionMetadata.model_validate(feature.metadata).entity_action_reconsideration
         self._published_entity_reconsiderations.add(feature.id)
+        if payload.refresh_input_id is not None:
+            source = self.ghost.snapshot({payload.refresh_input_id}, capture=False).get(payload.refresh_input_id)
+            if source.metadata.get("exchange_status") == "pending":
+                # The ordinary selector coalesces by ID. Target it directly so
+                # this wake-up cannot reclassify, appraise or execute a task twice.
+                trigger = InputSourcePayload(knoxel_id=source.id)
+                self.bus.put(new_envelope("user_input", "data", "user.input",
+                    str(source.metadata["exchange_correlation"]), trigger.model_dump(mode="json"), target="interaction"))  # pm-lint: allow PM007 -- targeted bus envelope
+            return
         self.bus.put(new_envelope(self.module_id, "data", "entity.action_reconsider",
             payload.correlation_id, {"knoxel_id": feature.id}))
 
@@ -1598,7 +1811,7 @@ class MainCogLoop(CognitiveWorkflow):
         if not isinstance(action, ActionSchemaRecord):
             raise TypeError("A selected direction requires its action record.")
         if request.action_origin == "main" and action.action_type == ActionType.Reply:
-            reason = self._stale_conversation_direction(request, scope=action.scope)
+            reason = self._stale_conversation_direction(request)
             if reason is not None:
                 return reason
         now = vclock.utcnow()
@@ -1612,7 +1825,7 @@ class MainCogLoop(CognitiveWorkflow):
                 return "This cycle's entity update changed the meaning that governed its selected action."
         return None
 
-    def _stale_conversation_direction(self, request: ActionRequest, *, scope: RecordScope) -> str | None:
+    def _stale_conversation_direction(self, request: ActionRequest) -> str | None:
         """Find partner dialogue that arrived after this cycle's frozen view.
 
         A newly committed utterance already owns its conversational move even
@@ -1625,23 +1838,15 @@ class MainCogLoop(CognitiveWorkflow):
         if frozen is None:
             raise ValueError("Current-direction acceptance requires the cycle's frozen memory view.")
         current = self.ghost.snapshot(capture=False)
-        partner_id = request.partner_entity_id
-        if partner_id is None:
-            partner_id = self.ghost.get_entity_id(self.ghost.get_user_name())
-        scopes = list(dict.fromkeys(context.key.scope for context in request.entity_contexts))
-        for stimulus in request.stimuli:
-            source = frozen.get(stimulus.knoxel_id) if stimulus.knoxel_id in frozen.revisions else current.get(stimulus.knoxel_id)
-            if source.scope not in scopes:
-                scopes.append(source.scope)
-        if not scopes:
-            scopes = [scope]
-        previous_input = latest_partner_input(frozen, partner_entity_id=partner_id,
-            partner_name=request.partner_name, scopes=scopes)
-        current_input = latest_partner_input(current, partner_entity_id=partner_id,
-            partner_name=request.partner_name, scopes=scopes)
-        if current_input != previous_input:
-            return (f"Partner input advanced from {previous_input} to {current_input} "
-                    "while this main decision was being calculated.")
+        frontier = request.conversation_frontier
+        if frontier is None:
+            raise ValueError("A main reply must retain its frozen conversation.")
+        partner_id = frontier.partner_entity_id
+        scopes = frontier.scopes
+        try:
+            frontier.validate_current(current)
+        except PartnerFrontierChanged as error:
+            return str(error)
         companion_name = self.ghost.get_companion_name()
         user_id = self.ghost.get_entity_id(self.ghost.get_user_name())
         for record in current.all_knoxels.values():
@@ -1688,8 +1893,10 @@ class MainCogLoop(CognitiveWorkflow):
         review = work.request.interval_review
         if review is None:
             raise ValueError("An accepted main cycle requires the interval review it was built with.")
-        # The next accepted cycle reviews only what came after this view.
+        # Preserve the snapshot's ID for Story and its commit order for the next review.
         state.interval_reviewed_through = review.through_record_id
+        state.interval_reviewed_sequence = review.through_sequence
+        state.interval_pending_action_ids = review.pending_action_ids
         state.dispatches = [ActionDispatchRef(
             action_id=created_id, group=dispatch.group, correlation_id=dispatch.correlation_id,
             workflow=dispatch.workflow_name, action_type=dispatch.action_type,
@@ -1913,53 +2120,49 @@ def remap_pending(work: CycleWork, mapping: dict[int, int]) -> None:
     work.experience.rekey(mapping)
 
 
+def guard_guidance(changes: WriteBatch, view: Snapshot, guidance: SituationalGuidance) -> None:
+    """Keep live authority for every source, including ones cited in more than one role.
+
+    A selected move tells the cycle what the companion chose. Its subsequent
+    run receipt belongs to a later observation. Independent uses of the same
+    action as evidence still require its full original meaning.
+    """
+    for source_id in guidance.source_revisions(include_selected_actions=False):
+        changes.expect_source(capture_source(view, source_id, current_head=True))
+    for move in guidance.recent_moves:
+        if move.status == "selected":
+            changes.expect_source(capture_purpose_source(view, move.action.record_id))
+
+
 def stage_expectations(changes: WriteBatch, view: Snapshot, work: CycleWork, dispatch: ActionDispatch,
                        action_id: int) -> list[int]:
-    """Stage the expected reactions of one published action. Return the new record ids.
+    """Stage provisional predictions. Only an executed action displaces earlier forecasts.
 
     Port of the record part of ``_generate_expectations_for_action``. Each
     record links the action, the group's stimuli, and the intention versions
-    that governed the action (``goal_ids``, the action's ``intention_ids``). An open expectation
-    that a new one supersedes gets the status ``superseded``, with the new
-    record as its observation, unless the check of this cycle already
-    resolved it. The cycle read its revision; the commit rejects a
-    concurrent change.
+    that governed the action (``goal_ids``, the action's ``intention_ids``). Keep
+    the proposed replacement links until delivery is known. A selection
+    cannot be evidence for or against an earlier forecast.
     """
     created = []
     by_id = {item.record_id: item for item in work.request.open_expectations}
-    checked = {item.record_id: item for item in work.expectations}
     action = view.get(action_id)
     if not isinstance(action, ActionSchemaRecord):
         raise TypeError(f"Expectation source {action_id} is not the staged action record.")
     for draft in dispatch.expectations:
+        replaces = [key for key in draft.supersedes_ids if key in by_id
+                    and set(by_id[key].about_entity_ids) == set(draft.about_entity_ids)]
         record = changes.create(ExpectationRecord(
             content=draft.content, anticipation=draft.content, expected_outcome=draft.content,
+            scope=action.scope,
             status="pending", expected_valence=draft.expected_valence, urgency=draft.urgency,
             about_entity_ids=list(draft.about_entity_ids), created_from_action_id=action_id,
             goal_ids=list(action.intention_ids),
             evidence_ids=list(dispatch.stimulus_ids),
             provenance=Provenance(source_kind=SourceKind.Self, source_ref=EXPECTATION_SOURCE),
-            metadata={"decision": dispatch.content, "action_id": dispatch.action_id}))
+            metadata={"decision": dispatch.content, "action_id": dispatch.action_id,  # pm-lint: allow PM005 -- durable forecast metadata
+                      "replaces_expectation_ids": replaces}))
         created.append(record.id)
-        for old_id in draft.supersedes_ids:
-            if old_id in checked and checked[old_id].status != "pending":
-                continue
-            old = view.get(old_id).copy_for_edit()
-            if not isinstance(old, ExpectationRecord):
-                raise TypeError(f"Superseded record {old_id} is not an expectation.")
-            if old_id in checked:
-                # This view reads the payload before this cycle's check, so the
-                # successor would lose the check. Carry its fulfillment and its
-                # counted observations over.
-                old.fulfillment = checked[old_id].fulfillment
-                old.counted_observation_ids = [*old.counted_observation_ids, *checked[old_id].observation_ids]
-            old.status = "superseded"
-            old.observation_ids = [record.id]
-            old.resolved_tick_id = changes.tick_id
-            old.metadata = {**old.metadata, "resolution_reason": "a new expectation replaced it",
-                            "resolved_by": EXPECTATION_SOURCE}
-            changes.expect_revision(old_id, by_id[old_id].revision)
-            changes.replace(old)
     return created
 
 
@@ -1980,19 +2183,26 @@ def stimulus_record(memory_view: Snapshot, ghost: MemoryStore, record_id: int) -
     return stored
 
 
-def apply_expectation_outcomes(changes: WriteBatch, view: Snapshot, work: CycleWork) -> None:
+def apply_expectation_outcomes(changes: WriteBatch, view: Snapshot, work: CycleWork, *,
+                               current: Snapshot | None = None) -> None:
     """Stage the check results of the appraise phase on the checked expectations.
 
-    Every checked record gets its new fulfillment and adds the rated stimuli
+    Every still-open record gets its new fulfillment and adds the rated stimuli
     to ``counted_observation_ids``, also when it stays pending and did not
     move: a later cycle that presents the same observation again does not
     rate it again (B07 decision D3 b). A supported or contradicted record
     also gets its status, its observations (the stimuli of the check), and the
-    resolution tick. The metadata keeps the impacts of the check. The cycle
-    read each record's revision; a concurrent replacement by the private loop
-    refuses the whole commit, and the retried cycle reads fresh state.
+    resolution tick. If private thought resolved the same forecast during
+    inference, preserve its compatible resolution and its causal history.
+    Keep the assessment of the earlier evidence in the commit manifest.
+    Guard the action and observations using the original input view. When
+    inference and staging used different views, the caller supplies the
+    current heads under the acceptance lock solely to reconcile a resolution.
     """
+    heads = current if current is not None else view
+    retained: list[int] = []
     for outcome in work.expectations:
+        changes.expect_revision(outcome.record_id, outcome.revision)
         record = view.get(outcome.record_id).copy_for_edit()
         if not isinstance(record, ExpectationRecord):
             raise TypeError(f"Checked record {outcome.record_id} is not an expectation.")
@@ -2001,15 +2211,29 @@ def apply_expectation_outcomes(changes: WriteBatch, view: Snapshot, work: CycleW
             if observation_id in counted:
                 raise ValueError(f"Observation {observation_id} was already counted for expectation {record.id}.")
             counted.append(observation_id)
+        guard_effect(changes, view, record, outcome.observation_ids)
+        if record.id not in heads.all_knoxels:
+            winner = concurrent_resolution(heads, record, outcome)
+            # The private turn can postdate begin_batch. Record the dependency
+            # so recovery also preserves that turn and its single resolution.
+            changes.include_reference(heads, winner.id)
+            changes.expect_head(winner.id, heads.revisions[winner.id])
+            retained.append(winner.id)
+            continue
         record.counted_observation_ids = counted
         record.fulfillment = outcome.fulfillment
         if outcome.status != "pending":
             record.status = outcome.status
             record.observation_ids = list(outcome.observation_ids)
             record.resolved_tick_id = changes.tick_id
-        record.metadata = {**record.metadata, "last_check": outcome.model_dump(mode="json"),
+        record.metadata = {**record.metadata, "prediction_tick": prediction_tick(record),
+                           "last_check": outcome.model_dump(mode="json"),
                            "last_check_tick": changes.tick_id, "resolved_by": EXPECTATION_SOURCE}
         changes.replace(record)
+    if retained:
+        checks = [check.model_dump(mode="json") for check in work.expectations]  # pm-lint: allow PM007 -- serialize original assessments to the causal journal
+        changes.depend_on(retained, manifest={  # pm-lint: allow PM005 -- causal receipt for skipped expectation writes
+            "retained_private_resolutions": retained, "expectation_checks": checks})
 
 
 __all__ = ["InnerThoughtLoop", "MainCogLoop", "apply_expectation_outcomes",

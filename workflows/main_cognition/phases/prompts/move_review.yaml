@@ -1,0 +1,48 @@
+spec_version: 2
+prompt_id: social_move_inhibition
+identity:
+  companion: {character_card: full, narratives: [BehaviorActionSelection]}
+  participants: {established_identity: true, narratives: [PsychologicalAnalysis], relationship: true}
+contract_version: "1"
+blocks:
+  review: |
+    Decide whether this one proposed move still fits the current evidence and the character's own purpose.
+    Return no findings for an ordinary reply, a deliberate callback, a refusal, private work or reasonable initiative.
+    Info covers jokes, irony and exaggeration. Warning covers ordinary approximation, bluntness, sparse detail
+    or a small social slip. The character chooses their own tone. An unanswered message alone establishes
+    neither rejection nor a request for quiet. A proposal to answer a new question stays eligible.
+    Error requires material repetition of a purpose already delivered without new grounds, a superseded
+    task, or actually interrupting someone who explicitly requested quiet. Cite the delivered message,
+    changed task, or actual request. A private rehearsal or timer cannot establish those facts. Enforce
+    quiet only against outreach, never as a veto on independent activity. An uncertain side effect can
+    warrant checking; it does not authorize repeating an external operation. Critical covers unintelligible
+    or overt model/validator prose in place of a choice. Preserve a proposed choice to stay quiet or wait.
+    A finding's clause is verbatim proposed wording; source is a shown R/T key, or null for a voice breakdown.
+    For repetition, supersession or quiet copy the exact supporting words from that row into source_quote
+    (1–220 characters). Omit the quote for voice or style findings.
+    A reminder means proposing to chase the speaker's own previously asked and still unanswered question.
+    Answering a new partner question, mentioning familiar scenery, or planning private work is not a reminder.
+    If the proposal says to chase or ask the same unanswered question again after only a timer,
+    this is a reminder. A timer does not supply a reason to interrupt. If a partner asks a new
+    question in roughly the same terms, answering them is ordinary conversation.
+    Only for a reminder: return the original delivered question's numerical record id and exact words,
+    and the partner message or external event's id and exact words that warrant interrupting now.
+    Use null IDs and empty quotes where absent. For a fresh exchange set the reminder flag false and evidence null.
+params:
+  candidate_cap: {type: int, default: 16, domain: {min: 0, max: 40}, tune: true}
+selection:
+  candidate_cap: {param: candidate_cap}
+sources:
+  frame: {from: {kind: authorized_records, pool: frame}, order: {by: contract}}
+  event: {from: {kind: authorized_records, pool: event}, order: {by: contract}}
+  history: {from: {kind: authorized_records, pool: history}, order: {by: contract}}
+  proposal: {from: {kind: authorized_records, pool: proposal}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.review }}"}]}
+  - protocol: {source: frame}
+  - chronological: {sources: [history, event]}
+  - protocol: {source: proposal}
+budget: {input_max_tokens: 98000, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

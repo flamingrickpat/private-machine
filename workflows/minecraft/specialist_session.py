@@ -1,6 +1,8 @@
 """Run a sustained pm-coder specialist and retain independently read effects."""
 from __future__ import annotations
+from pm.utils.llm_validation import format_error
 from workflows.minecraft.runtime import require_minecraft_runtime
+from workflows.minecraft.continuation import ActorUpdates
 from pm.runs.managed_boundary import BoundaryReadSettings
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.structured import repair_agent_result
@@ -16,8 +18,11 @@ from typing import Any, Literal
 
 from pm_workflows.python_role import RoleContext
 from pm_workflows.drivers import PmCoderDriver
+from workflows.minecraft.skill_catalog import SkillCatalog
+from workflows.shared_skills.skill_library import LibraryId, reserve_skill_context, skill_library
 
 from workflows.minecraft_body.gateway import BodyGateway, READ_TOOLS
+from workflows.minecraft_body.episode_artifact import write_episode_world
 from pm.host.mcp_listeners import serve_services
 from workflows.minecraft.schemas import BodyRoleResult, MinecraftRequest
 from workflows.minecraft.execution_contracts import ActorAcceptance, LeafSpecification
@@ -95,7 +100,8 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
     request = MinecraftRequest.model_validate({key: value for key, value in payload.items()
                                              if not key.startswith("_public_")})
     endpoint = require_minecraft_runtime(runtime).minecraft_transport.settings.endpoint
-    gateway = BodyGateway(endpoint, runtime.body_lease.owner, environment, runtime)
+    gateway = BodyGateway(endpoint, runtime.body_lease.owner, environment, runtime,
+                          visual=runtime.minecraft_transport.settings.worker_images)
     request.goal = require_minecraft_runtime(runtime).instructions()["instruction"] or request.goal or request.instruction
     current_leaf = leaf_execution_context(request)
     session_model = role_model(runtime)
@@ -154,10 +160,15 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
             persona_payload = request.persona_context.model_dump(mode="json")
             environment.write_text("inbox/persona.yaml", yaml_util.safe_dump(persona_payload, allow_unicode=True))
             resources = [RESOURCES / "shared.md", RESOURCES / "navigator.md", RESOURCES / f"{request.specialist}.md"]
-            skill = "\n\n".join(path.read_text(encoding="utf-8") for path in dict.fromkeys(resources))
+            skill = ("Before acting, read inbox/request.yaml, the task acceptance criteria, inbox/server-rules.md "
+                     "and inbox/reconciliation.md. Read the attached navigation and specialist guides. Use list_skills and load_skill for specific techniques. "
+                     "Use the current task's coordinates and the live tool schemas. Check observed results "
+                     "against the actual acceptance criteria before returning.\n\n")
+            skill += "\n\n".join(path.read_text(encoding="utf-8") for path in dict.fromkeys(resources))
             skill += ("\n\nYou are a private specialist of the same companion. Do not address the user. "
-                      "Read inbox/persona.yaml and inbox/request.yaml. Tools use the live MCP schemas. "
-                      "Read inbox/server-rules.json before choosing recovery. It contains current server rules, not assumed vanilla mechanics. "
+                      "The companion context is supplied with this task. Its archived copy is inbox/persona.yaml. "
+                      "Consult inbox/request.yaml for the full execution contract. Tools use the live MCP schemas. "
+                      "Read inbox/server-rules.md before choosing recovery. It contains the current server rules. "
                       "If natural regeneration is off, full food and waiting cannot heal damage. Check enabled nutrition effects. "
                       "Ordinary food and saturation do not heal with natural regeneration off. Nutrition penalties are not healing effects. "
                       "Golden apples supply a regeneration effect. Check their actual recipe and safely gather and craft its prerequisites. "
@@ -246,8 +257,7 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
                       "Nearby-block summaries can include buried cells and do not identify exposed ore. "
                       "Locate ore through exposed-cell find_block results, then inspect its actual exposed_faces before mining. "
                       "Do not probe buried ore coordinates from the nearby-block summary. "
-                      "This configured actor uses text evidence. It cannot interpret screenshot pixels. "
-                      "Images are retained as separate artifacts. After an instruction_changed result, "
+                      f"{gateway.camera_guidance()} After an instruction_changed result, "
                       "discard the pending plan and obey the new instruction. Call actor_instructions at milestones. "
                       "Write a concise task card to scratch/task-card.md and a durable handoff to outbox/handoff.md. "
                       "Continue until the requested leaf succeeds, yields, needs replanning, or meets a real blocker. "
@@ -262,7 +272,11 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
             from contextlib import nullcontext
             session = (nullcontext(runtime.agent_model) if runtime.agent_model is not None else
                        runtime.classification_session("Default", False, runtime.stop_event))
-            with session as model, serve_services({"minecraft_actor": gateway.server(schemas)}) as servers:
+            from workflows.minecraft.advice import add_planning_tools
+            server = gateway.server(schemas)
+            add_planning_tools(server, gateway, request.allowed_tools)
+            server.add_middleware(ActorUpdates(runtime.memory_store, request.persona_context))
+            with session as model, serve_services({"minecraft_actor": server}, loopback_only=True) as servers:
                 # The shared classification session disables thinking by default.
                 # Sustained execution needs its own model copy with thinking enabled.
                 model = replace(model, enable_thinking=True)
@@ -273,12 +287,15 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
                 config.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
                 agent_runtime = replace(runtime, agent_model=model, mcp_servers=servers)
                 from pm.llm.prompt_log import log_directory
-                driver = PmCoderDriver(log_root=log_directory() / "agents")
+                library = skill_library(LibraryId.SPECIALIST, gameplay=SkillCatalog.discover().entries,
+                                        selected=(request.specialist,))
+                driver = PmCoderDriver(log_root=log_directory() / "agents", skill_library=library)
                 recovery = gateway.gameplay.recovery_guidance()
                 actor_input = SpecialistRenderInput(skill, current_leaf, request.acceptance, initial["result"],
                     server_info["result"].get("server_rules", ""),
-                    RecoveryFacts.model_validate(recovery) if recovery is not None else None, reconciliation_input)
-                actor_prompt = render_specialist(actor_input, settings)
+                    RecoveryFacts.model_validate(recovery) if recovery is not None else None, reconciliation_input,
+                    request.persona_context)
+                actor_prompt = render_specialist(actor_input, reserve_skill_context(settings, library))
                 result = driver.run_session(run_id=context.task_id + "-actor", attempt=1,
                     skill=str(skill_path), prompt=actor_prompt.turns[1].content.text,
                     work_dir=context.workspace, runtime=agent_runtime, mcp_config=config,
@@ -292,7 +309,7 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
                     cancel=runtime.stop_event)
             except AnswerAttemptsExhausted as error:
                 outcome = ActorOutcome(status="blocked", summary="The actor could not confirm its outcome.",
-                    handoff=f"Reconcile the retained observations and tool receipts before resuming. {error}")
+                    handoff=f"Reconcile the retained observations and tool receipts before resuming. {format_error(error)}")
             final_instruction = require_minecraft_runtime(runtime).instructions(BoundaryReadSettings(close=True))
             if final_instruction["revision"] != gateway.revision:
                 outcome.status = "yield"
@@ -322,6 +339,8 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
                       "agent_session": result.session_ref, "agent_log_root": str(driver.log_root),
                       "instruction_revision": gateway.revision,
                       "call_count": len(gateway.receipts), "visual_interpretation": False,
+                      "recent_worker_image_sequences": [frame.sequence for frame in gateway.worker_frames
+                                                         if frame.revision == gateway.revision],
                       "initial_observation": baseline, "final_observation": final["result"],
                       "execution_epoch": gateway.token.epoch, "reconciliation": reconciliation,
                       "gameplay": gameplay,
@@ -333,8 +352,8 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
             handoff_path = environment._path("outbox/handoff.md")
             if not handoff_path.is_file() or not handoff_path.read_text(encoding="utf-8").strip():
                 environment.write_text("outbox/handoff.md", outcome.summary + "\n\n" + outcome.handoff + "\n")
-            environment.write_text("outbox/world.yaml", yaml_util.safe_dump(world, allow_unicode=True, sort_keys=False))
+            write_episode_world(environment, world, revision=gateway.revision)
             environment.write_text("outbox/report.yaml", yaml_util.safe_dump(report, allow_unicode=True, sort_keys=False))
-            return {"status": "done", "summary": report["summary"]}
+            return {"status": "done", "summary": outcome.summary}
         finally:
             gateway.wait_idle()

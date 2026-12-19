@@ -3,7 +3,7 @@
 ## Summary
 
 The canonical Ghost owns pending exchanges and committed public utterances.
-A public commit resolves its exchange atomically.
+A public commit resolves the selected answer targets atomically.
 Publication follows that commit.
 Checkpoint restart can replay an unacknowledged utterance or dispatch a selected terminal task reply.
 
@@ -34,7 +34,8 @@ A failed commit cannot alter their live metadata.
 ## Asynchronous generation and publication
 
 The public context freezes the evidence available to one speaking action.
-Ordinary classified input and later feelings do not automatically invalidate that draft.
+Another message from the same partner in the same scope requires a fresh conversational choice.
+Later feelings alone leave the draft eligible.
 Unclassified incoming input holds publication until early triage completes.
 Critical input requires accepted reconsideration and invalidates older draft epochs.
 Delivery order remains the order shown in chat.
@@ -66,14 +67,31 @@ The write batch guards the current revisions after successful semantic compariso
 
 Each utterance retains `generation_user_frontier`, `generation_state_tick`, `generation_source_revisions`, and `responding_to_ids`.
 These fields describe the generation context. They do not prescribe chat order or require alternating speakers.
-One action can address several pending user messages.
-The commit resolves those stimulus records together.
+One action can address several pending user messages. The selector lists its answer targets when a choice
+involves several inputs or an open question. The commit resolves only the selected targets in that case.
+An empty list claims no answers. The transport correlation still identifies the exchange that triggered generation.
+The projected conversation closes a matter on a delivered line with its opening ID in `answered_matter_ids`.
+This is the selector's account of coverage. Inspect the utterance to assess whether the answer was good.
 Each action retains `public_reply_id`, which prevents repeated action delivery from publishing duplicate speech.
 Covered exchange IDs also prevent competing ordinary actions from answering already resolved input twice.
+
+Suppose one writer answers a question while another is drafting a joint response to that question
+and a follow-up. The second draft still contains both answers. Removing an ID from its receipt
+would leave the repeated answer in the spoken words. The publisher checks the selected targets
+again under the memory lock and returns a partly answered draft to its owner for a fresh choice.
+The superseded action receipt identifies the answered and pending IDs. When replaying retained
+work, the same target list tells recovery whether any question still needs consideration,
+even if the message carrying the dispatch correlation has already been answered.
+
+Two groups in one main cycle can independently decide to speak without a new input.
+Before saving the second line, the publisher checks the previous public turn with that partner in the same scope.
+If both actions volunteered the same words at the same input frontier, the second action closes as `already_answered`.
+The cancellation depends on the first utterance, including while its delivery acknowledgment is pending.
+New input, a different partner or a new decision cycle allows the same words again.
 An explicit terminal-task reply can follow an interim answer because the completed outcome is new evidence.
 Generic recovery text alone does not grant that exception.
 
-An [ordinary interaction](ordinary-interaction.md) draft additionally captures its partner's input frontier.
+Both main speech and [ordinary interaction](ordinary-interaction.md) capture the original partner input frontier.
 New input from that partner supersedes the older draft without an application error.
 The refreshed selection retains still-unanswered input.
 Messages from another partner do not invalidate this exchange.
@@ -157,22 +175,20 @@ Cancellation propagates to the worker, and unexpected logic errors keep their tr
 
 ## Cognitive protocol recovery
 
-Context selection can only use IDs from the current memory candidate list.
-The retrieve phase passes that list to the answer schema as `RecallValidationContext`, so a copied ID becomes a schema violation inside `pm.llm.structured.complete_json`.
-The repair loop sends the model the broken ID and the marker to copy, then asks again.
-The repair loop logs each rejection with its attempt number. The character database keeps the latest completion for each distinct request.
-Because the rule is part of the schema, no later check can end the cycle over one ID.
-The prompt itself keeps the selectable ID distinct, in the `candidate_id=` marker of a memory, so the repair loop stays rare rather than permanent. See [`memory_candidate_text`][workflows.main_cognition.rendering.memory_candidate_text].
-This procedure does not rewrite public prose or optimize a quality score.
+Main-cycle event triage classifies each new event under a short local label. Recall then chooses among the memories actually displayed after fitting. A reference inside a remembered conversation cannot grant access to another record. The host resolves each selected label to its durable identity before activating that memory in the cognitive state. [Event classification][workflows.main_cognition.phases.event_selection.classify_events] and [memory selection][workflows.main_cognition.phases.memory_selection.select_memories].
+
+The recall receipt distinguishes an empty pool from a model choosing none. Invalid answers retain their original samples and diagnostics. If attempts run out, the host can recover individually valid displayed choices. Exhaustion without any recoverable choice remains visible as a failure. [Recall grant][workflows.main_cognition.phases.memory_selection.RecallGrant] and [answer contract][workflows.main_cognition.phases.memory_selection.RecallAnswer].
 
 [`workflows.main_cognition.host.MainCogLoop`][] propagates model, stage protocol, and Python failures to application shutdown.
 The original request remains pending. No failure message becomes companion dialogue.
 Action selection uses the existing appraisal and workspace with hidden reasoning disabled.
 A live teasing-choice completion ended before producing usable output with hidden reasoning enabled.
 The client rejects length or content-filter termination and reports the finish reason and token usage.
-An evidence revision conflict retries the whole cognitive cycle against a new view.
-Each attempt retains its original causes and emits `cycle.conflict` telemetry.
-Three consecutive conflicts raise. The runtime cannot silently discard a user request.
+The [acceptance check](cognition-state.md) preserves unchanged historical purposes and
+[compatible expectation resolutions](decisions-and-routing.md). If a required fact or authority
+has changed, main cognition retries against a fresh view. Each conflict emits `cycle.conflict`
+telemetry. The [retry loop][workflows.main_cognition.host.MainCogLoop] keeps the original causes
+until acceptance, cancellation or interruption by a critical input.
 Retries reuse materialized workflow events, so one observed event cannot become several remembered events.
 When a batch contains task events and a new user input, the latest user input owns the cycle's default correlation.
 Individual stimuli keep their original correlations for attribution.

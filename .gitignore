@@ -11,6 +11,7 @@ __pycache__/
 !.env.example
 config.local.yaml
 /config.yaml
+/config.openrouter.yaml
 .pytest_cache/
 site/
 hs_err_pid*.log

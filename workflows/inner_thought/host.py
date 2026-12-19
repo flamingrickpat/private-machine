@@ -12,6 +12,8 @@ Both loops share one MemoryStore and one companion identity. Every cross-loop
 read carries a revision, and the commit rejects a proposal whose source
 changed. The inner loop never writes the main loop's workspace and never changes
 mental state directly: only the main appraisal path does that.
+Private projections keep their own sampling time. The background feelings
+shown to the next inquiry retain the time of their main appraisal.
 
 Reading map: schemas and request_views define named input and persisted
 contracts; nominations retains generated batches; inquiry owns graph staging;
@@ -39,6 +41,7 @@ from __future__ import annotations
 from time import monotonic
 
 from pm import vclock
+from pm.utils.llm_validation import format_error
 from pm.llm.stage_model import LazyStageModel
 
 from copy import deepcopy
@@ -52,7 +55,7 @@ import json
 from pathlib import Path
 from threading import Event
 import traceback
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 from pydantic import JsonValue
 
 from workflows.cognitive_control.schemas import ControlConfig
@@ -70,7 +73,8 @@ from pm.records.memory_records import Feature, new_feature
 from pm.records.qualia_records import QualeRecord
 from pm.runs.workflow_module import CognitiveWorkflow
 
-from workflows.main_cognition.host import seconds_since_user_input
+from pm.context_render.window import ShardContextRequest, WindowIdentities
+from pm.context_render.recent_experience import recent_experience
 from pm.llm.structured import ModelFormatError
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.concurrency import InferenceAdmission, background_inference
@@ -96,11 +100,15 @@ from pm.runs.role_runtime import PMWorkflowRuntime
 from pm_workflows.working_target import WorkingEnvironment
 from pm.host.mcp_listeners import McpServerDescriptor
 from workflows.inner_thought.triggers import evaluate_triggers
-from workflows.inner_thought.graph_execution import PrivateGraphResult, PrivateRecall, StageRunner, run_graph_opportunity
+from workflows.inner_thought.graph_execution import (
+    InquiryRetry, PrivateGraphResult, StageRunner, run_graph_opportunity,
+)
 from workflows.inner_thought.graph_host import (
     MENTAL_ACTION_KEY, PrivateInquiryOwner, PrivateCommitOwner, accepted_source_ids, pending_findings, private_observer,
 )
-from workflows.inner_thought.inquiry import INQUIRY_EPISODE_KEY, InquiryNodeMetadata, inquiry_history
+from workflows.inner_thought.inquiry import (
+    INQUIRY_EPISODE_KEY, CommittedInquiryNodeMetadata, InquiryMetadata, inquiry_history,
+)
 from workflows.inner_thought.nominations import capture_inquiry_grant
 from workflows.inner_thought.pipeline import citable_ids
 from pm.memory.write_batch import WriteBatch
@@ -190,8 +198,10 @@ class PrivateThoughtLoop(CognitiveWorkflow):
         self._episode_thought_id: int | None = None
         self._read_revisions: dict[int, int] = {}
         self._active_goal_ids: list[int] = []
+        self._frozen_orientation: str = ""
         self.thought_delay: float = thought_delay
         self.last_graph_thought_at: float | None = None
+        self.inquiry_retry: InquiryRetry = InquiryRetry()
 
     def create_runtime(self, environment: WorkingEnvironment, proposal_batch: WriteBatch | None,
                        descriptors: dict[str, McpServerDescriptor] | None) -> PrivateThoughtRuntime:
@@ -260,6 +270,8 @@ class PrivateThoughtLoop(CognitiveWorkflow):
                 main_frame_age_ticks=request.main_frame_age_ticks,
                 active_goal_records=[item for item in request.active_goal_records if item.knoxel_id in permitted],
                 pending_expectations=[item for item in request.pending_expectations if item.knoxel_id in permitted],
+                recent_experience=(request.recent_experience if request.recent_experience is not None and
+                    observer_ids.issuperset(request.recent_experience.record_ids) else None),
                 recent_thoughts=[item for item in request.recent_thoughts if item.knoxel_id in permitted],
                 candidates=[item for item in request.candidates if item.knoxel_id in permitted],
                 trigger_candidates=request.trigger_candidates,
@@ -299,7 +311,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
                 mental_state=self._mental_state, control_generation=generation,
                 pending_input_ids=tuple(sorted(record.id for record in view.all_knoxels.values()
                     if isinstance(record, Feature) and record.metadata.get("exchange_status") == "pending")), focus=focus,
-                memory_access=memory_access)
+                memory_access=memory_access, retry=self.inquiry_retry)
             if result.receipt_id is not None:
                 self.last_graph_thought_at = monotonic()
             return result
@@ -370,8 +382,9 @@ class PrivateThoughtLoop(CognitiveWorkflow):
         failed, filtered, or cut off a completion, or returned nothing, after
         the client's transport retries) is outside our control and is handled
         the same way: every graph boundary already accepted stays durable, and
-        the next timer opportunity asks again from that state, so the timer
-        period is the retry delay and there is no attempt cap. Other errors
+        later timer opportunities ask again from that state. Repeated inquiry
+        rejections on unchanged evidence use a bounded delay and a fresh sample
+        with the last diagnostic. There is no attempt cap. Other errors
         propagate.
         """
         if self.last_graph_thought_at is not None:
@@ -396,7 +409,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
             diagnostic = {
                 "invocation_id": self.invocation_id,
                 "error_type": type(error).__name__,
-                "reason": str(error),
+                "reason": format_error(error),
             }
             invocation_id = self.invocation_id
             assert invocation_id is not None
@@ -407,7 +420,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
             self.bus.put(new_envelope(self.module_id, "telemetry", "thought.rejected", "",
                                       {**diagnostic, "diagnostic_path": str(path)}))
 
-    def prepare_input(self, batch: list[Envelope]) -> dict[str, Any]:
+    def prepare_input(self, batch: list[Envelope]) -> dict[str, JsonValue]:
         """Freeze one private request from committed state.
 
         The returned mapping is the serialized prompt payload; the typed
@@ -415,35 +428,61 @@ class PrivateThoughtLoop(CognitiveWorkflow):
         revision the loop read, so the commit can reject a proposal built on
         state the main loop already replaced.
         """
-        view = getattr(self.last_environment, "ghost_view", None) or self.ghost.snapshot()
+        environment = self.last_environment
+        if environment is None:
+            view = self.ghost.snapshot()
+        elif isinstance(environment, MemoryBashEnvironment) and environment.ghost_view is not None:
+            view = environment.ghost_view
+        else:
+            raise TypeError("Private thought requires a frozen memory view.")
         with self.ghost.lock:
             tick = self.ghost.current_tick_id
-            states = list(self.ghost.read_cycles())
-            main_turns = self.ghost.gwt_turns_of("main", limit=3)
-            thoughts = self._recent_private_thoughts()
+            states = self.ghost.read_cycles()
+            main_cycle = self.ghost.latest_main_state(view)
+            feeling_cycle = main_cycle
+            if feeling_cycle is None:
+                # Imported character history can have cycles without workspace turns.
+                # Preserve the last seed until main appraisal takes over. A private
+                # projection can only copy feelings, never refresh them.
+                for cycle in reversed(states):
+                    if cycle.tick_id not in self.ghost.gwt_turns:
+                        feeling_cycle = cycle
+                        break
+            thoughts = self._recent_private_thoughts(view)
             goals = active_intentions(view)
-            expectations = pending_expectations(view)
-            latest_appraisal = self._latest_appraisal()
+            latest_appraisal = self._latest_appraisal(view)
             startup_gap = self._startup_gap_seconds()
-            latest_user = self._latest_user_dialogue()
-            private_thought_ids = self._private_thought_ids()
-            open_episode, latest_thought = self._open_episode()
+            latest_user = self._latest_user_dialogue(view)
+            private_thought_ids = self._private_thought_ids(view)
+            open_episode, latest_thought = self._open_episode(view)
             now = vclock.utcnow()
 
-        previous_cycle = states[-1] if states else None
-        # The private cycle keeps the accepted EMA state of the main cycle
-        # unchanged. A typed copy keeps the personality and the expression
-        # readouts, which a vector round trip would lose. Before the first
-        # cycle the state is the EMA readout of an empty history: the defaults.
-        mental_state = (deepcopy(previous_cycle.mental_state)
-                        if previous_cycle is not None else FullMentalState())
-        age_seconds = max(0.0, (vclock.utcnow() - previous_cycle.timestamp).total_seconds()) \
-            if previous_cycle is not None else 0.0
+        capabilities = self.capability_owner.snapshot() if self.capability_owner is not None else None
+        self._frozen_orientation = capabilities.runtime_orientation if capabilities else ""
+        audience = ShardContextRequest(companion_name=self.ghost.get_companion_name(),
+            user_name=self.ghost.get_user_name(), as_of_utc=now, address_dialogue=True,
+            main_tick=main_cycle.tick_id if main_cycle else None)
+        identities = WindowIdentities.from_view(view, audience)
+        if identities.companion_id is not None:
+            audience = audience.model_copy(update={"scopes": (view.get(identities.companion_id).scope,)})
+        expectations = pending_expectations(view, scope=audience.scopes[0],
+            tick_id=main_cycle.tick_id if main_cycle else None)
+        if latest_user is not None and not audience.visible(latest_user):
+            latest_user = None
+
+        # A typed copy preserves personality and expression readouts. Before the
+        # first appraisal an unseeded character has no accepted feelings to show.
+        if feeling_cycle is None:
+            mental_state = FullMentalState()
+            age_seconds = 0.0
+        else:
+            mental_state = deepcopy(feeling_cycle.mental_state)
+            age_seconds = max(0.0, (now - feeling_cycle.timestamp).total_seconds())
 
         main_frame = MainFrameView()
         frame_age = 0
-        if main_turns:
-            newest = main_turns[0]
+        if main_cycle is not None:
+            newest = view.gwt_turns[main_cycle.tick_id]
             surprise = 0.0
             if latest_appraisal is not None:
                 surprise = float((latest_appraisal.metadata or {}).get("emotion_delta", {}).get(
@@ -451,9 +490,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
             # A frame whose only stimuli were the loop's own thoughts is
             # self-feedback. The trigger policy must not treat it as fresh
             # outside material and start another cycle from it.
-            frame_cycle = next((item for item in reversed(states)
-                                if item.tick_id == newest.tick_id), None)
-            claimed = frame_cycle.claimed_ids() if frame_cycle is not None else []
+            claimed = main_cycle.claimed_ids()
             self_feedback = bool(claimed and all(int(key) in private_thought_ids for key in claimed))
             # The subjective experience of the newest main turn stands for
             # the main workspace. Before A19F the attention frame did.
@@ -479,10 +516,11 @@ class PrivateThoughtLoop(CognitiveWorkflow):
             companion_name=self.ghost.get_companion_name(),
             character=self.ghost.get_simple_character_story_block(),
             user_name=self.ghost.get_user_name(),
-            state_summary=self._state_summary(previous_cycle),
-            mental_state=previous_cycle.mental_state if previous_cycle is not None else None,
+            state_summary=self._state_summary(view, feeling_cycle),
+            mental_state=feeling_cycle.mental_state if feeling_cycle is not None else None,
             mental_state_age_seconds=age_seconds,
-            seconds_since_user_input=seconds_since_user_input(self.ghost, []),
+            seconds_since_user_input=(max(0.0, (now - latest_user.timestamp_world_begin).total_seconds())
+                                      if latest_user else None),
             tick_id=tick,
             main_frame=main_frame,
             main_frame_age_ticks=frame_age,
@@ -492,6 +530,9 @@ class PrivateThoughtLoop(CognitiveWorkflow):
             candidates=self._candidates(view, goals, expectations, latest_appraisal, main_frame, thoughts, latest_user),
             operations=[OperationSuggestion(name=line) for line in operation_lines()],
         )
+        request.recent_experience = recent_experience(view, audience, include_thoughts=False,
+            body_summary=capabilities.passive_body_summary() if capabilities else "",
+            excluded_ids=[item.knoxel_id for item in request.candidates])
         request.reflection = reflection_context(view)
         reflection_sources = {item.knoxel_id for item in request.reflection.records}
         for candidate in request.candidates:
@@ -533,9 +574,12 @@ class PrivateThoughtLoop(CognitiveWorkflow):
             item.knoxel_id: item.revision
             for item in [*goal_records, *expectation_records, *thoughts]
         }
+        for source in request.recent_experience.sources:
+            self._read_revisions[source.record_id] = source.revision
         for candidate in request.candidates:
             self._read_revisions[int(candidate.knoxel_id)] = int(candidate.revision)
         self._mental_state = mental_state
+        self._main_basis_tick = main_frame.tick
         self._active_goal_ids = [item.knoxel_id for item in goal_records]
         return request.model_dump(mode="json")
 
@@ -599,6 +643,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
         ghost = self.ghost
         view = getattr(self.last_environment, "ghost_view", None) or ghost.snapshot()
         changes = ghost.begin_batch(self.invocation_id or new_id(), thread_name="inner_thought", new_tick=True, cancel=self.run_stop)
+        changes.start_subtick(self._main_basis_tick)
         tick = changes.tick_id
         for record_id, revision in self._read_revisions.items():
             if record_id in view.all_knoxels:
@@ -627,7 +672,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
                     companion_name=ghost.get_companion_name(),
                     maximum_focus_bias=self._episode_limits().maximum_focus_bias)
             except ValueError as error:
-                raise ModelProposalError(str(error)) from error
+                raise ModelProposalError("Private reflection proposal failed validation.") from error
 
         episode_metadata = self._next_episode(parsed)
         thought = new_feature(
@@ -788,7 +833,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
             recent = [item for item in recent if item.record_ids() <= permitted_ids]
         answers = answer_questions(self.ghost, recent[0], overlay=overlay) if recent else {}
         return PrivateInspection(status="ok",
-            runtime_orientation=self.capability_owner.snapshot().runtime_orientation if self.capability_owner else "",
+            runtime_orientation=self._frozen_orientation,
             capability_overlay=capability_inspection(overlay),
             episodes=[item.to_dict() for item in recent], newest_episode_answers=answers,
             observed_at=overlay.built_at)
@@ -805,16 +850,17 @@ class PrivateThoughtLoop(CognitiveWorkflow):
         control = self.cognitive_control
         return control.config if control is not None else ControlConfig()
 
-    def _inner_thoughts(self) -> list[Feature]:
+    def _inner_thoughts(self, view: Snapshot | None = None) -> list[Feature]:
         """Return the accepted private thoughts in the order the store holds them."""
-        return [knoxel for knoxel in self.ghost.all_features
+        features = view.features() if view is not None else self.ghost.all_features
+        return [knoxel for knoxel in features
                 if knoxel.feature_type == FeatureType.InnerMonologue
                 and knoxel.provenance and knoxel.provenance.source_kind == SourceKind.Self
                 and (knoxel.metadata or {}).get("loop") == "inner"]
 
-    def _open_episode(self) -> OpenLegacyEpisode:
+    def _open_episode(self, view: Snapshot | None = None) -> OpenLegacyEpisode:
         """Read the latest retained linear episode without inventing graph state."""
-        thoughts = self._inner_thoughts()
+        thoughts = self._inner_thoughts(view)
         if not thoughts:
             return OpenLegacyEpisode(None, None)
         latest = max(thoughts, key=lambda item: item.tick_id)
@@ -990,27 +1036,29 @@ class PrivateThoughtLoop(CognitiveWorkflow):
             parent_thought_id=self._episode_thought_id,
         )
 
-    def _private_thought_ids(self) -> set[int]:
+    def _private_thought_ids(self, view: Snapshot) -> set[int]:
         """Return every committed private thought id, for self-feedback detection."""
-        return {int(knoxel.id) for knoxel in self.ghost.all_features
+        return {int(knoxel.id) for knoxel in view.features()
                 if knoxel.feature_type == FeatureType.InnerMonologue
                 and (knoxel.metadata or {}).get("loop") in {"inner", "inquiry"}}
 
-    def _recent_private_thoughts(self) -> list[RecentThoughtView]:
+    def _recent_private_thoughts(self, view: Snapshot | None = None) -> list[RecentThoughtView]:
         """Return named retained thought views with their actual evidence IDs.
 
-        A linear thought keeps its legacy metadata read. A graph operation is
-        read from its own inquiry step, so its operation, sources, outcome, and
-        progress reach the trigger policy and the prompt without a legacy
-        default hiding the difference. An unrecognized loop is a broken
-        internal contract, not an empty thought.
+        A linear thought keeps its legacy metadata read. Each graph step retains
+        its proposed progress. Its own receipt resets stalled_steps to zero only
+        when the host accepted progress. Later steps and resumes can change the
+        episode counter, so read the receipt linked to this operation.
         """
+        view = view if view is not None else self.ghost.snapshot()
+        recent = [item.id for item in view.features()
+                  if item.feature_type == FeatureType.InnerMonologue
+                  and item.provenance is not None and item.provenance.source_kind == SourceKind.Self]
+        recent.sort(key=view.commit_order, reverse=True)
         thoughts: list[RecentThoughtView] = []
-        for knoxel in self.ghost.all_features:
-            if knoxel.feature_type != FeatureType.InnerMonologue:
-                continue
-            if knoxel.provenance is None or knoxel.provenance.source_kind != SourceKind.Self:
-                continue
+        for key in recent[:RECENT_THOUGHT_LIMIT]:
+            knoxel = view.get(key)
+            assert isinstance(knoxel, Feature)
             loop = (knoxel.metadata or {}).get("loop")
             if loop == "inner":
                 metadata = LegacyThoughtMetadata.model_validate(knoxel.metadata)
@@ -1018,28 +1066,36 @@ class PrivateThoughtLoop(CognitiveWorkflow):
                     loop="inner", tick_id=knoxel.tick_id, operation=metadata.operation,
                     trigger=metadata.trigger, continuation=metadata.continuation,
                     source_ids=list(metadata.evidence_ids),
-                    revision=self.ghost.revisions[knoxel.id]))
+                    revision=view.revisions[knoxel.id]))
             elif loop == "inquiry":
-                step = InquiryNodeMetadata.model_validate(knoxel.metadata).inquiry_step
+                node = CommittedInquiryNodeMetadata.model_validate(knoxel.metadata)
+                step = node.inquiry_step
                 if knoxel.lineage is None:
                     raise ValueError(f"An inquiry thought {knoxel.id} requires its recorded lineage.")
+                record = view.get_knoxel_by_id(node.inquiry_receipt_id)
+                if not isinstance(record, Feature) or record.feature_type != FeatureType.StateUpdate:
+                    raise ValueError(f"Inquiry thought {knoxel.id} requires receipt {node.inquiry_receipt_id}.")
+                receipt = InquiryMetadata.model_validate(record.metadata).inquiry_receipt
+                if (receipt.operation_record_id != knoxel.id or receipt.step != step
+                        or receipt.state.episode_id != knoxel.lineage.episode_id):
+                    raise ValueError(f"Inquiry thought {knoxel.id} contradicts its receipt {record.id}.")
+                accepted_progress = step.progress.kind if receipt.state.stalled_steps == 0 else "none"
                 thoughts.append(RecentThoughtView(knoxel_id=knoxel.id, text=knoxel.content,
                     loop="inquiry", tick_id=knoxel.tick_id, operation=knoxel.lineage.operation,
                     source_ids=list(step.evidence_ids),
                     inquiry=InquiryThoughtView(episode_id=knoxel.lineage.episode_id,
                         outcome=step.outcome, reason=step.reason,
                         information_gap=step.information_gap,
-                        progress_kind=step.progress.kind),
-                    revision=self.ghost.revisions[knoxel.id]))
+                        progress_kind=accepted_progress),
+                    revision=view.revisions[knoxel.id]))
             else:
                 raise ValueError(f"A private thought {knoxel.id} has no recognized loop: {loop!r}.")
-        thoughts.sort(key=lambda item: item.tick_id, reverse=True)
-        return thoughts[:RECENT_THOUGHT_LIMIT]
+        return thoughts
 
-    def _latest_appraisal(self) -> Feature | None:
-        """Return the newest committed appraisal record, or None before one exists."""
+    def _latest_appraisal(self, view: Snapshot) -> Feature | None:
+        """Return the newest appraisal visible in the same view as the main frame."""
         latest: Feature | None = None
-        for knoxel in self.ghost.all_features:
+        for knoxel in view.features():
             if (knoxel.metadata or {}).get("origin") == "appraisal":
                 if latest is None or knoxel.tick_id > latest.tick_id:
                     latest = knoxel
@@ -1055,27 +1111,26 @@ class PrivateThoughtLoop(CognitiveWorkflow):
                     latest = knoxel
         return float((latest.metadata or {}).get("gap_seconds", 0.0) or 0.0) if latest else 0.0
 
-    def _latest_user_dialogue(self) -> Feature | None:
+    def _latest_user_dialogue(self, view: Snapshot | None = None) -> Feature | None:
         """Return the newest dialogue record the user spoke, or None."""
         # The user proxy names the user as the feature source; the provenance
         # of a user message carries no source kind. The source name is the
         # stable identity, exactly as the main loop's idle measurement uses.
         latest: Feature | None = None
         user = self.ghost.get_user_name()
-        for knoxel in self.ghost.all_features:
-            if knoxel.feature_type != FeatureType.Dialogue:
+        view = view if view is not None else self.ghost.snapshot()
+        for knoxel in view.features():
+            if knoxel.feature_type != FeatureType.Dialogue or knoxel.source != user:
                 continue
-            if knoxel.source != user:
-                continue
-            if latest is None or knoxel.tick_id > latest.tick_id:
+            if latest is None or view.commit_order(knoxel.id) > view.commit_order(latest.id):
                 latest = knoxel
         return latest
 
-    def _state_summary(self, cycle: CycleState | None) -> str:
+    def _state_summary(self, view: Snapshot, cycle: CycleState | None) -> str:
         """Return the one-line accepted-state summary the private prompt carries."""
         if cycle is None:
             return "(no accepted state yet)"
-        turn = self.ghost.gwt_turns[cycle.tick_id] if cycle.tick_id in self.ghost.gwt_turns else None
+        turn = view.gwt_turns.get(cycle.tick_id)
         return f"tick {cycle.tick_id}, loop: {turn.slot_id if turn is not None else 'none'}"
 
     def _candidates(

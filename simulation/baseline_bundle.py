@@ -36,6 +36,10 @@ def include_evidence(relative: Path) -> bool:
         return False
     if relative.name.startswith(".env") or "credential" in relative.name.lower():
         return False
+    if relative.suffix == ".utc" and relative.stem in {"story-request", "terminal-report-case", "case"}:
+        return True
+    if relative.suffix == ".txt" and ("actor-cases" in parts or "participant_actor" in parts):
+        return True
     if relative.suffix in {".json", ".jsonl", ".md", ".db", ".pickle", ".log", ".yaml", ".yml"}:
         return True
     return relative.name == "character.yaml"

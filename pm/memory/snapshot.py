@@ -1,14 +1,15 @@
 """Typed membership and revisions over shared memory records."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from collections.abc import Iterable, Iterator, Mapping
-from typing import Any, Protocol
+from dataclasses import dataclass, field
+from typing import Any, NamedTuple, Protocol
 
-from pm.records.memory_records import Entity
+from pm.memory.membership import RecordMembership
+from pm.memory.vector_index import RecordVectors, VectorIndex
 from pm.records.base import RecordBase
 from pm.records.global_workspace import GwtTurnRecord
-from pm.memory.vector_index import RecordVectors, VectorIndex
+from pm.records.memory_records import Entity, Feature
 
 
 class RecordView(Protocol):
@@ -54,6 +55,13 @@ class RecordPayloads(Mapping[int, dict[str, Any]]):
         return len(self.records)
 
 
+class CommitOrder(NamedTuple):
+    """Compare committed records by producer, then by allocation within that atomic write."""
+
+    sequence: int
+    record_id: int
+
+
 @dataclass(slots=True)
 class Snapshot:
     """Keep record references and captured revisions. Record values stay shared."""
@@ -66,14 +74,81 @@ class Snapshot:
     historical_records: Mapping[int, RecordBase] = field(default_factory=dict)
 
     entity_ids: tuple[int, ...] | None = None
+    feature_ids: tuple[int, ...] | None = None
+    _producer_sequences: Mapping[int, int] = field(  # pm-lint: allow PM004 -- record IDs to creating transaction sequences
+        default_factory=dict[int, int], repr=False, compare=False)
+    _lifecycle_sequences: Mapping[int, int] = field(  # pm-lint: allow PM004 -- record IDs to latest lifecycle transaction
+        default_factory=dict[int, int], repr=False, compare=False)
 
-    def entity_id_for_content(self, name: str) -> int | None:
+    def lifecycle_sequence(self, record_id: int) -> int:
+        """Return when the state visible in this grant took effect.
+
+        A committed utterance may be acknowledged much later. A response
+        must follow the delivery, while transcript order stays unchanged.
+        """
+        created = self.commit_order(record_id)
+        return self._lifecycle_sequences.get(record_id, created.sequence)
+
+    def commit_order(self, record_id: int) -> CommitOrder:
+        """Return insertion order inside this grant, independent of work started in parallel.
+
+        A batch allocates IDs before it commits. Only its eventual journal sequence
+        orders it against other batches. Baseline records precede the journal in
+        their original ID order. A lifecycle update never moves its source.
+        """
+        if record_id not in self.revisions:
+            raise KeyError(f"No committed record {record_id} in this snapshot.")
+        return CommitOrder(self._producer_sequences.get(record_id, 0), record_id)
+
+    def latest_committed(self, record_ids: Iterable[int]) -> int:
+        """Return the last committed record in a nonempty selection."""
+        latest = max(self.commit_order(record_id) for record_id in record_ids)
+        return latest.record_id
+
+    def latest_producer_sequence(self) -> int:
+        """Return the latest insertion in this frozen grant, including historical versions.
+
+        The producer index is shared with the writer and can already contain
+        later commits. Only records in this snapshot can advance its boundary.
+        """
+        return max((self._producer_sequences.get(key, 0) for key in self.revisions), default=0)
+
+    def features(self) -> Iterator[Feature]:
+        """Read visible features in one database visit on a cold checkpoint.
+
+        A restricted or manually projected snapshot may have no class index.
+        In that case filter its own membership, never the owner's live index.
+        """
+        records = self._records
+        if self.feature_ids is None:
+            candidates = records.values()
+        elif isinstance(records, RecordMembership):
+            candidates = records.select(self.feature_ids).values()
+        else:
+            for key in self.feature_ids:
+                record = records[key]
+                if isinstance(record, Feature):
+                    yield record
+            return
+        for record in candidates:
+            if isinstance(record, Feature):
+                yield record
+
+    def entity_id_for_content(self, name: str, *, include_aliases: bool = False) -> int | None:
+        """Resolve dialogue names only when the visible people agree on a single ID."""
         keys = self.entity_ids if self.entity_ids is not None else self._records
+        match = None
         for key in keys:
             record = self._records[key]
-            if isinstance(record, Entity) and record.content == name:
+            if not isinstance(record, Entity) or record.tombstone:
+                continue
+            if not include_aliases and record.content == name:
                 return key
-        return None
+            if include_aliases and (record.content == name or name in record.aliases):
+                if match is not None:
+                    return None
+                match = key
+        return match
 
     @property
     def all_knoxels(self) -> Mapping[int, RecordBase]:

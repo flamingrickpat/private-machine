@@ -7,6 +7,7 @@ pure and tested without a kernel, model, or MemoryStore.
 """
 from __future__ import annotations
 
+from pm.utils.llm_validation import format_error
 from pm.llm.generation import GenerationSettings
 
 from pathlib import Path
@@ -148,12 +149,13 @@ def run(context: RoleContext) -> PrivateRoleResult:
         while True:
             render_input = AttentionRenderInput(selection, prompts, correction)
             rendered = render_private_attention(selection, prompts, settings, correction)
-            raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
+            raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct,
+                enable_thinking=False, fresh_sample=bool(correction)))
             try:
                 decision = validate_private_attention(selection.attention, parse_response(raw, ThoughtAttentionDecision))
             except (ValidationError, JsonOutputError, ValueError) as error:
                 attempt += 1
-                correction = str(error)
+                correction = format_error(error)
                 context.runtime.environment.write_text(f"scratch/attention-rejected-{attempt:03}.txt", raw + "\n" + correction)
                 continue
             break
@@ -171,7 +173,7 @@ def run(context: RoleContext) -> PrivateRoleResult:
                 raise ValueError("Trigger candidate_ids must name evidence selected for this prompt.")
         except (ValidationError, JsonOutputError, ValueError) as error:
             attempt += 1
-            correction = str(error)
+            correction = format_error(error)
             context.runtime.environment.write_text(f"scratch/trigger-rejected-{attempt:03}.txt", raw + "\n" + correction)
             continue
         break

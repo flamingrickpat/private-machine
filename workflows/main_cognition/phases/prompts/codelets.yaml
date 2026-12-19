@@ -37,55 +37,31 @@ job_template: |
   particular episode or habit appears in the supplied material. Keep a report as something heard, a possibility
   as something imagined, and a wish as something still undone. Write two to four sentences of third-person prose.
 
-conversion_template: |
-  Very nice. I want to keep track of all possible story paths, so please put the result of your analysis into JSON.
-  I defined a few possible percept types for easy categorization. Fill as many of them as fit, at least one.
-  Write the text fields as story prose about {companion_name}.
-  {schema}
-
-  Convert only what the preceding recommendation actually says. The earlier scene identifies sources.
-  It supplies no additional feeling, decision or plan to fill out the JSON.
-
-  A single sentence that simply restates a fact is this mechanism's quiet result. Use exactly one of the offered
-  types. Give that percept salience 0 and valence 0, with both appraisal maps empty. Put the literal fact in
-  its text and leave other fields empty wherever the schema permits. If a required feeling or decision field has
-  no value in the recommendation, say "none expressed". A mechanism's name is never evidence of its feeling.
-
-  For an active recommendation keep its people, intensity, tense and uncertainty. Use the percepts and ratings
-  its actual content warrants. A wish remains a wish and an idea remains a possibility.
-
-  Also fill:
-  - "target": the part of the story that your result concerns. Use exactly one name from this list: {targets}.
-    No other name is valid. When your result is about a character that is not in the list, use "self". Use
-    "self" also for a result about {companion_name} alone. When the moment holds several characters or a
-    world, choose the one listed part that the result is most about, and write the percept texts about that
-    part only: the mind keeps each relationship in its own place.
-  - "about_ids": the ids of the lines in the MIND list above that your result is about. Use only ids from that
-    list. An empty list is allowed.
-
-  Answer with only this JSON object and nothing else:
-  {{"target": "self", "about_ids": [], "<PerceptType>": {{"salience": 0.8, "valence": -0.4, "appraisal_general": {{"goal_congruence": -0.5}}, "appraisal_social": {{}}, "<text field>": "..."}}}}
-  Each percept type is a key at the top level of this object, next to "target" and "about_ids".
-
 selector_template: |
   I have a list of mental mechanisms that can shape what {companion_name} feels and does next in this story. The
   list is long, so act as a selector.
 
-  In "patterns", name what the people in the scene actually did or said and what changed in the newest turn.
-  A repeated event needs distinct occurrences. A trait or motive needs evidence of its own. An ordinary moment
-  can stand alone. One or two sentences usually suffice.
+  In "patterns" name the newest concrete facts in one or two short sentences. Include what changed in
+  the surroundings or activity, if anything, alongside what the people actually said or did.
 
-  Pick out the few mechanisms whose cues you can point to in this scene. Score only those matches. Omit all
-  zero ratings. Equal ratings are fine. A plain practical exchange can have
-  very few matches. Give a plainly present cue its full weight, even if it conflicts with {companion_name}'s
-  mood. Keep each feeling with its owner. A clear stop closes the earlier invitation. Ordinary companionship
-  can stay platonic. Desire is a strong match when the character or the exchange gives it a real cue.
+  Consider what {companion_name} might want to do independently. A detail could invite a closer look,
+  a result could suggest a small experiment, a playful idea could become a game. A new lead can revive
+  their own unfinished interest. Give a clear opportunity its full weight even if nobody asked.
+
+  Consider social cues separately. Keep feelings with their owner. A clear stop closes the earlier
+  invitation. Ordinary companionship can stay platonic. Desire is a strong match when the character
+  or the exchange gives it a real cue. A repeated event needs distinct occurrences. A trait or motive
+  needs evidence of its own.
 
   {echoes}
   Mechanisms:
   {candidates}
 
-  Answer with only this JSON object and nothing else, listing only positive matches (an empty ratings object is valid):
+  Rate each mechanism whose cue you can point to, from 0 to 1. Check what remains open. A pause, a
+  pending reply or somebody else's wish alone supplies no personal interest. Leave settled questions
+  and completed work alone. An ordinary moment can have very few matches.
+
+  Return only JSON with exact mechanism names and positive matches. Equal scores and empty ratings are valid.
   {{"patterns": "...", "ratings": {{"<matching mechanism name>": 0.8}}}}
 
 # Added to the selector prompt when earlier lines of the same speaker come close to the newest line.

@@ -47,6 +47,8 @@ class ReconsolidationConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    retry_exhausted_answers: bool = Field(default=False,
+        description="Keep sampling a rejected model request until it validates or the CSV import is cancelled.")
     trigger_events: int = Field(default=RECONSOLIDATION_TRIGGER_EVENTS, ge=1)
     min_events: int = Field(default=RECONSOLIDATION_MIN_EVENTS, ge=1)
     context_window: int = Field(default=RECONSOLIDATION_CONTEXT_WINDOW, ge=1)

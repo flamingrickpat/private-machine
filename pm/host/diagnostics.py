@@ -15,6 +15,7 @@ arrives during a wedged shutdown.
 from __future__ import annotations
 
 from pm.utils.operating_system import OperatingSystem
+from pm.utils.llm_validation import ErrorFormatter
 from collections.abc import Callable
 import faulthandler
 import logging
@@ -48,7 +49,7 @@ def configure_logging(home: Path) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     path = directory / f"runtime_{stamp}_{OperatingSystem.process_id()}.log"
     handler = logging.FileHandler(path, encoding="utf-8")
-    formatter = logging.Formatter(
+    formatter = ErrorFormatter(
         "%(asctime)s.%(msecs)03dZ %(levelname)s pid=%(process)d thread=%(thread)d "
         "[%(threadName)s] %(name)s: %(message)s", datefmt="%Y-%m-%dT%H:%M:%S")
     import time

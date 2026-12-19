@@ -19,16 +19,16 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
+from datetime import datetime
 from typing import Protocol, TypeVar, cast
 
 from pm.records.cycle_state import CycleState, PersonaConfig
 from pm.records.codelet_records import CodeletPercept, Structure
 from pm.records.memory_records import Action, CauseEffectRecord, DeclarativeFactRecord, Entity, Feature, MemoryClusterRecord, Narrative, Stimulus
-from pm.records.base import RecordBase, RecordOwner, RecordKind
+from pm.records.base import RecordBase, RecordOwner, RecordKind, get_causal_datetime
 from pm.records.enums import ActionType, ClusterType, EntityClass, FeatureSubtype, FeatureType, RecordSubtypeBase, NarrativeTypes, StimulusType
 from pm.records.graph_records import ConceptNode, GraphEdge, GraphNode
 from pm.records.cognitive_records import AttentionRecord, BeliefRecord, BeliefShiftRecord, Intention, OntologyBindingRecord, OntologyTermRecord
-from pm.records.base import get_causal_datetime
 
 
 _RecordType = TypeVar("_RecordType", bound=RecordBase)
@@ -217,8 +217,8 @@ class RecordIndex(RecordOwner):
     def _get_current_tick_id(self) -> int:
         return self.current_tick_id
 
-    def build_body_and_situation_addendum(self) -> str:
-        current_causal_datetime = get_causal_datetime()
+    def build_body_and_situation_addendum(self, as_of_utc: datetime | None = None) -> str:
+        current_causal_datetime = as_of_utc or get_causal_datetime()
         dt_text = current_causal_datetime.strftime("%Y-%m-%d %H:%M:%S UTC")
         return (
             "Body and Situation\n"
@@ -464,7 +464,7 @@ class RecordIndex(RecordOwner):
         *type_filters: object,
         needs_causal: bool = True,
     ) -> list[RecordBase]:
-        """Return matching records sorted by world time, then sub-tick, then ID.
+        """Return matching records sorted by world time, tick, sub-tick and ID.
 
         An empty filter selects every live record. A kind filter also selects
         the derived kinds registered in ``_KNOXEL_TYPE_EXPANSIONS``.
@@ -503,7 +503,7 @@ class RecordIndex(RecordOwner):
             candidates = selected
 
         result = [knoxel for knoxel in candidates if self._passes_causal_filter(knoxel, needs_causal)]
-        result.sort(key=lambda item: (item.timestamp_world_begin, item.sub_tick_id, item.id))
+        result.sort(key=RecordBase.chronological_key)
         return result
 
     @staticmethod

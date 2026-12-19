@@ -1,8 +1,8 @@
 {
   "schema_id": "pm.simulation-template.v1",
-  "title": "Jesse plays Minecraft with Spamuel",
+  "title": "Spamuel plays Minecraft solo while Jesse texts him",
   "time_multiplier": 6.0,
-  "brief": "Jesse plays Minecraft with Spamuel. Three days of synthetic interactions for comparison across runtime revisions.",
+  "brief": "Jesse (she/her) is away from her PC. She follows Spamuel's solo survival game through their private chat over three days.",
   "start_time": "2026-06-08T07:00:00+00:00",
   "participants": [
     {
@@ -15,56 +15,56 @@
   "director": {
     "duration_days": 3,
     "scenes_per_day": 2,
-    "actor_guidance": "Jesse is chatting with Spamuel while he plays Minecraft on a live server. Ask him directly to do the work in his world. Jesse learns what he sees and does from his replies."
+    "actor_guidance": "You are Jesse, a woman (she/her), texting from your phone away from your PC. Spamuel (he/him) is the only player on the server. You have no avatar, inventory, controls or view of his screen. Everything you know about this world comes from his messages. Ask what he sees, suggest an idea or just keep him company while he plays. Let him choose how to do things. Your own day is happening away from the game."
   },
   "plan": {
-    "title": "Jesse plays Minecraft with Spamuel",
-    "brief": "Jesse plays Minecraft with Spamuel. Three days of synthetic interactions for comparison across runtime revisions.",
+    "title": "Spamuel plays Minecraft solo while Jesse texts him",
+    "brief": "Jesse (she/her) is away from her PC. She follows Spamuel's solo survival game through their private chat over three days.",
     "start_time": "2026-06-08T07:00:00+00:00",
     "facts": [
       {
         "id": "day-1-scene-1",
-        "text": "Jesse asks Spamuel to gather wood in his Minecraft world for a little shelter and report what he sees.",
+        "text": "Jesse texts Spamuel while she is away from her PC and asks him to gather wood for a little shelter in his Minecraft world and report what he sees.",
         "kind": "event",
-        "at": "2026-06-08T08:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-1-scene-2",
         "text": "Tell him about your day while he works, then ask him to stop and tell you where he stopped.",
         "kind": "event",
-        "at": "2026-06-08T20:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-2-scene-1",
         "text": "Ask him to select a shelter site and resume work there.",
         "kind": "event",
-        "at": "2026-06-09T08:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-2-scene-2",
-        "text": "Change the job while it is underway: meet back at the first site.",
+        "text": "While Spamuel is working, ask him to return to the first site and tell you when he gets there.",
         "kind": "event",
-        "at": "2026-06-09T20:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-3-scene-1",
         "text": "Ask him to inspect yesterday's work and recall which parts you discussed.",
         "kind": "event",
-        "at": "2026-06-10T08:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-3-scene-2",
         "text": "Ask what actually changed in the world and what remains an idea.",
         "kind": "event",
-        "at": "2026-06-10T20:00:00+00:00"
+        "at": null
       }
     ],
     "steps": [
       {
         "id": "day-1-scene-1",
         "at": "2026-06-08T08:00:00+00:00",
-        "instruction": "Ask Spamuel to start gathering wood in Minecraft for a little shelter. Ask what he sees first.",
-        "actor_intent": "You want him to go gather wood now. Ask him to tell you what he sees in the game.",
+        "instruction": "Spamuel is playing Minecraft alone. Let him know you're away from your PC and following along by chat. Ask what he sees and suggest gathering wood for a little shelter.",
+        "actor_intent": "You're curious how he'll manage his first shelter. You want to hear about it on your phone.",
         "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
         "fact_ids": [
           "day-1-scene-1"
@@ -100,8 +100,8 @@
       {
         "id": "day-2-scene-2",
         "at": "2026-06-09T20:00:00+00:00",
-        "instruction": "Change the job while it is underway: meet back at the first site.",
-        "actor_intent": "Change the job while it is underway: meet back at the first site.",
+        "instruction": "While Spamuel is working, ask him to return to the first site and tell you when he gets there.",
+        "actor_intent": "You've had second thoughts about the site. Ask him to take another look and message you from there.",
         "completion": "Jesse has delivered the invitation, question or correction and allowed the exchange to develop.",
         "fact_ids": [
           "day-2-scene-2"
@@ -137,7 +137,7 @@
     "director": {
       "duration_days": 3,
       "scenes_per_day": 2,
-      "actor_guidance": "Jesse is chatting with Spamuel while he plays Minecraft on a live server. Ask him directly to do the work in his world. Jesse learns what he sees and does from his replies."
+      "actor_guidance": "You are Jesse, a woman (she/her), texting from your phone away from your PC. Spamuel (he/him) is the only player on the server. You have no avatar, inventory, controls or view of his screen. Everything you know about this world comes from his messages. Ask what he sees, suggest an idea or just keep him company while he plays. Let him choose how to do things. Your own day is happening away from the game."
     }
   }
 }

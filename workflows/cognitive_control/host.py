@@ -8,7 +8,7 @@ private work. Bus publication alone is not an acknowledgment.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 from threading import Condition, Event
 from time import monotonic
@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from pm.bus.envelopes import Envelope, new_envelope, new_id
 from pm.constants import REPLY_WAIT_WARNING_SECONDS
 from pm.host.application import Application, BusModule
-from pm.memory.snapshot import GhostCancelled, GhostConflict
+from pm.memory.snapshot import GhostCancelled, GhostConflict, Snapshot
 from pm.memory.checkpoint import CommitReceipt
 from pm.memory.reconsolidation.coordination import ReconsolidationCoordinator
 from pm.llm.concurrency import InferenceAdmission, InferenceRole
@@ -26,12 +26,13 @@ from pm.memory.write_batch import WriteBatch
 from pm.memory.read_scope import ReadScope
 from pm.records.enums import FeatureType, InterlocusType, SourceKind
 from pm.records.base import Provenance
-from pm.records.memory_records import Feature, new_feature
+from pm.records.memory_records import ActionSchemaRecord, Feature, new_feature
 from pm.records.lineage import RecordLineage
 from workflows.cognitive_control.schemas import ControlConfig, WaitRequest
 from workflows.public_speech.publication_control import PublicationControl, ReplySuperseded, validate_unmanaged_selection, validate_unmanaged_action
 from workflows.input_triage.schemas import EarlyTriageAssessment
 from workflows.input_triage.workflow_requests import stage_workflow_requests
+from workflows.public_speech.dependencies import is_public_player_dialogue, latest_partner_input
 from workflows.main_cognition.catalogue import WorkflowCatalogue
 from workflows.main_cognition.schemas import ActionRequest, TriageResult
 from workflows.entity_context.owner import EntityContextOwner
@@ -135,7 +136,7 @@ class CognitiveControl(BusModule):
                 for source_id in assessment.source_ids:
                     self._assessments[source_id] = assessment
                 for item in assessment.result.items:
-                    if item.category == "Critical":
+                    if item.category == "Critical" and assessment.reminded_source_id is None:
                         if item.knoxel_id in claimed:
                             self._critical_accepted_tick = max(self._critical_accepted_tick, claimed[item.knoxel_id])
                         elif self.ghost.get_knoxel_by_id(item.knoxel_id).metadata.get("exchange_status") == "pending":
@@ -159,10 +160,66 @@ class CognitiveControl(BusModule):
         with self.ghost.lock:
             return source_id in self._assessments
 
+    def pending_body_report(self, view: Snapshot, source_id: int) -> int | None:
+        """Offer the immediately preceding unanswered report from this player in this scope.
+
+        A chain of reminders can point back to a single original request. A
+        different intervening instruction ends the chain, even if a later
+        message happens to repeat the original wording.
+        """
+        source = view.get(source_id)
+        if not isinstance(source, Feature) or not is_public_player_dialogue(source):
+            return None
+        previous = latest_partner_input(view, partner_entity_id=source.entity_id or None,
+                                        partner_name=source.source, scopes=[source.scope], before=source.id)
+        if previous is None:
+            return None
+        with self.ghost.lock:
+            prior = self._assessments.get(previous)
+            if prior is None:
+                return None
+            root = prior.reminded_source_id or previous
+            assessment = self._assessments[root]
+            action_id = assessment.routine_task_action_ids.get(root)
+            if action_id is None or not any(item.knoxel_id == root and item.body_operation in {"status", "stop", "yield"}
+                                            for item in assessment.result.items):
+                return None
+        if root not in view.all_knoxels or action_id not in view.all_knoxels:
+            return None
+        original = view.get(root)
+        if (not isinstance(original, Feature) or original.metadata.get("exchange_status") != "pending"
+                or original.scope != source.scope
+                or original.source != source.source or original.entity_id != source.entity_id):
+            return None
+        action = view.get(action_id)
+        if action.metadata.get("dispatch_status") in {"cancelled", "deferred"}:
+            return None
+        if action.metadata.get("dispatch_target") == "dialogue_assistant":
+            return root if action.metadata.get("dispatch_status") == "pending" else None
+        # A management request may still be settling. A failed or retired
+        # final speech action must never absorb a new player turn.
+        for reply in reversed(list(view.all_knoxels.values())):
+            if (isinstance(reply, ActionSchemaRecord) and reply.metadata.get("source_action_schema_id") == action_id
+                    and reply.metadata.get("dispatch_target") == "dialogue_assistant"):
+                return root if reply.metadata.get("dispatch_status") == "pending" else None
+        return root
+
+    def classification_pending(self) -> bool:
+        """Check the unknown-input barrier while holding the publication lock."""
+        with self.ghost.lock:
+            return bool(self._pending_triage)
+
+    def report_reminders(self, source_id: int) -> set[int]:
+        """Read only host-verified links, including those recovered after a restart."""
+        with self.ghost.lock:
+            return {key for key, assessment in self._assessments.items() if assessment.reminded_source_id == source_id}
+
     def accept_triage(self, assessment: EarlyTriageAssessment) -> EarlyTriageAssessment:
         """Commit classification before releasing its unknown-input barrier."""
         critical = {item.knoxel_id for item in assessment.result.items if item.category == "Critical"}
         with self.ghost.lock, ReadScope() as acceptance_reads:
+            if assessment.compilation is not None:
+                assessment.compilation.check_deadline(datetime.now(timezone.utc))
             # A control receipt preserves its exact supplied evidence, not
             # speculative branches captured by the surrounding workflow view.
             acceptance_reads.collecting = False
@@ -185,6 +242,15 @@ class CognitiveControl(BusModule):
                     raise GhostConflict(f"Triage evidence {source_id} acquired an accepted successor.")
                 if source_fingerprint(evidence_view.get(source_id)) != fingerprint:
                     raise GhostConflict(f"Triage evidence {source_id} changed during classification.")
+            if assessment.reminded_source_id is not None:
+                root = assessment.reminded_source_id
+                if (len(source_ids) != 1 or assessment.result.items[0].body_operation != "reminder"
+                        or root not in assessment.evidence.record_fingerprints
+                        or root != self.pending_body_report(self.ghost.snapshot(capture=False), assessment.source_ids[0])):
+                    raise GhostConflict("The previous body report is no longer pending. Reclassify the player turn.")
+                # Reasserting the exact same hold adds no new directive. Keep
+                # the original Critical barrier and existing draft alive.
+                critical.clear()
             epoch = self._reconsideration_epoch + int(bool(critical))
             batch = self.ghost.begin_batch("input-triage-" + new_id(), embed=False)
             batch.depend_on(assessment.evidence.record_fingerprints,
@@ -215,6 +281,8 @@ class CognitiveControl(BusModule):
                 metadata={"control_kind": "input_triage", "assessment": accepted.model_dump(mode="json")},
                 lineage=RecordLineage(episode_id=batch.commit_id, operation="input_triage",
                                      source_event_ids=assessment.source_ids)))
+            if assessment.compilation is not None:
+                assessment.compilation.check_deadline(datetime.now(timezone.utc))
             self.ghost.commit(batch)
             self._reconsideration_epoch = epoch
             self._critical_sources.update(critical)
@@ -279,7 +347,8 @@ class CognitiveControl(BusModule):
         """Identify input already owned by a durable worker dispatch."""
         with self.ghost.lock:
             return {key for key in source_ids if key in self._assessments
-                    and key in self._assessments[key].routine_task_action_ids}
+                    and (key in self._assessments[key].routine_task_action_ids
+                         or self._assessments[key].reminded_source_id is not None)}
 
     def reconsideration_required(self, stop_source: int | None = None) -> bool:
         """Return whether unknown or Critical input currently holds ordinary work."""
@@ -287,7 +356,7 @@ class CognitiveControl(BusModule):
             if stop_source is not None and stop_source in self._assessments:
                 assessment = self._assessments[stop_source]
                 authorized = stop_source in assessment.routine_task_action_ids and any(
-                    item.knoxel_id == stop_source and item.body_operation in {"stop", "yield"} for item in assessment.result.items)
+                    item.knoxel_id == stop_source and item.body_operation in {"stop", "yield", "status"} for item in assessment.result.items)
                 if authorized:
                     return bool(self._pending_triage or self._critical_sources.difference({stop_source}))
             return bool(self._pending_triage or self._critical_sources)
@@ -358,21 +427,23 @@ class CognitiveControl(BusModule):
         """Identify evidence that ends a deliberate wait at once."""
         if envelope.topic in {"user.input", "workflow.question", "entity.action_reconsider"}:
             return True
+        if envelope.topic == "minecraft.world":
+            return envelope.payload.get("vitals_alert") is True
         return envelope.topic == "workflow.event" and envelope.payload.get("event") in CognitiveControl.WAKING_EVENTS
 
     @staticmethod
     def is_deferred(envelope: Envelope) -> bool:
         """Identify evidence that a wait holds instead of answering inside it.
 
-        A Minecraft poller observation and a finished managed run are new
-        facts, but none of them needs an answer during the quiet window after
-        a reply. Left in the waking tier, the 120 second world poll cut a
+        Routine observations, recoveries and a finished run can wait. Only
+        new or escalating body danger or death needs immediate attention.
+        Left in the waking tier, the 120 second world poll cut a
         600 second window down to two minutes. :meth:`admit` parks these
         envelopes and the wake path replays them, so the record still reaches
         a cycle and the body poller can clear its pending observation.
         """
         if envelope.topic == "minecraft.world":
-            return True
+            return envelope.payload.get("vitals_alert") is not True
         return envelope.topic == "workflow.event" and envelope.payload.get("event") in CognitiveControl.DEFERRED_EVENTS
 
     def _record(self) -> Feature | None:

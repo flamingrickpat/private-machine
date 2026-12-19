@@ -4,10 +4,11 @@
 
 A record can contain images.
 The record text holds a tag, `[image:<id>]`, at the position of the image.
-The record metadata holds the image bytes as base64, together with an alt text.
+Record metadata carries the image, its provenance and an optional written description.
+SQLite stores the bytes once per content ID in `media`.
 In a prompt, the tag becomes the real image or its alt text.
 The real image is the normal case. The alt text is the fallback.
-Memory consolidation, reconsolidation, and embeddings always read the alt text.
+Memory can search the pixels and the surrounding words separately.
 
 Parent: [experienced memory](experienced-memory.md).
 Related: [web chat](web-chat.md), [character import and reconsolidation](character-import.md), [Minecraft actor](minecraft-actor.md), and [Python chat and agent context](llm-context.md).
@@ -76,38 +77,65 @@ Open write batches stay valid. A later replacement from an older view keeps the 
 
 ### Where it runs
 
-Records are embedded lazily on several paths: retrieval, context planning, search, reconsolidation, and the index preparation of the CLI.
-All of them call [`EmbeddingService.embed`][pm.memory.embeddings.EmbeddingService.embed].
-When the text holds tags, `embed` first asks the installed lookup to complete the missing alt texts.
-Then it embeds [`embedding_text`][pm.memory.embeddings.embedding_text]: the text with each tag replaced by `[image: <alt text>]`.
-`inspect_index` and `search` use the same text form, so the cache key matches.
-The base64 data is never embedded and never enters a text prompt.
+Ordinary text embedding can ask the installed media lookup to complete a missing description.
+[`embedding_text`][pm.memory.embeddings.embedding_text] substitutes descriptions for tags.
+A live camera record uses its direction or a neutral label for the text vector.
+It can enter memory without waiting for a model to describe it.
 
-For a web chat image, the first main-cognition retrieval embeds the user message, so the alt text exists before the reply is written.
+## Finding a picture from words
+
+The configured encoder must accept both text and pictures in one vector space.
+On first use of a profile, PM checks text quality and sends two different color swatches to check image support.
+The original picture stays in memory. An embedding request uses a preview up to 1,024 pixels on its longer edge.
+`media_embeddings` stores a separate FP16 vector per encoder profile and content ID.
+Each occurrence retains its own clock, scope and record ID, even when two occurrences share a vector.
+
+The companion indexes committed pictures in the background. Restarting discovers any missing vectors.
+The latest eligible body picture can already appear while its embedding is pending.
+Historical search uses the reply planner's existing text query and measures cosine similarity against the permitted pictures.
+The planner ranks up to 48 candidates for average-linkage clustering. It scores cuts of the cosine distance matrix by silhouette.
+When the current picture and the best historical match are farther apart than a typical pair, the cut must keep them separate.
+Recall keeps one picture per group. A reserved view already represents its group.
+Two distinct reserved views survive even when they belong to the same group.
 
 ## Prompt encoding
 
-[`encode_messages`][pm.llm.multimodal.encode_messages] is the one place that turns tags into OpenAI-compatible input.
-`ChatClient.complete` and context measurement call it. Every workflow that uses the stage model goes through it: main-cognition phases, codelets, dialogue, the assistant, the private loop, and the alt-text call.
+The renderer resolves tags **before** it measures a prompt. `resolve_turns` in [`pm.llm.multimodal`][] places each chosen picture in a user turn.
+A tag in the assistant transcript refers back to the picture in the preceding user turn.
+A repeated reference to the same image costs no extra pixels.
+If there is no suitable user turn, the image stays a written description.
+The final [`encode_messages`][pm.llm.multimodal.encode_messages] step rejects unresolved tags.
 
-| Tag | Result |
-| --- | --- |
-| First tag of one of the last `PROMPT_MAX_IMAGES` (8) distinct images, in a user turn | An `image_url` part with a `data:` URL, at the position of the tag |
-| The same, in a system, assistant, or tool turn | The tag text stays as a reference. The image part goes to the end of the nearest earlier user turn, after `[image:<id>] (shown later in this conversation):` |
-| The same, with no earlier user turn | `[image: <alt text>]` |
-| A later tag of an image that the prompt already shows | `[image: the same image as shown earlier]` |
-| A tag of an older image | `[image: <alt text>]` |
-| No alt text yet | `[image: no description yet]` |
+### Story and Assistant allowances
 
-The count runs from the end of the last message backwards, across all messages, and counts each image once.
-Main-cognition calls repeat the new stimulus in the story, the JSON context, and the instruction.
-The image is sent once, in the story prefix, so that prefix keeps the same bytes in every call of a cycle.
-A message without tags keeps its plain string content, so a text-only prompt has the same bytes as before.
-The OpenAI chat API accepts images only in user turns. The dialogue workflow puts its transcript into an assistant prefill, so its images move to the context turn before it.
+Each writer fits its actual turns with `ImageBudget` in `pm/context_render/images.py`.
+It reserves space for the [cycle and writer views](#visual-observations), then fits current uploads and other evidence.
+Current uploads share the allowance so that a large first picture leaves room for the others.
+The whole request can include up to eight distinct pictures.
+Story normally shares five percent of its input allowance across up to four tool pictures.
+The unused space remains available to text. When the partner supplies pictures, Story prioritizes them and uses the larger upload allowance.
+That allowance and the Assistant allowance are the smaller of 4,096 tokens and a quarter of the input after reserves.
+Assistant accepts up to two additional tool pictures alongside its reserved views.
 
-Context measurement adds `PROMPT_IMAGE_TOKENS` for each image part. The estimate label is `estimated.images_by_constant.<encoding>`.
-The prompt log shows an image part as `[image_url attachment; see request JSON]`.
-While the call is pending, the adjacent JSON file contains the full request. Completion removes that JSON file.
+Pillow keeps the aspect ratio and limits the longer edge to 768 pixels.
+The writer can try 512, 384 and 256 pixels when context is tight.
+It uses the dimensions of the displayed bytes. Each started 28 by 28 pixel patch costs one estimated token, with a minimum of 100 tokens per picture.
+The normal 1.5 safety factor applies to both text and pictures.
+
+| Stored dimensions | Largest displayed dimensions | Estimated visual tokens with margin |
+| --- | --- | ---: |
+| 640 by 480 | 640 by 480 | 621 |
+| 1920 by 1080 | 768 by 432 | 672 |
+| 3840 by 2160 | 768 by 432 | 672 |
+| 3840 by 2160 in a tight prompt | 256 by 144 | 150 |
+
+The bytes accepted by memory stay unchanged. A prompt preview has its own digest and a link to the stored image.
+If an optional picture cannot fit even at the smallest size, the writer receives a labeled written description when one is available.
+The two reserved views may exceed the usual visual share by the cost of their smallest previews.
+The writer trims optional text and checks the actual attachments before sending. If required content alone exceeds the input ceiling, fitting fails.
+The system instruction changes with the actual attachments on each call, including after a tool returns.
+With pictures the speaker can describe visible details. With text alone the speaker can report descriptions and memories without claiming direct sight.
+The claim reviewer receives the displayed bytes and written fallback evidence. A review cannot silently replace a preview with a full-size original.
 
 ### Agent sessions
 
@@ -128,33 +156,54 @@ The artifact workflow `memory_consolidation` creates records from run files and 
 ## Web chat images
 
 The composer has an attach button, paste from the clipboard, and drag-and-drop.
-Each image shows a preview chip with a remove button. A message can hold up to `WEB_CHAT_MAX_IMAGES` images and no text.
+Each image shows a preview chip with a remove button. A message can hold up to six images and no text.
+The browser sends a proportional PNG preview for files over 5 MiB. The stored image in that case is the upload preview.
 `POST /api/messages` carries the images as [`PostImage`][pm.app.web_chat.PostImage] (`media_type`, `data_b64`, `name`).
 `UserInputProxy.submit(text, speaker=..., images=[...])` attaches them to the Dialogue feature and appends the tags.
 See [web chat](web-chat.md) for the history and media routes.
 
-## Minecraft screenshots
+## Visual observations
 
-Before this change, screenshots went this way:
+A body can supply a `BodyEpisodeRecord` or a world-event feature with ordinary record media.
+The producer attaches the image, puts the tag next to its caption and records when the observation was made.
+The speaker needs no knowledge of the producer's service or file format.
+A camera connected to a robot and an uploaded picture use the same tag resolver.
 
-1. The pm-minecraft MCP server returns image blocks. `mcp_client` extracts them as base64.
-2. The body gateway writes each image to `screenshots/call-<seq>-<n>.<ext>` in the run workspace. The actor journal (`scratch/actor-journal.jsonl`) names the tool and the paths.
-3. The live actor gets only paths and metadata (`BodyGateway(visual=False)`): it uses text evidence. Pixels reach a pm-coder model only with `visual=True`, through MCP image blocks.
-4. The artifact consolidator read the files (`image_inventory`) and put base64 into `BodyEpisodeRecord.evidence["images"]`. No prompt and no embedding read it.
+A completed task pins a record from its own run, instruction revision, execution epoch and scope.
+At main intake, every workspace shard receives the same `latest_screenshot` reference from the cycle's own memory snapshot.
+It holds a record ID, revision and image ID. Ordinary attention can still select other pictures.
+The [capture selector][pm.memory.observations.latest_screenshot] compares original tool pictures from
+both direct camera checks and workflow observations in the connected session. A later task report
+can describe the same picture without moving its capture time forward.
+A fast turn refreshes the conversation while preserving the previous main cycle's picture.
+The main story prefix includes the cycle preview. Fast choice and routing add the latest distinct preview from their own snapshot.
+These previews use a 384-pixel maximum edge and carry the original capture time.
+At writer preparation the fast path checks the live camera again. Only the additional authorized camera record can extend the choice's evidence this way.
+The writer checks the session and scope, keeps both distinct frames and shows identical pixels once. Retries reuse this selection.
 
-Now step 4 uses the shared record media:
+`BODY_ACTIVE_MINUTES` in `pm/shard_constants.py` reserves pictures for 60 world minutes after the last visible body activity in the connected session.
+At five times normal speed that is 12 real minutes.
+`BODY_VISION_MINUTES` limits present-tense claims to five world minutes. A change of viewpoint ends that permission sooner.
+For example, after a turn the writer can still describe a tree seen in the cycle picture without claiming the tree is in front of the camera now.
+An older frame can still answer a question through semantic retrieval.
+Older callers without a visual plan can use a selected record or a matching view from the preceding 24 hours.
+Story places the picture in a dated user turn with the source record ID. A later report cannot renew the time of a capture.
+A still establishes what was visible then. Motion requires additional evidence.
 
-- The body episode keeps every screenshot of the run as a `RecordImage`, with `provenance.source="tool"`, `server=MINECRAFT_MCP_SERVER`, the tool name from the actor journal, the run id, and the artifact path.
-- Its content ends with the tags of the newest `BODY_EPISODE_TAGGED_IMAGES` screenshots. Only tagged images get alt text and prompt parts.
-- `evidence["images"]` keeps the links to the files (path, digest, MIME type, `image_id`), without base64.
-- The magic bytes set the MIME type, so a WebP file that the gateway named `.jpg` stays `image/webp`.
+A live observation service is optional. Its read-only tool returns the proposed knoxel privately.
+The writer can use its tags immediately. Publication stores the latest successful observation with the utterance and publishes only the speech.
+A companion with no connected body can still discuss uploaded pictures and eligible memories.
 
-Steps 1 to 3 are unchanged. The live actor path keeps its own behavior.
+The [Minecraft actor](minecraft-actor.md) is one producer. It records camera receipts in its tool journal.
+The managed workflow publishes each authorized capture through `pm/runs/visual_observation.py` during the task.
+The publisher checks the run, file path, hash and dispatch authority.
+Final consolidation can attach older archived pictures that were never published during execution.
+Dialogue only reads ordinary memory records.
 
 ## Limits
 
 - One process holds one media lookup. A second `build_app` in the same process replaces it.
 - `find_image` scans the records that hold media. It runs only for tags, but a store with many images makes it slower.
-- The alt text of a new image costs one model call, at its first embedding. A provider failure there makes retrieval fall back to lexical ranking for that call.
-- Image token counts are a constant estimate. Provider usage after inference is authoritative.
+- A consumer that needs a missing description can incur an additional model call.
+- The local estimate depends on resolution. Provider usage after inference is authoritative.
 - Audio and video are not record media yet.

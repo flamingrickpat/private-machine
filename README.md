@@ -1,6 +1,6 @@
 # private-machine
 
-**private-machine** is the most elaborate and over-engineered piece of AI companion tech I have came up with so far.
+**private-machine** is the most elaborate and over-engineered piece of AI companion tech I've come up with so far.
 
 Goal: **Fun, immersive, functionally self-aware** AI companion that runs on your local machine!
 
@@ -25,26 +25,58 @@ Sad you can only interact via text? Play Minecraft togehter! Make a nice farm, a
 
 Do **NOT** use pm for coding and other boring stuff. For safety reasons it doesn't have direct file system access yet. If it did, it might brick your system and delete itself if you forced it to work.
 
-## Let's keep it real & requirements
+## Grounding & Requirements
 
-This is a **beta** release. It's probably not good enough for chat session that last longer than a few days. The next version will focus on memory reconsolidation and sleep, so a real long-term AI companion experience is possible.
+This branch (`feature/agent-optimization`) is **Gamma**. That means it's far from stable and not ready for production. Whatever production means for a project like this. I decided to give my milestones greek letters because I don't really follow a plan.
 
-Try it out, contribute ideas, maybe improve it. You can **import character chats** and just check out how the cognition works. On a good day it might only use [**64mio tokens**](#follow-the-work-in-the-debugger). It's still very slow and unoptimized.
+I use it on Windows. A character can keep a history across sessions. I'm still testing what it remembers correctly weeks later. Start with the synthetic history before trusting it with your own.
 
-The runtime is a client of two OpenAI-compatible endpoints and provides various web interfaces. If you're serious about it, you should host the endpoints yourself. You wouldn't want big tech to learn from your embarassing chats, right?
-
-| Need | Minimum |
+| Component | Requirements |
 | --- | --- |
-| Chat endpoint | OpenAI-compatible `/v1`, at least 64k context |
-| Chat model | Qwen 3.8 27B and Next should do the job, Deepseek 4.1 1017 is obviously better |
-| Embedding endpoint | OpenAI-compatible, at least 8k input tokens. qwen3-embedding-0.6b is fine |
-| Python | 3.12, with [uv](https://docs.astral.sh/uv/) and Git |
-| Optional: Minecraft body | Java 1.19.4 server, Node.js 20+, RCON access, and a running [`pm-minecraft`](https://github.com/flamingrickpat/pm-minecraft) MCP service |
-| Optional: Other MCPs | Other MCPs can be registered for ad-hoc tool calls |
+| PM | Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.12. Run `uv sync --locked` to install PM's pinned dependencies. |
+| Chat | **Qwen4** by default. An OpenAI-compatible `/v1/chat/completions` endpoint with **128K context per slot**, image input, reasoning, structured output and tool calls. **Four concurrent slots preferred**. |
+| Embeddings | **PPLX Embed v2 Context 0.6B** by default. `/v1/embeddings` must handle **32K input tokens and images** and return 1,024 dimensions for this setup. |
+| Optional Minecraft body | Minecraft Java 1.19.4, Fabric, Java 17+, Node.js 20+, RCON and [pm-minecraft](https://github.com/flamingrickpat/pm-minecraft). [Server setup](docs/workflows/simulation-minecraft-server.md) |
 
-Pickle to SQlite: ```uv run python -m dev.tools.convert_pickle_character "path/to/ghost.pickle" "path/to/ghost.db"```
+See [the author's recommended settings](docs/author-setup.md) for the actual Basalt model, sampler, GPU split, embedding server and 15-minute run settings. The chat server offers 131,072 tokens per slot. PM uses a smaller budget for normal calls.
 
-Everything is written for Windows, if you're on Linux have an agent adapt it. Should work in theory. Official support will come later with Docker and FS access.
+**Choose your endpoints and tools carefully.** Prompts can include private thoughts, chat history and images. A single [recorded run](#follow-the-work-in-the-debugger) used about 64 million input tokens. I run both models locally. Keep logs, credentials and character homes private. Leave Minecraft and other tools off for your first chat. Some enabled workflows can use the shell and real files. The simulation workspace listens on all interfaces. Keep it on a trusted network.
+
+## Run a character locally
+
+Start the two model servers. In PowerShell, get this branch and check the embedding endpoint before creating a character.
+
+```powershell
+git clone --branch feature/agent-optimization https://github.com/flamingrickpat/private-machine.git
+Set-Location private-machine
+uv sync --locked
+if (-not (Test-Path config.yaml)) { Copy-Item config.yaml.example config.yaml }
+```
+
+The [portable example](config.yaml.example) expects `qwen` at `http://127.0.0.1:8080/v1` and `pplx-embed-v2-context-0.6b` at `http://127.0.0.1:8081/v1`. If yours differ, edit `config.yaml` first. [Configure models](docs/models.md)
+
+```powershell
+.\.venv\Scripts\python.exe dev/tools/embedding_probe.py --config config.yaml --images
+if ($LASTEXITCODE -ne 0) { throw 'Check the embedding server before continuing.' }
+$character = '.runtime/characters/jesse-spamuel'
+if (-not (Test-Path $character)) {
+    .\.venv\Scripts\python.exe -c "from pathlib import Path; from simulation.personas import canon_home; canon_home(Path('$character'), config=Path('config.yaml'))"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not prepare Spamuel.' }
+}
+.\.venv\Scripts\python.exe start_pm.py --home $character --config config.yaml
+```
+
+You play **Jesse**. The first launch embeds Spamuel's shared history with her. Let it finish. Reuse the same home to keep playing. Press Ctrl+C once and wait for shutdown to finish. [Chat walkthrough](docs/workflows/jesse-quickstart.md)
+
+To see what shaped a reply, run `.\.venv\Scripts\python.exe start_memory_debugger.py --home .runtime/characters/jesse-spamuel --host 127.0.0.1` and open [the memory debugger](http://127.0.0.1:8771/). To watch Jesse and Spamuel talk on their own, run `.\.venv\Scripts\python.exe start_simulator.py --home .runtime --config config.yaml`. Open [the simulation workspace](http://127.0.0.1:8095/) and choose **New simulation**. [Simulation walkthrough](docs/workflows/simulation-workspace.md)
+
+## Import existing character
+
+It's probably best to import an existing character from a chat. Starting a fresh character in pm is still very untested, most tests use the Spamuel checkpoint.
+
+I don't know how the cognition behaves all the stuff I expect to exist (memories, summaries, narratives) doesn't exist yet.
+
+[Character import](docs/subsystems/character-import.md)
 
 ## Features
 
@@ -61,9 +93,10 @@ Each feature below has records you can inspect.
 - **Consistent vocabulary.** A private ontology connects words for emotions, relationships, and mental actions to recorded state. Those links give the character consistent terms for its own experience.
 - **Body in Minecraft.** The optional Minecraft body lets the character move, gather, mine, and build. Larger projects keep plans and progress across many actions.
 - **Tools.** Through MCP tools, the character can carry out tasks, remember the outcome, and tell you about it in its own voice.
-- **Inspection.** The review desk shows conversations alongside private thoughts, appraisals, codelet output, and the memories behind later decisions. The memory inspector shows the stored records, the workspace shards of each cycle, and the text each record adds to a prompt.
+- **Personal optimization.** To try this, install the study tools with `uv sync --locked --group compiler-study`. Compare the existing instructions against GEPA and Qwen swarm proposals on saved decisions. Inspect held-out results before adopting a recipe. [Optimizer walkthrough](docs/subsystems/timeline.md#personal-optimization)
+- **Inspection.** The memory debugger shows conversations alongside private thoughts, appraisals, codelet output, and the memories behind later decisions. The memory inspector shows the stored records, the workspace shards of each cycle, and the text each record adds to a prompt.
 
-[Try it on Windows](#try-it-on-windows) · [See a recorded cycle](#spamuel-gets-jealous-of-a-dead-bush) · [Open the overnight recording](docs/workflows/spamuel-baseline.md#inspect-the-recording)
+[Try it on Windows](#try-it-on-windows) · [See a recorded cycle](#spamuel-gets-jealous-of-a-dead-bush) · [Inspect your own recording](docs/workflows/inspect-spamuel.md)
 
 ## How it works
 
@@ -143,52 +176,27 @@ Spamuel jokes that the bush is “supervising nothing,” then tells her, “I w
 
 [![Light-mode debugger showing Jesse and Spamuel's conversation beside cycle 1015. The attention codelet records envy of a dead bush. Spamuel's public reply says he wants Jesse there for tomorrow's walk.](docs/assets/readme/spamuel-cycle.png)](docs/assets/readme/spamuel-cycle.png)
 
-Start the [overnight debugger](docs/workflows/spamuel-baseline.md#inspect-the-recording), then [open Spamuel's recorded reply](http://127.0.0.1:8095/debugger/#/run/interrupt-overnight-20261124-jesse-spamuel-minecraft/1/overview/record/primary/13909).
+These screenshots come from an older run. [Follow a reply in your own Spamuel home](docs/workflows/inspect-spamuel.md) to see the current debugger.
 
 ### Follow the work in the debugger
 
 [![Light-mode profiler excerpt from the overnight run. Private thought, main cognition, named codelets, input triage, interaction, dialogue, and tool calls share a wall-time axis.](docs/assets/readme/spamuel-profiler.png)](docs/assets/readme/spamuel-profiler.png)
 
-This wall-time excerpt shows `inner_thought` alongside `main_cog`. The orange codelets include theory of mind and identity work. The dialogue lane contains a reply workflow. The bottom lane shows Minecraft calls, with `minecraft observe` selected. Select a model call in the full recording to read its captured prompt, response, and token counts. The run recorded about **63.8 million prompt tokens** and **2.7 million completion tokens** across six scenes. [Open the overnight recording](docs/workflows/spamuel-baseline.md#inspect-the-recording) · [Use the debugger](docs/workflows/simulation-workspace.md)
-
-## Restore Spamuel's memory and world
-
-```mermaid
-flowchart LR
-    L["Recorded prompts, replies, and timings"] --> D["Memory debugger"]
-    C["Final Spamuel checkpoint"] --> D
-    C --> N["Clean checkpoint copy"]
-    N --> S["New session as Jesse"]
-    W["Saved Minecraft world"] --> M["Minecraft MCP"]
-    M --> S
-```
-
-Restore the archived checkpoint, prompts, and world to inspect the original run. To keep playing, use `--clean` to copy accepted history into a fresh character home. Start the saved world, then connect that home to its Minecraft MCP server. [Restore the archives](docs/workflows/spamuel-baseline.md#restore-the-full-archive) · [Make a clean continuation](docs/workflows/spamuel-baseline.md#continue-as-jesse) · [Connect the saved world](docs/workflows/spamuel-baseline.md#continue-with-the-saved-minecraft-world)
-
-When you finish playing, press Ctrl+C once and wait for the PowerShell prompt. The shutdown save keeps delivered replies in the character’s history across restarts. [Shutdown and recovery](docs/subsystems/recovery-publication.md)
+This wall-time excerpt shows `inner_thought` alongside `main_cog`. The orange codelets include theory of mind and identity work. The dialogue lane contains a reply workflow. The bottom lane shows Minecraft calls, with `minecraft observe` selected. Select a model call in the full recording to read its captured prompt, response, and token counts. The run recorded about **63.8 million prompt tokens** and **2.7 million completion tokens** across six scenes. [Inspect your own recording](docs/workflows/inspect-spamuel.md) · [Use the debugger](docs/workflows/simulation-workspace.md)
 
 ## Try it on Windows
 
 | I want to… | Start here |
 | --- | --- |
-| Open the recording without a model key or Minecraft server | [Inspect the overnight baseline](docs/workflows/spamuel-baseline.md#inspect-the-recording) |
+| Recreate my Windows setup | [Author's recommended settings](docs/author-setup.md) |
+| Trace a reply through memory | [Inspect Spamuel](docs/workflows/inspect-spamuel.md) |
 | Chat with the shipped Spamuel | [Chat as Jesse](docs/workflows/jesse-quickstart.md) |
 | Run Jesse and Spamuel in Minecraft | [Install the mods and MCP](docs/workflows/simulation-minecraft-server.md), then [launch the scenario](docs/workflows/simulation-jesse-spamuel-minecraft.md) |
-| Restore the final memory, prompts, and world | [Restore the overnight archives](docs/workflows/spamuel-baseline.md#restore-the-full-archive) |
-| Compare a fresh run with the baseline | [Open both runs side by side](docs/workflows/spamuel-baseline.md#compare-with-a-new-run) |
-| Run a different scenario | [Choose a simulation](readme_simulation.md) |
+| Compare two fresh runs | [Compare simulation results](docs/subsystems/baseline-campaign.md) |
+| Run a different scenario | [Choose a simulation](README_SIMULATION.md) |
 | Make my own companion | [Create a character](docs/workflows/example-characters.md) or [import an old chat](docs/workflows/import-chat.md) |
 | Use a local model or OpenRouter | [Configure models](docs/models.md) |
 | Find the rest of the manual | [Documentation index](docs/index.md) |
-
-Install [Git](https://git-scm.com/download/win) and [uv](https://docs.astral.sh/uv/getting-started/installation/).
-Clone the beta branch from PowerShell. Run the guide's commands from the
-`private-machine` folder.
-
-```powershell
-git clone --branch beta-context https://github.com/flamingrickpat/private-machine.git
-Set-Location private-machine
-```
 
 ## Disclaimer
 

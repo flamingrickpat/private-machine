@@ -16,7 +16,7 @@ from pm.records.enums import ActionType
 from pm.records.memory_records import ActionSchemaRecord
 from pm.runs.supervisor import ManagedRunSupervisor
 from workflows.main_cognition.schemas import ActionMetadata, PendingDispatch, RecordMetadataView
-from workflows.public_speech.publication import exchange_record
+from workflows.public_speech.publication import ReplyCoverage, exchange_record
 
 
 def acknowledge_intent(ghost: MemoryStore, action_id: int) -> None:
@@ -45,7 +45,7 @@ def replay_intents(ghost: MemoryStore, bus: BusSystem, supervisor: ManagedRunSup
     never resumes its worker. Speech uses the original exchange identity.
     Returns the correlations of the pending actions.
     """
-    handled = set()
+    handled: set[str] = set()
     receipts = supervisor.receipts()
     for item in list(ghost.all_knoxels.values()):
         if (not isinstance(item, ActionSchemaRecord)
@@ -54,16 +54,24 @@ def replay_intents(ghost: MemoryStore, bus: BusSystem, supervisor: ManagedRunSup
         pending = PendingDispatch.model_validate(item.metadata)
         correlation = pending.dispatch_correlation
         handled.add(correlation)
-        exchange = exchange_record(ghost, correlation)
         admitted = any(row["action_id"] == pending.action_id for row in receipts.values() if "action_id" in row)
-        ordinary_resolved = (item.action_type == ActionType.Reply
-                             and pending.dispatch_payload.action_origin != "task_reply" and exchange is not None
-                             and RecordMetadataView.model_validate(exchange.metadata).exchange_status == "resolved")
+        ordinary_resolved = False
+        request = pending.dispatch_payload
+        if item.action_type == ActionType.Reply and request.action_origin != "task_reply":
+            # A coalesced answer may still owe another question even if the
+            # message carrying its dispatch correlation has already been answered.
+            if request.answer_ids is None:
+                exchange = exchange_record(ghost, correlation)
+                ordinary_resolved = (exchange is not None
+                    and RecordMetadataView.model_validate(exchange.metadata).exchange_status == "resolved")
+            elif request.answer_ids:
+                ordinary_resolved = not ReplyCoverage.read(ghost, set(request.answer_ids)).pending
         if admitted or pending.public_reply_id is not None or ordinary_resolved:
             acknowledge_intent(ghost, item.id)
             continue
-        request = pending.dispatch_payload.model_copy(update={"knoxel_id": item.id,
-                                                              "recovery_outcome": "intent_replayed"})
+        request = pending.dispatch_payload.model_copy()
+        request.knoxel_id = item.id
+        request.recovery_outcome = "intent_replayed"
         bus.put(Envelope(id=new_id(), source="intent_recovery", kind="data", topic="action.request",
                          correlation_id=correlation, target=pending.dispatch_target, payload=request.payload()))
     return handled

@@ -1,54 +1,35 @@
-"""Story dialogue role.
+"""PERMANENT OWNER INVARIANT: THE ASSISTANT LANE IS EXCLUSIVELY REAL ENTITY SPEECH.
 
-Entry point: ``run(context)``. The role builds interleaved Story messages,
-generates and reviews companion lines until one passes the agentic review.
-It writes a full report to ``outbox/report.yaml``.
-Runtime ownership is described in [the Story host overview][workflows.dialogue_story.host].
+Owner warning: put anything except an entity's actual utterance into the
+assistant transcript lane and the owner will cancel your subscription.
+The partner, the companion, and every other speaker share that lane. A user
+turn holds stable background or time-ordered private features. Mixing review
+prose or second-hand accounts into assistant teaches the writer the wrong
+voice. These roles are a host contract, including on retries and replays.
 
-The message layout is a contract:
-
-  1. system    - the story-writer instruction + architecture description
-  2. user      - opening directive + character card + time
-  3. assistant - dialogue block (both speakers, verbatim)
-  4. user      - artifact block (memories, facts, narratives)
-  ...          - alternating dialogue and artifact blocks in world-time order
-  last user    - GWT state + feelings + action + continue directive
-
-Runtime GWT guidance instead enters as a dated artifact at its original
-snapshot frontier. Subsequent speech stays after it, including on fast-path
-rebuilds. No renewed action instruction follows the latest partner line.
-
-Dialogue lines (both speakers) always land in assistant turns. Derived
-artifacts (memories, summaries, feelings) always land in user turns. The
-voice is anchored only by real dialogue in assistant turns; summary wording
-in user turns cannot leak into it. There is no assistant prefill.
-
-The review (``speech_review.yaml``):
-
-- Empty output, classifier-only output, and blocked speech share one configured draft budget.
-- Each valid companion line receives a review. A false task result receives correction feedback.
-- Each review returns a judgment, a reason, and advisory findings.
-- Only ``false_task_result`` blocks the reply. A finding such as an invented
-  ability or an invented event stays in the receipt for review.
-- The reason of the accepted review is recorded in the report and in the
-  published reply.
+The Story kernel generates from one frozen scene. A material correction adds
+only concise director's notes to the last private user turn of that same scene.
+The original drafts and review diagnostics remain available in the report.
 
 The workflow never stores a model-invented next user utterance. No tool call
 is requested from the generation model. ``build_story_messages`` is pure and
 is tested directly without a kernel, model, or MemoryStore.
 """
 from __future__ import annotations
+from datetime import datetime, timezone
 
 import asyncio
 import re
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, TypedDict
 
 from pydantic import TypeAdapter
 
 from pm_workflows.python_role import RoleContext
+from pm.utils.llm_validation import format_error
+from pm.context_render.images import rendered_image_ids, rendered_image_sizes
 from pm.context_render.turns import Turn
 from pm import vclock
 from pm.llm.session import ModelSession
@@ -64,10 +45,11 @@ from pm.memory.retrieval import utc_time
 from pm.memory.reconsolidation.assessment import StoryHistoryObservation
 from pm.records.enums import FeatureType
 from workflows.public_speech.public_context import (
-    ability_lines, memory_sections, plain_memory_text, task_lines, time_lines,
+    ability_lines, plain_memory_text, task_lines, thought_direction, time_lines,
 )
 from workflows.public_speech.public_context import Presentation, PublicContext, PromptNames
 from workflows.public_speech.situational_guidance import render_situational_guidance
+from workflows.dialogue_story.media import split_story_attachments
 from workflows.public_speech.story_rendering import (
     ArtifactLine, DialogueLine, dialogue_lines, render_interleaved_story,
 )
@@ -76,8 +58,8 @@ from workflows.public_speech.speech_text import (
     CLASSIFIER_OUTPUT_ERROR, contains_tool_protocol, strip_classifier_report, strip_narrator_setup,
 )
 from workflows.public_speech.speech_review import (
-    block_reason, finding_summary, is_blocked, load_prompts as load_review_prompts, review_speech,
-    select_spoken_text, ReviewPrompts,
+    block_reason, finding_summary, is_blocked, review_public_draft, writer_images, writer_captions,
+    select_spoken_text,
 )
 
 from workflows.dialogue_story.schemas import (
@@ -85,6 +67,7 @@ from workflows.dialogue_story.schemas import (
     OntologyVerdict,
     StoryAttempt,
     StoryReport,
+    StoryReplayRequest,
     StoryRequest,
     StoryPrompts,
 )
@@ -143,86 +126,22 @@ def _inner_lines(request: StoryRequest, prompts: StoryPrompts, names: PromptName
     return lines
 
 
-def build_context_message(request: StoryRequest, prompts: StoryPrompts, *, avoid: str = "") -> str:
-    """Render the user message: every derived or summarized piece of context.
-
-    Verbatim dialogue never appears here. Memories that duplicate a verbatim
-    transcript line, or the current message, are left out.
-
-    A reply that main cognition chose shows the workspace shards of its
-    cycle in the words of the cycle's story prefix (``shard_story`` of the
-    public context). A standalone situation has no shards and shows its
-    planned memory lanes instead.
-    """
-    names = PromptNames(request.companion_name, request.partner_name)
-    context = request.public_context
-    shown = {turn.knoxel_id for turn in request.prior_dialogue if turn.knoxel_id is not None}
-    if request.current_message_id is not None:
-        shown.add(request.current_message_id)
-    fallback_title = prompts["memory_lanes"][-1]["title"].format(companion_name=names.companion_name, partner_name=names.partner_name)
-    shard_story = context.shard_story.strip() if context is not None else ""
-    if context is not None:
-        abilities = ability_lines(context)
-        from workflows.public_speech.ontology import term_lines
-        ontology_terms = term_lines(context)
-        transcript_texts = [turn.text for turn in request.prior_dialogue] + [request.current_user_message]
-        memory_blocks = memory_sections(context, prompts["memory_lanes"], exclude_ids=shown,
-                                        exclude_texts=transcript_texts)
-        if not memory_blocks and not shard_story:
-            # Plain memory strings are the fallback when the action carried no
-            # evidence records, for example in a standalone situation.
-            shown_texts = {" ".join(text.split()) for text in transcript_texts}
-            memory_blocks = [_section(fallback_title, [f"- {plain_memory_text(item)}" for item in request.memories
-                                                       if plain_memory_text(item)
-                                                       and plain_memory_text(item) not in shown_texts])]
-        tasks = task_lines(context) or [
-            "- No current task receipt or direct tool observation is supplied. "
-            "Current position, health and inventory are unknown without an observation."
-        ]
-    else:
-        abilities = [f"- {item}" for item in request.supported_capabilities]
-        abilities += [f"- Cannot: {item}" for item in request.unsupported_capabilities]
-        abilities += [f"- Note: {item}" for item in request.capability_notes]
-        ontology_terms = []
-        memory_blocks = [_section(fallback_title, [f"- {item}" for item in request.memories])]
-        tasks = []
-    memory_blocks = [part for part in memory_blocks if part]
-    if memory_blocks:
-        memory_blocks.insert(0, prompts["memories_note"].strip())
-    parts = [
-        prompts["context_start"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip(),
-        _section(prompts["character_title"], [request.character_card_story.strip()]),
-        _section(prompts["architecture_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), [prompts["architecture_text"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip()]),
-        _section(prompts["abilities_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), abilities),
-        _section(prompts["ontology_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), ontology_terms),
-        _section(prompts["time_title"], time_lines(request.now, request.prior_dialogue, prompts, names)),
-        render_situational_guidance(context.situational_guidance)
-            if context is not None and context.situational_guidance is not None else "",
-        _section(prompts["shards_title"].format(companion_name=names.companion_name, partner_name=names.partner_name),
-                 [prompts["shards_note"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip(), shard_story]) if shard_story else "",
-        *memory_blocks,
-        _section(prompts["goals_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), [f"- {goal}" for goal in request.goals]),
-        _section(prompts["tasks_title"], tasks),
-        _section(prompts["inner_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), _inner_lines(request, prompts, names)),
-        _section(prompts["regeneration_title"], [avoid]) if avoid else "",
-        prompts["context_end"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip(),
-    ]
-    return "\n\n".join(part for part in parts if part)
-
-
-def build_story_messages(request: StoryRequest, prompts: StoryPrompts, *, avoid: str = "") -> list[Turn]:
+def build_story_messages(request: StoryRequest, prompts: StoryPrompts) -> list[Turn]:
     """Return the interleaved Story turns: system, opening, alternating blocks, directive."""
-    dialogue = _split_dialogue(request, prompts)
+    dialogue = _split_dialogue(request)
     artifacts = story_artifact_lines(request, prompts) + _thought_lines(dialogue.private_thoughts, prompts)
     if request.guidance is not None:
         artifacts.append(_guidance_line(request, prompts))
+    artifacts.extend(dialogue.attachments)
+    directive = build_directive_text(request, prompts)
     return render_interleaved_story(
         system_text=build_system_text(request, prompts),
         opening_text=build_opening_text(request, prompts),
         dialogue=dialogue.speech,
         artifacts=artifacts,
-        directive_text=build_directive_text(request, prompts, avoid=avoid) or None,
+        directive_text=directive,
         guidance_frontier=request.guidance.through_record_id if request.guidance is not None else None,
+        later_ids=request.guidance.later_ids if request.guidance is not None else None,
     )
 
 
@@ -239,99 +158,86 @@ def _guidance_line(request: StoryRequest, prompts: StoryPrompts) -> ArtifactLine
              prompts["inner_mind"].format(workspace=guidance.workspace, companion_name=names.companion_name, partner_name=names.partner_name)]
     if guidance.selected_action:
         parts.append(f"The immediate move chosen here: {guidance.selected_action}")
-    return ArtifactLine(timestamp=guidance.observed_at_utc, record_id=guidance.through_record_id,
+    return ArtifactLine(timestamp=utc_time(guidance.observed_at_utc), record_id=guidance.through_record_id,
                         lane="main_guidance", text="\n\n".join(part for part in parts if part))
 
 
 def build_system_text(request: StoryRequest, prompts: StoryPrompts) -> str:
-    """System turn: story-writer instruction + architecture + abilities + ontology."""
-    names = PromptNames(request.companion_name, request.partner_name)
-    parts = [prompts["system_prompt"].strip()]
-    if request.workflow_deferred:
-        parts.append("Answer the conversational part of the latest message now. The requested work is pending a decision. "
-                     "There is no receipt for starting, updating, or completing it.")
-    parts.append(_section(prompts["architecture_title"].format(companion_name=names.companion_name, partner_name=names.partner_name),
-                          [prompts["architecture_text"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip()]))
-    context = request.public_context
-    if context is not None:
-        abilities = ability_lines(context)
-        from workflows.public_speech.ontology import term_lines
-        ontology_terms = term_lines(context)
-    else:
-        abilities = [f"- {item}" for item in request.supported_capabilities]
-        abilities += [f"- Cannot: {item}" for item in request.unsupported_capabilities]
-        abilities += [f"- Note: {item}" for item in request.capability_notes]
-        ontology_terms = []
-    parts.append(_section(prompts["abilities_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), abilities))
-    parts.append(_section(prompts["ontology_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), ontology_terms))
-    if request.guidance is not None:
-        # Actual capability, disclosure, and task boundaries still apply now;
-        # old emotional guidance is carried only by its dated story artifact.
-        if context is not None:
-            parts.append(_section(prompts["tasks_title"], task_lines(context)))
-        presentation = context.presentation if context is not None else Presentation()
-        parts.append(prompts["presentation"][presentation.mode].format(
-            summary=presentation.shareable_summary or "nothing",
-            purpose=presentation.purpose or "unstated", companion_name=names.companion_name, partner_name=names.partner_name))
-    return "\n\n".join(part for part in parts if part)
+    """Keep the shared-transcript instruction on the wire for every prompt recipe."""
+    contract = (
+        'Imagine you wrote the entire dialogue transcript, speaking for every character. '
+        'You write only the characters\' spoken dialogue, for example A: "..." and B: "...". '
+        'Only the user, acting as director, supplies contextual information, internal thoughts, and worldbuilding. '
+        f"Use the director's notes silently. Now write only {request.companion_name}'s next spoken line."
+    )
+    system = prompts["system_prompt"].strip()
+    if "{story_role_contract}" in system:
+        return system.replace("{story_role_contract}", contract)
+    # Captured recipes predate the slot. The host still owns the wire protocol.
+    return f"{system}\n\n{contract}"
 
 
 def build_opening_text(request: StoryRequest, prompts: StoryPrompts) -> str:
-    """Opening user turn: story instruction + character card + time."""
+    """Stable character card, architecture and identified timeless references."""
     names = PromptNames(request.companion_name, request.partner_name)
-    parts = [
-        prompts["story_instruction"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip(),
-        _section(prompts["character_title"], [request.character_card_story.strip()]),
-        _section(prompts["time_title"], time_lines(request.now, request.prior_dialogue, prompts, names)),
-    ]
-    return "\n\n".join(part for part in parts if part)
+    opening = [prompts["story_instruction"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip(),
+               _section(prompts["character_title"], [request.character_card_story.strip()]),
+               _section(prompts["architecture_title"].format(companion_name=names.companion_name, partner_name=names.partner_name),
+                        [prompts["architecture_text"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip()])]
+    if request.public_context is not None:
+        stable = set(request.opening_reference_ids)
+        stable.difference_update(visible_background_ids(request))
+        references = [plain_memory_text(row.text) for row in request.public_context.evidence if row.knoxel_id in stable]
+        opening.append(_section("Enduring facts and self-narratives", references))
+    return "\n\n".join(part for part in opening if part)
 
 
-def build_directive_text(request: StoryRequest, prompts: StoryPrompts, *, avoid: str = "") -> str:
-    """Final user turn: shards + goals + tasks + inner state + continue directive."""
+def build_directive_text(request: StoryRequest, prompts: StoryPrompts) -> str:
+    """Keep the current frame and private direction after earlier dialogue and features."""
     names = PromptNames(request.companion_name, request.partner_name)
     context = request.public_context
-    directive: list[str] = []
-    if context is not None:
-        body = context.capabilities.minecraft
-        if body.active_work:
-            # A mental move can describe an imagined result in the past tense.
-            # Put the frozen server reading and work status after that move.
-            directive.append(_section("Minecraft at the time of this reply", body.progress_lines()))
-            directive.append("Speak from the recorded game results above. If the job is running, "
-                         "describe only its observed progress. If a private thought imagines "
-                         "more, leave that part open until the worker confirms it.")
-        elif body.status == "connected" and body.observation_summary:
-            directive.append(_section("Latest Minecraft observation", [body.observation_summary]))
-            directive.append("No Minecraft job is active. If you mention the game, use this dated reading for your current situation.")
-        if request.minecraft_death_record_id is not None:
-            directive.append("Your character in Minecraft died after the scene in your earlier thoughts. "
-                             "Give the player a brief update in your own voice from the latest reading. "
-                             "Report what you can see and do now. The cause of death and the fate of structures, "
-                             "creatures, and dropped gear at the old location require separate observations.")
-    if request.guidance is not None:
-        if avoid:
-            directive.append(_section(prompts["regeneration_title"], [avoid]))
-        return "\n\n".join(directive)
-    shard_story = context.shard_story.strip() if context is not None else ""
-    parts: list[str] = []
-    if shard_story:
-        parts.append(_section(prompts["shards_title"].format(companion_name=names.companion_name, partner_name=names.partner_name),
-                              [prompts["shards_note"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip(), shard_story]))
-    if context is not None:
-        tasks = task_lines(context)
-        if context.situational_guidance is not None:
-            parts.append(render_situational_guidance(context.situational_guidance))
+    directive = [_section(prompts["time_title"], time_lines(request.now, request.prior_dialogue, prompts, names))]
+    if context is None:
+        abilities = [*request.supported_capabilities, *request.capability_notes]
+        abilities.extend(f"Cannot: {ability}" for ability in request.unsupported_capabilities)
     else:
-        tasks = []
-    parts.append(_section(prompts["goals_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), [f"- {goal}" for goal in request.goals]))
-    parts.append(_section(prompts["tasks_title"], tasks))
-    parts.append(_section(prompts["inner_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), _inner_lines(request, prompts, names)))
-    parts.extend(directive)
-    if avoid:
-        parts.append(_section(prompts["regeneration_title"], [avoid]))
-    parts.append(prompts["continue_directive"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip())
-    return "\n\n".join(part for part in parts if part)
+        from workflows.public_speech.ontology import term_lines
+        abilities = ability_lines(context)
+        directive.append(_section(prompts["ontology_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), term_lines(context)))
+        directive.append(_section(prompts["tasks_title"], task_lines(context, include_observations=False)))
+    directive.append(_section(prompts["abilities_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), abilities))
+    if context is not None:
+        directive.extend(context.capabilities.body_status(life_changed=request.minecraft_death_record_id is not None))
+    if request.guidance is not None:
+        # The historical frame predates the interaction that chose this reply.
+        if request.selected_action.strip() and request.selected_action != request.guidance.selected_action:
+            directive.append(prompts["inner_intent"].format(intent=request.selected_action.strip(),
+                companion_name=names.companion_name, partner_name=names.partner_name))
+        presentation = context.presentation if context is not None else Presentation()
+        directive.append(prompts["presentation"][presentation.mode].format(summary=presentation.shareable_summary or "nothing",
+            purpose=presentation.purpose or "unstated", companion_name=names.companion_name, partner_name=names.partner_name))
+    else:
+        if context is not None and context.shard_story.strip():
+            directive.append(_section(prompts["shards_title"].format(companion_name=names.companion_name, partner_name=names.partner_name),
+                             [prompts["shards_note"].format(companion_name=names.companion_name, partner_name=names.partner_name), context.shard_story.strip()]))
+        if context is not None and context.situational_guidance is not None:
+            directive.append(render_situational_guidance(context.situational_guidance, include_utterances=False))
+        if context is None:
+            directive.append(_section("Recollections", request.memories))
+        directive.append(_section(prompts["goals_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), [f"- {goal}" for goal in request.goals]))
+        directive.append(_section(prompts["inner_title"].format(companion_name=names.companion_name, partner_name=names.partner_name), _inner_lines(request, prompts, names)))
+    if context is not None and context.shard_window is not None and context.shard_window.thoughts:
+        directive.append(context.shard_window.render_thoughts())
+        directive.append(thought_direction(context))
+    if request.pending_work:
+        directive.append(
+            f"Private proposal awaiting a decision: {request.pending_work!r}\n"
+            "The new work in this proposal has not been carried out. This turn is for speaking only. "
+            "Answer from where you already are. You can say what you usually do, what happened earlier, "
+            "or what you might do. Do not narrate a new action or describe the view or result it would give you."
+        )
+    directive.append(prompts["continue_directive"].format(companion_name=names.companion_name, partner_name=names.partner_name).strip())
+    return "\n\n".join(part for part in directive if part)
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,28 +246,42 @@ class StoryDialogueParts:
 
     speech: list[DialogueLine]
     private_thoughts: list[DialogueTurn]
+    attachments: list[ArtifactLine]
 
 
-def _split_dialogue(request: StoryRequest, prompts: StoryPrompts) -> StoryDialogueParts:
-    """Separate spoken lines and thoughts from prior dialogue and current speech.
-
-    Only real spoken utterances become assistant dialogue lines. The companion's
-    own earlier thoughts stay out of the spoken transcript; the caller renders
-    them as user artifacts. The current user message is always speech.
-    """
-    turns = list(request.prior_dialogue)
+def _split_dialogue(request: StoryRequest) -> StoryDialogueParts:
+    """Take actual attributed speech from the frozen transcript, including the current input."""
+    turns = [turn for turn in request.prior_dialogue if request.current_message_id is None or turn.knoxel_id != request.current_message_id]
+    split = split_story_attachments([turn for turn in turns if turn.kind == "speech"])
+    speech = dialogue_lines(split.speech)
+    attachments = list(split.artifacts)
     if request.current_user_message:
-        timestamp: str | None = None
-        if request.public_context is not None:
-            current = next((item for item in request.public_context.evidence
-                            if item.knoxel_id == request.current_message_id), None)
-            if current is not None:
-                timestamp = current.timestamp
-        turns.append(DialogueTurn(speaker=request.partner_name, text=request.current_user_message,
-                                  knoxel_id=request.current_message_id, timestamp=timestamp))
-    speech_turns = [t for t in turns if t.kind != "thought"]
-    thought_turns = [t for t in turns if t.kind == "thought"]
-    return StoryDialogueParts(dialogue_lines(speech_turns, prompts), thought_turns)
+        timestamp = request.current_message_timestamp
+        if timestamp is None and request.public_context is not None:
+            evidence = next((item for item in request.public_context.evidence if item.knoxel_id == request.current_message_id), None)
+            if evidence is not None:
+                timestamp = evidence.timestamp
+        current = DialogueTurn(speaker=request.current_message_speaker or request.partner_name, text=request.current_user_message,
+                               knoxel_id=request.current_message_id, timestamp=timestamp or request.now or None)
+        current_parts = split_story_attachments([current])
+        speech.extend(dialogue_lines(current_parts.speech, current=True))
+        attachments.extend(current_parts.artifacts)
+    context = request.public_context
+    if context is not None and context.shard_window is not None:
+        # A coalesced scene can contain more than one explicit speaker.
+        # The current input does not establish a legacy outgoing listener.
+        listeners = {line.record_id: line.listener for line in context.shard_window.dialogue}
+        outsiders = {line.speaker for line in speech if line.speaker != request.companion_name}
+        outsiders.update(name for name in listeners.values() if name and name != request.companion_name)
+        if len(outsiders) > 1:
+            addressed: list[DialogueLine] = []
+            for line in speech:
+                listener = listeners.get(line.record_id)
+                if listener is None and line.speaker != request.companion_name:
+                    listener = request.companion_name
+                addressed.append(replace(line, listener=listener or "unknown listener"))
+            speech = addressed
+    return StoryDialogueParts(speech, [turn for turn in turns if turn.kind == "thought"], attachments)
 
 
 def _thought_lines(thought_turns: list[DialogueTurn], prompts: StoryPrompts) -> list[ArtifactLine]:
@@ -371,13 +291,26 @@ def _thought_lines(thought_turns: list[DialogueTurn], prompts: StoryPrompts) -> 
     for turn in thought_turns:
         ts = None
         if turn.timestamp:
-            try:
-                ts = utc_time(turn.timestamp)
-            except (ValueError, TypeError):
-                pass
+            ts = utc_time(turn.timestamp)
         lines.append(ArtifactLine(timestamp=ts, record_id=turn.knoxel_id or 0, lane="thought",
                                   text=f"- {template.format(speaker=turn.speaker, text=turn.text)}"))
     return lines
+
+
+def visible_background_ids(request: StoryRequest) -> set[int]:
+    """The final directive owns current thoughts even when the frame is historical."""
+    seen: set[int] = set()
+    context = request.public_context
+    if context is None:
+        return seen
+    if context.shard_window is not None:
+        seen.update(record.record_id for record in context.shard_window.thoughts)
+    if request.guidance is not None:
+        if request.guidance.shard_story:
+            seen.update(request.guidance.shard_story_ids)
+    elif context.shard_story:
+        seen.update(context.shard_story_ids)
+    return seen
 
 
 def story_artifact_lines(request: StoryRequest, prompts: StoryPrompts) -> list[ArtifactLine]:
@@ -391,18 +324,31 @@ def story_artifact_lines(request: StoryRequest, prompts: StoryPrompts) -> list[A
     transcript_texts = [turn.text for turn in request.prior_dialogue] + [request.current_user_message]
     shown_texts = {" ".join(text.split()) for text in transcript_texts}
     lines: list[ArtifactLine] = []
+    shown.update(request.opening_reference_ids)
+    shown.update(visible_background_ids(request))
+    for observation in context.observations:
+        if observation.timestamp is None:
+            raise ValueError(f"Undated visual record {observation.knoxel_id}.")
+        captured = utc_time(observation.timestamp)
+        caption = observation.text.removeprefix(f"Observation recorded at {observation.timestamp} (world time).\n")
+        if observation.lane == "current_observation":
+            reading = f"{request.companion_name}'s latest view"
+        elif observation.lane == "archived_observation":
+            reading = "An earlier picture from this report"
+        else:
+            reading = "Earlier observation"
+        lines.append(ArtifactLine(timestamp=captured, record_id=observation.knoxel_id, lane="observation",
+                                  text=f"{captured:%H:%M:%S} {reading}: {caption}"))
+        shown.add(observation.knoxel_id)
     for item in context.evidence:
-        if item.knoxel_id in shown:
+        if item.knoxel_id in shown or item.evidence_role in {"user_report", "companion_utterance"}:
             continue
         body = plain_memory_text(item.text)
         if not body or body in shown_texts:
             continue
         ts = None
         if item.timestamp:
-            try:
-                ts = utc_time(item.timestamp)
-            except (ValueError, TypeError):
-                pass
+            ts = utc_time(item.timestamp)
         lines.append(ArtifactLine(timestamp=ts, record_id=item.knoxel_id,
                                   lane=item.lane or "focus", text=f"- {body}"))
     return lines
@@ -444,7 +390,7 @@ def clean_reply(raw: str, companion_name: str, partner_name: str, *, prefill: st
         if header_end != -1:
             reply = reply[header_end + 2:].lstrip()
     leading_marker = False
-    for prefix in (f"{companion_name} says:", f"{companion_name}:"):
+    for prefix in (f"{companion_name} says:", f"{companion_name}:", f"{companion_name} to {partner_name}:"):
         if reply.lower().startswith(prefix.lower()):
             reply = reply[len(prefix):].lstrip()
             if reply.startswith('"'):
@@ -470,10 +416,15 @@ def clean_reply(raw: str, companion_name: str, partner_name: str, *, prefill: st
         "*(",
     ]
     foreign_cut = len(reply)
+    other_listener = re.search(
+        rf"^[ \t]*{re.escape(companion_name)} to (?!{re.escape(partner_name)}:)[^:\n]+:",
+        reply, flags=re.MULTILINE | re.IGNORECASE)
+    if other_listener is not None:
+        foreign_cut = other_listener.start()
     for name in {partner_name, *other_speakers}:
         if name and name.casefold() != companion_name.casefold():
             # A complete turn can also be enclosed in angle brackets by the writer.
-            label = rf"{re.escape(name)}(?: says| thinks)?:"
+            label = rf"{re.escape(name)}(?: says| thinks| to [^:\n]+)?:"
             boundary = re.search(rf"^[ \t]*(?:{label}|<{label}[^\n]*>[ \t]*\r?$)",
                                  reply, flags=re.MULTILINE | re.IGNORECASE)
             if boundary is not None:
@@ -494,7 +445,8 @@ def clean_reply(raw: str, companion_name: str, partner_name: str, *, prefill: st
     # after the last own marker delivered the fourth line of a multi-line
     # completion and dropped the first one, which was the line that answered
     # the user (run bz_p_e2e_live_7530, call 502).
-    own_bubbles = re.split(rf"^{re.escape(companion_name)}(?: says)?[ \t]*:", reply, flags=re.MULTILINE)
+    own_bubbles = re.split(rf"^{re.escape(companion_name)}(?: says| to {re.escape(partner_name)})?[ \t]*:",
+                           reply, flags=re.MULTILINE | re.IGNORECASE)
     lead, segments = own_bubbles[0], own_bubbles[1:]
     bubbles: list[str] = []
     # The marker strip above already removed a leading own marker, so that lead
@@ -535,9 +487,12 @@ def review_context(request: StoryRequest) -> PublicContext:
 
 def review_conversation(request: StoryRequest) -> list[DialogueTurn]:
     """Return the recent speech plus the current user line for the review."""
-    recent = [turn for turn in request.prior_dialogue if turn.kind == "speech"][-6:]
-    return [*recent, *([DialogueTurn(speaker=request.partner_name, text=request.current_user_message)]
-                      if request.current_user_message else [])]
+    recent = [turn for turn in request.prior_dialogue if turn.kind == "speech" and
+              (request.current_message_id is None or turn.knoxel_id != request.current_message_id)]
+    if request.current_user_message:
+        recent.append(DialogueTurn(speaker=request.current_message_speaker or request.partner_name,
+            text=request.current_user_message, knoxel_id=request.current_message_id, timestamp=request.current_message_timestamp))
+    return recent
 
 
 @dataclass(frozen=True, slots=True)
@@ -548,9 +503,9 @@ class StoryAttemptRecorder:
     attempt_number: int
 
     def record(self, number: int, attempt: StoryAttempt) -> None:
-        self.environment.write_text(f"scratch/story-attempt-{number:02}.json", attempt.model_dump_json(indent=2))
+        self.environment.write_text(f"scratch/story-attempt-{number:02}.json", attempt.model_dump_json(indent=2))  # pm-lint: allow PM007 -- per-attempt workspace receipt
         path = self.kernel_data / "story-attempts" / f"{self.phase}-{self.attempt_number}-{number:02}.json"
-        atomic_json(path, attempt.model_dump(mode="json"))
+        atomic_json(path, attempt.model_dump(mode="json"))  # pm-lint: allow PM007 -- durable kernel attempt receipt
 
 
 @dataclass(frozen=True, slots=True)
@@ -558,7 +513,6 @@ class StoryReviewDependencies:
     """Explicit review inputs supplied by standalone generation and runtime capture."""
 
     context: PublicContext | None = None
-    review_prompts: ReviewPrompts | None = None
     conversation: tuple[DialogueTurn, ...] = ()
     recorder: StoryAttemptRecorder | None = None
 
@@ -568,20 +522,28 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
                       review_deps: StoryReviewDependencies = StoryReviewDependencies()) -> tuple[list[StoryAttempt], StoryAttempt]:
     """Revise rejected speech until the review accepts a draft.
 
-    Each rejection adds the draft and review reason to the generation context.
+    A blocking review contributes only factual direction to the frozen scene.
     Empty and blocked drafts share the configured generation attempt budget.
     Retries print their progress to stdout. No tool actions or memory commits occur.
     Transport, cancellation, recording, and programming errors propagate.
-    ``on_attempt`` records each attempt before review and after its result.
+    The recorder saves each attempt before review and after its result.
     Runtime prompts select optional evidence against their full rendered layout.
     Generation includes required repair turns. Review includes the complete
     candidate. Their separate selection receipts remain on ``StoryAttempt``.
     """
-    context = review_deps.context or request.public_context or review_context(request)
-    review_prompts = review_deps.review_prompts or load_review_prompts()
-    conversation = review_deps.conversation or review_conversation(request)
-    problem = ""
-    rejected_answer = ""
+    from workflows.dialogue_story.context import render_story_selection, select_story_prompt, with_director_notes
+    from workflows.dialogue_story.history_rendering import review_with_recall
+    from pm.context_render.budget import SelectionReceipt
+    packet = request.model_copy()
+    packet.input_budget_tokens = generate.settings.input_ceiling
+    planned = select_story_prompt(packet, prompts, settings=generate.settings)
+    original = render_story_selection(packet, planned, generate.settings)
+    context = review_deps.context or planned.request.public_context or review_context(request)
+    if request.pending_work and not context.deferred_action:
+        context = context.model_copy()
+        context.deferred_action = request.pending_work
+    conversation = list(review_deps.conversation) if review_deps.conversation else review_conversation(planned.request)
+    director_notes: tuple[str, ...] = ()
     prefill = ""  # The interleaved layout has no assistant prefill.
     recorder = review_deps.recorder
     budget = SampleBudget(generate.validation_attempts)
@@ -589,11 +551,7 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
     while True:
         while True:
             generate.check_cancelled()
-            selection = None
-            from workflows.dialogue_story.context import StoryRenderInput, render_story
-            from pm.context_render.budget import SelectionReceipt
-            render_input = StoryRenderInput(request, prompts, problem, rejected_answer)
-            rendered = render_story(render_input, generate.settings)
+            rendered = with_director_notes(original, director_notes, generate.settings)
             messages = list(rendered.turns)
             selection = SelectionReceipt(
                 included=tuple(dict.fromkeys((*rendered.selected_groups,
@@ -606,8 +564,8 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
                 generation = prompts.get("generation", GenerationSettings()).for_request(fresh_sample=bool(attempts))
                 raw = asyncio.run(generate.complete_async(messages, settings=generation, budget=budget))
             except EmptyCompletionError as failure:
-                raw, error = "", str(failure)
-            other_speakers = {context.user_name}
+                raw, error = "", format_error(failure)
+            other_speakers = {context.user_name, request.current_message_speaker or request.partner_name}
             other_speakers.update(turn.speaker for turn in request.prior_dialogue)
             if rendered.temporal_history is not None:
                 other_speakers.update(item.source for item in rendered.temporal_history.items
@@ -631,6 +589,7 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
                     selected_prompt_tokens=rendered.estimated_tokens, available_history_tokens=measurement.available_history_tokens)
             attempt = StoryAttempt(raw_completion=raw, candidate=candidate, history_observation=observation,
                 message_roles=[message.role.value for message in messages],
+                rendered_image_ids=rendered_image_ids(messages), rendered_image_sizes=rendered_image_sizes(messages),
                 context_selection=selection,
                 generation_error=error or ("" if candidate else "The completion contains no new public speech."))
             attempts.append(attempt)
@@ -641,13 +600,15 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
             if budget.exhausted:
                 raise AnswerAttemptsExhausted(raw, attempt.generation_error)
             print(f"[dialogue_story] Attempt {len(attempts)} returned no speech; asking again.", flush=True)
-            problem = prompts["empty_completion_recovery"].format(
-                companion_name=request.companion_name, partner_name=request.partner_name)
-            rejected_answer = "" if classifier_only else raw
-        # The gameplay check reads the frozen body state. Dialogue history cannot prove a world effect.
-        review = asyncio.run(review_speech(review_complete, candidate, context, conversation=conversation,
-                                           prompts=review_prompts, images=request.images,
-                                           minecraft_death_record_id=request.minecraft_death_record_id))
+            if not director_notes:
+                director_notes = (f"The next line belongs to {request.companion_name}. Write only their spoken words.",)
+        review_turns = conversation
+        if not review_deps.conversation:
+            review_turns = review_with_recall(planned.request, original, conversation, candidate)
+        review = review_public_draft(review_complete, candidate, context, conversation=review_turns,
+                                     images=writer_images(messages, request.images),
+                                     captions=writer_captions(messages, request.images),
+                                     minecraft_death_record_id=request.minecraft_death_record_id)
         candidate = select_spoken_text(candidate, review)
         attempt.candidate = candidate
         attempt.review = review
@@ -662,8 +623,15 @@ def generate_reviewed(request: StoryRequest, prompts: StoryPrompts, generate: Mo
         print(f"[dialogue_story] Reply rejected (attempt {len(attempts)}): {reason}", flush=True)
         if budget.exhausted:
             raise AnswerAttemptsExhausted(raw, reason)
-        problem = prompts["rejected_reply_recovery"].format(reason=reason)
-        rejected_answer = raw
+        director_notes = review.director_notes
+        if not director_notes:
+            raise ValueError("A blocking Story review requires private director's notes.")
+        if len(attempts) >= 2 and review.false_task_result:
+            # A second rejection can otherwise give the writer exactly the
+            # same failed direction. Never feed rejected wording back as fact.
+            brief_answer = ("Give a short answer to the latest question. Leave out the recap, counts and "
+                            "assumptions about what happened. If unsure, say so in your own voice.")
+            director_notes += (brief_answer,)
 
 
 class StoryRoleResult(TypedDict):
@@ -678,17 +646,24 @@ def run(context: RoleContext) -> StoryRoleResult:
     runtime = context.runtime
     assert runtime is not None, "The Story role requires its workflow runtime."
     environment = runtime.environment
-    request = StoryRequest.model_validate(
+    request_decoder: TypeAdapter[StoryRequest | StoryReplayRequest] = TypeAdapter(StoryRequest | StoryReplayRequest)
+    payload = request_decoder.validate_python(
         yaml_util.safe_load(environment.read_text("inbox/request.yaml"))
     )
-    prompts = load_prompts()
-    atomic_json(context.kernel_data / "story-request.json", request.model_dump(mode="json"))
+    if isinstance(payload, StoryReplayRequest):
+        request = payload.request
+        prompts = payload.prompts
+        generation = prompts.get("generation", GenerationSettings()).for_request(fresh_sample=True)
+        prompts["generation"] = generation.model_copy(update={"study_seed": payload.study_seed})  # pm-lint: allow PM005 -- isolated initial replay draw
+    else:
+        request = payload
+        prompts = load_prompts()
+    (context.kernel_data / "story-request.json").with_suffix(".utc").write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
+    atomic_json(context.kernel_data / "story-request.json", request.model_dump(mode="json"))  # pm-lint: allow PM007 -- frozen input for dialogue replay
     session = role_model(runtime)
     settings = session.render_settings()
     request = request.model_copy(deep=True)
     request.input_budget_tokens = settings.input_ceiling
-    request.current_user_message = session.summarize_long_source(request.current_user_message,
-        f"current message {request.current_message_id}", settings.input_ceiling // 3)
     recorder = StoryAttemptRecorder(environment, context.kernel_data, context.phase, context.attempt)
     attempts, chosen = generate_reviewed(request, prompts, session, session, StoryReviewDependencies(recorder=recorder))
     accepted = bool(chosen.candidate) and not chosen.blocked
@@ -712,14 +687,11 @@ def run(context: RoleContext) -> StoryRoleResult:
     )
     environment.write_text(
         "scratch/report.yaml",
-        yaml_util.safe_dump(report.model_dump(mode="json"), sort_keys=False, allow_unicode=True),
+        yaml_util.safe_dump(report.model_dump(mode="json"), sort_keys=False, allow_unicode=True),  # pm-lint: allow PM007 -- kernel outbox protocol
     )
     environment.move("scratch/report.yaml", "outbox/report.yaml")
-    return {
-        "status": "done",
-        "summary": f"story candidate {'accepted' if accepted else 'blocked'} "
-                   f"after {len(attempts)} attempts, review {review.judgment if review else 'none'}",
-    }
+    return StoryRoleResult(status="done", summary=f"story candidate {'accepted' if accepted else 'blocked'} "
+                           f"after {len(attempts)} attempts, review {review.judgment if review else 'none'}")
 
 
 __all__ = [

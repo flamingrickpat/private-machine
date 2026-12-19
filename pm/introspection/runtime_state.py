@@ -44,16 +44,18 @@ class RuntimeSelfState:
     capabilities: tuple[str, ...]
     workflows: tuple[str, ...]
     suites: tuple[str, ...]
-    body_status: str
+    body_status: str | None
     active_work: tuple[str, ...]
 
     def render(self) -> str:
         m = self.machine
-        return "\n".join((
+        lines = [
             f"Your runtime: PM {m.revision} on {m.host}, {m.cpu}, {m.ram_gib} GiB RAM, GPU {m.gpu}.",
             "Capabilities: " + ", ".join(self.capabilities)[:700],
             "Available actions and workflows: " + ", ".join(self.workflows)[:700],
             "Configured external MCP suites: " + (", ".join(self.suites)[:400] or "none"),
-            "Minecraft avatar: " + self.body_status,
-            "Active work: " + ("; ".join(self.active_work)[:700] or "none recorded"),
-        ))
+        ]
+        if self.body_status:
+            lines.append(self.body_status)
+        lines.append("Active work: " + ("; ".join(self.active_work)[:700] or "none recorded"))
+        return "\n".join(lines)

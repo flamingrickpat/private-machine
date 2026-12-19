@@ -16,7 +16,7 @@ from pm.memory.store import MemoryStore
 from pm.records.base import RecordScope
 from pm.records.cycle_state import PersonaConfig
 from pm.records.enums import ActionType, EntityClass
-from pm.records.memory_records import ActionSchemaRecord, Entity
+from pm.records.memory_records import ActionSchemaRecord, Entity, Feature
 from workflows.main_cognition.schemas import ActionRequest, Stimulus
 from workflows.cognitive_control.host import CognitiveControl
 from pm.memory.dependencies import capture_source
@@ -32,6 +32,7 @@ from workflows.public_speech.dependencies import (
 )
 from workflows.public_speech.public_context import build_public_context
 from workflows.public_speech.publication import commit_public_reply, exchange_record, validate_public_context
+from workflows.public_speech.task_receipts import TaskReceipt
 from workflows.public_speech.user_input import UserInputProxy
 
 
@@ -104,10 +105,52 @@ class InteractionDependencyTests(unittest.TestCase):
         self.proxy.submit("A separate peer conversation.", speaker="Mara", entity_ref="peer-mara")
         validate_dependencies(self.store, dependencies, current_partner_input=True)
 
+    def test_only_answers_to_later_inputs_from_this_partner_require_refresh(self) -> None:
+        original = self.proxy.submit("What do you think?")
+        source = exchange_record(self.store, original)
+        assert source is not None
+        other = self.proxy.submit("How are you?", speaker="Mara", entity_ref="peer-mara")
+        later = self.proxy.submit("And what did you see?")
+        self.proxy.submit("Tell me when you're ready.")
+        dependencies = capture_dependencies(self.store.snapshot(), [source.id], guidance_tick=1,
+            critical_epoch=0, partner_entity_id=self.partner_id, scopes=[RecordScope()], selected_through_id=source.id)
+        commit_public_reply(self.store, "Well, thanks.", other, commit_id="unrelated")
+        validate_dependencies(self.store, dependencies, current_partner_input=True)
+        commit_public_reply(self.store, "Just the sea.", later, commit_id="same-partner")
+        validate_dependencies(self.store, dependencies, current_partner_input=False)
+        with self.assertRaises(PartnerFrontierChanged):
+            validate_dependencies(self.store, dependencies, current_partner_input=True)
+
+    def test_later_answer_during_story_composition_requires_a_fresh_choice(self) -> None:
+        original = self.proxy.submit("What do you see? What do you do with a long day?")
+        source = exchange_record(self.store, original)
+        assert source is not None
+        later = self.proxy.submit("What did you hit?")
+        dependencies = capture_dependencies(self.store.snapshot(), [source.id], guidance_tick=1,
+            critical_epoch=0, partner_entity_id=self.partner_id, scopes=[RecordScope()], selected_through_id=source.id)
+        request = ActionRequest(partner_entity_id=self.partner_id, partner_name="Jesse", action_origin="interaction",
+            interaction_dependencies=dependencies, stimuli=[Stimulus(knoxel_id=source.id)])
+        draft = build_public_context(self.store, request)
+        reply_id = commit_public_reply(self.store, "Gravel.", later, commit_id="newer", action_origin="task_reply")
+        self.assertIsNotNone(reply_id)
+        with self.assertRaises(PartnerFrontierChanged):
+            build_public_context(self.store, request)
+        with self.assertRaises(PartnerFrontierChanged):
+            commit_public_reply(self.store, "Gravel again.", original, commit_id="duplicate", context=draft)
+        self.assertNotIn("duplicate", self.store.applied_commits)
+        self.assertEqual(self.store.snapshot().get(source.id).metadata["exchange_status"], "pending")
+        refreshed = capture_dependencies(self.store.snapshot(), [source.id], guidance_tick=1,
+            critical_epoch=0, partner_entity_id=self.partner_id, scopes=[RecordScope()], selected_through_id=source.id)
+        self.assertEqual(refreshed.later_reply_id, reply_id)
+        request.interaction_dependencies = refreshed
+        answer = build_public_context(self.store, request)
+        self.assertIsNotNone(commit_public_reply(self.store, "I sit and listen to the rain.", original,
+                                                commit_id="distinct-question", context=answer))
+
     def test_speech_freezes_new_frontier_and_resolves_peer_input(self) -> None:
         correlation = self.proxy.submit("The peer's first line.", speaker="Mara", entity_ref="peer-mara")
         source = exchange_record(self.store, correlation)
-        assert source is not None
+        assert isinstance(source, Feature)
         peer_id = source.entity_id
         dependencies = capture_dependencies(self.store.snapshot(), [source.id], guidance_tick=1,
             critical_epoch=0, partner_entity_id=peer_id, scopes=[RecordScope()])
@@ -234,6 +277,141 @@ class InteractionDependencyTests(unittest.TestCase):
                                 action_id=action_id, context=context)
         self.assertFalse(any(record.content == "Obsolete move." for record in self.store.all_features))
 
+    def test_minecraft_result_cannot_answer_a_superseded_exchange(self) -> None:
+        correlation = self.proxy.submit("Sweep the horizon.")
+        original = exchange_record(self.store, correlation)
+        assert original is not None
+        action_id = self.action("Send the sweep results.")
+        request = ActionRequest(knoxel_id=action_id, action_origin="task_reply",
+            task_receipt=TaskReceipt(workflow_name="minecraft", run_id="sweep", state="completed"),
+            partner_entity_id=self.partner_id, stimuli=[Stimulus(knoxel_id=original.id)])
+        newer = self.proxy.submit("Skip the sweep. Just the inventory.")
+        context = build_public_context(self.store, request)
+        self.assertIsNone(commit_public_reply(self.store, "Three bushes.", correlation,
+            commit_id="old-sweep", action_id=action_id, context=context))
+        latest = exchange_record(self.store, newer)
+        assert latest is not None
+        self.assertEqual(latest.metadata["exchange_status"], "pending")
+        self.assertEqual(self.store.snapshot().get(action_id).metadata["recovery_outcome"], "superseded_task_reply")
+
+    def test_minecraft_receipt_race_uses_the_same_speaker_and_scope(self) -> None:
+        correlation = self.proxy.submit("Walk south.")
+        original = exchange_record(self.store, correlation)
+        assert original is not None
+        action_id = self.action("Acknowledge the walk.")
+        request = ActionRequest(knoxel_id=action_id, action_origin="task_reply",
+            task_receipt=TaskReceipt(workflow_name="minecraft", run_id="walk", state="running", admission_only=True),
+            partner_entity_id=self.partner_id, stimuli=[Stimulus(knoxel_id=original.id)])
+        context = build_public_context(self.store, request)
+        self.proxy.submit("Stopping by to say hello.", speaker="Mara", entity_ref="peer-mara")
+        self.assertIsNotNone(commit_public_reply(self.store, "Heading south.", correlation,
+            commit_id="admission", action_id=action_id, context=context))
+        terminal = self.action("Report the end of the walk.")
+        request.knoxel_id = terminal
+        request.task_receipt = TaskReceipt(workflow_name="minecraft", run_id="walk", state="completed")
+        context = build_public_context(self.store, request)
+        self.proxy.submit("Stop there and tell me where you are.")
+        self.assertIsNone(commit_public_reply(self.store, "Still walking.", correlation,
+            commit_id="stale-walk", action_id=terminal, context=context))
+
+    def test_only_accepted_player_redirects_receive_the_terminal_report(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from pm.runs.run_receipt import ManagedRunReceipt
+        from pm.runs.supervisor import ManagedRunSupervisor
+        from tests.support import Recorder
+        from workflows.main_cognition.schemas import ActionArguments
+        from workflows.public_speech.reply_recovery import ReplyRecovery
+
+        original = self.proxy.submit("Walk south.")
+        batch = self.store.begin_batch("walk", embed=False)
+        start = batch.create(ActionSchemaRecord(action_type=ActionType.ToolCallAndReply, content="Walk south."))
+        self.store.commit(batch)
+        redirect = self.proxy.submit("Resume here and place the logs.")
+        player = exchange_record(self.store, redirect)
+        assert player is not None
+        command = ActionRequest(action_id="redirect", workflow_name="self_management",
+            arguments=ActionArguments(operation="resume", run_id="body", instructions=player.content),
+            stimuli=[Stimulus(source="user_input", knoxel_id=player.id, correlation_id=redirect)])
+        batch = self.store.begin_batch("change", embed=False)
+        revision = batch.create(ActionSchemaRecord(action_type=ActionType.ToolCallAndReply, content=player.content,
+            metadata={"action_id": "redirect", "dispatch_correlation": redirect, "dispatch_payload": command.payload()}))  # pm-lint: allow PM005 -- committed dispatch record metadata
+        self.store.commit(batch)
+        self.proxy.submit("Hello!", speaker="Mara", entity_ref="peer-mara")
+        receipt = ManagedRunReceipt(run_id="body", workflow_name="minecraft", action_id="walk",
+            parent_correlation=original, state="completed", latest_event="completed", artifact_path="",
+            arguments={"_public_action_schema_id": start.id, "_public_reply_requested": True})  # pm-lint: allow PM005 -- run arguments persisted in the receipt
+        with TemporaryDirectory() as tmp:
+            app = Application(BusSystem(), [], clock=ManualClock(0))
+            supervisor = ManagedRunSupervisor(self.store, runtime_root=Path(tmp), workflows={}, clock=app.clock.monotonic)  # pm-lint: allow PM005 -- no workflow registered for receipt publication
+            recovery = ReplyRecovery("recovery", app, None, ghost=self.store, supervisor=supervisor)
+            requests = Recorder(app.bus, "action.request")
+            self.assertEqual(recovery.reply_to_task(receipt.to_dict()), original)
+            receipt.resume_requests.append("redirect")
+            receipt.revision = 1
+            self.assertEqual(recovery.reply_to_task(receipt.to_dict()), redirect)
+            selected = ActionRequest.model_validate(requests.events[-1].payload)
+            self.assertEqual(selected.stimuli[0].knoxel_id, player.id)
+            assert selected.knoxel_id is not None
+            self.assertEqual(self.store.snapshot().get(selected.knoxel_id).metadata["source_action_schema_id"], revision.id)
+            context = build_public_context(self.store, selected)
+            self.assertIsNotNone(commit_public_reply(self.store, "I placed those logs.", redirect, commit_id="done",
+                action_id=selected.knoxel_id, context=context))
+            recovery.reply_to_task(receipt.to_dict())
+            repeated = ActionRequest.model_validate(requests.events[-1].payload)
+            self.assertEqual(repeated.knoxel_id, selected.knoxel_id)
+
+    def test_ordinary_update_matches_the_accepted_player_source(self) -> None:
+        from workflows.main_cognition.schemas import ActionArguments
+        from workflows.public_speech.reply_recovery import (
+            TaskReplyRouting,
+            latest_public_redirect,
+        )
+
+        original = exchange_record(self.store, self.proxy.submit("Gather wood."))
+        redirect = self.proxy.submit("Use those logs to make a door.")
+        player = exchange_record(self.store, redirect)
+        assert isinstance(original, Feature) and isinstance(player, Feature)
+        command = ActionRequest(action_id="turn", workflow_name="self_management",
+            arguments=ActionArguments(operation="update", run_id="body", change_source_id=player.id,
+                                      instructions=player.content))
+        batch = self.store.begin_batch("door", embed=False)
+        batch.create(ActionSchemaRecord(action_type=ActionType.ToolCallAndReply, content=player.content,
+            metadata={"action_id": "turn", "dispatch_correlation": redirect, "dispatch_payload": command.payload()}))  # pm-lint: allow PM005 -- committed dispatch record metadata
+        self.store.commit(batch)
+        history = TaskReplyRouting(request_ids=[f"change:body:{original.id}"])
+        self.assertIsNone(latest_public_redirect(self.store, original, "body", history))
+        history.request_ids.append(f"change:body:{player.id}")
+        target = latest_public_redirect(self.store, original, "body", history)
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(target.correlation, redirect)
+
+    def test_terminal_game_result_supersedes_its_unsent_admission(self) -> None:
+        correlation = self.proxy.submit("Find a tree.")
+        original = exchange_record(self.store, correlation)
+        assert original is not None
+        admission = self.action("Acknowledge the search.")
+        request = ActionRequest(knoxel_id=admission, action_origin="task_reply",
+            task_receipt=TaskReceipt(workflow_name="minecraft", run_id="tree", state="running", admission_only=True),
+            partner_entity_id=self.partner_id, stimuli=[Stimulus(knoxel_id=original.id)])
+        context = build_public_context(self.store, request)
+        batch = self.store.begin_batch("terminal-action", embed=False)
+        terminal = batch.create(ActionSchemaRecord(content="Report the search.", action_type=ActionType.Reply))
+        terminal.metadata["task_run_id"] = "tree"
+        terminal.metadata["dispatch_correlation"] = correlation
+        terminal.metadata["dispatch_status"] = "pending"
+        self.store.commit(batch)
+        self.assertIsNone(commit_public_reply(self.store, "I'm still looking.", correlation,
+            commit_id="late-admission", action_id=admission, context=context))
+        self.assertEqual(self.store.snapshot().get(admission).metadata["dispatch_status"], "cancelled")
+        request.knoxel_id = terminal.id
+        request.task_receipt = TaskReceipt(workflow_name="minecraft", run_id="tree", state="completed")
+        context = build_public_context(self.store, request)
+        self.assertIsNotNone(commit_public_reply(self.store, "I found an oak.", correlation,
+            commit_id="tree-result", action_id=terminal.id, context=context))
+
     def test_terminal_task_outcome_can_follow_an_interim_answer(self) -> None:
         correlation = self.proxy.submit("Please do the task and report the result.")
         commit_public_reply(self.store, "I will get back to you.", correlation, commit_id="interim")
@@ -258,7 +436,8 @@ class InteractionDependencyTests(unittest.TestCase):
             stimuli=[Stimulus(knoxel_id=first.id), Stimulus(knoxel_id=current.id)]))
         reply_id = commit_public_reply(self.store, "The new answer.", current_correlation,
                                       commit_id="current-answer", action_id=action_id, context=context)
-        self.assertIsNotNone(reply_id)
+        assert reply_id is not None
+        self.assertEqual(self.store.snapshot().get(reply_id).metadata["responding_to_ids"], [current.id])
         resolved = exchange_record(self.store, current_correlation)
         assert resolved is not None
         self.assertEqual(resolved.metadata["public_reply_id"], reply_id)

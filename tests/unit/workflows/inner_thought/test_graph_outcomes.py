@@ -36,13 +36,16 @@ class GraphOutcomeTests(unittest.TestCase):
         batch = self.store.begin_batch("evidence", embed=False)
         self.observer = batch.create(Entity(content="Spamuel", aliases=[], entity_class=EntityClass.Self))
         self.partner = batch.create(Entity(content="Jesse", aliases=[], entity_class=EntityClass.Human))
+        self.expectation = open_expectation(batch, anticipation="Jesse agrees to finish the story.",
+            expected_outcome="Jesse says yes.", expected_valence=0.6, uncertainty=0.4,
+            goal_ids=[], evidence_ids=[])
+        batch.preserve_on_recovery()
+        self.store.commit(batch)
+        batch = self.store.begin_batch("later answer", embed=False)
         self.source = batch.create(Feature(content="Yes, let's finish the story tomorrow.",
             feature_type=FeatureType.Dialogue, causal=True, entity_id=self.partner.id,
             addressee_entity_id=self.observer.id, interlocus=InterlocusType.Public,
             provenance=Provenance(source_kind=SourceKind.User)))
-        self.expectation = open_expectation(batch, anticipation="Jesse agrees to finish the story.",
-            expected_outcome="Jesse says yes.", expected_valence=0.6, uncertainty=0.4,
-            goal_ids=[], evidence_ids=[self.source.id])
         batch.preserve_on_recovery()
         self.store.commit(batch)
         self.grant = capture_inquiry_grant(self.store.snapshot(), observer_entity_id=self.observer.id,

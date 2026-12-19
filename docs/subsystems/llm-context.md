@@ -20,4 +20,5 @@ Configuration controls the context cap and input fraction.
 - [Chat transport][pm.llm.activation.ChatClient]
 - [Renderer input and output][pm.context_render.prompt.RenderedPrompt]
 - [Context planning](context-planning.md)
+- [Input triage and the prompt compiler](prompt-compiler.md)
 - [Prompt logs](prompt-log.md)

@@ -1,0 +1,27 @@
+spec_version: 2
+prompt_id: scenario_plan_check
+contract_version: "1"
+blocks:
+  review: |
+    Compare the planned scenes to the supplied scenario brief. Info covers jokes or figurative
+    language. Warning covers wording, human-level approximation, pacing or limited scenic detail.
+    Error requires a material violation: a mandated event dropped, a choice reversed, future outcome
+    revealed early, assigned roles changed, or invented mandatory wording or agreement. Allow several
+    natural messages to establish an event. Sleeping can be represented by saying goodnight.
+    Critical is reserved for whole-plan gibberish or model commentary in place of a plan.
+    Quote the offending scene or fact. For a missing requirement, quote the affected plan scene.
+params: {}
+selection: {}
+sources:
+  contract: {from: {kind: authorized_records, pool: contract}, order: {by: contract}}
+  history: {from: {kind: authorized_records, pool: history}, order: {by: contract}}
+  scene: {from: {kind: authorized_records, pool: scene}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.review }}"}]}
+  - protocol: {source: contract}
+  - protocol: {source: history}
+  - protocol: {source: scene}
+budget: {input_max_tokens: 32768, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

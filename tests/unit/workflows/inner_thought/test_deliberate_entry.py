@@ -22,7 +22,7 @@ from pm.records.cycle_state import PersonaConfig
 from pm.records.enums import ActionType, EntityClass, FeatureType, FrameEnum, InterlocusType, SourceKind
 from pm.records.memory_records import ActionSchemaRecord, Entity, Feature
 from workflows.cognitive_control.schemas import ControlConfig
-from workflows.inner_thought.graph_host import PrivateInquiryOwner, active_inquiry
+from workflows.inner_thought.graph_host import PrivateCommitOwner, PrivateInquiryOwner, active_inquiry
 from workflows.inner_thought.inquiry import (
     InquiryRecord, inquiry_history, inquiry_origin, stage_attention, stage_inquiry_step,
 )
@@ -72,7 +72,7 @@ class DeliberateEntryTests(unittest.TestCase):
 
     def owner(self) -> PrivateInquiryOwner:
         """Build the private owner that keeps commit authority over the store."""
-        return PrivateInquiryOwner(self.store, commit=self.commit, cancel=Event(), limits=self.limits)
+        return PrivateInquiryOwner(self.store, commit_owner=PrivateCommitOwner(self.store, None, 0), cancel=Event(), limits=self.limits)
 
     def admission(self, *, action_id: int | None = None, operation: str = "feasibility_check") -> DeliberateAdmission:
         """State the accepted deliberate work exactly as the deliberate path assigned it."""

@@ -17,7 +17,7 @@ from workflows.main_cognition.schemas import AgentCodeletAnswer
 
 class CodeletReportRepairTests(unittest.TestCase):
     def test_repair_preserves_cited_evidence_on_configured_endpoint(self) -> None:
-        config = Path(OperatingSystem.environment.get("PM_MODEL_CONFIG", "config.example.yaml"))
+        config = Path(OperatingSystem.environment.get("PM_MODEL_CONFIG", "config.yaml.example"))
         models = WorkflowModels(load_config(config), ModelActivation(), live_test=True)
         root = Path(".runtime/codelet-repair") / uuid4().hex
         stop = Event()

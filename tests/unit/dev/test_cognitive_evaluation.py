@@ -11,12 +11,12 @@ import unittest
 
 from pydantic import ValidationError
 
-from dev.work_items.a18b.policy import Citation, Criterion, Fact, JessePacket, Judgment, Review, ReviewCriterion, ReviewPacket, Suite, score_case, score_suite, validate_review
-from dev.work_items.a18b.review import review_turns
-from dev.work_items.a18b.runner import load_suite, make_packets, public_messages
-from dev.work_items.a18b.report import render
-from dev.work_items.a18b.cli import review_case, summarize
-from dev.work_items.a18b.identity import save_suite, saved_suite
+from dev.work_items.alpha.a18b.policy import Citation, Criterion, Fact, JessePacket, Judgment, Review, ReviewCriterion, ReviewPacket, Suite, score_case, score_suite, validate_review
+from dev.work_items.alpha.a18b.review import review_turns
+from dev.work_items.alpha.a18b.runner import load_suite, make_packets, public_messages
+from dev.work_items.alpha.a18b.report import render
+from dev.work_items.alpha.a18b.cli import review_case, summarize
+from dev.work_items.alpha.a18b.identity import save_suite, saved_suite
 
 
 class A18BBoundaryTests(unittest.TestCase):

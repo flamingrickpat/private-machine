@@ -12,11 +12,13 @@ it must cap.
 """
 from __future__ import annotations
 
+from operator import not_
 from pathlib import Path
 from typing import Iterator, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from pm.records.conversation import ConversationContext
 from pm.utils import yaml_util
 
 ShardKind = Literal["self", "entity", "workflow"]
@@ -62,6 +64,15 @@ class WorkspaceItem(BaseModel):
     required_by: str = ""
 
 
+class ScreenshotReference(BaseModel):
+    """One original frame inside the main cycle's read grant. Pixels stay in memory."""
+
+    model_config = ConfigDict(frozen=True)
+    record_id: int
+    revision: int
+    image_id: str
+
+
 class WorkspaceShard(BaseModel):
     """The conscious content for one self, entity, or workflow.
 
@@ -74,6 +85,10 @@ class WorkspaceShard(BaseModel):
     key: ShardKey = Field(default_factory=ShardKey)
     items: list[WorkspaceItem] = Field(default_factory=list)
     tail_ids: list[int] = Field(default_factory=list)
+    latest_screenshot: ScreenshotReference | None = Field(default=None, exclude_if=not_,
+        description="Refreshed at main intake independently of ordinary visual items and attention limits.")
+    conversation: ConversationContext | None = Field(default=None,
+        description="Open matters and recent public turns for this partner in one reality and frame.")
     requirement_set: str = ""
 
     def item_ids(self) -> list[int]:
@@ -137,9 +152,10 @@ class GlobalWorkspace(BaseModel):
         """
         if key.kind == "self":
             return self.self_shard
+        new = WorkspaceShard(key=key, requirement_set=key.kind, latest_screenshot=self.self_shard.latest_screenshot)
         if key.kind == "entity":
-            return self.entity_shards.setdefault(int(key.ref), WorkspaceShard(key=key, requirement_set=key.kind))
-        return self.workflow_shards.setdefault(key.ref, WorkspaceShard(key=key, requirement_set=key.kind))
+            return self.entity_shards.setdefault(int(key.ref), new)
+        return self.workflow_shards.setdefault(key.ref, new)
 
     def all_shards(self) -> Iterator[WorkspaceShard]:
         """Yield the self shard, then the entity shards, then the workflow shards.

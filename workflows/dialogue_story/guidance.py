@@ -4,28 +4,49 @@ See :mod:`workflows.dialogue_story.host` for speech ownership. This projection
 reads the exact accepted main state and original action records. It does not
 consume intentions or invent a new decision for a conversational continuation.
 The main snapshot frontier, rather than its later completion time, determines
-where its private context belongs. Capabilities remain current in the system
-prompt. The host retains ordinary action and delivery provenance separately.
+where its private context belongs. The opening character frame draws on the
+stable records already selected for the writer. Current observations belong
+to the director at their recorded time.
 """
 from __future__ import annotations
 
-from pm.constants import CSM_RECENT_DIALOGUE_TURNS
+from collections.abc import Sequence
+
+from pm.context_render.window import ShardContextWindow
+from pm.memory.snapshot import CommitOrder, Snapshot
 from pm.memory.store import MemoryStore
 from pm.memory.dependencies import capture_source
-from pm.memory.retrieval import candidate
 from pm.records.base import RecordBase
 from pydantic import AliasPath, BaseModel, Field
 from pm.records.cognitive_records import Intention
-from pm.records.enums import FeatureType, InterlocusType, SourceKind
-from pm.records.memory_records import ActionSchemaRecord, Feature
+from pm.records.enums import FeatureType
+from pm.records.memory_records import ActionSchemaRecord, DeclarativeFactRecord, Feature, Narrative, SemanticRecord
+from pm.records.taxonomy import MemoryVolatility, RecordStatus, TruthStatus
 from pm.records.workspace import SELF_SHARD, ShardKey
 from workflows.dialogue_story.schemas import StoryGuidance
 from workflows.main_cognition.affect import regulation_mode
-from workflows.main_cognition.action_request import request_shards
+from workflows.main_cognition.action_request import prepare_request_workspace, request_shards
 from workflows.main_cognition.schemas import ActionRequest, PendingDispatch
-from workflows.public_speech.context_planning import PlannedContext
-from workflows.public_speech.public_context import DialogueTurn, EvidenceItem, feelings_in_words, order_dialogue
+from workflows.public_speech.public_context import EvidenceItem, feelings_in_words
 from workflows.public_speech.shard_context import shard_context
+
+
+def opening_reference_ids(view: Snapshot, evidence: Sequence[EvidenceItem], companion_name: str) -> tuple[int, ...]:
+    """Identify the selected self-narratives and stable facts appropriate to the character frame."""
+    selected: list[int] = []
+    for item in evidence:
+        if item.historical:
+            continue
+        record = view.get(item.knoxel_id)
+        if isinstance(record, Narrative):
+            if record.target_name == companion_name:
+                selected.append(record.id)
+        elif isinstance(record, DeclarativeFactRecord) and record.time_dependent == 0:
+            selected.append(record.id)
+        elif isinstance(record, SemanticRecord) and record.volatility == MemoryVolatility.Stable:
+            if record.status == RecordStatus.Active and record.truth_status == TruthStatus.Truth:
+                selected.append(record.id)
+    return tuple(selected)
 
 
 class MinecraftLifeTransition(BaseModel):
@@ -35,24 +56,26 @@ class MinecraftLifeTransition(BaseModel):
     observed_deaths: int | None = Field(default=None, validation_alias=AliasPath("evidence", "death_count"))
 
 
-def death_after_guidance(ghost: MemoryStore, frontier: int, scope_source_id: int) -> int | None:
-    with ghost.lock:
-        scope = ghost.snapshot({scope_source_id}).get(scope_source_id).scope
-        for record_id in range(ghost.current_knoxel_id, frontier, -1):
-            record = ghost.get_knoxel_by_id(record_id)
-            if not isinstance(record, Feature) or record.feature_type != FeatureType.WorldEvent or record.scope != scope:
-                continue
-            if record.metadata.get("origin") != "minecraft.world":
-                continue
-            life = MinecraftLifeTransition.model_validate(record.metadata)
-            if (life.previous_session and life.previous_session == life.observed_session
-                    and life.previous_deaths is not None and life.observed_deaths is not None
-                    and life.observed_deaths > life.previous_deaths):
-                return record.id
+def death_after_guidance(view: Snapshot, later_ids: frozenset[int], scope_source_id: int) -> int | None:
+    """Check only life changes already visible to this reply, including delayed producers."""
+    scope = view.get(scope_source_id).scope
+    for record_id in sorted(later_ids, key=view.commit_order, reverse=True):
+        record = view.get(record_id)
+        if not isinstance(record, Feature) or record.feature_type != FeatureType.WorldEvent or record.scope != scope:
+            continue
+        if record.metadata.get("origin") != "minecraft.world":
+            continue
+        life = MinecraftLifeTransition.model_validate(record.metadata)
+        if (life.previous_session and life.previous_session == life.observed_session
+                and life.previous_deaths is not None and life.observed_deaths is not None
+                and life.observed_deaths > life.previous_deaths):
+            return record.id
     return None
 
 
-def accepted_story_guidance(ghost: MemoryStore, request: ActionRequest) -> StoryGuidance | None:
+def accepted_story_guidance(ghost: MemoryStore, request: ActionRequest, window: ShardContextWindow,
+                            view: Snapshot, permitted_runs: frozenset[str],
+                            outcome_ids: tuple[int, ...]) -> StoryGuidance | None:
     """Project this reply's main frame, with only its still-valid speech choice.
 
     Task receipts and standalone situations keep their existing current
@@ -62,8 +85,7 @@ def accepted_story_guidance(ghost: MemoryStore, request: ActionRequest) -> Story
     if request.action_origin == "task_reply" or request.gwt_tick is None:
         return None
     with ghost.lock:
-        view = ghost.snapshot()
-        state = next(state for state in ghost.read_cycles() if state.tick_id == request.gwt_tick)
+        state = ghost.main_state_at(view, request.gwt_tick)
         frontier = state.interval_reviewed_through
         if frontier is None:
             raise ValueError("Story guidance requires the accepted main snapshot frontier.")
@@ -102,7 +124,8 @@ def accepted_story_guidance(ghost: MemoryStore, request: ActionRequest) -> Story
                     labels[key] = view.get_entity_name(int(key.ref))
                 else:
                     labels[key] = key.ref
-            shards = request_shards(state.workspace, request.group, partner, labels)
+            workspace = prepare_request_workspace(state.workspace, request.group, partner)
+            shards = request_shards(workspace, request.group, partner, labels)  # pm-lint: allow PM005 -- labels keyed by ShardKey
             for item in shards:
                 item.shard.items = [entry for entry in item.shard.items
                                     if (not scopes or view.get(entry.record_id).scope in scopes)
@@ -111,7 +134,9 @@ def accepted_story_guidance(ghost: MemoryStore, request: ActionRequest) -> Story
                                        if (not scopes or view.get(key).scope in scopes)
                                        and not _subjective_experience(view.get(key))]
             historical_request = request.model_copy(update={"shards": shards, "entity_contexts": [], "workspace": ""})
-        planned = shard_context(view, historical_request, ghost.get_companion_name())
+        planned = shard_context(view, historical_request, ghost.get_companion_name(),
+                                window=window, historical_frame=True, permitted_runs=permitted_runs,
+                                outcome_ids=outcome_ids)
         goals: list[str] = []
         source_ids = {frontier}
         for item in historical_request.shards:
@@ -125,9 +150,15 @@ def accepted_story_guidance(ghost: MemoryStore, request: ActionRequest) -> Story
                     raise TypeError("A governing intention must name an Intention record.")
                 goals.append(intention.content)
                 source_ids.add(intention_id)
-        return StoryGuidance(tick_id=state.tick_id, through_record_id=frontier,
+        sequence = state.interval_reviewed_sequence
+        if sequence is None:
+            sequence = view.commit_order(frontier).sequence
+        boundary = CommitOrder(sequence, frontier)
+        later_ids = frozenset(key for key in view.revisions if view.commit_order(key) > boundary)
+        return StoryGuidance(tick_id=state.tick_id, through_record_id=frontier, later_ids=later_ids,
             observed_at_utc=view.get(frontier).timestamp_world_begin,
-            shard_story=planned.story, workspace=historical_request.workspace,
+            shard_story=planned.story, shard_story_ids=planned.story_ids, shard_lines=planned.shard_lines,
+            workspace=historical_request.workspace,
             feelings=feelings_in_words(state.mental_state),
             regulation=regulation_mode(state.mental_state, state.mental_state),
             goals=tuple(goals), selected_action=action.content if action is not None else "",
@@ -137,68 +168,3 @@ def accepted_story_guidance(ghost: MemoryStore, request: ActionRequest) -> Story
 def _subjective_experience(record: RecordBase) -> bool:
     """Recognize group-private experience that requires its original dispatch projection."""
     return isinstance(record, Feature) and record.feature_type == FeatureType.SubjectiveExperience
-
-
-def retain_following_dialogue(ghost: MemoryStore, request: ActionRequest, planned: PlannedContext,
-                             guidance: StoryGuidance) -> PlannedContext:
-    """Retain the frame's first reply and recent speech independently of retrieval.
-
-    The current stimulus is rendered separately. Earlier inputs and companion
-    replies remain ordered history for the same partner and scope. Every added
-    line is also evidence, so public source guards cover it before publication.
-    """
-    with ghost.lock:
-        view = ghost.snapshot()
-        current_ids = {item.knoxel_id for item in request.stimuli}
-        scopes = {view.get(record_id).scope for record_id in current_ids}
-        if not scopes:
-            scopes = {view.get(guidance.through_record_id).scope}
-        companion = ghost.get_companion_name()
-        user_id = ghost.get_entity_id(ghost.get_user_name())
-        partner_id = request.partner_entity_id if request.partner_entity_id is not None else user_id
-        partner_name = request.partner_name or ghost.get_user_name()
-        turns = list(planned.dialogue)
-        evidence = list(planned.evidence)
-        seen = {turn.knoxel_id for turn in turns}
-        evidenced = {item.knoxel_id for item in evidence}
-        following: list[Feature] = []
-        for record in view.all_knoxels.values():
-            if not isinstance(record, Feature) or record.id <= guidance.through_record_id:
-                continue
-            if (record.id in current_ids or record.feature_type != FeatureType.Dialogue
-                    or not record.causal or record.interlocus != InterlocusType.Public
-                    or record.scope not in scopes or record.provenance is None):
-                continue
-            source_kind = record.provenance.source_kind
-            if source_kind == SourceKind.Self:
-                belongs = record.source == companion and (record.addressee_entity_id or user_id) == partner_id
-            elif source_kind in {SourceKind.User, SourceKind.Agent}:
-                belongs = record.entity_id == partner_id if record.entity_id else record.source == partner_name
-            else:
-                belongs = False
-            if not belongs:
-                continue
-            following.append(record)
-        following_by_id = {record.id: record for record in following}
-        following = [following_by_id[key] for key in sorted(following_by_id)]
-        first_reply = next((record for record in following
-                            if record.provenance is not None
-                            and record.provenance.source_kind == SourceKind.Self), None)
-        retained = following[-CSM_RECENT_DIALOGUE_TURNS:]
-        if first_reply is not None and first_reply.id not in {record.id for record in retained}:
-            retained.insert(0, first_reply)
-        for record in retained:
-            if record.id not in seen:
-                turns.append(DialogueTurn(speaker=record.source, text=record.content, knoxel_id=record.id,
-                    timestamp=record.timestamp_world_begin.isoformat()))
-                seen.add(record.id)
-            if record.id not in evidenced:
-                item = candidate(view, record.id, record)
-                item.lane = "conversation"
-                evidence.append(item)
-                evidenced.add(record.id)
-        turns = order_dialogue(turns)
-        selected = planned.model_copy(deep=True)
-        selected.dialogue = turns
-        selected.evidence = evidence
-        return selected

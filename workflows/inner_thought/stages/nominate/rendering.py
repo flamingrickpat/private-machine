@@ -7,6 +7,7 @@ evidence, or public-speech authority. The host retains the stage receipt.
 """
 from __future__ import annotations
 
+from pm.utils.llm_validation import format_error
 from pm.llm.generation import GenerationSettings
 
 import json
@@ -85,7 +86,8 @@ def run(context: RoleContext) -> PrivateRoleResult:
     while True:
         render_input = NominationRenderInput(request, prompts, correction)
         rendered = render_nomination(request, prompts, settings, correction)
-        raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
+        raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct,
+            enable_thinking=False, fresh_sample=bool(correction)))
         try:
             result = parse_response(raw, NominationBatch)
             known = {item.record_id for item in rendered.evidence if item.included}
@@ -97,7 +99,7 @@ def run(context: RoleContext) -> PrivateRoleResult:
                     raise ValueError("A nomination cites evidence not selected for this prompt.")
         except (ValidationError, JsonOutputError, ValueError) as error:
             attempt += 1
-            correction = str(error)
+            correction = format_error(error)
             context.runtime.environment.write_text(f"scratch/nomination-rejected-{attempt:03}.txt", raw + "\n" + correction)
             continue
         break

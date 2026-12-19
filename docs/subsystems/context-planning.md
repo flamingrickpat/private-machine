@@ -39,9 +39,10 @@ The v2 planner keeps the lane design and adds the workspace focus.
 
 | Part | Source | Goes to |
 | --- | --- | --- |
-| Transcript | Partner dialogue and the selected private thoughts from the self tail, in recorded time order | Story: speech in assistant turns, thoughts in user artifacts. Assistant: speech only. |
-| Shard story | Each shard, rendered with [`shard_block`][workflows.main_cognition.story_prefix.shard_block] as in the story prefix of the cycle, without the verbatim lines | User turn |
-| Evidence | Every item and tail record of the shards, with the lane `shard:<name>` | Speech review and the commit guard |
+| Transcript | The partner's refreshed public exchange, excluding current inputs | Spoken history in Story and Assistant |
+| Private thoughts | The companion's accepted inner and inquiry operations in the [request window](workspace.md#what-a-request-can-see) | Private direction for both writers |
+| Shard story | Dated items and native lines with sources already shown elsewhere removed | Writer context |
+| Evidence | Selected source IDs and revisions | Publication guard. The claim reviewer sees the fitted spoken conversation and its own factual evidence. |
 
 Runtime planning excludes current stimuli and shard transcript IDs from the retrieval lanes.
 The merge retains each selected memory once and orders added speech by recorded time.
@@ -49,10 +50,12 @@ An explicitly absent encoder leaves the runtime reply on shard context.
 Configured encoder errors and internal planning errors propagate. They do not silently produce a partial context.
 The shared model HTTP boundary retries transient transport failures.
 
-A thought belongs to the exchange when it is not older than the oldest dialogue line of the transcript.
-Of these thoughts, the newest `DIALOGUE_THOUGHT_LIMIT` (12) stay.
-Older thoughts outside this selection do not appear in the reply context.
-The self tail holds 6k tokens of thoughts. In the A19F step 10 replay, about 88 thoughts from earlier days filled the transcript and brought back their old wording, for example "she" for Jesse.
+[`capture_reply_window`][workflows.public_speech.shard_context.capture_reply_window] reads the window at reply preparation, even with an older Story frame.
+The current private window has its own age and budget, independent of the oldest spoken line.
+The older self-tail transcript path still has a separate `DIALOGUE_THOUGHT_LIMIT`. Additional recall cannot turn a rejected alternative into a recent thought.
+The writer sees the thought's words and its sharing choice together. A candid thought retains its chosen summary.
+A withheld thought is marked as something the companion wants to keep private. An unfinished inquiry remains tentative.
+Neither establishes what happened in the world. The label guides generation and cannot guarantee secrecy.
 
 ### Empty history records
 
@@ -171,4 +174,4 @@ The revisions of the planned records and of their source records still guard the
 - Facts are many and short. Without record vectors, lexical scoring selects them weakly.
 - Mood-similarity scoring from the old planner (`weighted_mental_state`) is not ported.
 - The plans are fixed per workflow. A per-persona plan is not configurable yet.
-- A shard context has no separate budget. A reply reads up to two full shards and their tails.
+- The [shard allowances](workspace.md#what-a-request-can-see) sit alongside the planner lanes. Final fitting still reserves space for the reply.

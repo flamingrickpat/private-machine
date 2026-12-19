@@ -107,6 +107,12 @@ class InquiryNodeMetadata(BaseModel):
     inquiry_step: InquiryStep
 
 
+class CommittedInquiryNodeMetadata(InquiryNodeMetadata):
+    """The host links each committed operation to the receipt that judged its progress."""
+
+    inquiry_receipt_id: int
+
+
 class InquiryAlternativeMetadata(BaseModel):
     """Read a branch's independent assumptions, judgments, and disposition."""
 

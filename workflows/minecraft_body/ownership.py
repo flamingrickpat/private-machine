@@ -1,6 +1,7 @@
 """One endpoint reservation from admission through the final confirmed body read."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -142,7 +143,11 @@ class BodyOwnership:
                 if token is None:
                     return
                 try:
-                    if interrupted:
+                    if interrupted and self.shutdown.is_set():
+                        # The participant is exiting. Stop both action queues and
+                        # release the lease without requesting a new world reading.
+                        self.interrupt_command(run_id, token)
+                    elif interrupted:
                         self.stop(run_id, token.epoch, artifact)
                 except TaskServiceError:
                     logging.getLogger(__name__).exception("Minecraft stop unconfirmed for %s", run_id)
@@ -248,9 +253,10 @@ class BodyOwnership:
                 final = self.read_for_reconciliation("minecraft_observe", {"include_image": False}, token)  # pm-lint: allow PM005 -- read-only MCP tool arguments
                 if not final["ok"]:
                     raise TaskServiceError(f"Final Minecraft observation unavailable for {run_id}.")
-                reading = BodyReading(observed_at=datetime.fromisoformat(final["observed_at"]),
-                                      observation=WorldObservation.model_validate(final["result"]))
+                reading = BodyReading.capture(observed_at=datetime.fromisoformat(final["observed_at"]),
+                                              observation=WorldObservation.model_validate(final["result"]))
+                ground = asyncio.run(self.transport.inspect_ground(reading.observation, token))
             receipt = StopObservation(run_id=run_id, epoch=epoch, acknowledged_at=acknowledged, reading=reading,
-                                      uncertain_effects=tuple(reconciliation))
+                                      uncertain_effects=tuple(reconciliation), ground=ground)
             atomic_json(path, receipt.model_dump(mode="json"))
             return receipt

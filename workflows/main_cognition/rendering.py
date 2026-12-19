@@ -7,9 +7,13 @@ from pm.context_render.budget import TokenEstimator
 from pm.records.media import RecordImage
 from pm.context_render.prompt import RenderedPrompt, RenderSettings
 from pm.context_render.story import RecordView, ShardLabels
-from pm.context_render.shards import ShardRenderInput as CognitionShardInput, ShardPromptInput, shard_prompt_turns, render_shard_prompt
+from pm.context_render.window import ShardContextWindow
+from pm.context_render.shards import (
+    GuidanceLine, ShardRenderInput as CognitionShardInput, ShardPromptInput, shard_prompt_turns, render_shard_prompt,
+)
 from pm.context_render.turns import Role, Turn
-from workflows.main_cognition.schemas import AppraisalView, GoalsResult, ManagedRunView, MemoryCandidate, ReflectionGuidance
+from workflows.entity_context.projection import render_entity_claim
+from workflows.main_cognition.schemas import AppraisalView, GoalsResult, ManagedRunView, ReflectionGuidance
 from workflows.public_speech.situational_guidance import SituationSource, SituationalGuidance
 
 
@@ -18,6 +22,8 @@ class SituationEvidence:
     negative_priority: float
     tie_break: int
     text: str = field(compare=False)
+    receipt_id: int | None = field(default=None, compare=False)
+    receipt_line: str = field(default="", compare=False)
 
 
 def situation_source_text(source: SituationSource) -> str:
@@ -26,12 +32,14 @@ def situation_source_text(source: SituationSource) -> str:
 
 
 def render_cognition_guidance(situations: list[SituationalGuidance], settings: RenderSettings, *,
-                              reserved_story_tokens: int = 0) -> str:
-    required = ["Partner statements are attributed evidence. Interpretations remain uncertain. "
-                "Silence does not establish a new state. Delivered speech remains delivered."]
+                              reserved_story_tokens: int = 0,
+                              represented_ids: frozenset[int] = frozenset()) -> str | tuple[GuidanceLine, ...]:
+    """Budget standalone evidence before workspace selection can supply a richer receipt."""
+    required = [("Partner statements are attributed evidence. Interpretations remain uncertain. "
+                 "Silence does not establish a new state. Delivered speech remains delivered.")]
     optional: list[SituationEvidence] = []
     pinned: list[SituationEvidence] = []
-    shown_ids: set[int] = set()
+    shown_ids: set[int] = {*represented_ids}
     for situation in situations:
         required.append(f"World time: {situation.as_of_utc.isoformat(timespec='minutes')} UTC.")
         partner = situation.partner
@@ -44,18 +52,23 @@ def render_cognition_guidance(situations: list[SituationalGuidance], settings: R
                     pinned.append(SituationEvidence(-6, -source.record_id, text))
                     shown_ids.add(source.record_id)
             for source in partner.context:
+                if source.record_id in shown_ids:
+                    continue
                 optional.append(SituationEvidence(-2, source.record_id, situation_source_text(source)))
             for context in partner.entity_contexts:
+                key = context.key
+                attribution = (f"[entity {key.subject_entity_id}; observer {key.observer_entity_id}; "
+                               f"reality {key.scope.reality_id}/{key.scope.frame.value}]")
                 for row in context.claims:
                     claim = row.claim
-                    status = f"{row.applicability}; {'contested' if row.contested else 'unchallenged'}"
-                    text = (f"[claim {claim.claim_id}; observer {context.key.observer_entity_id}; {claim.epistemic_kind}; "
-                            f"{status}; support {claim.confidence:.3f}; sources {[item.source.record_id for item in claim.evidence]}] {claim.statement}")
+                    receipt_line = render_entity_claim(row)
+                    text = f"{attribution} {receipt_line}"
                     priority = 5 if claim.interaction is not None else 3
                     if row.applicability in {"expired", "future"}:
                         priority = 1
                     source_id = claim.evidence[0].source.record_id
-                    optional.append(SituationEvidence(-priority - claim.confidence, source_id, text))
+                    optional.append(SituationEvidence(-priority - claim.confidence, source_id, text,
+                                                      context.head_receipt_id, receipt_line))
         for move in situation.recent_moves[-2:]:
             text = f"Recent purpose ({move.status}): {situation_source_text(move.action)}"
             required.append(text)
@@ -76,6 +89,7 @@ def render_cognition_guidance(situations: list[SituationalGuidance], settings: R
         selected = [text for text in required if text not in pinned_texts]
         optional.extend(pinned)
     selected_texts = set(selected)
+    lines = [GuidanceLine(text) for text in selected]
     for row in sorted(optional):
         if row.text in selected_texts:
             continue
@@ -83,17 +97,34 @@ def render_cognition_guidance(situations: list[SituationalGuidance], settings: R
         if estimator.estimate((Turn(Role.User, text),)) <= budget:
             selected.append(row.text)
             selected_texts.add(row.text)
+            lines.append(GuidanceLine(row.text, row.receipt_id, row.receipt_line))
+    if any(line.receipt_id is not None for line in lines):
+        return tuple(lines)
     return "\n".join(selected)
 
 
 def render_managed_runs(runs: list[ManagedRunView]) -> str:
     lines: list[str] = []
+    completed: list[str] = []
     for run in runs:
+        if run.state == "completed":
+            completed.append(f"[{run.run_id}; {run.workflow_name}; completed]")
+            if run.outcome:
+                completed.append(f"  Worker report #{run.outcome_id}. {run.outcome}")
+            elif run.original_instructions:
+                completed.append("  Historical assignment for this completed run:")
+                for instruction_line in run.original_instructions.splitlines():
+                    completed.append(f"    {instruction_line}")
+            continue
         lines.append(f"[{run.run_id}; {run.workflow_name}; {run.state}] {run.instructions or ''}")
+        if run.outcome:
+            lines.append(f"  Observations from this attempt #{run.outcome_id}. {run.outcome}")
         if run.revision:
             lines.append(f"Instruction revision {run.revision}, worker has consumed {run.applied_revision}.")
             if run.original_instructions and run.original_instructions != run.instructions:
                 lines.append("Original assignment and site: " + run.original_instructions)
+    if completed:
+        lines.extend(["Completed work (history only):", *completed])
     return "\n".join(lines) or "(none)"
 
 
@@ -112,50 +143,6 @@ def render_reflection_guidance(guidance: list[ReflectionGuidance]) -> str:
                      for item in guidance)
 
 
-def memory_candidate_text(candidate: MemoryCandidate) -> str:
-    """Render one recall candidate with its selectable id on its own marker line.
-
-    The id leads as ``candidate_id=<integer>`` instead of a bare bracketed
-    ``[15377; ...]``. The story prefix, the state of mind, and the body of a
-    memory all print record ids in brackets, and a candidate body can cite
-    other records. A distinct marker keeps the one number the model may copy
-    apart from every id it may not, which is what
-    :class:`workflows.main_cognition.schemas.ContextResult` refuses otherwise.
-    """
-    status = "historical" if candidate.historical else "current"
-    marker = (f"candidate_id={candidate.knoxel_id} | revision {candidate.revision} | {candidate.memory_kind}"
-              f" | {candidate.evidence_role} | {status}")
-    return f"{marker}\n{candidate.text}"
-
-
-@dataclass(frozen=True, slots=True, order=True)
-class RankedMemoryCandidate:
-    negative_score: float
-    record_id: int
-    candidate: MemoryCandidate = field(compare=False)
-
-
-def select_recall_candidates(candidates: list[MemoryCandidate], settings: RenderSettings) -> list[MemoryCandidate]:
-    estimator = TokenEstimator(estimate_factor=settings.estimate_factor)
-    budget = settings.input_ceiling // 4
-    selected: list[MemoryCandidate] = []
-    texts: list[str] = []
-    seen: set[str] = set()
-    ranked = sorted(RankedMemoryCandidate(-candidate.score, candidate.knoxel_id, candidate) for candidate in candidates)
-    for item in ranked:
-        candidate = item.candidate
-        if candidate.text.strip() in seen:
-            continue
-        text = memory_candidate_text(candidate)
-        trial = "\n".join([*texts, text])
-        if estimator.estimate((Turn(Role.User, trial),)) > budget:
-            continue
-        selected.append(candidate)
-        texts.append(text)
-        seen.add(candidate.text.strip())
-    return selected
-
-
 @dataclass(frozen=True, slots=True)
 class CognitionStoryInput:
     operation: str
@@ -167,7 +154,7 @@ class CognitionStoryInput:
     shard_labels: ShardLabels
     character: str
     feeling: str
-    guidance: str
+    guidance: str | tuple[GuidanceLine, ...]
     new_events: str
     new_ids: frozenset[int]
     records: dict[int, RecordView]
@@ -176,13 +163,24 @@ class CognitionStoryInput:
     instruction: str = ""
     optional_ceiling: int = 0
     images: tuple[RecordImage, ...] = ()
+    window: ShardContextWindow | None = None
+    camera_lines: tuple[str, ...] = ()
+
+    def represented_ids(self) -> frozenset[int]:
+        """Sources shown by the current events and shard history, including ordinary tails."""
+        ids = set(self.new_ids)
+        for shard in self.shards:
+            ids.update(shard.tail_ids)
+        if self.window is not None:
+            ids.update(self.window.source_ids)
+        return frozenset(ids)
 
 
 def shard_prompt(input: CognitionStoryInput) -> ShardPromptInput:
     return ShardPromptInput(input.operation, input.companion_name, input.system, input.story_template,
         input.acknowledgement, input.shard_template, input.shard_labels, input.character, input.feeling,
         input.guidance, input.new_events, input.new_ids, input.records, input.shards, input.instruction,
-        input.optional_ceiling, input.images)
+        input.optional_ceiling, input.images, input.window, input.camera_lines)
 
 
 def cognition_story_turns(input: CognitionStoryInput, selected: frozenset[int]) -> tuple[Turn, ...]:
@@ -193,7 +191,7 @@ def fit_story_frame(input: CognitionStoryInput, settings: RenderSettings) -> Cog
     from pm.context_render.shards import fit_story_frame as fit_shard_frame
     fitted = fit_shard_frame(shard_prompt(input), settings)
     return replace(input, character=fitted.character, feeling=fitted.feeling, guidance=fitted.guidance,
-                   new_events=fitted.new_events)
+                   new_events=fitted.new_events, window=fitted.window)
 
 
 def render_cognition_story(input: CognitionStoryInput, settings: RenderSettings) -> RenderedPrompt:
@@ -202,6 +200,7 @@ def render_cognition_story(input: CognitionStoryInput, settings: RenderSettings)
         estimator = TokenEstimator(estimate_factor=settings.estimate_factor)
         mandatory = shard_prompt_turns(replace(prompt, guidance=""), frozenset())
         guidance = render_cognition_guidance(list(input.situations), settings,
-                                             reserved_story_tokens=estimator.estimate(mandatory))
+                                             reserved_story_tokens=estimator.estimate(mandatory),
+                                             represented_ids=input.represented_ids())
         prompt = replace(prompt, guidance=guidance)
     return render_shard_prompt(prompt, settings)

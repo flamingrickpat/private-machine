@@ -23,7 +23,9 @@ self shard and the shard of each current stimulus group. Steps:
    shard in place: reserved places, then the other content in score order
    within the budget and the caps. Incumbents get ``WORKSPACE_HOLD_BONUS``.
    A record gets ``WORKSPACE_HOME_BONUS`` in its home shard.
-5. Effects. A codelet whose percept entered a shard gets a higher
+5. Prune the CSM with its usual protections. A structure can admit a
+   fresh percept into a shard even when that percept leaves the CSM.
+6. Effects. A codelet whose percept entered a shard gets a higher
    base-level activation (LIDA attentional learning). The commit makes each
    entered percept causal, so its delta enters the EMA mental state of the
    next cycle.
@@ -42,6 +44,7 @@ from pm.context_render.prompt import RenderedPrompt
 from pm_workflows.python_role import RoleContext
 from workflows.main_cognition.response_checks import CheckedStructureRatings, StructureRatingCheck
 
+from pm import shard_constants
 from pm.constants import (
     ATTENTION_APERTURE_THRESHOLD,
     ATTENTION_WINNERS_BROAD,
@@ -51,7 +54,6 @@ from pm.constants import (
     COALITION_RECENCY_DECAY,
     FOCUS_ACTIVATION_WEIGHT,
     THREAT_APPRAISAL_THRESHOLD,
-    WORKSPACE_HOME_BONUS,
 )
 from pm.context_render.story import shard_focus
 from concurrent.futures import ThreadPoolExecutor
@@ -67,7 +69,7 @@ from workflows.cognitive_control.schemas import FocusState
 from workflows.inference_settings import ATTENTION_WORKERS
 from workflows.main_cognition.codelet_registry import reinforce
 from workflows.main_cognition.csm_view import (
-    Embedder, match_context, record_tokens, workspace_requirements,
+    Embedder, csm_protected, match_context, record_tokens, workspace_requirements,
 )
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.prompt_config import PhasePrompts
@@ -367,7 +369,7 @@ def newcomers(work: CycleWork, ratings: list[ShardRatings], bonus: dict[int, flo
                 if (record_home(work, record_id) is None and shard.key != SELF_SHARD
                         and structure.target_shard != shard.key):
                     continue
-                home = WORKSPACE_HOME_BONUS if home_shard(work, record_id, structure) == shard.key else 0.0
+                home = shard_constants.WORKSPACE_HOME_BONUS if home_shard(work, record_id, structure) == shard.key else 0.0
                 result.append(Candidate(
                     record_id=record_id, key=shard.key, priority=rated.score + home,
                     focus_bonus=bonus[record_id] if record_id in bonus else 0.0,
@@ -376,7 +378,7 @@ def newcomers(work: CycleWork, ratings: list[ShardRatings], bonus: dict[int, flo
 
 
 def select(work: CycleWork, ratings: list[ShardRatings], bonus: dict[int, float]) -> list[ShardChange]:
-    """Update the shown shards in place and return their changes."""
+    """Update the shown shards before limiting the CSM for the next cycle."""
     shards = shown_shards(work)
     updated = {shard.key for shard in shards}
     blocked = {item.knoxel_id for item in work.request.stimuli} | set(work.state.workspace.tail_ids())
@@ -401,6 +403,7 @@ def select(work: CycleWork, ratings: list[ShardRatings], bonus: dict[int, float]
             home_shards[record_id] = home
     policy = WorkspaceSelectionPolicy(work.records, context, home_shards, frozenset(updated))
     changes = select_shards(selection, policy)
+    csm.prune(csm_protected(work))
     for change in changes:
         change.tail_ids = list(work.state.workspace.shard(change.key).tail_ids)
     return changes

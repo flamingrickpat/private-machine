@@ -34,12 +34,22 @@ class Mailbox:
     def __init__(self) -> None:
         self._items: deque[Envelope] = deque()
         self._condition = threading.Condition()
+        self._closed = False
 
     def put(self, envelope: Envelope) -> None:
         """Queue one envelope and wake a waiting reader."""
         with self._condition:
+            if self._closed:
+                return
             self._items.append(envelope)
             self._condition.notify()
+
+    def close(self) -> None:
+        """Discard unclaimed work and fence deliveries already in flight at a terminal stop."""
+        with self._condition:
+            self._closed = True
+            self._items.clear()
+            self._condition.notify_all()
 
     def wake(self) -> None:
         """Release every waiting reader, for example after a stop request."""
@@ -108,3 +118,8 @@ class BusSystem:
         """Return the registered module names in subscription order."""
         with self._lock:
             return [name for name, _a, _d in self._subscriptions]
+
+    def disconnect(self) -> None:
+        """Detach this process's recipients before interrupting an attempt for its last snapshot."""
+        with self._lock:
+            self._subscriptions.clear()

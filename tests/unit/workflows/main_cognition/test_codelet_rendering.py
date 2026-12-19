@@ -73,7 +73,9 @@ class CodeletRenderingTests(unittest.TestCase):
         turns = frame.ask(CodeletDefinition(name="Observation"), CodeletJob(view=observation.tag))
 
         self.assertIn("[source 8]", story.turns[1].content.text)
-        self.assertNotIn("[source 7]", story.turns[1].content.text)
+        # Two observations with the same words are still distinct events.
+        self.assertIn("[source 7]", story.turns[1].content.text)
+        self.assertEqual(story.turns[1].content.text.count(older.content), 2)
         self.assertEqual(turns[:-1], story.turns)
         images = [part.name for part in turns[-1].content.parts if isinstance(part, Media)]
         self.assertEqual(images, [observation.id])

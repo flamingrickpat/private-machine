@@ -14,15 +14,13 @@ the exact intention versions that held when it was chosen, how those goals
 stand now, the expectations the action opened, and every ordinary exchange in
 which the fast path set accepted guidance aside, with its reason.
 
-**Frontier.** :attr:`pm.records.cycle_state.CycleState.interval_reviewed_through`
-holds the highest record id the last accepted main cycle's review read. The
-next review reads records with a higher id, up to the highest id of its own
-request view. Record ids only grow, so an action committed while a cycle
-calculates is read by the next cycle, and no action is reviewed twice. A cycle
-that is not accepted leaves the frontier unchanged, so its interval is
-reviewed again by the next accepted cycle. A state without a frontier (before
-B07) reviews nothing and starts the frontier at its view's highest id; it does
-not review the whole history.
+**Frontier.** A batch can allocate an ID before another batch and commit
+after it. Each accepted main cycle remembers the latest producer sequence
+visible in its frozen request view. IDs order records within one atomic
+write and the imported baseline. Outstanding speech stays on a separate
+list until it reaches delivery or failure because acknowledgement updates
+the original record in place. A refused cycle advances neither list nor
+frontier. The first cycle starts at its view without replaying history.
 
 **Attribution.** An action records ``intention_ids``: the exact intention
 versions that were active when it was committed. A goal changes by appending
@@ -36,12 +34,17 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from pm.memory.snapshot import Snapshot
+from pm.memory.snapshot import CommitOrder, Snapshot
 from pm.records.cognitive_records import ExpectationRecord, Intention
+from pm.records.enums import ActionType
 from pm.records.memory_records import ActionSchemaRecord, Feature
 from workflows.main_cognition.schemas import InhibitionVerdict
 from workflows.public_speech.public_context import ActionOrigin
-from workflows.public_speech.situational_guidance import GuidanceDisposition, RecentMove, recent_move
+from workflows.public_speech.situational_guidance import (
+    GuidanceDisposition,
+    RecentMove,
+    recent_move,
+)
 
 
 class GoverningIntention(BaseModel):
@@ -59,13 +62,14 @@ class GoverningIntention(BaseModel):
 
 
 class IntervalMove(BaseModel):
-    """One action committed since the last accepted review."""
+    """One new action or a final outcome for a previously reviewed action."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     origin: ActionOrigin = Field(
         description="main: chosen by main cognition. interaction: chosen by the ordinary fast path. "
                     "input_triage: dispatched from an explicit partner request. task_reply: speech based on a task receipt.")
     move: RecentMove = Field(description="The action, its utterance, and its delivery status at review time.")
+    delivery_update: bool = Field(default=False, description="Only the outcome is new. An earlier review saw the choice.")
     governing: list[GoverningIntention] = Field(description="The intention versions that held when it was chosen.")
     expectation_ids: list[int] = Field(description="Current records of the expectations this action opened.")
 
@@ -95,11 +99,14 @@ class IntervalReview(BaseModel):
     """What the companion did since its last accepted review. Read-only; built for each main cycle."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-    after_record_id: int = Field(description="The frontier this review started from: it reads ids above it.")
-    through_record_id: int = Field(description="The highest record id this review read; the next frontier.")
+    after_record_id: int = Field(description="The highest record ID visible at the previous review.")
+    through_record_id: int = Field(description="The highest record ID in this request view, for Story guidance.")
+    through_sequence: int = Field(default=0, ge=0, description="Last producer transaction visible to this review.")
+    pending_action_ids: tuple[int, ...] = Field(default=(),
+        description="Reviewed speech actions to check again for delivery or failure.")
     first_review: bool = Field(description="True when no earlier accepted cycle recorded a frontier, so this review "
                                            "starts the frontier and reviews nothing.")
-    moves: list[IntervalMove] = Field(description="Actions in the interval, oldest first.")
+    moves: list[IntervalMove] = Field(description="New choices and delivery updates in original action commit order.")
     suspensions: list[GuidanceSuspension] = Field(description="Set-aside guidance in the interval, oldest first.")
     inhibitions: list[InhibitedMove] = Field(default_factory=list[InhibitedMove],
         description="Proposed ordinary moves that were withheld, with their actual inhibition reasons.")
@@ -117,6 +124,7 @@ class _ReviewedActionMetadata(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
     action_id: str
+    dispatch_status: str = ""
     dispatch_payload: _OriginPayload | None = None
     task_run_id: str | None = None
 
@@ -174,7 +182,7 @@ def _governing(view: Snapshot, action: ActionSchemaRecord, heads: dict[int, Inte
     """Read the intention versions an action recorded, with how each goal stands now."""
     governing: list[GoverningIntention] = []
     for intention_id in action.intention_ids:
-        if intention_id >= action.id:
+        if view.commit_order(intention_id) >= view.commit_order(action.id):
             raise ValueError(f"Action {action.id} names intention {intention_id}, which did not exist when it was chosen.")
         version = view.get(intention_id)
         if not isinstance(version, Intention):
@@ -201,9 +209,8 @@ def _governing(view: Snapshot, action: ActionSchemaRecord, heads: dict[int, Inte
     return governing
 
 
-def _origin(action: ActionSchemaRecord) -> ActionOrigin:
+def _origin(action: ActionSchemaRecord, metadata: _ReviewedActionMetadata) -> ActionOrigin:
     """Name who chose an action from its stored dispatch request."""
-    metadata = _ReviewedActionMetadata.model_validate(action.metadata)
     if metadata.task_run_id is not None or metadata.action_id.startswith("task-rejection:"):
         return "task_reply"
     if metadata.dispatch_payload is None:
@@ -211,40 +218,72 @@ def _origin(action: ActionSchemaRecord) -> ActionOrigin:
     return metadata.dispatch_payload.action_origin
 
 
-def build_interval_review(view: Snapshot, *, after_record_id: int | None) -> IntervalReview:
-    """Build the review of every action and set-aside guidance with an id above ``after_record_id``.
+def _awaiting_delivery(action: ActionSchemaRecord, metadata: _ReviewedActionMetadata, move: RecentMove) -> bool:
+    """Track speech, leaving managed work to the separate actions that report its results."""
+    if move.status == "committed":
+        return True
+    if action.action_type not in {ActionType.Reply, ActionType.InitiateUserConversation}:
+        return False
+    # Rejection explanations are dispatched directly, with no pending dispatch marker.
+    if move.status == "unknown":
+        return metadata.action_id.startswith("task-rejection:")
+    return move.status == "selected" and metadata.dispatch_status != "deferred"
 
-    ``view`` is the main cycle's frozen request view; the review reads up to
-    its highest record id. ``after_record_id`` is the previous accepted main
-    cycle's ``interval_reviewed_through``; None starts the frontier and
-    reviews nothing. Broken records raise: an action without a known origin, a
-    governing id that is not an earlier intention, or a reply outside its
-    interaction scope.
+
+def build_interval_review(view: Snapshot, *, after_record_id: int | None, after_sequence: int | None = None,
+                          pending_action_ids: tuple[int, ...] = ()) -> IntervalReview:
+    """Take stock of new actions, receipts and outstanding speech in the frozen main request.
+
+    An ID-only checkpoint can identify the producer of its highest ID. A
+    later transaction with a lower ID might already have been in that old
+    view, so this one-time transition favors reviewing it over losing it.
+    Subsequent reviews persist the producer boundary directly.
     """
     through_record_id = max(view.revisions)
+    through_sequence = view.latest_producer_sequence()
     if after_record_id is None:
         return IntervalReview(after_record_id=through_record_id, through_record_id=through_record_id,
-                              first_review=True, moves=[], suspensions=[])
+                              through_sequence=through_sequence, first_review=True, moves=[], suspensions=[])
     if after_record_id > through_record_id:
         raise ValueError(f"The review frontier {after_record_id} lies beyond this view's newest record.")
+    if after_sequence is None:
+        after_sequence = view.commit_order(after_record_id).sequence
+    if after_sequence > through_sequence:
+        raise ValueError(f"The review sequence {after_sequence} lies beyond this view's last producer.")
+    frontier = CommitOrder(after_sequence, after_record_id)
+    pending = set(pending_action_ids)
     heads = goal_family_heads(view)
     expectations: dict[int, list[int]] = {}
+    candidates: list[CommitOrder] = []
     for record in view.all_knoxels.values():
         if isinstance(record, ExpectationRecord) and record.created_from_action_id is not None:
             expectations.setdefault(record.created_from_action_id, []).append(record.id)
+        elif isinstance(record, ActionSchemaRecord) or (
+                isinstance(record, Feature) and "interaction_receipt" in record.metadata):
+            order = view.commit_order(record.id)
+            if order > frontier or record.id in pending:
+                candidates.append(order)
     moves: list[IntervalMove] = []
+    outstanding: list[int] = []
     suspensions: list[GuidanceSuspension] = []
     inhibitions: list[InhibitedMove] = []
-    for record_id in sorted(view.all_knoxels):
-        if record_id <= after_record_id:
-            continue
-        record = view.all_knoxels[record_id]
+    for order in sorted(candidates):
+        record = view.all_knoxels[order.record_id]
         if isinstance(record, ActionSchemaRecord):
-            moves.append(IntervalMove(origin=_origin(record),
-                move=recent_move(view, record, scopes=[record.scope]),
+            metadata = _ReviewedActionMetadata.model_validate(record.metadata)
+            move = recent_move(view, record, scopes=[record.scope])
+            if _awaiting_delivery(record, metadata, move):
+                outstanding.append(record.id)
+            delivery_update = record.id in pending
+            if delivery_update and move.status not in {"delivered", "failed"}:
+                continue
+            # Unpublished words are a draft. They must never render as something said.
+            if move.status == "committed":
+                move.utterance = None
+            moves.append(IntervalMove(origin=_origin(record, metadata), move=move, delivery_update=delivery_update,
                 governing=_governing(view, record, heads),
                 expectation_ids=sorted(expectations[record.id]) if record.id in expectations else []))
-        elif isinstance(record, Feature) and "interaction_receipt" in record.metadata:
+        elif isinstance(record, Feature):
             receipt = _GuidanceMetadata.model_validate(record.metadata).interaction_receipt
             decision = receipt.decision
             if receipt.inhibition is not None and receipt.inhibition.verdict is InhibitionVerdict.SILENCE:
@@ -255,6 +294,7 @@ def build_interval_review(view: Snapshot, *, after_record_id: int | None) -> Int
             suspensions.append(GuidanceSuspension(receipt_id=record.id, disposition=decision.guidance_disposition,
                                                   reason=decision.guidance_reason, source_ids=list(receipt.source_ids)))
     return IntervalReview(after_record_id=after_record_id, through_record_id=through_record_id, first_review=False,
+                          through_sequence=through_sequence, pending_action_ids=tuple(outstanding),
                           moves=moves, suspensions=suspensions, inhibitions=inhibitions)
 
 
@@ -291,8 +331,11 @@ def render_interval_review(review: IntervalReview, *, companion_name: str) -> st
     lines: list[str] = []
     for item in review.moves:
         move = item.move
-        line = f"- [action {move.action.record_id}] {companion_name} chose {_ORIGIN_WORDS[item.origin]}: {move.action.text}"
-        lines.append(line)
+        if item.delivery_update:
+            lines.append(f"- [action {move.action.record_id}] New outcome for an earlier choice by "
+                         f"{companion_name}: {move.action.text}")
+        else:
+            lines.append(f"- [action {move.action.record_id}] {companion_name} chose {_ORIGIN_WORDS[item.origin]}: {move.action.text}")
         if move.utterance is not None:
             lines.append(f"  said [{move.utterance.record_id}]: {move.utterance.text}")
         lines.append(f"  outcome so far: {_STATUS_WORDS[move.status]}")

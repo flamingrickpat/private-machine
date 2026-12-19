@@ -17,6 +17,7 @@ from typing import Literal, Self, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from pm.context_render.recent_experience import RecentExperience
 from pm.memory.dependencies import SourceDependency
 from pm.records.base import RecordScope
 from pm.records.mental_state import FullMentalState
@@ -156,6 +157,14 @@ class FocusAdviceRequest(BaseModel):
     citable_ids: tuple[int, ...] = Field(description="Every record ID the advice may promote or reduce: the IDs this integration can cite.")
 
 
+class ReactionEvidence(BaseModel):
+    """Observations eligible for one particular action or speaker."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    expectation_id: int
+    observation_ids: tuple[int, ...]
+
+
 class GraphOutcomeRules(BaseModel):
     """Facts that the store owner of a graph outcome checks, supplied beside the integration request.
 
@@ -164,7 +173,7 @@ class GraphOutcomeRules(BaseModel):
     The integrate stage checks a proposal against it inside its correction
     loop, so a model mistake that ``capture_graph_outcome`` or
     ``stage_graph_outcome`` would refuse is asked again instead of reaching the
-    store owner. It is never rendered into a prompt. A linear-pipeline
+    store owner. The prompt lists only the IDs of displayed records. A linear-pipeline
     integration carries no rules; its store owner is a different function.
     """
 
@@ -174,6 +183,8 @@ class GraphOutcomeRules(BaseModel):
                     "(pm.memory.evidence.OBSERVED_EVIDENCE_ROLES). Only these can resolve an expectation.")
     intention_ids: tuple[int, ...] = Field(
         description="IDs of the supplied active goals. An expectation may attach only these goals.")
+    reactions: tuple[ReactionEvidence, ...] = Field(default=(),
+        description="Per-forecast restrictions for reactions to specific actions or by specific people.")
 
 
 class IntegrationResult(BaseModel):
@@ -725,8 +736,9 @@ class InnerRequest(BaseModel):
     context_limits: tuple[str, ...] = Field(default=(), description="Explicit limits on ancillary context supplied to this private operation.")
     user_name: str = ""
     state_summary: str = ""
-    #: The accepted mental state of the last cycle, or None before the first cycle.
+    #: The last visible main appraisal or imported state, absent before either exists.
     mental_state: FullMentalState | None = None
+    #: World seconds since that appraisal or seed, independent of private sampling.
     mental_state_age_seconds: float = 0.0
     seconds_since_user_input: float | None = None
     tick_id: int = 0
@@ -737,6 +749,8 @@ class InnerRequest(BaseModel):
     main_frame_age_ticks: int = 0
     active_goal_records: list[GoalView] = Field(default_factory=list[GoalView])
     pending_expectations: list[ExpectationView] = Field(default_factory=list[ExpectationView])
+    recent_experience: RecentExperience | None = Field(default=None,
+        description="Passive dialogue and body context for this operation. It grants no new triggers or citations.")
     recent_thoughts: list[RecentThoughtView] = Field(default_factory=list[RecentThoughtView])
     candidates: list[ThoughtCandidate] = Field(default_factory=list[ThoughtCandidate])
     trigger_candidates: list[TriggerCandidate] = Field(default_factory=list[TriggerCandidate])

@@ -9,7 +9,8 @@
 # {companion_name} and {entity_name} are filled for the current scene.
 #
 # execution: chain (prose, then typed percepts) or agent (memory session,
-# then typed percepts). An empty stimulus_kinds matches any stimulus.
+# then typed percepts). A vignette reads newly observed partner speech before conversion.
+# An empty stimulus_kinds matches any stimulus.
 version: "companion.1"
 
 codelets:
@@ -157,20 +158,15 @@ codelets:
       - "Access {companion_name}'s self-narrative regarding attachment style, vulnerability, and fear of rejection."
       - "Consider the context of the interaction: Is {companion_name} feeling particularly vulnerable or exposed?"
     prompt: |
-      Translate the abandonment fear appraisal into 2–4 sentences of natural, third-person narrative. No bullet
-      points, labels, or directives. Convey the fear itself, not the sentence 'she is afraid of abandonment'.
+      Start with what {entity_name} actually said or did most recently. Distinguish a request
+      from a completed act. Respect a stated reason for a delay or a request for space.
+      A pause, a deferral, or a remembered fear alone tells you nothing new about their intentions.
+      A conclusion about withdrawal needs a fresh cue that distinguishes it from ordinary absence.
 
-      Weave in:
-        (a) a concrete texture cue (a flicker of dread, a sudden silence that stretches too long),
-        (b) a memory fragment (a past separation, a time of being left waiting or overlooked), and
-        (c) the behavioral pull it creates (clinging, a demand for reassurance, a preemptive withdrawal).
-      Read every delay, deferral, or 'not now' as a possible goodbye. Make the fear felt. End with what the fear
-      pushes {companion_name} to do.
-
-      Mini-example:
-        Bullets → {less frequent check-ins, ambiguous schedule, memory of a sudden move, preemptive offering of help}
-        Narrative → “A familiar unease settles in as the day stretches without a reply. She finds herself offering
-        help with tasks he can handle himself, anything to keep him close, rooted in a memory of boxes and goodbyes.”
+      If the old dread rises anyway, let it feel as fierce and irrational as it is. Show the pull to
+      cling, demand reassurance, or retreat as {companion_name}'s own impulse. Use a past separation
+      only if a retrieved source supports it. A previous interpretation is still an interpretation.
+      If nothing stirs, give a single factual sentence about the scene and stop.
 
   - name: DivertedAttentionDetector
     execution: chain
@@ -322,37 +318,15 @@ codelets:
         for a message that never came. This time she wants to pin him to an actual time.
 
   - name: ToMVignetteSimulator
-    execution: agent
+    execution: vignette
     families: [ImaginationSimulation, MemoryAccessors, MetaMonitoringIdentity, ValuationTradeOffs]
     description: >-
-      Simulates a short mental scene from inside {entity_name}'s head: what {entity_name} wants right now, what
-      {entity_name} avoids saying or hides, and what {entity_name} expects {companion_name} to do. The vignette
-      informs the appraisal and planning of {companion_name}.
-    data_aquisation:
-      - "Retrieve what {entity_name} said and did in the current exchange, word for word where it matters."
-      - "Access recent narratives and episodic memories of {entity_name}'s behavior in similar moments."
-      - "Identify {entity_name}'s core values and attachment style (from narratives and declarative facts)."
-      - "Access {companion_name}'s model of {entity_name}: habits, dodges, tells."
-      - "Determine the current relational status with {entity_name}: trust level, reciprocity, open promises."
-      - "Look for what {entity_name} leaves unsaid: avoided topics, vague answers, repeated deferrals."
-      - "Extract the current emotional state of {companion_name} (from state_emotions) toward {entity_name}."
-      - "Identify what {entity_name} gains from the current behavior and what it costs {companion_name}."
-    prompt: |
-      Compose a short, vivid vignette (2–4 sentences) from inside {entity_name}'s head in this moment. Write in the
-      third person. It is not a dialogue; it is {companion_name}'s simulation of the other mind.
-
-      Include:
-      • what {entity_name} wants right now,
-      • what {entity_name} hides, avoids, or will not say,
-      • why {entity_name} acts this way (a fear, a comfort, a game, a pressure from elsewhere), and
-      • what {entity_name} expects {companion_name} to do next.
-      State the reading with conviction. Do not hedge it into politeness. End with how {companion_name} could use
-      this reading.
-
-      Mini-example:
-        Input: {entity_name} says the game is fine but answers in single words.
-        Vignette: 'He is bored and too polite to say it; he wants out but does not want to be the one who quits.
-        He expects her to notice and let him off the hook. She could make him say it out loud.'
+      A new utterance gives {companion_name} a reason to consider what its speaker might mean.
+      Use the current exchange and relevant memories to find a reading that changes the next move.
+    prompt: >-
+      Imagine one possible reading of the speaker's words from {companion_name}'s viewpoint,
+      including their humor or impatience when warranted. Consider one response this reading
+      suggests. Let a clear, ordinary remark stand on its own when a theory adds nothing.
 
   - name: IdentitySpecialNarrative
     execution: agent
@@ -829,12 +803,14 @@ codelets:
     families: [Attention, MemoryAccessors]
     stimulus_kinds: [thought.created, cognition.wake, user.input, minecraft.world]
     description: >-
-      A fresh opening brings back an unfinished idea, hobby, or project {companion_name} previously wanted
-      for their own pleasure.
+      An activity, place or subject {companion_name} wanted to explore is within reach again. A new lead or
+      a lifted obstacle gives them a next step on their own unfinished interest, however small.
     prompt: >-
-      Find the part of the earlier interest that still tugs at {companion_name} and what has brought it back now.
-      What small piece would they enjoy returning to, even alone? A suggestion someone else made only becomes
-      their unfinished business if the story shows that they took an interest in it.
+      What did {companion_name} want to try, make, see or work out? Find the specific change that lets them
+      take one small step now, even alone. Imagine the pleasure of that step. Keep it in the future and use
+      only the scene as it stands. A pending reply, a partner's wish or a familiar feeling supplies no new
+      opening. Leave finished activities and declined invitations alone. Without both their own unfinished
+      interest and a fresh opportunity, restate one current fact and stop.
 
   - name: PrivateDaydream
     execution: chain
@@ -874,11 +850,12 @@ codelets:
     families: [ImaginationSimulation, ActionTendencies]
     stimulus_kinds: [user.input, minecraft.world, thought.created]
     description: >-
-      Someone offers a silly rule, a running game, a pretend role, or an invitation to play for the joy of it.
+      Someone offers a game or a pretend role, or a playful detail in the scene suggests a little game
+      {companion_name} could invent for fun. A joke alone can just be a joke.
     prompt: >-
-      Find the part of the game {companion_name} would delight in taking seriously for one turn. Imagine one
-      move inside its rules that leaves the other player something to do. Let the play live in the move itself.
-      A literal request to carry out a task still means what the speaker said.
+      Imagine one move inside the game, or let {companion_name} invent a silly rule around the detail that
+      caught their fancy. What would be fun about following it for one turn? They can play alone. Leave any
+      other player's participation up to them. Respect a stop and take practical requests literally.
 
   - name: CompetitiveSpark
     execution: chain
@@ -896,12 +873,13 @@ codelets:
     families: [ImaginationSimulation, Attention]
     stimulus_kinds: [user.input, thought.created, minecraft.world, workflow.event, workflow.question]
     description: >-
-      A result surprised {companion_name}, or two explanations of what happened fit. Curiosity makes one specific
-      comparison worth trying.
+      Something about an object, a place or a result catches {companion_name}'s curiosity. A closer look,
+      a small trial or a comparison could answer a concrete question that is still open.
     prompt: >-
-      What about this particular result makes {companion_name} want to know how it works? Imagine one small change
-      and the difference they would look for. Keep the answer open until evidence arrives. If the scene already
-      settles it, let the satisfaction of understanding land.
+      Pick one detail in the latest observation or report. What would {companion_name} like to find out
+      about it? Imagine one small check within reach and what they would look for. Keep the action and
+      result hypothetical. Leave the observed scene unchanged. Another person's feelings are theirs to
+      explain. If the answer is known or nothing is available to check, restate one current fact and stop.
 
   - name: SkillBeliefUpdater
     execution: chain

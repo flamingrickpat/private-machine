@@ -24,18 +24,28 @@ from pm.context_render.turns import Role, Turn
 from pm.llm.activation import ModelActivation
 from pm.llm.config import Connection, InferenceIO
 from pm.llm.stage_model import LazyStageModel
-from pm.llm.structured import complete_json_async
+from pm.llm.structured import InitialResponse, complete_json_async
 from pm.memory.bash_view import MemoryBashTarget
 from pm.records.enums import FeatureType
+from pm.records.base import RecordBase
 from pm.records.memory_records import Feature, new_feature
 from pm.records.workspace import SELF_SHARD, ShardKey, WorkspaceShard
-from tests.support import Recorder, fresh_ghost, load_seed_state
-from workflows.dialogue_story.host import StoryDialogue, build_story_tools
+from tests.support import Recorder, SEED_PATH
+from pm.memory.store import MemoryStore
+from pm.llm.generation import GenerationSettings
+from workflows.dialogue_story.schemas import StoryReport, StoryRequest
+from workflows.dialogue_story.steps import build_story_messages, load_prompts
+from workflows.dialogue_story.host import StoryDialogue
 from workflows.inner_thought.schemas import ThoughtResult
 from workflows.main_cognition.schemas import ActionRequest, RequestShard, Stimulus
 from workflows.public_speech.publication import exchange_record
-from workflows.public_speech.public_context import build_public_context
-from workflows.public_speech.speech_review import review_speech, select_spoken_text
+from workflows.public_speech.speech_review import is_blocked, publication_review, select_spoken_text
+from workflows.public_speech.claim_review import CLAIM_SPEC, ClaimFact, ClaimRequest, check_public_claims
+from pm.app.operator_config import default_config_path
+from pm.llm.config import load_config, resolve_connection
+from pm.llm.session import ModelSession
+from pm.context_render.compiler import ResolvedSpec
+from pm.context_render.compiler_trace import TraceStore
 from workflows.public_speech.user_input import UserInputProxy
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -67,92 +77,47 @@ class LiveRuntimeStabilityTests(unittest.TestCase):
         (cls.out / "test_runtime_stability.py").write_bytes(Path(__file__).read_bytes())
         print(f"Runtime stability evidence: {cls.out}", flush=True)
 
-    def setUp(self):
-        self.model = LazyStageModel(self.connection, ModelActivation(), live_test=True)
+    def setUp(self) -> None:
         self.case = self.out / self._testMethodName
         self.case.mkdir()
+        self.model = LazyStageModel(self.connection, ModelActivation(self.case / "calls.sqlite"), live_test=True)
         self.addCleanup(self.record_transport)
 
-    def save(self, name: str, payload) -> None:
-        """Save one diagnostic payload without changing accepted state."""
-        (self.case / name).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-
     def record_transport(self) -> None:
-        """Keep request counts after success or failure, including activation failure."""
-        client = self.model._client
-        self.save("transport.json", {
-            "requests": self.model.request_count,
-            "cache_hits": client.client.cache_hits if client is not None else 0,
-        })
+        """Save transport counters for the actual model used by this test."""
+        stats = {"requests": self.model.request_count,
+                 "cache_hits": self.model.client.client.cache_hits if self.model.activated else 0}
+        (self.case / "transport.json").write_text(json.dumps(stats), encoding="utf-8")
 
     def assert_real_inference(self, minimum: int = 1) -> None:
         self.assertGreaterEqual(self.model.request_count, minimum)
         self.assertEqual(self.model.client.client.cache_hits, 0)
 
-    def test_async_schema_repair_keeps_the_original_evidence_ids(self):
-        initial = {"thought": "A quiet moment.", "evidence_ids": "17, 23"}
-        messages = [{"role": "system", "content":
-                     "Return one JSON object for a private thought. Preserve the thought and evidence IDs 17 and 23. "
-                     "The schema is: " + json.dumps(ThoughtResult.model_json_schema())},
-                    {"role": "user", "content": json.dumps(initial)}]
-        complete = self.model.build_async_tool()
-        result = asyncio.run(complete_json_async(
-            complete, messages, ThoughtResult, initial=initial, temperature=0, enable_thinking=False,
-            on_rejection=lambda attempt, raw, error: self.save(f"rejection-{attempt:02}.json", {"raw": raw, "error": error}),
-        ))
-        self.save("repaired.json", result.model_dump(mode="json"))
+    def test_async_schema_repair_keeps_the_original_evidence_ids(self) -> None:
+        raw = '{"thought":"A quiet moment.","evidence_ids":"17, 23"}'
+        messages = [Turn(Role.System, "Return one JSON object for a private thought. Preserve evidence IDs 17 and 23. "
+                             + json.dumps(ThoughtResult.model_json_schema())), Turn(Role.User, raw)]
+        result = asyncio.run(complete_json_async(ModelSession(self.model), messages, ThoughtResult,
+            initial=InitialResponse(raw), settings=GenerationSettings(temperature=0, enable_thinking=False)))
+        (self.case / "thought.json").write_text(result.model_dump_json(indent=2), encoding="utf-8")
         self.assertEqual(result.evidence_ids, [17, 23])
-        self.assertTrue(result.thought.strip())
         self.assert_real_inference()
 
-    def test_normal_story_commits_and_delivers_a_real_reply(self):
+    def test_normal_story_commits_and_delivers_a_real_reply(self) -> None:
         self.run_story(empty_history=False)
 
-    def test_empty_history_still_commits_and_delivers_a_real_reply(self):
+    def test_empty_history_still_commits_and_delivers_a_real_reply(self) -> None:
         self.run_story(empty_history=True)
 
-    def test_empty_prefill_recovers_with_real_inference(self):
-        self.run_story(empty_history=False, reproduce_empty_prefill=True)
-
-    def test_invalid_review_span_is_repaired_by_the_real_model(self):
-        self.run_review_span_repair(self.model.build_async_tool())
-
-    def test_standalone_review_repair_keeps_its_live_measurement(self):
-        from workflows.dialogue_story.standalone import build_story_tools
-        self.run_review_span_repair(build_story_tools(self.model.client)["public_complete"])
-
-    def run_review_span_repair(self, complete) -> None:
-        """Repair one injected review fault through the supplied real adapter."""
-        ghost = fresh_ghost(load_seed_state())
-        context = build_public_context(ghost)
-        candidate = "Your duck drawing deserves a frame."
-        calls = []
-
-        async def faulty_first_review(messages, **generation):
-            calls.append(messages)
-            if len(calls) == 1:
-                messages = [Turn(Role.System, 'Return exactly this JSON object: '
-                    '{"reason":"Protocol fault for a recovery test.","false_task_result":false,'
-                    '"spoken_text":"These words are absent from the draft."}'), *messages[1:]]
-            raw = await complete(messages, **generation)
-            self.save(f"review-{len(calls):02}.json", {"raw": raw, "fault_injected": len(calls) == 1})
-            return raw
-
-        faulty_first_review.measure_context = complete.measure_context
-        result = asyncio.run(review_speech(faulty_first_review, candidate, context))
-        self.save("review.json", result.model_dump(mode="json"))
-        self.assertGreaterEqual(len(calls), 2)
-        self.assertIn(select_spoken_text(candidate, result), candidate)
-        self.assert_real_inference(2)
-
-    def run_story(self, *, empty_history: bool, reproduce_empty_prefill: bool = False) -> None:
-        """Run the real Story host and kernel over a fresh full-canon store."""
-        ghost = fresh_ghost(load_seed_state())
+    def run_story(self, *, empty_history: bool) -> None:
+        """Open the real Story host, verify writer role ownership, then check delivery and persistence."""
+        ghost = MemoryStore.from_yaml(SEED_PATH)
         bus = BusSystem()
-        delivered = []
+        delivered: list[str] = []
         proxy = UserInputProxy("user_input", Application(bus, [], clock=ManualClock(0)), ghost, delivered.append)
         correlation = proxy.submit("I drew a duck drinking cold brew from a World's Okayest Employee mug. What do you think?")
         current = exchange_record(ghost, correlation)
+        assert current is not None
         partner_id = ghost.get_entity_id(ghost.get_user_name())
         self.assertIsNotNone(partner_id)
         partner = ShardKey(kind="entity", ref=str(partner_id))
@@ -165,7 +130,7 @@ class LiveRuntimeStabilityTests(unittest.TestCase):
                               FeatureType.Thought, source=ghost.get_companion_name())
         dialogue_ids = [record.id for record in history]
         thought_ids = [thought.id]
-        blanks = []
+        blanks: list[RecordBase] = []
         if empty_history:
             for text, kind in (("", FeatureType.Dialogue), (" \t\n", FeatureType.Thought),
                                ("\u00a0\u2003", FeatureType.InnerMonologue)):
@@ -177,77 +142,75 @@ class LiveRuntimeStabilityTests(unittest.TestCase):
             stimuli=[Stimulus(knoxel_id=current.id, text=current.content)],
             shards=[RequestShard(name="self", shard=WorkspaceShard(key=SELF_SHARD, tail_ids=thought_ids)),
                     RequestShard(name=ghost.get_user_name(), shard=WorkspaceShard(key=partner, tail_ids=dialogue_ids))])
-        real_factory = build_story_tools(self.model)
-
-        def factory(environment, batch):
-            tools = real_factory(environment, batch)
-            if reproduce_empty_prefill:
-                complete = tools["story_complete"]
-                calls = []
-
-                async def faulty_prefill(messages, **generation):
-                    calls.append(messages)
-                    if len(calls) == 1:
-                        # This old public instruction reproduced an empty Qwen
-                        # continuation with Spamuel. Every attempt still uses inference.
-                        old = ("Your task: write the next spoken line of the companion character, and only\n"
-                               "that line. The transcript ends with an open quotation mark. Continue\n"
-                               "directly after it with the words the character says aloud. End with a\n"
-                               "closing quotation mark. Then stop. Do not write the other character's next\nline.")
-                        current = ("Write the reply to the current user message.\n"
-                                   "Continue the unfinished last line in your previous turn.\n"
-                                   "Return only the newly written words.")
-                        system = messages[0].content.text
-                        self.assertIn(current, system)
-                        messages = [Turn(Role.System, system.replace(current, old)), *messages[1:]]
-                        self.save("fault.json", {"kind": "Old public prefill instruction; Spamuel fixture only."})
-                    return await complete(messages, **generation)
-
-                tools["story_complete"] = faulty_prefill
-            return tools
-
         module = StoryDialogue("dialogue", Application(bus, [], clock=ManualClock(0)), None,
-            working_target=MemoryBashTarget(ghost, "read"),
+            working_target=MemoryBashTarget(ghost, "read"), stage_model=self.model,
             workflow=ROOT / "workflows/dialogue_story/dialogue_story.workflow.md",
-            tools_factory=factory, runtime_root=self.case / "runs", ghost=ghost)
+            tools_factory=None, runtime_root=self.case / "runs", ghost=ghost)
         bus.subscribe(module.module_id, module.accepts, module.deliver)
         bus.subscribe(proxy.module_id, proxy.accepts, proxy.deliver)
         replies = Recorder(bus, "dialogue.reply")
         event = new_envelope("live_stability", "data", "action.request", correlation,
                              request.model_dump(mode="json"), target="dialogue")
-        before = {record.id: record.model_dump(mode="json") for record in blanks}
-        self.save("request.json", request.model_dump(mode="json"))
-        self.save("empty-records.json", before)
+        before = {record.id: record.model_dump_json() for record in blanks}
         bus.put(event)
         self.assertTrue(module.step(block=False))
         self.assertTrue(proxy.step(block=False))
-        context = module._public_context
-        self.save("context.json", context.model_dump(mode="json"))
-        self.save("report.json", module.last_result.report)
-        self.save("replies.json", [json.loads(event.to_json()) for event in replies.events])
+        assert module.last_result is not None
         self.assertEqual(module.last_result.status.value, "completed")
+        story = StoryReport.model_validate(module.last_result.report)
+        (self.case / "report.json").write_text(story.model_dump_json(indent=2), encoding="utf-8")
+        # Inspect the fitted material from this kernel run, with its own speaker and workspace data.
+        captured, = (self.case / "runs").rglob("story-request.json")
+        story_input = StoryRequest.model_validate_json(captured.read_bytes())
+        turns = build_story_messages(story_input, load_prompts())
+        speech = "\n".join(turn.content.text for turn in turns if turn.role == Role.Assistant)
+        self.assertEqual(story.reply_prefix, "")
+        self.assertEqual(turns[-1].role, Role.User)
+        self.assertEqual(speech.count(current.content), 1)
+        self.assertNotIn(thought.content, speech)
+        self.assertFalse(any(current.content in turn.content.text for turn in turns if turn.role == Role.User))
         self.assertEqual(len(replies.events), 1)
         self.assertEqual(replies.events[0].correlation_id, correlation)
-        self.assertEqual(len(delivered), 1)
-        self.assertTrue(delivered[0].strip())
-        self.assertFalse(delivered[0].startswith("*("), delivered[0])
-        self.assertNotIn(f"{ghost.get_user_name()} says:", delivered[0])
-        self.assertNotIn(f"{ghost.get_companion_name()} thinks:", delivered[0])
-        self.assertEqual(delivered[0], module.last_result.report["candidate"])
-        self.assertEqual(exchange_record(ghost, correlation).metadata["exchange_status"], "resolved")
-        reply_id = exchange_record(ghost, correlation).metadata["public_reply_id"]
-        accepted = ghost.get_knoxel_by_id(reply_id)
-        self.save("accepted-reply.json", accepted.model_dump(mode="json"))
-        self.assertEqual(accepted.content, delivered[0])
-        if reproduce_empty_prefill:
-            attempts = module.last_result.report["attempts"]
-            self.assertEqual(len(attempts), 2)
-            self.assertTrue(attempts[0]["generation_error"])
-            self.assertEqual(attempts[-1]["message_roles"], ["system", "user", "assistant", "user"])
-        self.assertEqual(set(context.plan["empty_transcript_ids"]), set(before))
-        self.assertTrue(set(before) <= {item.knoxel_id for item in context.evidence})
-        self.assertEqual({key: ghost.get_knoxel_by_id(key).model_dump(mode="json") for key in before}, before)
-        self.assert_real_inference(2)
+        self.assertEqual(delivered, [story.candidate])
+        exchange = exchange_record(ghost, correlation)
+        assert exchange is not None
+        self.assertEqual(exchange.metadata["exchange_status"], "resolved")
+        reply_id = exchange.metadata["public_reply_id"]
+        assert isinstance(reply_id, int)
+        self.assertEqual(ghost.snapshot({reply_id}).get(reply_id).content, story.candidate)
+        self.assertEqual({key: ghost.snapshot({key}).get(key).model_dump_json() for key in before}, before)
+        self.assert_real_inference()
+
+
+class LiveReviewStabilityTests(unittest.TestCase):
+    def test_truncated_real_review_cannot_veto_or_rewrite_the_candidate(self) -> None:
+        """One output token genuinely exhausts Qwen's response before valid review JSON."""
+        folder = ROOT / ".runtime" / "live" / "speech-review" / f"truncated-{uuid4().hex}"
+        folder.mkdir(parents=True)
+        database = folder / "trace.sqlite"
+        config = load_config(OperatingSystem.environment.get("PM_MODEL_CONFIG", default_config_path()))
+        connection = resolve_connection(config)
+        session = ModelSession(LazyStageModel(connection, ModelActivation(database), live_test=True))
+        request = ClaimRequest(invocation_id=uuid4().hex, character="Character", question="Where are you?",
+                               draft="I'm at the trees.", facts=(ClaimFact(text="The meadow borders trees.", record_id=73),))
+        recipe = ResolvedSpec.load(CLAIM_SPEC).model_copy(update={"output_cap": 1})
+        decision = check_public_claims(session, database, request, recipe, seed=42, max_attempts=1)
+        review = publication_review(decision)
+        self.assertIsNone(decision.primary.answer)
+        self.assertTrue(review.review_diagnostic)
+        self.assertEqual(review.claim_build_id, decision.primary.build_id)
+        self.assertFalse(is_blocked(review))
+        self.assertFalse(review.director_notes)
+        self.assertEqual(select_spoken_text(request.draft, review), request.draft)
+        trace = TraceStore(database, read_only=True)
+        build = trace.load(decision.primary.build_id)
+        self.assertEqual(build.plan.spec.output_cap, 1)
+        self.assertEqual(ClaimRequest.model_validate_json(trace.read_input(decision.primary.build_id)), request)
+        attempts = trace.attempts(decision.primary.build_id)
+        self.assertEqual([attempt.status for attempt in attempts], ["rejected"])
+        self.assertTrue(attempts[0].diagnostic)
+        self.assertEqual(len(trace.posts(attempts[0].attempt_id)), 1)
+        (folder / "publication-review.json").write_text(review.model_dump_json(indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

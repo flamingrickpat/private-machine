@@ -9,7 +9,7 @@ from pm.utils import yaml_util
 from pm_workflows.python_role import RoleContext
 from pm.runs.review import PASSING_REVIEWS, review_passes, review_policy
 
-from workflows.minecraft_project.schemas import Node, VerificationReview
+from workflows.minecraft_project.schemas import Condition, Node, VerificationReview
 from workflows.minecraft_project.tree_store import TreeStore
 from workflows.minecraft_project.acceptance import evaluate, observe_conditions
 from workflows.minecraft_project.planning.run_context import boundary, identity, project_intent, request, scoped_reads
@@ -36,8 +36,11 @@ def verify_node(context: RoleContext, store: TreeStore, node: Node, actor_attemp
     review_result = reason(context, store, DecisionRole.Verifier, VerificationReview, input)
     complete_ids = {row.id for row in node.criteria}
     reported_ids = list(review_result.criterion_ids)
-    verified = (all(checks.values()) and review_passes(review_result.status, request(context).review_mode)
-                and boundary(context, store))
+    failed_criteria = tuple(criterion for criterion in node.criteria if not checks[criterion.id])
+    current_instruction: bool | None = None
+    if not failed_criteria and review_passes(review_result.status, request(context).review_mode):
+        current_instruction = boundary(context, store)
+    verified = current_instruction is True
     files = []
     if node.kind == "leaf":
         attempt = next(row for row in store.state["attempts"] if row["id"] == actor_attempt)
@@ -71,7 +74,22 @@ def verify_node(context: RoleContext, store: TreeStore, node: Node, actor_attemp
             observed_at = datetime.fromtimestamp(min(row["time"] for row in reads), timezone.utc) if reads else None
             boundary_owner.milestone(verifier_id, review_result.summary, relative, observed_at)
         return ProjectPhaseResult(status="accepted", summary=review_result.summary)
-    return ProjectPhaseResult(status="replan" if review_result.status in PASSING_REVIEWS else review_result.status, summary="Independent verification failed: " + review_result.summary)
+    status = "replan" if review_result.status in PASSING_REVIEWS else review_result.status
+    summary = verification_failure(failed_criteria, current_instruction, review_result)
+    return ProjectPhaseResult(status=status, summary=summary)
+
+
+def verification_failure(failed_criteria: tuple[Condition, ...], current_instruction: bool | None,
+                         review: VerificationReview) -> str:
+    """Tell the planner which objective gate prevented acceptance when a reviewer endorsed the result."""
+    if failed_criteria:
+        missing = ", ".join(f"{criterion.id} ({criterion.description})" for criterion in failed_criteria)
+        return "Independent observations have not established " + missing + "."
+    if current_instruction is False:
+        return "The project instruction changed during verification."
+    if review.status in PASSING_REVIEWS:
+        return "The required approval or actor completion provenance is still outstanding."
+    return review.summary
 
 
 def verify(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:

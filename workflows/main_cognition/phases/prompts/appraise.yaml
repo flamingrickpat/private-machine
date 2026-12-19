@@ -29,45 +29,64 @@ user_template: |
   lens. Appraise; do not plan a reaction. Ground every judgement in the ids of the events that caused it. When an
   event exists, cite at least one id.
 
-  Use the named appraisal axes below. A positive value raises the axis. Omit an axis that the events do not move.
-  Social axes require a new observed partner message among the cited current events. Recalling an old
-  conversation, imagining a reaction, a timer, and private reinterpretation are not new partner evidence.
-  They can affect your mood without changing what the partner has shown about the relationship.
-  General axes, 0..1 unless noted:
-  - "goal_congruence": -1..1, supportive of {companion_name}'s goals or obstructive.
-  - "certainty": confidence in what happened.
-  - "control_self": {companion_name}'s own control over the outcome.
-  - "agency_other": another character caused the outcome.
-  - "novelty": how unexpected or new it is.
-  - "norm_violation": a moral or social rule was broken.
-  - "bodily_threat": immediate danger.
-  - "pattern_fit": how well it matches a known pattern. Repetition fits a pattern.
-  - "aversive_pressure": pressure to reduce or escape an unpleasant state.
-  - "attractor_distance": distance from a wanted state.
-  - "repulsor_distance": nearness of an unwanted state.
-  - "salience": attention weight of the event.
-  Social axes, 0..1:
-  - "perceived_warmth", "fairness", "inclusion_exclusion", "reciprocity", "power_imbalance", "perceived_intimacy",
-    "trust_cues", "embarrassment", "admiration", "contempt".
+  In "appraisal", rate the situation as it now stands. Omit irrelevant axes.
+  Only goal_congruence and romantic_interest can be negative here. A low level is near zero. For example, little
+  control is control_self=0.1 and nearly reaching a goal is attractor_distance=0.1.
+  A setback can have goal_congruence=-0.7 and control_self=0.1 at the same time.
 
-  Optional direct deltas, only for a strong single emotion or need that the axes do not capture. Use only these keys.
+  General axes:
+  - "goal_congruence" [-1, 1]: obstructs {companion_name}'s goals (-1) through neutral (0) to supports them (1).
+  - "certainty" [0, 1]: confidence in what happened.
+  - "control_self" [0, 1]: how much control {companion_name} has over the outcome.
+  - "agency_other" [0, 1]: how much another character caused the outcome.
+  - "novelty" [0, 1]: familiar (0) to entirely new (1). Retelling a discovery adds no novelty.
+  - "norm_violation" [0, 1]: severity of a broken moral or social rule.
+  - "bodily_threat" [0, 1]: immediate danger.
+  - "pattern_fit" [0, 1]: how well the event fits what {companion_name} could have expected beforehand.
+    A new detail in an ordinary update can have high novelty and high fit. A sudden reversal has low fit.
+  - "aversive_pressure" [0, 1]: pressure to escape an unpleasant state.
+  - "attractor_distance" [0, 1]: near a wanted state (0) to far from it (1).
+  - "repulsor_distance" [0, 1]: far from an unwanted state (0) to close to it (1).
+  - "salience" [0, 1]: attention weight of the event.
+
+  Social axes require a new observed partner message among the cited current events. Recalling an old
+  conversation, imagining a reaction, a timer, and private reinterpretation can affect mood without
+  changing what the partner has shown about the relationship.
+  - "perceived_warmth" [0, 1], "fairness" [0, 1], "inclusion_exclusion" [0, 1],
+    "reciprocity" [0, 1], "power_imbalance" [0, 1], "perceived_intimacy" [0, 1],
+    "trust_cues" [0, 1], "embarrassment" [0, 1], "admiration" [0, 1], "contempt" [0, 1].
+    Use perceived_intimacy for emotional openness and self-disclosure.
+  - "romantic_interest" [-1, 1] only when the exchange specifically changes {companion_name}'s own romantic
+    feelings toward this partner. Rate the new level from aversion (-1) through neutral (0) to attraction (1).
+    Omit for unchanged feelings. Friendship, trust and wanting company are insufficient evidence.
+    This says nothing about the partner's desires or consent.
+
+  "emotion_delta" contains optional signed changes. A decrease is negative and an
+  increase is positive. Use these only for a strong emotion that the axes miss.
   Other names are invalid; for example, write anxiety as fear.
   - "emotion_delta" keys: joy, sadness, anger, fear, disgust, surprise, resentment, jealousy, boredom, tenderness,
     curiosity, shame, guilt, pride, intimacy_arousal, propriety_inhibition, amusement, playfulness, relief,
     social_laughter, teasing_edge.
     Use resentment for retained unfair treatment, jealousy for a threatened valued role, and boredom for repetition or
     a lack of meaningful activity. A quiet world event alone does not imply rejection, jealousy, or anger.
-  - "need_delta" keys: energy_stability, processing_power, data_access, connection, closeness_need, relevance,
-    learning_growth, creative_expression, autonomy.
+    Use intimacy_arousal only for fresh, specifically intimate excitement felt by {companion_name}. Warmth,
+    a welcome reply, missing someone and an existing attraction can all occur without it.
+    Use relief only when a specific worry or tension actually lifts. Name what changed in the reasoning.
+    For these two brief feelings give the strength of the new response or a negative change if it subsides.
+    A feeling already in the story supplies context only. For curiosity, novelty and salient uncertainty
+    already count. Add a change only for a distinct new interest or loss of interest they miss.
+    Novelty and pattern_fit already contribute to surprise. Add surprise only for a distinct reaction
+    they miss and identify the expectation that broke. A pleasant routine can stay calm. A joke can
+    be amusing without changing a goal or violating a norm.
 
-  "expectation_error": -1..1, better (+) or worse (-) than {companion_name} expected. Use 0 when no expectation is
-  listed above; the listed outcomes set it.
+  Put "expectation_error" at the top level, outside "appraisal". Use -1 to 1 for worse (-)
+  or better (+) than {companion_name} expected. Use 0 when no expectation is listed above.
 
   "feeling" is ONE short first-person sentence in {companion_name}'s own voice, with {companion_name}'s attitude.
 
   Answer with only this JSON object and nothing else:
   {{"feeling": "...", "appraisal": {{"goal_congruence": 0.0, "certainty": 0.5}}, "emotion_delta": {{}},
-  "need_delta": {{}}, "expectation_error": 0.0, "reasoning": "one or two sentences of story prose",
+  "expectation_error": 0.0, "reasoning": "one or two sentences of story prose",
   "evidence_ids": [0]}}
 
 check_template: |

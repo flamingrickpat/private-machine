@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING
 
 from fastmcp import FastMCP
 from pm_workflows.drivers import PmCoderDriver
+from workflows.shared_skills.skill_library import codelet_library, reserve_skill_context
 from pm_workflows.python_role import RoleContext
 
 from pm.constants import CODELET_AGENT_TIMEOUT_SECONDS
@@ -100,7 +101,7 @@ def render_codelet_agent(input: CodeletAgentRenderInput, settings: RenderSetting
     turns = [Turn(Role.System, input.skill), Turn(Role.User, text)]
     visible_ids = tuple(job.view_ids)
     if estimator.estimate(turns) > settings.input_ceiling:
-        job.view = "Use mind_view to read the complete current view with its record IDs."
+        job.view = "Use mind_mind_view to read the complete current view with its record IDs."
         visible_ids = ()
         retained = settings.input_ceiling
         while True:
@@ -185,7 +186,9 @@ class CodeletAgent:
                 with memory, session as model, serve_services({"memory": memory.server(), "mind": mind}) as servers:
                     config = context.kernel_data / f"codelet-{job.codelet}-mcp.json"
                     config.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+                    library = codelet_library(job.codelet)
                     driver = PmCoderDriver(log_root=log_directory() / "agents",
+                                           skill_library=library,
                                            timeout_seconds=CODELET_AGENT_TIMEOUT_SECONDS)
                     images: list[RecordImage] = []
                     texts = f"{job.story}\n{job.view}\n{job.instruction}"
@@ -194,7 +197,7 @@ class CodeletAgent:
                         if image is None:
                             raise ValueError(f"Native codelet references missing image {image_id}.")
                         images.append(image.model_copy(deep=True))
-                    settings = model_session.render_settings()
+                    settings = reserve_skill_context(model_session.render_settings(), library)
                     render_input = CodeletAgentRenderInput(job, SKILL.read_text(encoding="utf-8"), tuple(problems), tuple(images))
                     rendered = render_codelet_agent(render_input, settings)
                     try:

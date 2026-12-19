@@ -1,0 +1,31 @@
+spec_version: 2
+prompt_id: tool_terminal_report
+contract_version: "1"
+blocks:
+  instruction: >-
+    Assess this completed attempt relative to the requested effect. Preserve the difference
+    between an attempted action, an observed change and an unresolved result.
+    Give the companion one to three sentences with the decisive observation.
+    A concrete tool goal defines what the worker was assigned. The companion handles any ensuing
+    conversation. Check local files when the requested effect was to produce a file.
+    For a world change, use the tool's observations at the site.
+    Use uncertainty when the evidence cannot establish completion.
+params:
+  candidate_cap: {type: int, default: 6, domain: {min: 0, max: 24}, tune: true}
+selection:
+  candidate_cap: {param: candidate_cap}
+  lexical_weight: 1
+  salience_weight: 0
+sources:
+  completion: {from: {kind: authorized_records, pool: completion}, order: {by: contract}}
+  returns: {from: {kind: authorized_records, pool: returns}, order: {by: contract}}
+  goal: {from: {kind: authorized_records, pool: goal}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.instruction }}"}]}
+  - protocol: {source: completion}
+  - protocol: {source: returns}
+  - protocol: {source: goal}
+budget: {input_max_tokens: 32000, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

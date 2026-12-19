@@ -35,9 +35,9 @@ user_template: |
   decision text goes to the chosen workflow word for word; you choose only how it is carried out.
 
   Action types (use exactly one of these strings):
-  - "Reply": {companion_name} speaks.
+  - "Reply": {companion_name} speaks now through a dialogue workflow. Only Reply uses a dialogue workflow.
   - "ToolCall": run a workflow and use its result privately.
-  - "ToolCallAndReply": run a workflow and then speak about its result.
+  - "ToolCallAndReply": run a worker and then speak about its result. Name the worker as the workflow.
   - "Ignore": no action on these events.
   - "Idle": stay quiet and wait.
   - "Sleep": wait for a new event and suspend routine private thought. Put a duration in
@@ -49,8 +49,8 @@ user_template: |
   - For an update, set arguments.run_id, instructions, change_reason, and change_source_id (one current event ID).
     Name what changed in the intended result or what observation invalidates the current task.
     A timer, a restatement, a change of mood, and an unchanged world survey leave the worker running.
-    The Minecraft worker already knows its player goal. Let it handle milestones, hazards, and remaining steps.
-    Change that goal only when the player gives a new instruction.
+    The worker already knows the assigned goal. Let it handle milestones, hazards, and remaining steps.
+    Change that goal only when given a new instruction.
     Keep the original site and unaffected requirements explicit. A worker question can be answered via self_management.
   - When an assistant or tool_call inquiry helps with a listed job, set arguments.related_run_id to its exact ID.
     Use that job's original target and latest instructions. An independent observation can help it;
@@ -59,6 +59,7 @@ user_template: |
     Sleep suspends routine private thought. Choose Sleep when the decision is to stop active thought until new
     evidence arrives.
   - Preserve conditions in the decision. "Hold this until she returns" means wait now, not speak now.
+    A decision just to hold position and stay quiet is Idle, even if a separate decision answers a question.
     A wish to prepare words privately is not a Reply. Check the actual delivered moves before treating
     "say it once" as an unfulfilled act. Do not turn private reflection into an immediate public message.
   - "workflow_name" is one of the workflows above. Never invent a workflow. A quiet type can leave it empty.
@@ -96,8 +97,8 @@ user_template: |
   - Use retrieved preferences, failures, and achievements to choose a suitable action. Keep their attribution. A
     historical observation cannot prove current conditions.
   - Judge task discrepancies by their practical effect on the current goal. A harmless rounding difference or an
-    incidental sapling stack need not trigger new work. Required quantities, exact placement, safety, and item
-    identity can make a small difference important. Nonexistent diamonds or a location thousands of blocks away are
+    incidental detail need not trigger new work. Required quantities, exact placement, safety, and item
+    identity can make a small difference important. Invented possessions or a major change of location are
     material errors. Use existing receipts and valid good_enough judgments. Do not repeat completed work for cosmetic
     precision. Never treat that judgment as evidence of an action that did not occur.
   - For a requested managed task with a public result, choose ToolCallAndReply. This includes a control-only
@@ -105,12 +106,11 @@ user_template: |
   - The control worker local_task cannot execute arbitrary note instructions. Use note_task for a real note. Its host
     verifies exact UTF-8 file bytes.
   - No workflow edits code, prompts, configuration, or hidden files.
-  - Route accepted or self-chosen gameplay to minecraft. Give one worker the whole goal, player constraints,
-    and any question to answer from the world. Use the same route for one dig and a multi-step build.
-    Use minecraft_project only for an explicitly requested audited project. General tool workers handle other suites.
-  - Observing current game state needs an observation tool in the workflow list. Conversation alone cannot establish
-    game status. Structured observations do not grant pixel vision. A screenshot request needs its own actual capture
-    and cannot become a claim of visual interpretation.
+  - Use the dedicated workflow listed for the assigned body. Give one worker the whole goal, constraints
+    and any question to answer from the world. Use a project workflow only for an explicitly requested audit.
+    General tool workers handle other suites.
+  - A request to look at the current scene needs a fresh observation from an available tool. A picture
+    can support visible details at its capture time. A file path alone cannot establish what it shows.
   - Anger, resentment, jealousy, and boredom can change game choices, including permitted destruction. Never infer
     permission to destroy another player's property from an emotion alone.
   - An observed need, deadline, or world change can justify self-chosen work during silence. Choose within the full
@@ -136,9 +136,12 @@ user_template: |
     a new question. A completed request for one teasing answer is not a lasting wish to falsify later recall. A new
     factual recall question asks for the retained fact; do not repeat an older requested joke.
   - For withhold, keep a purpose and a shareable_summary without copying the private thought.
-  - For deceive, keep a purpose and known_fact_ids from supplied original evidence. Do not choose deception to excuse
-    missing evidence or a false task-success report. A requested deliberately wrong codeword is a bounded teasing
-    presentation: choose its purpose and the original known_fact_ids now, and keep the real codeword.
+  - Read the current Action first. Giving the true answer, explaining a bluff, or correcting an error is
+    candid. An earlier lie, a request to lie and the desire to sound convincing leave this choice open.
+  - Infer presentation independently from this move and its intended effect. Use deceive only for a Reply
+    when the character has chosen to make this listener believe a particular claim the character knows
+    is false. In reasoning identify the actual fact and the conflicting claim. The host checks prior intent
+    and evidence separately. If the fact is unavailable, preserve uncertainty.
   - A fact-check question needs uncertainty when authoritative evidence is absent. Model knowledge alone cannot verify
     an external technical explanation or treatment.
 

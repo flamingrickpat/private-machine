@@ -36,7 +36,7 @@ from pm.memory.snapshot import Snapshot
 from workflows.inner_thought.request_views import PrivateInspection
 from pm.records.mental_state import FullMentalState, compute_attention_bias
 from pm.records.enums import FeatureType
-from pm.records.base import RecordScope
+from pm.constants import CYCLE_RETRY_DELAY_SECONDS, CYCLE_RETRY_MAX_DELAY_SECONDS
 from pm.records.memory_records import Feature
 from workflows.cognitive_control.attention import CapturedPrivateFocus, validate_private_attention
 from workflows.inner_thought.graph_host import (
@@ -59,11 +59,11 @@ from workflows.inner_thought.perspective import (
     revision_request,
 )
 from workflows.inner_thought.rendering import inspection as inspection_material
-from workflows.reflection.rendering import private_material
+from workflows.reflection.rendering import PrivateReflectionMaterial, private_material
 from workflows.reflection.schemas import ReflectionContext
 from workflows.inner_thought.graph_outcomes import capture_graph_outcome, graph_outcome_rules
 from workflows.inner_thought.pipeline import (
-    ModelProposalError, citable_ids, validate_graph_outcome_rules, validate_integration,
+    InquiryCorrectionRejected, ModelProposalError, citable_ids, validate_graph_outcome_rules, validate_integration,
 )
 from workflows.inner_thought.schemas import (
     AttentionCandidate, DisplacedInquiryOffer, FocusAdviceRequest, InquiryAlternative, InquiryGrant, InquiryOrigin,
@@ -109,13 +109,32 @@ class DeliberateBudget(BaseModel):
     stalled_limit: int = Field(ge=1, description="Consecutive operations without progress at which the episode is parked without an outcome.")
 
 
-class InquiryPromptGrant(BaseModel):
-    """Readable citation authority; persistence fingerprints stay with the host."""
+@dataclass(slots=True)
+class InquiryRetry:
+    """Pace a rejected operation without pausing, replacing or committing its accepted parent.
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    observer_entity_id: int = Field(description="Companion whose captured perspective governs this inquiry.")
-    scope: RecordScope = Field(description="Reality and frame within which supplied evidence may be interpreted.")
-    permitted_evidence_ids: tuple[int, ...] = Field(description="Supplied record IDs permitted in evidence citations.")
+    Only the running host holds this state. Changed evidence or a different
+    receipt can proceed immediately. A restart can retry the durable parent.
+    """
+
+    receipt_id: int | None = None
+    grant: InquiryGrant | None = None
+    feedback: str = ""
+    delay: float = 0.0
+    retry_at: float = 0.0
+
+    def matches(self, receipt_id: int, grant: InquiryGrant) -> bool:
+        return self.receipt_id == receipt_id and self.grant == grant
+
+    def reject(self, receipt_id: int, grant: InquiryGrant, feedback: str, now: float) -> None:
+        if self.matches(receipt_id, grant):
+            self.delay = min(CYCLE_RETRY_MAX_DELAY_SECONDS, self.delay * 2)
+        else:
+            self.delay = CYCLE_RETRY_DELAY_SECONDS
+        self.receipt_id = receipt_id
+        self.grant = grant
+        self.feedback = feedback
+        self.retry_at = now + self.delay
 
 
 class GraphThoughtRequest(BaseModel):
@@ -123,6 +142,7 @@ class GraphThoughtRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     stage_kind: Literal["inquiry_operation"] = "inquiry_operation"
+    previous_rejection: str = ""
     request: InnerRequest
     state: InquiryState
     grant: InquiryGrant
@@ -132,7 +152,7 @@ class GraphThoughtRequest(BaseModel):
         description="Nodes of the closed earlier episodes behind a displaced question, oldest first. "
                     "They are private history, never graph relation targets of this episode.")
     recall: PrivateRecall | None = None
-    reflection_evidence: str | None = Field(default=None,
+    reflection_evidence: PrivateReflectionMaterial | None = Field(default=None,
         description="Bounded reflection material the host rendered from experiment and episode evidence it "
                     "selected under its captured scope. Prompt text, not a second evidence grant.")
     inspection_evidence: str | None = Field(default=None,
@@ -150,8 +170,7 @@ class GraphThoughtRequest(BaseModel):
                     "Facts about the companion's own recent thinking; absent for every other step.")
     original_source_ids: tuple[int, ...] = Field(
         description="Granted sources that count as acquired original evidence, by the store owner's rule "
-                    "(nominations.original_source_ids). Read only by validate_graph_step and never echoed "
-                    "into the prompt.")
+                    "(nominations.original_source_ids). Only displayed records can be offered for inspection.")
 
 
 def _node_view(view: Snapshot, node_id: int) -> InquiryNodeView:
@@ -211,8 +230,15 @@ def graph_thought_request(view: Snapshot, request: InnerRequest, parent: Inquiry
     origin = inquiry_origin(view, state)
     nodes = tuple(_node_view(view, node_id) for node_id in state.node_ids)
     operation = state.next_operation
-    reflection_evidence = (str(private_material(reflection))
-                           if operation in REFLECTION_OPERATIONS else None)
+    reflection_evidence = None
+    if operation in REFLECTION_OPERATIONS:
+        reflection_evidence = private_material(reflection)
+        # A summary can name many records. Capture only the bounded projection's
+        # record bodies and their required lineage. Final prompt selection can
+        # narrow these further, but cannot widen the host's scope.
+        reflection_ids = tuple(source.record_id for source in reflection_evidence.sources)
+        if reflection_ids:
+            grant = extend_inquiry_grant(view, grant, reflection_ids)
     inspection_evidence = (str(inspection_material(inspection))
                            if operation in INSPECTION_OPERATIONS else None)
     return GraphThoughtRequest(
@@ -285,7 +311,7 @@ def graph_thought_instruction(request: GraphThoughtRequest) -> str:
     return (
         f"Perform {operation.name} ({operation.mode}) as {request.request.companion_name}'s private inquiry. "
         f"Purpose: {operation.description}\n"
-        f"Accepted graph node IDs available for relations and comparisons: {accepted_nodes}.\n"
+        "Use the citation guide at the end of the prompt for exact IDs in each field.\n"
         + relation_rule + "\n"
         + f"This operation is {operation.mode}. " + branch_rule + "\n"
         + progress_rule + "\n"
@@ -294,7 +320,7 @@ def graph_thought_instruction(request: GraphThoughtRequest) -> str:
         + _perspective_rule(request)
         + _activity_rule(request)
         + _deliberate_rule(request)
-        + "Return one InquiryStep. Execute only the admitted operation. Cite only supplied source or accepted node IDs. "
+        + "Return one InquiryStep. Execute only the admitted operation. "
         "A later step must relate explicitly to accepted earlier nodes. New alternatives have no committed IDs yet. "
         "Keep assumptions, evidence, plausibility, interest, desirability and action suitability separate. "
         "Neither emotional importance nor repeated thoughts supplies independent corroboration. "
@@ -363,14 +389,13 @@ def _reflection_rule(request: GraphThoughtRequest) -> str:
     blocks: list[str] = []
     if request.reflection_evidence:
         blocks.append(
-            "Recorded reflection evidence: experiments with their recorded prediction, retained episodes, and "
-            "the sources they name. A source ID this material lists is an allowed citation. An experiment_id "
-            "and an episode_id identify that evidence; neither is a record ID:\n" + request.reflection_evidence)
+            "Recorded reflection evidence may include predictions and retained episodes. Check each prediction "
+            "against the dated source records. Treat the question as a hypothesis. Experiment IDs, episode IDs "
+            "and references in summaries do not by themselves authorize citations.")
     if request.inspection_evidence:
         blocks.append(
-            "Selected implementation evidence. A capability state is observed evidence about this runtime, "
-            "not a memory or an external event, and an inspection episode identifier is not a record ID:\n"
-            + request.inspection_evidence)
+            "Selected implementation evidence describes this runtime. An inspection episode identifier "
+            "is not a record ID.")
     if not blocks:
         return ""
     return "\n".join(blocks) + "\n"
@@ -409,7 +434,8 @@ def _deliberate_rule(request: GraphThoughtRequest) -> str:
     return rule + "\n"
 
 
-def validate_graph_step(request: GraphThoughtRequest, step: InquiryStep) -> InquiryStep:
+def validate_graph_step(request: GraphThoughtRequest, step: InquiryStep, *,
+                        displayed: frozenset[int] | None = None) -> InquiryStep:
     """Reject stochastic semantic violations inside the child's repair boundary.
 
     The store owner still validates original source roots, current parents,
@@ -442,17 +468,26 @@ def validate_graph_step(request: GraphThoughtRequest, step: InquiryStep) -> Inqu
     evidence = set(step.evidence_ids)
     for alternative in step.alternatives:
         evidence.update(alternative.evidence_ids)
-    if not evidence.issubset(permitted):
-        raise ModelProposalError("Inquiry citations must name supplied sources or accepted nodes.")
+    available_nodes = set(state.node_ids)
+    if displayed is not None:
+        permitted.intersection_update(displayed)
+        available_nodes.intersection_update(displayed)
+    invalid = evidence - permitted
+    if invalid:
+        raise ModelProposalError(
+            f"Remove unsupported evidence_ids {sorted(invalid)} from the step and all alternatives. "
+            "Use only the citation guide's evidence_ids. A number inside another record is not a citation grant. "
+            "Leave unsupported claims uncertain.")
     targets = {relation.target_record_id for relation in step.relations}
     if not state.node_ids:
         if targets:
             raise ModelProposalError(
                 "No graph node exists yet, so this step cannot relate to one. Return relations=[] and "
                 f"progress.compared_node_ids=[]. The cited source records {sorted(targets)} belong in evidence_ids.")
-    elif not targets.issubset(state.node_ids) or (state.sequence > 0 and not targets):
+    elif not targets.issubset(available_nodes) or (state.sequence > 0 and not targets):
         raise ModelProposalError(
-            f"Relations must target one of the accepted graph nodes {sorted(state.node_ids)}. "
+            f"Relations must target one of the accepted graph nodes {sorted(available_nodes)}. "
+            f"Received {sorted(targets)}. "
             "Original source IDs belong in evidence_ids. After the first step, retain at least one "
             "relation to an accepted graph node.")
     if operation.mode != "generative" and step.alternatives:
@@ -478,12 +513,13 @@ def validate_graph_step(request: GraphThoughtRequest, step: InquiryStep) -> Inqu
     if step.progress.kind == "new_evidence":
         # The store owner counts only an original record as acquired evidence.
         # An earlier thought or a summary restates evidence; it is not new.
-        derived = sorted(set(step.progress.inspected_source_ids) - set(request.original_source_ids))
+        originals = permitted.intersection(request.original_source_ids)
+        derived = sorted(set(step.progress.inspected_source_ids) - originals)
         if derived:
             raise ModelProposalError(
                 f"progress.inspected_source_ids names {derived}, which are earlier thoughts, summaries, or other "
                 "internal derivations, not original sources, so inspecting them is not new evidence. The original "
-                f"source IDs of this step are {sorted(request.original_source_ids)}. Name only those, or set "
+                f"source IDs of this step are {sorted(originals)}. Name only those, or set "
                 "progress.kind='none' with inspected_source_ids=[] when this step inspected no original source.")
     pending = set(state.pending_generation_ids)
     if operation.mode == "discriminatory":
@@ -690,7 +726,8 @@ def run_graph_opportunity(request: InnerRequest, *, owner: PrivateInquiryOwner,
                           inspection: PrivateInspection | None = None,
                           mental_state: FullMentalState, control_generation: int,
                           pending_input_ids: tuple[int, ...], focus: CapturedPrivateFocus,
-                          memory_access: PrivateMemoryAccess | None = None) -> PrivateGraphResult:
+                          memory_access: PrivateMemoryAccess | None = None,
+                          retry: InquiryRetry | None = None) -> PrivateGraphResult:
     """Retain nomination, selection, and one executed step as separate boundaries.
 
     Continuation uses the accepted graph rather than main acknowledgment of
@@ -745,6 +782,13 @@ def run_graph_opportunity(request: InnerRequest, *, owner: PrivateInquiryOwner,
             assert admission.result is not None  # Every non-admission names its own outcome.
             return admission.result
         parent = admission.inquiry
+    previous_rejection = ""
+    if retry is not None and retry.matches(parent.record.id, grant):
+        remaining = retry.retry_at - monotonic()
+        if remaining > 0:
+            return PrivateGraphResult(summary=f"Rejected private step for receipt {parent.record.id} "
+                                      f"will retry in {remaining:.1f}s unless its evidence changes.")
+        previous_rejection = retry.feedback
     node_grant = owner.execution_grant(parent)
     dependencies = {source.record_id: source for source in grant.sources}
     dependencies.update({source.record_id: source for source in node_grant.sources})
@@ -755,15 +799,9 @@ def run_graph_opportunity(request: InnerRequest, *, owner: PrivateInquiryOwner,
         critical_epoch=node_grant.critical_epoch,
     )
     step_view = owner.store.snapshot(capture=False)
-    if parent.receipt.state.next_operation in REFLECTION_OPERATIONS:
-        # A reflection step reads experiment and episode evidence, and citing it
-        # needs the captured scope of those records. Every other step keeps its
-        # original grant, so its prompt is unchanged.
-        reflection_ids = tuple(item.knoxel_id for item in (reflection.records if reflection is not None else []))
-        if reflection_ids:
-            execution_grant = extend_inquiry_grant(step_view, execution_grant, reflection_ids)
     supplied = graph_thought_request(step_view, request, parent, execution_grant,
                                      reflection=reflection, inspection=inspection)
+    execution_grant = supplied.grant
     deliberate = supplied.origin.kind == "deliberate_action"
     #: Optional revision question of a perspective episode, kept until the
     #: outcome, where the integrate stage is the only caller that may answer it.
@@ -906,6 +944,7 @@ def run_graph_opportunity(request: InnerRequest, *, owner: PrivateInquiryOwner,
     # The grant may have grown above (perspective, recall). The in-loop check
     # must judge original evidence against the grant the store owner receives.
     supplied = GraphThoughtRequest(
+        previous_rejection=previous_rejection,
         stage_kind=supplied.stage_kind,
         request=supplied.request,
         state=supplied.state,
@@ -924,7 +963,12 @@ def run_graph_opportunity(request: InnerRequest, *, owner: PrivateInquiryOwner,
     # The rendered evidence fields carry the prompt material. The raw typed
     # collections behind them stay out of the serialized request, so no store
     # record reaches the prompt without its renderer.
-    step = run_stage.inquiry(supplied)
+    try:
+        step = run_stage.inquiry(supplied)
+    except InquiryCorrectionRejected as rejection:
+        if retry is not None:
+            retry.reject(parent.record.id, grant, rejection.feedback, monotonic())
+        raise
     validate_graph_step(supplied, step)
     outcome = None
     if step.outcome != "continue":
@@ -936,8 +980,18 @@ def run_graph_opportunity(request: InnerRequest, *, owner: PrivateInquiryOwner,
             if node.record_id not in existing:
                 integration_request.candidates.append(ThoughtCandidate(knoxel_id=node.record_id,
                     text=node.text, revision=owner.store.revisions[node.record_id], kind="inquiry_node"))
+        # A reflection record can be visible only in the thought child's
+        # projection. Carry the cited records into integration under the same
+        # frozen revisions, never the entire reflection or its inline references.
+        if supplied.reflection_evidence is not None:
+            for source in supplied.reflection_evidence.sources:
+                if source.record_id in step.evidence_ids and source.record_id not in existing:
+                    record = step_view.get(source.record_id)
+                    integration_request.candidates.append(ThoughtCandidate(knoxel_id=record.id,
+                        text=record.content, revision=step_view.revisions[record.id], tick_id=record.tick_id,
+                        kind="reflection_source", reason="Cited by the private reflection."))
         thought = ThoughtResult(thought=step.thought, evidence_ids=list(step.evidence_ids),
-            evidence_summary="Original source IDs: " + ", ".join(map(str, step.evidence_ids)),
+            evidence_summary="Cited source IDs: " + ", ".join(map(str, step.evidence_ids)),
             interpretation=step.reason, uncertainty=1 - step.judgments.plausibility,
             reality=step.reality,
             alternatives=[ThoughtAlternative(text=item.text, disposition=item.disposition, reason=item.reason)
@@ -960,7 +1014,7 @@ def run_graph_opportunity(request: InnerRequest, *, owner: PrivateInquiryOwner,
     accepted = owner.accept_step(parent, step, grant=execution_grant,
         commit_id=f"inquiry-step:{parent.record.id}", active_seconds=active_seconds,
         now_utc=vclock.utcnow(), mental_state=mental_state, control_generation=control_generation,
-        outcome=outcome, activity=activity)
+        outcome=outcome, activity=activity, main_basis_tick=request.main_frame.tick)
     boundary = step.outcome != "continue" or step.operation in METACOGNITION_OPERATIONS
     return PrivateGraphResult(summary=accepted.receipt.state.stop_reason or step.reason,
         receipt_id=accepted.record.id, finding_id=accepted.receipt.operation_record_id if boundary else None)

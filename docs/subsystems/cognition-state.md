@@ -36,6 +36,10 @@ The module applies those proposals inside one Ghost write batch.
 
 ## Appraisal to affect
 
+The [appraisal call][workflows.main_cognition.phases.appraisal_repair.appraise] rates current levels on a scale from zero to one. Goal congruence can also be negative when an event obstructs a goal. Direct changes to emotions can have either sign. A [separate needs appraisal](emotional-dynamics.md#what-changed-for-the-companion) evaluates new experiences against the same history and supplies the needs changes.
+
+If a measurement falls outside its scale, the host keeps the original feeling, evidence, reasons and valid scores. It asks for corrections to rejected measurements within the original attempt budget. If that budget runs out, only the rejected measurements are omitted. The host then applies the measured expectation outcomes.
+
 The appraise phase computes the affect of the cycle (D27).
 [`workflows.main_cognition.phases.appraise.update_affect`][] reads the causal feature history of the request.
 It derives the appraisal state and its delta with [`workflows.main_cognition.affect.appraise_state`][].
@@ -84,8 +88,8 @@ The appraise and goals prompts render it ([`render_interval_review`][workflows.m
 
 ```mermaid
 flowchart LR
-    P[previous accepted main state: interval_reviewed_through] --> B[build_interval_review over the frozen view]
-    A[actions with a higher id] --> B
+    P[Previous accepted producer sequence] --> B[Review the frozen view]
+    A[Later commits and pending deliveries] --> B
     I[interaction receipts that declined or suspended guidance] --> B
     H[intention version history: supersedes_id] --> B
     B --> R[CycleRequest.interval_review]
@@ -94,16 +98,62 @@ flowchart LR
     R --> S[accepted state: new frontier]
 ```
 
-**Frontier.** [`CycleState.interval_reviewed_through`][pm.records.cycle_state.CycleState] is the highest record id the last accepted main cycle's review read.
-Record ids only grow, so an action committed while a cycle calculates is reviewed by the next cycle, and none is reviewed twice.
-A cycle that is not accepted leaves the frontier unchanged.
-A state from before B07 has no frontier: the first cycle then reviews nothing and starts the frontier.
+A writer reserves a record ID before it commits. Suppose speech reserves ID 2, the body commits ID 3, and main cognition reads the body before the speech commits.
+The next review still needs to see speech 2. [The accepted cycle][pm.records.cycle_state.CycleState] therefore keeps three separate values.
+
+| Field | What the next reader does with it |
+| --- | --- |
+| `interval_reviewed_sequence` | Read records produced after this transaction, including late arrivals with smaller IDs. |
+| `interval_pending_action_ids` | Recheck a previously seen speech action for delivery or failure. Acknowledgement leaves its original producer unchanged. |
+| `interval_reviewed_through` | Locate the historical scene for Story. |
+
+Only acceptance advances the review. The first cycle establishes a starting point.
+If an answer arrives during a slow appraisal, the [needs guard][workflows.main_cognition.needs_history.guard_needs_record]
+can accept the unchanged question and the pending speaker's original purpose. The next interval records how
+the move ended. A corrected question, a changed source or a separate requirement for an exact delivery state
+can still invalidate the calculation.
+
+The same distinction applies when a tool finishes during appraisal. Suppose Spamuel decides to check a
+sign. The [purpose he selected][workflows.main_cognition.needs_history.capture_purpose_source] stays true
+even if the worker later fails to reach the sign. Only a separate observation can establish what it said.
+The [guidance check][workflows.main_cognition.host.guard_guidance] preserves the original request and
+any run identity already known to the reader. A reader that also needs the actual result still has to
+pass that independent check.
+
+The [run supervisor][pm.runs.supervisor.ManagedRunSupervisor] records completion, publication and
+acknowledgement separately. Repeating the same terminal status for the same action and execution
+leaves the action revision unchanged. Resuming the task starts a new execution, so its result matters
+even when it ends the same way.
+
+For an old checkpoint with just the ID, the first review uses the sequence of that ID. A lower ID that already arrived before the old review can appear once more during this transition.
 
 **Attribution.** A goal changes by appending a successor with a new id, and an action records the intention ids that were active at its commit.
 So the review shows an action under the goal text that held then, never under a later version, and says whether that goal is still pursued, revised, completed, deferred, or refused ([`goal_family_heads`][workflows.main_cognition.interval_review.goal_family_heads]).
 An action's `intention_ids` are all active goals at its commit, not the one goal it served.
 
 Observed in the B07 live gate (Part B): a fast-path reply chosen under "Finish the winter-sea story with Jesse this week" while the next main turn completed that goal reached the following real turn's appraise and goals prompts under that text, marked "since completed", and that turn moved the frontier past the reply.
+
+## Choosing an effect and checking the result
+
+An action can propose a prediction before the action reaches anyone. A reply that gets cancelled cannot earn
+credit for Jesse's next message. Once the action takes effect, a later observation must be attributable to
+that action before an expectation can count as supported. A historical link to an earlier expectation can
+still explain an old thought after that expectation has been replaced.
+
+An [action plan][pm.records.cycle_records.ActionPlan] keeps the situation as the companion understands it, the proposed move, its intended effect and its evidence together.
+Walking to the shore may make it possible to check on a crowd. The walk alone leaves the crowd's location open.
+[Completed work][workflows.main_cognition.run_outcomes.include_outcomes] supplies the two latest available reports. Each is a dated account by the worker.
+A direct measurement of the same property at the relevant time carries more weight.
+
+The fast and main paths can choose to mislead someone. The private choice must name the listener, intended false impression and original evidence.
+Routing can only carry that choice into the matching reply. A contradictory draft cannot authorize itself.
+Delivery establishes what the companion said. The listener's belief remains unknown.
+
+A corroborated material discrepancy gives the writer a chance to revise against the same evidence.
+For a small possible mix-up the companion can finish speaking. [Delivery acknowledgement][workflows.public_speech.publication.acknowledge_reply] can then leave a private question about the exact words and observation.
+The [next eligible main intake][workflows.main_cognition.host.MainCogLoop.prepare_input] can appraise it and decide whether to correct the record.
+The cue neither reopens the partner's question nor starts a new exchange. A correction, if chosen, is a later action.
+A discarded draft or deliberate falsehood leaves no such cue.
 
 ## Stable actions and prerequisites
 

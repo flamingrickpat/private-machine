@@ -4,8 +4,6 @@ These checks establish HTTP error classification. The A09 citation checks of
 the old claim review were removed with that review. The hallucination review
 (``speech_review``) has its own tests.
 """
-import json
-from pathlib import Path
 import unittest
 
 import httpx
@@ -16,8 +14,10 @@ from workflows.public_speech.speech_text import validate_public_speech
 
 class MessageProtocolTests(unittest.TestCase):
     def test_captured_parser_rejection_is_permanent(self):
-        captured = json.loads((Path(__file__).resolve().parents[4] / "test_data/captures/alpha/a10-message-protocol-error.json").read_text())
-        response = httpx.Response(captured["status"], json=captured["body"])
+        # Provider failure and tool markup retained from the A10 captures at 24092646^.
+        message = ('Failed to parse messages: Missing tool call type: {"id":"inventory-observation",'
+                   '"function":{"name":"minecraft_observe","arguments":{"include_image":false}}}')
+        response = httpx.Response(500, json={"error": {"code": 500, "message": message, "type": "server_error"}})
         self.assertTrue(rejected_message_protocol(response))
 
     def test_other_server_failures_remain_transient(self):
@@ -26,7 +26,8 @@ class MessageProtocolTests(unittest.TestCase):
         self.assertFalse(rejected_message_protocol(httpx.Response(200, json={"choices": []})))
 
     def test_captured_tool_markup_cannot_be_published_as_speech(self):
-        captured = (Path(__file__).resolve().parents[4] / "test_data/captures/alpha/a10-assistant-tool-markup.txt").read_text()
+        captured = ("<tool_call>\n<function=minecraft_count_inventory>\n<parameter=include_empty>\n"
+                    "false\n</parameter>\n</function>\n</tool_call>\n")
         with self.assertRaisesRegex(ValueError, "tool protocol"):
             validate_public_speech(captured)
 

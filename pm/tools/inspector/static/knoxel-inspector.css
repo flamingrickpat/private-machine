@@ -1,0 +1,38 @@
+.knoxel-ref::before, .knoxel-type::before {
+  content: ""; display: inline-block; vertical-align: .075em; width: .56em; height: .56em; margin-right: .38em;
+  border-radius: 50%; background: var(--knoxel-color, #75828e);
+}
+.knoxel-ref { text-underline-offset: .17em; }
+.knoxel-candidate { display: flex; align-items: center; gap: 8px; }
+.knoxel-candidate > :first-child { flex: 1; min-width: 0; }
+.knoxel-candidate > a { white-space: nowrap; font-size: 12px; }
+.knoxel-candidate-links { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
+.knoxel-dialog { padding: 0; width: min(96vw, 1680px); height: min(93dvh, 1180px); max-width: none; max-height: none; overflow: hidden;
+  color: var(--fg); border: 1px solid #aebfce; border-radius: 8px; background: var(--bg-2); box-shadow: 0 16px 70px #112c493c; }
+.knoxel-dialog[open] { display: flex; flex-direction: column; }
+.knoxel-dialog::backdrop { background: #19314762; }
+.knoxel-dialog-bar { padding: 10px 16px; border-bottom: 1px solid var(--line); display: flex; gap: 7px 14px; align-items: center; flex-wrap: wrap; }
+.knoxel-dialog-bar h2 { font-size: 17px; margin: 0; letter-spacing: 0; color: var(--fg); }
+.knoxel-type { color: var(--muted); font-size: 12px; }
+.knoxel-dialog-views { margin-inline-start: auto; display: flex; gap: 0; }
+.knoxel-dialog-views button { border-radius: 0; }
+.knoxel-dialog-views button:first-child { border-radius: 5px 0 0 5px; }
+.knoxel-dialog-views button:last-child { border-left: none; border-radius: 0 5px 5px 0; }
+.knoxel-dialog-views [aria-pressed=true] { color: #174e7f; background: #e3effb; box-shadow: inset 0 -2px #286eaa; }
+.knoxel-dialog-bar a { font-size: 12px; }
+.knoxel-frame { flex: 1; width: 100%; min-height: 0; border: 0; }
+.knoxel-panel :is(.workspace-header, #tabs, #crumbs, #readonly) { display: none; }
+.knoxel-panel .rel-split { min-height: 100dvh; }
+.knoxel-panel .rel-split > .pane { max-height: 100dvh; }
+.knoxel-panel .rel-canvas { height: min(76dvh, 870px); }
+@media (max-width: 760px) {
+  .knoxel-dialog { width: 100vw; height: 100dvh; border: 0; border-radius: 0; }
+  .knoxel-dialog-bar { gap: 6px 12px; padding: 8px 12px; }
+  .knoxel-dialog-views { order: 4; margin-left: 0; }
+  .knoxel-dialog-bar > a { order: 5; margin-left: auto; }
+  .knoxel-close { margin-left: auto; }
+  .knoxel-panel .rel-split > .pane { max-height: none; }
+  .knoxel-panel .rel-split > .pane:nth-of-type(2) { order: -2; }
+  .knoxel-panel .rel-split > .pane:nth-of-type(3) { order: -1; }
+  .knoxel-panel .rel-canvas { height: min(47dvh, 500px); }
+}

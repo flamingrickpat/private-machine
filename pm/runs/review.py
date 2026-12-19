@@ -5,7 +5,21 @@ counts as an acceptable judgment of evidence, so two workflows cannot drift on
 the meaning of ``good enough``. Strict mode accepts one judgment; flexible mode
 also accepts a sufficient result or an equivalent improvement.
 """
+from enum import StrEnum
 from typing import Literal, TypedDict
+
+
+class FindingSeverity(StrEnum):
+    """Consequence of one review finding for the actual request."""
+
+    Info = "info"
+    Warning = "warning"
+    Error = "error"
+    Critical = "critical"
+
+    @property
+    def material(self) -> bool:
+        return self in (FindingSeverity.Error, FindingSeverity.Critical)
 
 ReviewMode = Literal["strict", "flexible"]
 PASSING_REVIEWS = frozenset({"accepted", "good_enough", "equivalent_or_better"})

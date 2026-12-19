@@ -1,6 +1,6 @@
-"""Every tunable number of the runtime, in one place, with its meaning.
+"""Tunable runtime numbers, with their meanings. Shards use pm.shard_constants.
 
-owns: the constants that the cycle, the workspace, the codelet selector, the
+owns: the constants that the cycle, the codelet selector, the
 appraisal, the memory reconsolidation, the web chat, and the prompt budgets
 read. Each constant carries the unit, the range, and where a past decision set
 its value. Does not own the algorithm that uses a constant; the module that
@@ -60,15 +60,8 @@ CSM_PRECURSOR_BONUS = 0.3  # Snapshot bonus for an item that a pathway precursor
 CSM_SNAPSHOT_NOISE = 0.05  # Maximum absolute snapshot jitter at salience bias 0.
 CSM_SNAPSHOT_EXPLOIT = 0.9  # At or above this salience bias, the snapshot sorts and does not sample.
 
-# Global workspace. Token counts use pm.llm.context_window.estimate_tokens.
-WORKSPACE_SHARD_TOKENS = 12000  # Content budget of each shard, in tokens.
-WORKSPACE_TAIL_TOKENS = 6000  # Separate budget of each shard tail, in tokens.
-WORKSPACE_HOLD_BONUS = 0.1  # Activation bonus that keeps an incumbent item against a newcomer.
-WORKSPACE_MIN_RATING = 0.6  # Lowest entry priority of a newcomer or an incumbent. Reserved places ignore it. Raised from 0.5 after the A19F step 6 replays: ratings ran 0.75-0.95 and everything entered.
-WORKSPACE_HOME_BONUS = 0.05  # Priority bonus in the home shard of a record: the shard of the entity it is about, or the target shard of its structure.
-WORKSPACE_TAIL_CANDIDATES = 96  # Newest stream records that the host offers for each shard tail.
+# Global broadcasts. Shard limits and selection weights live in pm.shard_constants.
 CCQ_LENGTH = 8  # Number of recent broadcasts that the cycle state keeps.
-DIALOGUE_THOUGHT_LIMIT = 12  # Most private thoughts that a reply transcript shows. Only thoughts newer than its oldest dialogue line count.
 
 # Structure builders (port of _build_structures_get_coalitions) and attention into shards
 # (port of _simulate_attention_on_coalitions in private-machine-head/pm/ghosts/ghost_lida.py).
@@ -88,28 +81,20 @@ ATTENTION_WINNERS_BROAD = 3  # Structures per shard that can win at a broad aper
 CODELET_OUTPUT_VARIANTS = 1  # Number of output variants that each codelet returns.
 DECISION_VARIANTS = 1  # Number of decision variants for each stimulus group.
 CODELET_BASE_ACTIVATION = 0.5  # Initial base-level activation of a codelet.
-CODELET_COOLDOWN_TICKS = 2  # Ticks after a run with a reduced activation score (old CodeletRuntime default).
 PATHWAY_SKIP_DECAY = 0.5  # Pathway strength factor for each unregistered codelet that a chain skips.
 PATHWAY_BOOST_SCALE = 0.25  # Stored activation that a pathway step of strength 1.0 adds. Old strengths are 1.4 to 1.9.
 
-# Codelet activation score (port of ActivationFactors in private-machine-head/pm/codelets/codelet.py).
-# score = W_ACTIVATION * stored + W_STIMULUS * stimulus + W_STATE * state + W_VECTOR * cosine
-#         + W_BASE * base - W_RECENCY * recency + W_RANDOM * noise, then the cooldown factor, clamped to [0, 1].
-CODELET_W_ACTIVATION = 1.0  # Weight of the stored activation (selector ratings and pathway boosts).
+# Codelet competition. Both half-lives count main cognition cycles, regardless of other activity.
+CODELET_SUPPORT_HALF_LIFE = 1.0  # Longer carries interests farther and slows changes of subject.
+CODELET_USE_HALF_LIFE = 3.0  # Longer makes fatigue build and recede more slowly.
+CODELET_RANK_TEMPERATURE = 0.08  # Gumbel noise as a fraction of the score range. Zero keeps ties in catalogue order.
 CODELET_W_STIMULUS = 0.35  # Weight of the stimulus match (1 when a current stimulus kind fits the codelet).
 CODELET_W_STATE = 0.2  # Weight of the match between the mental state and the codelet families.
 CODELET_W_VECTOR = 0.25  # Weight of the cosine similarity of signature and situation embeddings.
 CODELET_W_BASE = 0.2  # Weight of the base-level activation (attentional learning).
-CODELET_W_RECENCY = 0.05  # Weight of the recency penalty 1 / (1 + ticks since the last run).
-CODELET_W_RANDOM = 0.05  # Weight of the uniform noise in [0, 1) that prevents deadlocks.
-CODELET_COOLDOWN_FACTOR = 0.25  # Score factor while a codelet is in its cooldown.
-CODELET_ACTIVATION_DECAY = 0.5  # Factor for each cycle on the stored activation.
-CODELET_MAX_ACTIVATION = 1.0  # Upper bound of the stored activation.
 CODELET_BASE_LEARN_RATE = 0.1  # Part of the distance to 1.0 that a workspace entry adds to base-level activation.
 CODELET_BASE_FORGET = 0.995  # Factor for each cycle that slowly lowers base-level activation.
-CODELET_SELECTOR_WEIGHT = 0.5  # Stored activation that a selector rating of 1.0 adds.
 CODELET_SELECTOR_CANDIDATES = 62  # Let one selector call rate the full companion catalog. Triage limits execution separately.
-CODELET_ECHO_SIMILARITY = 0.5  # Embedding cosine at which an earlier line of the same speaker echoes the newest line. story_continuation replay: the four deferrals scored 0.51-0.59, most unrelated lines 0.36-0.40, one unrelated line 0.51. The selector reads the lines and judges them, so a false echo costs little.
 CODELET_BUDGET_DEFAULT = 4  # Codelet runs of a cycle when triage sets no budget.
 CODELET_BUDGET_MAX = 12  # Most codelet runs that triage can grant to one cycle.
 CODELET_WAVES = 2  # Waves of one cycle. A later wave sees the CSM after the earlier waves.
@@ -169,16 +154,14 @@ EXPECTATION_EMOTION_GAIN = 0.35  # Joy (better) or sadness (worse) change for an
 # ##   These limits are hard failsafes for the first owner run with the     ##
 # ##   real persona. They hide the symptom, not the cause. In the A19F      ##
 # ##   review run, one stimulus moved core valence from +0.78 to -1.0 in    ##
-# ##   one tick, and the boredom codelet jumped to 0.95 on a tease.         ##
+# ##   one tick.                                                           ##
 # ##   The real fix is a tuned affect design (D27: sigma floor, gain,       ##
-# ##   half-life, appraisal calibration) and a calibrated codelet           ##
-# ##   selector. When that is done, DELETE this block and every use of      ##
+# ##   half-life, appraisal calibration). Then remove this block and        ##
 # ##   the ALPHA_* names (grep ALPHA_).                                     ##
 # ##                                                                        ##
 # ############################################################################
 ALPHA_MAX_STIMULUS_DELTA = 1.0 / 3.0  # ALPHA ONLY. Largest absolute delta of one record (stimulus appraisal, percept, expectation) on one EMA axis. The EMA reader clamps every sample, old stored ones too.
 ALPHA_MAX_STATE_STEP = 1.0 / 3.0  # ALPHA ONLY. Largest change of one mental state axis (core affect, every emotion including boredom, needs, relationship) from one cycle to the next.
-ALPHA_MAX_RATING_STEP = 1.0 / 3.0  # ALPHA ONLY. Largest change of the codelet selector rating of one codelet (for example BoredomThresholdCross) from its previous rating.
 # ############################################################################
 
 # Regulation mode. The appraise phase maps the appraisal and the accepted state to one mode.
@@ -204,7 +187,7 @@ FEELING_HINT = 0.05  # "a hint of". Below this value the text does not name the 
 FEELING_MAX_EMOTIONS = 3  # Number of strongest emotions that the text names.
 FEELING_MAX_NEEDS = 2  # Number of most pressing needs that the text names.
 FEELING_MAX_RELATIONSHIP = 2  # Number of strongest relationship axes that the text names. Each needs at least FEELING_MILD.
-NEED_PRESSING = 0.4  # A supply need below this value, or the closeness drive above 1 minus it, is pressing.
+NEED_PRESSING = 0.4  # Supply cutoff. On a zero-based pressure scale the equivalent cutoff is 1 - 2 * this value.
 MOOD_VALENCE_THRESHOLD = 0.15  # Core valence at which the mood reads as good (+) or low (-) spirits.
 MOOD_AROUSAL_KEYED = 0.6  # Core arousal that reads as "keyed up".
 MOOD_AROUSAL_ALERT = 0.3  # Core arousal that reads as "alert".
@@ -219,12 +202,10 @@ WEB_CHAT_POLL_MS = 1500  # Milliseconds between two browser polls for new messag
 WEB_CHAT_MAX_BODY_BYTES = 64_000  # Largest accepted POST body, in bytes.
 WEB_CHAT_MAX_NAME_CHARS = 64  # Longest accepted login name, in characters.
 
-# Memory inspector (pm.tools.inspector). Read-only, with an all-interface bind.
+# Character-home debugger. Browser clients connect to a hostname or machine address.
 INSPECTOR_HOST = "0.0.0.0"  # Bind address; clients use a hostname or machine address.
 INSPECTOR_PORT = 8771  # Default TCP port. `--inspector-port` changes it.
 INSPECTOR_PAGE_SIZE = 200  # Records, cycles, or relations that one API page returns.
-TIMELINE_HOST = "0.0.0.0"  # Bind address; clients use a hostname or machine address.
-TIMELINE_PORT = 8772  # Default TCP port. `--port` changes it.
 
 # Character import (pm.app.chat_import). Times are naive UTC.
 IMPORT_MESSAGE_SPACING_SECONDS = 120  # Synthetic gap between two messages of a log without timestamps.
@@ -240,7 +221,7 @@ RECONSOLIDATION_TRIGGER_EVENTS = 60  # Unclustered events that trigger an automa
 RECONSOLIDATION_MIN_EVENTS = 3  # Fewest unclustered events that a topical run processes (old min_events_for_processing).
 RECONSOLIDATION_CONTEXT_WINDOW = 3  # Neighbors on each side in the contextual embedding (old topical_clustering_context_window).
 RECONSOLIDATION_MIN_BLOCK = 8  # A topic block of at least twice this size splits into chunks of at least this size (old min_split_up_cluster_size).
-RECONSOLIDATION_CHUNK_EVENTS = 400  # Events per clustering window. The pure Python clustering is quadratic in this number.
+RECONSOLIDATION_CHUNK_EVENTS = 400  # Events per clustering window. Average linkage is quadratic in this number.
 RECONSOLIDATION_OPEN_TOPIC_MINUTES = 60  # The newest topic block stays open while its last event is younger than this.
 RECONSOLIDATION_SUMMARY_TOKEN_LIMIT = 4000  # Raw story tokens up to which a temporal range is summarized from raw events (old hierchical_summary_token_limit).
 RECONSOLIDATION_NARRATIVE_MIN_TOKENS = 3000  # New evidence tokens that a narrative refinement needs (old narrative_rolling_tokens_min).
@@ -252,7 +233,7 @@ RECONSOLIDATION_EMBED_WORKERS = 8  # Parallel embedding requests.
 RECONSOLIDATION_PROVIDER_RETRIES = 3  # Repeats of a call that the provider failed (ModelError). Transport errors retry inside JsonClient.
 RECONSOLIDATION_TEMPERATURE = 0.4  # Sampling temperature of the reconsolidation calls.
 # Measured 2026-11-22: one fact classification was repaired 164 times in 108 minutes because the correction text
-# named neither the rejected value nor the allowed values. With both named (pm.llm.structured._enum_detail), a call
+# named neither the rejected value nor the allowed values. With both named by the validation formatter, a call
 # that still has not produced a valid answer after this many answers is a prompt or model defect, not bad luck.
 RECONSOLIDATION_SESSION_GAP_MINUTES = 120  # Contextual embeddings do not blend events across a silence this long. New in the port.
 RECONSOLIDATION_COMMIT_GROUP = 16  # Clusters or ranges that one commit holds, so a long run keeps finished work.
@@ -288,7 +269,9 @@ TOOL_DISCOVERY_RETRY_SECONDS = 60.0  # A server that did not answer is asked aga
 # Images in records (pm.records.media, pm.llm.multimodal, pm.memory.media_alt).
 MEDIA_MAX_IMAGE_BYTES = 8 * 1024 * 1024  # Largest decoded image that a record accepts, in bytes.
 PROMPT_MAX_IMAGES = 8  # Only the last this-many image tags of one prompt become real image parts; earlier tags become alt text.
-PROMPT_IMAGE_TOKENS = 100  # Token estimate for one image part in context measurement. The vision model encodes each image tile as roughly 100 tokens.
+PROMPT_IMAGE_TOKENS = 100  # Minimum local estimate per image. Larger inputs are charged by dimensions in pm.context_render.budget.
+PROMPT_IMAGE_MAX_EDGE = 768  # Long edge in pixels. Preserve the aspect ratio and original record.
+PROMPT_IMAGE_SMALLER_EDGES = (512, 384, 256)  # Try progressively smaller previews under dialogue context pressure.
 ALT_TEXT_MAX_CHARS = 400  # Longest accepted alt text. A longer answer counts as invalid output and is retried.
 DEFAULT_VALIDATION_ATTEMPTS = 10  # Total samples for one model-output validation, including the first.
 ALT_TEXT_TEMPERATURE = 0.2  # Sampling temperature of the alt-text call.

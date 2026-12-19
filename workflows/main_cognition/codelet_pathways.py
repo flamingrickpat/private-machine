@@ -1,9 +1,9 @@
 """Codelet pathways: chains of codelets that boost their successors.
 
-The data below is ``private-machine-head/pm/codelets/pathways_detailed.py``
-without change of content. The old file referenced codelet classes. This
-copy names each codelet as a string, because the registry holds codelets as
-data. Most named codelets are not registered. The codelets phase skips
+The chains from ``private-machine-head/pm/codelets/pathways_detailed.py``
+use registered names in place of class references. Shorter chains connect
+the current catalogue's interests and shared activities. Most names in the
+older chains are unregistered. The codelets phase skips
 them and weakens the boost for each skipped codelet
 (``PATHWAY_SKIP_DECAY``). See ``workflows.main_cognition.codelet_registry``.
 """
@@ -20,8 +20,9 @@ class CodeletActivation:
 CodeletChain = list[str | CodeletActivation]
 
 
-def get_codelet_pathways() -> dict[str, list[CodeletChain]]:
-    return {
+def get_codelet_pathways() -> dict[str, list[CodeletChain]]:  # pm-lint: allow PM004 -- chains indexed by pathway name
+    """Return the chains by pathway name, with each strength following its source."""
+    return {  # pm-lint: allow PM005 -- the pathway name identifies each group of chains in the trace
     "love": [
         # need-for-affiliation monitor → flags rising affiliation deficit
         ["NeedForAffiliationMonitor", CodeletActivation(1.8), "SafetyWarmthAppraisal", CodeletActivation(1.6),
@@ -68,6 +69,11 @@ def get_codelet_pathways() -> dict[str, list[CodeletChain]]:
     ],
 
     "curiosity": [
+        # A lull can bring an old interest back. Trying an idea and recognizing
+        # a change in skill each still need their own evidence in the story.
+        ["BoredomThresholdCross", CodeletActivation(1.0), "ReturningInterest", CodeletActivation(0.6),
+         "ExperimentSketcher", CodeletActivation(0.6), "SkillBeliefUpdater"],
+
         ["NoveltySurpriseDetector", CodeletActivation(1.9), "KnowledgeGapEstimator", CodeletActivation(1.8),
          "FrontierQuestionCache", CodeletActivation(1.7), "HypothesisLatticeRetriever", CodeletActivation(1.6),
          "ExperimentSketcher", CodeletActivation(1.7), "EIGOverTimeTradeoff", CodeletActivation(1.7),
@@ -119,6 +125,10 @@ def get_codelet_pathways() -> dict[str, list[CodeletChain]]:
     ],
 
     "persistence_goal_pursuit": [
+        # A preference can suggest a role to take in a joint task. Give this
+        # a small weight since the choice can also be entirely personal.
+        ["PersonalPreference", CodeletActivation(0.4), "SharedWorkRhythm"],
+
         ["GoalSalienceMonitor", CodeletActivation(1.8), "ProgressRateVsExpectation", CodeletActivation(1.7),
          "BottleneckDiagnosis", CodeletActivation(1.8), "SubgoalPatternRecall", CodeletActivation(1.6),
          "MicroProgressSimulation", CodeletActivation(1.7), "MarginalUtilityOfNextStep", CodeletActivation(1.7),

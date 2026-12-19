@@ -1,0 +1,20 @@
+spec_version: 2
+prompt_id: run_goal_review
+contract_version: "1"
+blocks:
+  review: |
+    Read the actual goal and the final eligible evidence in its own time and scope. Informal speech, humor and close paraphrases can fully accomplish a conversational goal. For a world action, an intention or an earlier success cannot prove this attempt finished. Progress and lack of coverage are meaningful answers. Grade a harmless nuance info or warning. Reserve error for a concrete material miss, critical for a clear severe failure.
+params: {}
+selection: {}
+sources:
+  rules: {from: {kind: authorized_records, pool: rules}, order: {by: contract}}
+  context: {from: {kind: authorized_records, pool: context}, order: {by: contract}}
+  evidence: {from: {kind: authorized_records, pool: evidence}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.review }}"}, {reuse: global, text: "{{ source.rules }}"}]}
+  - protocol: {source: context}
+  - protocol: {source: evidence}
+budget: {input_max_tokens: 30000, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

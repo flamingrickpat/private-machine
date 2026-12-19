@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from pm.constants import CODELET_BASE_ACTIVATION, CODELET_COOLDOWN_TICKS
+from pm.constants import CODELET_BASE_ACTIVATION
 from pm.records.base import RecordBase
 from pm.records.mental_state import FullMentalState, create_empty_ms_vector
 from pm.records.workspace import ShardKey
@@ -175,8 +175,9 @@ class CodeletRuntimeState(BaseModel):
     ``activation`` is the stored activation that the next activation score
     starts from. ``base_activation`` is the long-term base-level activation.
     It rises when a percept of the codelet enters a workspace shard.
-    ``cooldown_ticks`` is the number of ticks after a run in which the codelet
-    has a lower score. ``last_fired_tick`` is None until the first run.
+    ``recent_use`` averages executions over main cycles. A checkpoint that
+    predates usage tracking starts with no accumulated fatigue.
+    ``last_fired_tick`` is None until the first run.
     ``last_percept_ids`` holds the record ids of the percepts of the last run.
     ``precursor_ids`` holds the record ids of percepts from upstream pathway
     codelets (port of ``precursor_dict``). The CSM view of this codelet
@@ -186,14 +187,11 @@ class CodeletRuntimeState(BaseModel):
     name: str = ""
     activation: float = 0.0
     base_activation: float = CODELET_BASE_ACTIVATION
-    cooldown_ticks: int = CODELET_COOLDOWN_TICKS
+    recent_use: float = Field(default=0.0, ge=0.0, le=1.0)
     last_fired_tick: int | None = None
     total_runs: int = 0
     last_percept_ids: list[int] = Field(default_factory=list)
     precursor_ids: list[int] = Field(default_factory=list)
-    # ALPHA RUN ONLY: the last selector rating, for ALPHA_MAX_RATING_STEP.
-    # Remove it with the ALPHA block in pm.constants.
-    last_rating: float | None = None
 
     def rekey(self, mapping: dict[int, int]) -> None:
         """Replace pending percept ids by record ids. See ``SituationalModel.rekey``."""

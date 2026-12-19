@@ -111,7 +111,7 @@ The actual model boundary also propagated a cancellation request before inferenc
 Reproduce the live harness check:
 
 ```powershell
-uv run --locked python -m dev.work_items.k002.actor_immersion --evidence .runtime/actor-review-new
+uv run --locked python -m dev.work_items.alpha.k002.actor_immersion --evidence .runtime/actor-review-new
 ```
 
 The focused deterministic command passed 16 checks:

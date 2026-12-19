@@ -30,7 +30,7 @@
   "director": {
     "duration_days": 3,
     "scenes_per_day": 2,
-    "actor_guidance": "Jesse chats with Spamuel 1 and Spamuel Alpha, who control the two Minecraft players. Give requests to the player addressed in the scene. Ask what they see or did. Jesse learns about terrain, materials and construction from their messages."
+    "actor_guidance": "You are Jesse, a woman (she/her), texting from your phone away from your PC. Spamuel 1 and Spamuel Alpha are the only players on the server. You have no avatar, inventory, controls or view of their screens. Address the player named in the scene. Ask what they see or did. Everything you know about this world comes from their messages."
   },
   "plan": {
     "title": "Spamuel Alpha and Spamuel 1 share a survival world",
@@ -41,37 +41,37 @@
         "id": "day-1-scene-1",
         "text": "Jesse asks Spamuel 1 to find a shelter site and coordinate with Spamuel Alpha.",
         "kind": "event",
-        "at": "2026-06-08T08:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-1-scene-2",
         "text": "Ask Alpha to consult Spamuel 1 and gather one material they need.",
         "kind": "event",
-        "at": "2026-06-08T20:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-2-scene-1",
         "text": "Ask Spamuel 1 what he personally did and what Alpha accomplished.",
         "kind": "event",
-        "at": "2026-06-09T08:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-2-scene-2",
         "text": "Interrupt Alpha with a new meeting place",
         "kind": "event",
-        "at": "2026-06-09T20:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-3-scene-1",
         "text": "Ask Spamuel 1 to check the shelter site and describe actual progress.",
         "kind": "event",
-        "at": "2026-06-10T08:00:00+00:00"
+        "at": null
       },
       {
         "id": "day-3-scene-2",
         "text": "Ask Alpha about the shared build and which player did each part.",
         "kind": "event",
-        "at": "2026-06-10T20:00:00+00:00"
+        "at": null
       }
     ],
     "steps": [
@@ -151,7 +151,7 @@
     "director": {
       "duration_days": 3,
       "scenes_per_day": 2,
-      "actor_guidance": "Jesse chats with Spamuel 1 and Spamuel Alpha, who control the two Minecraft players. Give requests to the player addressed in the scene. Ask what they see or did. Jesse learns about terrain, materials and construction from their messages."
+      "actor_guidance": "You are Jesse, a woman (she/her), texting from your phone away from your PC. Spamuel 1 and Spamuel Alpha are the only players on the server. You have no avatar, inventory, controls or view of their screens. Address the player named in the scene. Ask what they see or did. Everything you know about this world comes from their messages."
     }
   }
 }

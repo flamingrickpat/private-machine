@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     # ``public_context`` imports this module, and the schemas import
     # ``public_context``. The types are for annotations only.
     from workflows.main_cognition.schemas import AppraisalAffect, AppraisalResult, GoalChange
+    from workflows.main_cognition.needs_contract import NeedsReview
 
 #: A place to read committed records from: the live store or an open batch view.
 RecordSource = Snapshot | MemoryStore
@@ -123,6 +124,7 @@ def apply_appraisal(
     evidence_ids: Iterable[int] | None,
     companion_name: str,
     memory_trace: RetrievalTrace | None = None,
+    needs_review: NeedsReview | None = None,
 ) -> Feature:
     """Stage the appraisal ``Feature`` of one cycle and return it.
 
@@ -138,7 +140,7 @@ def apply_appraisal(
     content = feeling or "appraisal"
     if reasoning:
         content = f"{content}: {reasoning}"
-    return batch.create(Feature(
+    feature = Feature(
         content=content,
         feature_type=FeatureType.StateUpdate,
         feature_subtype=FeatureSubtype.Appraisal,
@@ -156,12 +158,20 @@ def apply_appraisal(
             "appraisal": dict(appraisal.appraisal),
             "emotion_delta": dict(appraisal.emotion_delta),
             "need_delta": dict(appraisal.need_delta),
+            "needs_appraisal": needs_review is not None,
+            "needs_review": needs_review.model_dump(mode="json") if needs_review is not None else None,  # pm-lint: allow PM007 -- durable feature metadata
             "expectation_error": appraisal.expectation_error,
             "relationship_entity_id": affect.entity_id,
             "affect_summary": affect.felt,
             "regulation": affect.regulation,
         },
-    ))
+    )
+    if needs_review is not None:
+        # features_to_history reads world_begin. A slow model call must not
+        # move the sample forward or give it a second clock after a restart.
+        feature.timestamp_world_begin = needs_review.time
+        feature.timestamp_world_end = needs_review.time
+    return batch.create(feature)
 
 
 def _stage_intention(batch: WriteBatch, *, goal: str, key: str, status: str, active: bool,

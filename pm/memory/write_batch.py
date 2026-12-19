@@ -7,6 +7,7 @@ host API, not an unrestricted tool grant. Role-scoped write tools belong to W3.
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 
 from threading import Event
 from collections import ChainMap
@@ -15,6 +16,7 @@ from pm.memory.membership import RecordMembership
 from typing import TYPE_CHECKING, Any
 
 from pm.records.cycle_state import CycleState
+from pm.records.enums import FeatureType
 from pm.records.global_workspace import GwtTurnRecord
 from pm.records.memory_records import Entity, Feature
 from pm.records.base import RecordBase
@@ -22,6 +24,7 @@ from pm.records.base import get_causal_datetime, get_real_datetime
 from pm.records.lineage import RecordLineage
 from pm.memory.snapshot import GhostCancelled, Snapshot
 from pm.memory.dependencies import SourceDependency
+from pm.memory.causal import SubTick, SubTickIndex
 
 if TYPE_CHECKING:
     from pm.memory.store import MemoryStore
@@ -37,6 +40,9 @@ class WriteBatch:
         self._snapshot = snapshot
         self._historical_links: dict[int, RecordBase] = {}
         self.tick_id = tick_id
+        self._main_at_open = ghost.current_main_tick_id
+        self._subtick_basis: int | None = None
+        self._subtick_origin: int | None = None
         self.cancel = cancel
         self.thread_name = thread_name
         self.embed = embed
@@ -73,6 +79,60 @@ class WriteBatch:
         if self._closed or (self.cancel is not None and self.cancel.is_set()):
             raise GhostCancelled("The Ghost batch is closed or cancelled.")
 
+    def start_subtick(self, main_tick: int) -> None:
+        """Count an independent selection or private step against its frozen main state."""
+        self.check_cancelled()
+        if self._subtick_origin is not None or self._subtick_basis is not None:
+            raise ValueError("A batch can belong to only one auxiliary turn.")
+        if main_tick:
+            turn = self._snapshot.gwt_turns.get(main_tick)
+            if turn is None or turn.slot_id != "main":
+                raise ValueError(f"Auxiliary work requires a visible main basis, got tick {main_tick}.")
+        self._subtick_basis = main_tick
+
+    def continue_subtick(self, source_id: int) -> None:
+        """Project one accepted choice or thought without consuming a second turn."""
+        self.check_cancelled()
+        if self._subtick_origin is not None or self._subtick_basis is not None:
+            raise ValueError("A batch can belong to only one auxiliary turn.")
+        if source_id not in self._snapshot.revisions:
+            raise ValueError(f"Unknown auxiliary source {source_id}.")
+        self._subtick_origin = source_id
+        self._input_ids.add(source_id)
+
+    def assign_subtick(self, positions: SubTickIndex) -> SubTick | None:
+        """Stamp records once the store has serialized competing commits.
+
+        GWT identities stay unique. Only actual auxiliary turns advance
+        their basis counter. A delayed auxiliary step can arrive during a
+        different main tick. It never advances that tick's counter.
+        """
+        basis = self._subtick_basis
+        source_id = self._subtick_origin
+        if self._gwt is not None and self._gwt.slot_id == "main":
+            if basis is not None or source_id is not None:
+                raise ValueError("Main appraisal cannot be an auxiliary turn.")
+            return None
+        if not self._new and basis is None and source_id is None:
+            return None
+        step: SubTick | None = None
+        if basis is not None:
+            if not self._new:
+                raise ValueError("An auxiliary turn requires a new record.")
+            previous = positions.by_basis.get(basis, 0)
+            step = SubTick(basis_tick=basis, number=previous + 1)
+        elif source_id is not None:
+            # Legacy actions and graph steps predate the retained basis.
+            step = positions.by_source.get(source_id)
+        logical_tick = step.basis_tick if step is not None else self._main_at_open
+        if logical_tick is None:
+            logical_tick = self.tick_id
+        ordinal = step.number if step is not None else positions.by_basis.get(logical_tick, 0)
+        for record in self._new.values():
+            record.basis_tick_id = logical_tick if logical_tick != record.tick_id else None
+            record.sub_tick_id = ordinal
+        return step
+
     def view(self, visible_ids: Iterable[int] | None = None) -> Snapshot:
         """Read staged heads, optionally restricted to an explicit identity grant.
 
@@ -92,7 +152,10 @@ class WriteBatch:
         allowed = set(records) | set(history)
         gwt = {tick: raw for tick, raw in self._snapshot._gwt.items() if set(raw.knoxel_ids).issubset(allowed)}
         revisions = {key: revision for key, revision in self._snapshot.revisions.items() if key in records or key in history}
-        return Snapshot(records, gwt, revisions, self._snapshot.embedding_index, self._snapshot.commit_ids, history)
+        # Retain the captured producer order. Staged membership invalidates
+        # the original entity and feature indexes.
+        return replace(self._snapshot, _records=records, _gwt=gwt, revisions=revisions,  # pm-lint: allow PM005 -- snapshot indexes by tick and record ID
+                       historical_records=history, entity_ids=None, feature_ids=None)
 
     def create[T: RecordBase](self, knoxel: T) -> T:
         self.check_cancelled()
@@ -107,7 +170,8 @@ class WriteBatch:
         if record.tick_id == -1:
             record.tick_id = self.tick_id
         if isinstance(record, Feature) and not record.entity_id and record.override_source:
-            entity_id = self._snapshot.entity_id_for_content(record.override_source)
+            entity_id = self._snapshot.entity_id_for_content(
+                record.override_source, include_aliases=record.feature_type == FeatureType.Dialogue)
             if entity_id is not None:
                 record.entity_id = entity_id
         record._owner = self._ghost
@@ -147,6 +211,8 @@ class WriteBatch:
         self._superseded.add(previous_id)
         knoxel.id = -1
         knoxel.tick_id = self.tick_id
+        knoxel.basis_tick_id = None
+        knoxel.sub_tick_id = 0
         knoxel.supersedes_id = previous_id
         # The successor starts now. Its predecessor retains the original dates.
         knoxel.timestamp_creation = get_real_datetime()

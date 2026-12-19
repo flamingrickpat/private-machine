@@ -19,13 +19,13 @@ from pm.records.cycle_state import CycleState
 from pm.records.global_workspace import GwtTurnRecord
 from pm.records.memory_records import Feature
 from pm.records.mental_state import FullMentalState
-from tests.unit.workflows.inner_thought.test_inquiry_displacement import DisplacementFixture, forbidden_stage
+from tests.unit.workflows.inner_thought.test_inquiry_displacement import DisplacementFixture
 from workflows.cognitive_control.attention import captured_private_focus
 from workflows.focus_management.host import MentalOutcome, unfinished_notice
 from workflows.inner_thought.expectations import open_expectation
 from workflows.inner_thought.graph_execution import run_graph_opportunity
 from workflows.inner_thought.graph_host import (
-    STALE_OUTCOME_KEY, FrozenProjectionPayload, PrivateInquiryOwner, active_inquiry, attach_inner_projection, displaced_inquiries,
+    STALE_OUTCOME_KEY, FrozenProjectionPayload, PrivateCommitOwner, PrivateInquiryOwner, active_inquiry, attach_inner_projection, displaced_inquiries,
     parked_inquiries, pending_findings,
 )
 from workflows.inner_thought.graph_outcomes import attach_graph_outcome, capture_graph_outcome
@@ -59,7 +59,7 @@ class OutdatedInquiryTests(DisplacementFixture):
         working = self.working()
         self.replace_source()
         result = run_graph_opportunity(InnerRequest(), owner=self.owner, grant=self.observer_grant(),
-            run_stage=forbidden_stage, mental_state=FullMentalState(), control_generation=0, pending_input_ids=(),
+            run_stage=self.stages, mental_state=FullMentalState(), control_generation=0, pending_input_ids=(),
             focus=captured_private_focus(self.store.snapshot(capture=False), self.now))
         self.assertEqual(result.summary, "No private opportunity requires nomination.")
         restored = MemoryStore.load(self.path)
@@ -181,7 +181,7 @@ class StaleProjectionTests(DisplacementFixture):
 
         restored = MemoryStore.load(self.path)
         history = inquiry_history(restored.snapshot(capture=False), selected.receipt.state.episode_id)
-        owner = PrivateInquiryOwner(restored, commit=restored.commit, cancel=Event(), limits=self.limits)
+        owner = PrivateInquiryOwner(restored, commit_owner=PrivateCommitOwner(restored, None, 0), cancel=Event(), limits=self.limits)
         owner.ensure_inner_turn(history[-1])
         turns = [turn for turn in restored.gwt_turns.values() if turn.slot_id == "inner" and operation_id in turn.knoxel_ids]
         self.assertEqual(len(turns), 1)

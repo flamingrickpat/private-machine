@@ -1,6 +1,4 @@
-"""Retain action ids from captured real cycles."""
-import json
-from pathlib import Path
+"""Resolve action dependencies within a single cycle."""
 import unittest
 
 from workflows.main_cognition.dispatch import resolve_same_cycle
@@ -9,10 +7,12 @@ from workflows.main_cognition.schemas import ActionDispatch
 
 
 class ActionDependencyTests(unittest.TestCase):
-    def test_real_model_workflow_labels_resolve_to_parent_action_ids(self):
-        capture = json.loads(Path("test_data/captures/alpha/action-workflow-dependencies.json").read_text(encoding="utf-8"))
-        dispatches = [ActionDispatch.model_validate({**item, "action_id": stable_action_id(ActionDispatch.model_validate(item), index)})
-                      for index, item in enumerate(capture["actions"])]
+    def test_workflow_labels_resolve_to_parent_action_ids(self):
+        task = ActionDispatch(action_id="", action_type="ToolCall", workflow_name="local_task", content="Write a note.")
+        reply = ActionDispatch(action_id="", action_type="Reply", workflow_name="dialogue_assistant",
+                               content="Report the result.", depends_on=["local_task"])
+        dispatches = [item.model_copy(update={"action_id": stable_action_id(item, index)})
+                      for index, item in enumerate((task, reply))]
         resolved = resolve_same_cycle(dispatches)
         self.assertEqual([item.status for item in resolved], ["dispatched", "dispatched"])
         self.assertEqual(resolved[1].depends_on, [resolved[0].action_id])

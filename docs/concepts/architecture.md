@@ -47,5 +47,5 @@ flowchart LR
     C["Profiler spans and chat"] --> D
 ```
 
-Use the [overnight Spamuel recording](../workflows/spamuel-baseline.md) to see
+Use the [Spamuel inspection guide](../workflows/inspect-spamuel.md) to see
 how a visible reply connects to prompts and workflow decisions.

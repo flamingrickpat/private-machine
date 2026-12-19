@@ -38,7 +38,7 @@ No conversation receives feedback from a reviewer.
 
 Quality takes priority over minimizing calls. A difficult task does not need one large prompt.
 Review panels already use small criterion groups. Each group receives the original admissible evidence, not another group's judgment.
-`dev/work_items/a18b/constants.py` sets the 30,000-token input limit for Jesse, reviewers, and quotation proofreaders.
+`dev/work_items/alpha/a18b/constants.py` sets the 30,000-token input limit for Jesse, reviewers, and quotation proofreaders.
 The current runner does not silently split or truncate conversation history.
 If a future trajectory exceeds that limit, add explicit scene windows and coverage rules before acceptance.
 A window-level pass cannot establish an unseen cross-scene consequence.

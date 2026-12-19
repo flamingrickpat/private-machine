@@ -1,5 +1,6 @@
 """Append local connection details without interleaving concurrent simulation writers."""
 from datetime import datetime
+from pathlib import Path
 import socket
 import time
 
@@ -7,8 +8,7 @@ from pm.host.durable_files import ProcessLock
 from pm.paths import REPO_ROOT
 
 
-def append_current(message: str) -> None:
-    root = REPO_ROOT / ".runtime"
+def append_current(message: str, root: Path = REPO_ROOT / ".runtime") -> None:
     lock = ProcessLock(root / "current.lock").acquire(wait=True)
     try:
         stamp = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -25,7 +25,7 @@ def append_current(message: str) -> None:
         lock.close()
 
 
-def log_web_address(port: int) -> None:
+def log_web_address(port: int, root: Path = REPO_ROOT / ".runtime") -> None:
     host = socket.gethostname()
     append_current(f"Simulation workspace ready. [Home network](http://{socket.gethostbyname(host)}:{port}/) "
-                   f"· [This PC](http://127.0.0.1:{port}/) · [Hostname](http://{host}:{port}/)")
+                   f"· [This PC](http://127.0.0.1:{port}/) · [Hostname](http://{host}:{port}/)", root)

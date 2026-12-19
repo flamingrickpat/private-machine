@@ -7,6 +7,8 @@ Neither response bodies nor credentials appear in transport error messages.
 
 Chat responses use a per-prompt response sequence. Seeds are random and do
 not affect cache keys. A cache hit does not establish endpoint readiness.
+Busy SQLite transactions retry locally, including commit failures. A response
+already received stays with its original call throughout storage retries.
 
 :func:`wait_until_ready` extends the same endless wait to the readiness and
 tokenizer probes that do not go through :class:`JsonClient`.
@@ -14,29 +16,37 @@ tokenizer probes that do not go through :class:`JsonClient`.
 from __future__ import annotations
 
 import asyncio
-import secrets
 import json
-import sqlite3
-from contextlib import closing
-import sys
 import logging
+import secrets
+import sqlite3
+import sys
 from collections.abc import Awaitable
+from contextlib import closing, nullcontext
 from pathlib import Path
 from threading import Event
 from typing import TypeVar
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import JsonValue, TypeAdapter, BaseModel, ValidationError
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
-from pm.llm.config import Connection
-from pm.llm.prompt_log import ConversationCache, conversation_cache
 from pm.llm.cache import completion_hash
+from pm.llm.call_receipt import CallReceipt, PromptWriteWait
+from pm.llm.compiler_exchange import HttpExchange, StudyPostBudget
+from pm.llm.concurrency import AdmissionRequest, connection_admission
+from pm.llm.config import Connection
 from pm.llm.prompt_images import store_prompt_images
-from pm.llm.concurrency import connection_admission
+from pm.llm.prompt_log import ConversationCache, conversation_cache
+from pm.utils.llm_validation import format_error
 
 #: A value returned by one awaited endpoint operation.
 T = TypeVar("T")
+
+
+def transient_status(method: str, status: int) -> bool:
+    """Retry a timed-out catalog read. Never expand timeout retries to potentially billed generations."""
+    return (method == "GET" and status == 408) or status == 429 or status >= 500
 
 
 class ModelError(RuntimeError):
@@ -189,11 +199,45 @@ class EndpointRetry:
         if self.cancel is not None and self.cancel.is_set():
             raise asyncio.CancelledError
         self.attempts += 1
-        reason = str(error) if isinstance(error, ModelError) else "The connection failed."
+        reason = format_error(error) if isinstance(error, ModelError) else "The connection failed."
         logging.getLogger(__name__).warning("Endpoint wait label=%s attempt=%s reason=%s", self.label, self.attempts, reason)
         print(f"{self.label} is not ready: {reason} Retrying in {self.delay_seconds:g} seconds "
               f"(attempt {self.attempts}; until cancellation).", file=sys.stderr)
         await cancellable(asyncio.sleep(self.delay_seconds), self.cancel)
+
+
+async def prepare_prompt(database: Path, request_hash: str, payload: JsonValue, cancel: Event | None) -> bytes | None:
+    """Serialize a prompt lookup and its first insertion, including any associated media."""
+    wait = PromptWriteWait("preparing prompt", cancel)
+    while True:
+        try:
+            with closing(sqlite3.connect(database, timeout=0)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("CREATE TABLE IF NOT EXISTS prompts(hash TEXT PRIMARY KEY, request TEXT NOT NULL, completion BLOB)")
+                row = db.execute("SELECT completion FROM prompts WHERE hash=?", (request_hash,)).fetchone()
+                if row is not None:
+                    return row[0]
+                db.execute("CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY, content BLOB NOT NULL)")
+                stored = store_prompt_images(db, payload)
+                request = json.dumps(stored, ensure_ascii=False, separators=(",", ":"))  # pm-lint: allow PM007 -- SQLite wire request JSON
+                db.execute("INSERT INTO prompts(hash,request) VALUES (?,?)", (request_hash, request))
+            return None
+        except sqlite3.OperationalError as error:
+            await wait.wait(error)
+
+
+async def save_completion(database: Path, request_hash: str, response: bytes, cancel: Event | None) -> None:
+    """Retry only the local update, after rollback and close, even when commit itself was busy."""
+    wait = PromptWriteWait("saving completion", cancel)
+    while True:
+        try:
+            with closing(sqlite3.connect(database, timeout=0)) as db, db:
+                result = db.execute("UPDATE prompts SET completion=? WHERE hash=?", (response, request_hash))
+                if result.rowcount != 1:
+                    raise RuntimeError(f"Missing prompt for completed request {request_hash}.")
+            return
+        except sqlite3.OperationalError as error:
+            await wait.wait(error)
 
 
 class JsonClient:
@@ -208,17 +252,21 @@ class JsonClient:
                  transient_retries: int | None = None, retry_delay_seconds: float = 30) -> None:
         self.connection = connection
         self.live_test = live_test
-        self.transient_retries = 0 if live_test and transient_retries is None else transient_retries
+        if transient_retries is None:
+            transient_retries = 0 if live_test else connection.io.transient_retries
+        self.transient_retries = transient_retries
         if self.transient_retries is not None and self.transient_retries < 0:
             raise ValueError("transient_retries must be nonnegative or None for unlimited waits.")
         self.retry_delay_seconds = retry_delay_seconds
         self.request_count = 0
+        self.study_budget: StudyPostBudget | None = None
         self.cache_hits = 0
         self.database: Path | None = None
         self.conversation = ConversationCache()
 
     async def request(self, method: str, route: str, *, payload: dict[str, JsonValue] | None = None,
-                      cancel: Event | None = None, fresh_sample: bool = False) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- provider response JSON
+                      cancel: Event | None = None, fresh_sample: bool = False,
+                      exchange: HttpExchange | None = None, admission: AdmissionRequest | None = None) -> dict[str, JsonValue]:  # pm-lint: allow PM004 -- provider response JSON
         """Wait through temporary failures until recovery or cancellation.
 
         Production waits have no retry quota. An explicit transient_retries
@@ -239,49 +287,82 @@ class JsonClient:
         request_hash: str | None = None
         chat = method == "POST" and route == "chat/completions"
         cached_chat = chat and self.connection.io.completion_cache and not self.live_test and not fresh_sample
-        if chat:
-            payload = {**(payload or {}), "seed": secrets.randbelow(2**31)}
+        if chat and exchange is None:
+            payload = dict(payload or {})
+            if "seed" not in payload:
+                payload["seed"] = secrets.randbelow(2**31)
+            routing = self.connection.chat_routing
+            if routing is not None:
+                routing.apply(payload)  # pm-lint: allow PM005 -- OpenRouter chat body before hashing and transport
+        if exchange is not None:
+            if not chat or not fresh_sample:
+                raise ValueError("A compiled exchange requires a fresh chat request.")
+            headers["Content-Type"] = "application/json"
             if urlsplit(self.connection.base_url).hostname == "openrouter.ai":
-                if self.connection.provider is not None:
-                    payload["provider"] = {"only": [self.connection.provider], "allow_fallbacks": False}
+                headers["X-OpenRouter-Cache"] = "false"
         # The read timeout includes time queued inside a local inference server.
-        async with httpx.AsyncClient(timeout=httpx.Timeout(self.connection.request_timeout_seconds, connect=10.0)) as client:
+        receipt = CallReceipt(self.database if chat else None, self.connection.model,
+                              exchange.attempt_id if exchange is not None else None, cancel=cancel)
+        async with receipt, httpx.AsyncClient(timeout=httpx.Timeout(self.connection.request_timeout_seconds, connect=10.0)) as client:
             retries = 0
             while True:
                 if cancel is not None and cancel.is_set():
                     raise asyncio.CancelledError
                 failure = None
+                study_reservation: str | None = None
                 try:
-                    if chat:
-                        async with connection_admission(self.connection).slot(cancel):
+                    model_request = chat or method == "POST" and route in ("embeddings", "rerank", "../alpha/decisions")
+                    ticket = exchange.admission if exchange is not None else admission
+                    capacity = connection_admission(self.connection).slot(cancel, ticket) if model_request else nullcontext()
+                    async with capacity:
+                        if chat:
                             if request_hash is None and self.database is not None:
                                 assert payload is not None
                                 request_hash = completion_hash(self.connection.base_url, payload)
-                                self.database.parent.mkdir(parents=True, exist_ok=True)
-                                with closing(sqlite3.connect(self.database)) as db, db:
-                                    db.execute("create table if not exists prompts(hash text primary key, request text not null, completion blob)")
-                                    row = db.execute("select completion from prompts where hash=?", (request_hash,)).fetchone()
-                                    if row is None:
-                                        db.execute("create table if not exists media(id text primary key, content blob not null)")
-                                        stored = store_prompt_images(db, payload)
-                                        db.execute("insert or ignore into prompts(hash,request) values (?,?)",
-                                                   (request_hash, json.dumps(stored, ensure_ascii=False, separators=(",", ":"))))
-                                    conversation = conversation_cache() or self.conversation
-                                    previous_hash = conversation.previous_hash
-                                    conversation.previous_hash = request_hash
-                                    if cached_chat and previous_hash != request_hash and row is not None:
-                                        content, = row
-                                        if content is not None:
-                                            self.cache_hits += 1
-                                            return TypeAdapter(dict[str, JsonValue]).validate_json(content)
+                                receipt.request_hash = request_hash
+                                content = await prepare_prompt(self.database, request_hash, payload, cancel)  # pm-lint: allow PM005 -- exact HTTP wire payload
+                                conversation = conversation_cache() or self.conversation
+                                previous_hash = conversation.previous_hash
+                                conversation.previous_hash = request_hash
+                                if cached_chat and previous_hash != request_hash and content is not None:
+                                    self.cache_hits += 1
+                                    receipt.cached = True
+                                    receipt.response = content
+                                    return TypeAdapter(dict[str, JsonValue]).validate_json(content)
+                            if self.study_budget is not None and exchange is None:
+                                study_reservation = self.study_budget.reserve(route, None)
+                            if exchange is None:
+                                self.request_count += 1
+                                response = await cancellable(client.request(method, f"{self.connection.base_url}/{route}",
+                                                                            headers=headers, json=payload), cancel)  # pm-lint: allow PM005 -- httpx wire headers and body
+                            else:
+                                exchange.begin_post()
+                                self.request_count += 1
+                                try:
+                                    response = await cancellable(client.request(method, f"{self.connection.base_url}/{route}",
+                                        headers=headers, content=exchange.body.encode("utf-8")), cancel)  # pm-lint: allow PM005 -- httpx wire headers
+                                except (httpx.TransportError, asyncio.CancelledError) as error:
+                                    exchange.finish_post(None, None, type(error).__name__, None)
+                                    raise
+                                cache_status = response.headers.get("X-OpenRouter-Cache-Status")
+                                exchange.finish_post(response.status_code, cache_status, None,
+                                                     response.content if response.is_success else None)
+                                if cache_status and cache_status.upper() == "HIT":
+                                    raise ModelError("The provider returned a cached generation for a fresh request.")
+                        else:
+                            if method == "POST" and self.study_budget is not None:
+                                study_reservation = self.study_budget.reserve(route, None)
                             self.request_count += 1
                             response = await cancellable(client.request(method, f"{self.connection.base_url}/{route}",
                                                                          headers=headers, json=payload), cancel)
-                    else:
-                        self.request_count += 1
-                        response = await cancellable(client.request(method, f"{self.connection.base_url}/{route}",
-                                                                     headers=headers, json=payload), cancel)
+                    if study_reservation is not None and self.study_budget is not None:
+                        if response.is_success:
+                            self.study_budget.settle(study_reservation, response.content)
+                        else:
+                            self.study_budget.uncertain(study_reservation)
                 except httpx.TransportError:
+                    if study_reservation is not None and self.study_budget is not None:
+                        self.study_budget.uncertain(study_reservation)
                     # A transport failure is retryable: the request may never
                     # have reached the model, and the wait has no quota.
                     failure = "Model connection failed. Check the endpoint."
@@ -299,7 +380,7 @@ class JsonClient:
                                 f"The model rejected the rendered prompt as too large (HTTP {response.status_code}).")
                     if rejected_message_protocol(response):
                         raise ModelError("The model rejected the message protocol. Inspect the tool-call transcript.")
-                    if response.status_code == 429 or response.status_code >= 500:
+                    if transient_status(method, response.status_code):
                         failure = f"Model service returned HTTP {response.status_code}."
                     elif not response.is_success:
                         raise ModelRequestRejected(f"Model request rejected ({http_failure_reason(response)}).",
@@ -317,8 +398,8 @@ class JsonClient:
                         if provider_error is not None:
                             raise provider_error
                         if request_hash is not None and self.database is not None:
-                            with closing(sqlite3.connect(self.database)) as db, db:
-                                db.execute("update prompts set completion=? where hash=?", (response.content, request_hash))
+                            receipt.response = response.content
+                            await save_completion(self.database, request_hash, response.content, cancel)
                         return TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_python(data)
                 # Exhaustion is only reachable through an explicit diagnostic
                 # bound. Production keeps the same request until cancellation.

@@ -238,13 +238,13 @@ A rename changes Python identifiers only.
 
 - Definition: the read-only view, built for each main cycle, of what the companion did since its last accepted cycle: each action with its delivery status, the intention versions that held when it was chosen and how those goals stand now, the expectations it opened, and the fast-path exchanges that set accepted guidance aside.
 - Owner: `workflows/main_cognition/interval_review.py`.
-- Relations: the appraise and goals phases read it. Its frontier is `CycleState.interval_reviewed_through`.
+- Relations: appraisal and goals read it. The review tracks the producer sequence and pending speech actions.
 - Not: a summary or a memory record. It writes nothing.
 
 ### review frontier
 
-- Definition: the highest record id that the last accepted main cycle's interval review read (`CycleState.interval_reviewed_through`). The next review reads only higher ids.
-- Relations: an accepted cycle moves it; a refused cycle does not.
+- Definition: the latest producer transaction visible to the last accepted main review (`CycleState.interval_reviewed_sequence`). A writer can reserve an earlier record ID and commit it later. The review also checks pending actions for a final delivery outcome.
+- Relations: only an accepted cycle advances this boundary. Story uses `interval_reviewed_through` as its historical record anchor.
 
 ### observed evidence
 
@@ -293,13 +293,13 @@ A rename changes Python identifiers only.
 
 ### finding
 
-- Definition: one advisory observation that the agentic speech review reports for a draft reply, with a kind, an exact quote, and a short reason. A finding never blocks a reply. A chosen lie, a tease, an exaggeration, and a metaphor are never findings.
+- The [publication gate](../subsystems/story-speech.md#agentic-review) records the exact passage behind a confirmed intervention. Two distinct factual concerns in a measured Minecraft reply retain separate quotes. The host supplies private direction for a new attempt.
 - Owner: `workflows/public_speech/speech_review.py`.
 - Old names: violation, weighted hallucination.
 
 ### false task result
 
-- Definition: a reply that says a task, tool, file, or game action was done or succeeded when no task result shows it. It is the only hard block of the agentic review.
+- A confirmed contradiction or unsupported result about the world, a task or a tool. A speaker switch or broken voice can require a rewrite without setting this flag.
 - Owner: `workflows.public_speech.speech_review.is_blocked`.
 
 ### private ontology

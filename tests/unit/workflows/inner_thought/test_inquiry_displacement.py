@@ -23,10 +23,15 @@ from threading import Event
 import time
 import unittest
 
-from pydantic import JsonValue, ValidationError
+from pydantic import ValidationError
 
 from pm import vclock
 from pm.bus.bus import BusSystem
+from pm.constants import CYCLE_RETRY_DELAY_SECONDS, CYCLE_RETRY_MAX_DELAY_SECONDS
+from pm.context_render.prompt import RenderSettings
+from pm.llm.activation import ModelActivation
+from pm.llm.config import Connection
+from pm.llm.stage_model import LazyStageModel
 from pm.memory.snapshot import GhostCancelled, GhostConflict
 from pm.memory.store import MemoryStore
 from pm.memory.write_batch import WriteBatch
@@ -41,11 +46,11 @@ from workflows.cognitive_control.attention import captured_private_focus, valida
 from workflows.cognitive_control.host import CognitiveControl
 from workflows.cognitive_control.schemas import ControlConfig
 from workflows.inner_thought.graph_execution import (
-    DisplacedCandidate, GraphThoughtRequest, displaced_candidate, graph_thought_instruction, graph_thought_request,
+    DisplacedCandidate, GraphThoughtRequest, InquiryRetry, displaced_candidate, graph_thought_instruction, graph_thought_request,
     run_graph_opportunity, validate_graph_step,
 )
 from workflows.inner_thought.graph_host import (
-    PrivateInquiryOwner, active_inquiry, displaced_inquiries, parked_inquiries,
+    PrivateCommitOwner, PrivateInquiryOwner, active_inquiry, displaced_inquiries, parked_inquiries,
 )
 from workflows.inner_thought.inquiry import (
     DISPLACED_REASON, InquiryRecord, inquiry_history, inquiry_origin, stage_attention, stage_attention_outcome,
@@ -57,6 +62,8 @@ from workflows.main_cognition.schemas import TriageItem, TriageResult
 from workflows.public_speech.public_context import source_fingerprint
 from workflows.public_speech.user_input import UserInputProxy
 from workflows.inner_thought.pipeline import ModelProposalError
+from workflows.inner_thought.stage_runner import PrivateStageRunner
+from workflows.inner_thought.stages.thought.rendering import render_graph_thought
 from workflows.inner_thought.request_views import PrivateInspection
 from workflows.reflection.experiments import context as reflection_context
 from workflows.inner_thought.schemas import (
@@ -64,11 +71,6 @@ from workflows.inner_thought.schemas import (
     PrivateAttentionContext, RetainedOfferSelection, ThoughtAttentionDecision, ThoughtAttentionReceipt,
     ThoughtJudgments, ThoughtNomination, ThoughtRelation,
 )
-
-
-def forbidden_stage(name: str, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
-    """Fail the check if a displacement alone reaches any child model stage."""
-    raise AssertionError(f"Displacement must not call the {name} stage.")
 
 
 class DisplacementFixture(unittest.TestCase):
@@ -97,12 +99,15 @@ class DisplacementFixture(unittest.TestCase):
         self.judgments: ThoughtJudgments = ThoughtJudgments(interestingness=0.6, character_relevance=0.6,
             plausibility=0.3, consequence=0.4, desirability=0.4, action_suitability=0.2,
             reason="An unfinished sketch leaves a question, not an observed motive.")
-        self.owner: PrivateInquiryOwner = PrivateInquiryOwner(self.store, commit=self.commit, cancel=Event(),
-                                                              limits=self.limits)
-
-    def commit(self, batch: WriteBatch) -> None:
-        """Use actual durable production acceptance; the owner marks its own recovery roots."""
-        self.store.commit(batch)
+        self.owner: PrivateInquiryOwner = PrivateInquiryOwner(self.store,
+            commit_owner=PrivateCommitOwner(self.store, None, 0), cancel=Event(), limits=self.limits)
+        # A displacement with no nominations must finish before any child can be called.
+        self.stage_root: Path = self.path.parent / "stages"
+        model = LazyStageModel(Connection(base_url="http://127.0.0.1:8080/v1", model="qwen"),
+                               ModelActivation(self.path.parent / "model.db"))
+        cancelled = Event()
+        cancelled.set()
+        self.stages: PrivateStageRunner = PrivateStageRunner(model, self.stage_root, cancelled, Event())
 
     def commit_root(self, batch: WriteBatch) -> None:
         """Persist an append-only test input as a clean recovery root."""
@@ -164,7 +169,7 @@ class DisplacementFixture(unittest.TestCase):
         """Ask which displaced question this opportunity offers; one waiting question needs no embedding."""
         return displaced_candidate(self.owner, observer_entity_id=self.observer.id, grant=grant,
             request=InnerRequest(), mental_state=FullMentalState(), selection_seed="test-opportunity",
-            embed_texts=None)
+            memory_access=None)
 
     def only_candidate(self, displaced: InquiryRecord) -> RetainedOfferSelection:
         """State the offer receipt of a question that waited alone."""
@@ -421,6 +426,27 @@ class InquiryDisplacementTests(DisplacementFixture):
         with self.assertRaisesRegex(GhostConflict, "already holds an active episode"):
             self.admit(closed)
 
+    def test_rejection_delays_only_the_same_parent_and_keeps_accepted_work(self) -> None:
+        working = self.working()
+        retry = InquiryRetry()
+        now = time.monotonic()
+        retry.reject(working.record.id, self.grant, "Use only selected evidence.", now)
+        self.assertEqual(retry.delay, CYCLE_RETRY_DELAY_SECONDS)
+        self.assertFalse(retry.matches(working.record.id, self.capture(self.new_epoch)))
+        self.assertFalse(retry.matches(working.record.id + 1, self.grant))
+        for attempt in range(12):
+            retry.reject(working.record.id, self.grant, f"Last diagnostic {attempt}", now)
+        self.assertEqual(retry.delay, CYCLE_RETRY_MAX_DELAY_SECONDS)
+        self.assertEqual(retry.feedback, "Last diagnostic 11")
+        result = run_graph_opportunity(InnerRequest(), owner=self.owner, grant=self.grant,
+            run_stage=self.stages, mental_state=FullMentalState(), control_generation=0, pending_input_ids=(),
+            focus=captured_private_focus(self.store.snapshot(capture=False), self.now), retry=retry)
+        self.assertIn("will retry", result.summary)
+        self.assertFalse(self.stage_root.exists())
+        active = active_inquiry(self.store.snapshot(capture=False), observer_entity_id=self.observer.id)
+        assert active is not None
+        self.assertEqual(active.receipt, working.receipt)
+
     def test_only_an_operation_that_reads_evidence_receives_it(self) -> None:
         working = self.working()
         view = self.store.snapshot(capture=False)
@@ -447,7 +473,18 @@ class InquiryDisplacementTests(DisplacementFixture):
             self.assertIn(heading, graph_thought_instruction(request))
         reflected = request_for("reflection_review")
         self.assertIsNone(reflected.inspection_evidence)
-        self.assertIn("Both explanations remain possible.", reflected.reflection_evidence or "")
+        self.assertIn("Both explanations remain possible.", str(reflected.reflection_evidence))
+        assert reflected.reflection_evidence is not None
+        reflected_ids = {source.record_id for source in reflected.reflection_evidence.sources}
+        self.assertIn(self.source.id, reflected_ids)
+        settings = RenderSettings(context_window=32000, input_fraction=0.8, reserved_output_tokens=4096)
+        rendered = render_graph_thought(reflected, settings)
+        self.assertTrue(reflected_ids.issubset(rendered.visible_source_ids))
+        self.assertIn("Reflection record:", rendered.raw_text)
+        self.assertIn(f"progress.compared_node_ids: {sorted(working.receipt.state.node_ids)}", rendered.raw_text)
+        self.assertIn("The sketch remains unfinished.", rendered.raw_text)
+        encoded = reflected.model_dump_json()  # pm-lint: allow PM007 -- child kernel request serialization
+        self.assertEqual(GraphThoughtRequest.model_validate_json(encoded), reflected)
 
     def test_earlier_nodes_are_private_history_and_never_relation_targets(self) -> None:
         working = self.working()
@@ -520,8 +557,9 @@ class InquiryDisplacementTests(DisplacementFixture):
     def test_an_opportunity_closes_stale_work_durably_without_a_model_call(self) -> None:
         working = self.working()
         result = run_graph_opportunity(InnerRequest(), owner=self.owner, grant=self.capture(self.new_epoch),
-            run_stage=forbidden_stage, mental_state=FullMentalState(), control_generation=0, pending_input_ids=(),
+            run_stage=self.stages, mental_state=FullMentalState(), control_generation=0, pending_input_ids=(),
             focus=captured_private_focus(self.store.snapshot(capture=False), self.now))
+        self.assertFalse(self.stage_root.exists())
         self.assertEqual(result.summary, "No private opportunity requires nomination.")
         restored = MemoryStore.load(self.path)
         view = restored.snapshot(capture=False)
@@ -548,9 +586,7 @@ class ControlDisplacementTests(DisplacementFixture):
         #: The control generation the current private opportunity captured.
         self.captured_generation: int = self.control.generation
 
-    def commit(self, batch: WriteBatch) -> None:
-        """Accept private work only through the real control fence, as the private host does."""
-        self.control.commit_private(batch, self.captured_generation)
+        self.owner.commit_owner = PrivateCommitOwner(self.store, self.control, self.captured_generation)
 
     def assess_critical(self, text: str) -> int:
         """Commit real input and supply its Critical classification at the control boundary."""
@@ -593,9 +629,11 @@ class ControlDisplacementTests(DisplacementFixture):
         self.assertGreater(self.new_epoch, self.old_epoch)
         # The next private opportunity captures the current authority.
         self.captured_generation = self.control.generation
+        self.owner.commit_owner = PrivateCommitOwner(self.store, self.control, self.captured_generation)
         result = run_graph_opportunity(InnerRequest(), owner=self.owner, grant=self.capture(self.new_epoch),
-            run_stage=forbidden_stage, mental_state=FullMentalState(), control_generation=self.captured_generation,
+            run_stage=self.stages, mental_state=FullMentalState(), control_generation=self.captured_generation,
             pending_input_ids=(), focus=captured_private_focus(self.store.snapshot(capture=False), self.now))
+        self.assertFalse(self.stage_root.exists())
         self.assertEqual(result.summary, "No private opportunity requires nomination.")
         view = self.store.snapshot(capture=False)
         self.assertIsNone(active_inquiry(view, observer_entity_id=self.observer.id))

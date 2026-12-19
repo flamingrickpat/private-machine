@@ -46,7 +46,7 @@ def _git_revision() -> str:
 
 class ConversationAcceptanceTests(unittest.TestCase):
     def setUp(self) -> None:
-        default = "config.local.yaml" if Path("config.local.yaml").is_file() else "config.example.yaml"
+        default = "config.local.yaml" if Path("config.local.yaml").is_file() else "config.yaml.example"
         self.config = load_config(OperatingSystem.environment.get("PM_MODEL_CONFIG", default))
         self.owner = ModelActivation()
         self.connection = resolve_connection(self.config)
@@ -118,12 +118,13 @@ class ConversationAcceptanceTests(unittest.TestCase):
         }
         _save(EVIDENCE_ROOT / "summary.json", generation_fields)
         if evaluate:
-            summary = conv.run_evaluation(
+            graded = conv.run_evaluation(
                 EVIDENCE_ROOT,
                 config=self.config,
                 owner=self.owner,
                 selected=[result.name for result in results],
             )
+            summary = graded.model_dump(mode="json", exclude_unset=True)
         else:
             summary = {**generation_fields, "evaluated": False}
             _save(EVIDENCE_ROOT / "summary.json", summary)

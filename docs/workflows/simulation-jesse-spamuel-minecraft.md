@@ -1,6 +1,10 @@
-# Jesse and Spamuel in Minecraft
+# Spamuel plays Minecraft while Jesse texts him
 
-See how Spamuel connects Jesse’s requests with events in the shared world.
+Spamuel is the only player on the server. Jesse (she/her) is away from her PC
+and texts him from her phone. She can suggest a shelter site or ask what he
+sees, but she has no avatar, inventory or view of his screen. She learns about
+the world through his messages. If Spamuel spots a tree in a screenshot,
+Jesse can ask about it once he mentions it in chat.
 
 Use PowerShell in the `private-machine` folder. First [install the Minecraft
 mods and MCP](simulation-minecraft-server.md). Those steps create
@@ -9,14 +13,20 @@ mods and MCP](simulation-minecraft-server.md). Those steps create
 ## Configure your models
 
 ```powershell
-if (-not (Test-Path config.yaml)) { Copy-Item config.example.yaml config.yaml }
+if (-not (Test-Path config.yaml)) { Copy-Item config.yaml.example config.yaml }
 notepad config.yaml
 ```
 
 Set the chat and embedding endpoints in `config.yaml`. See [model configuration](../models.md).
-The example simulation requires a capped OpenRouter key. For local inference, set
-`require_capped_openrouter_key: false` in `config_simulation.yaml`.
-Leave `base_checkpoint: null` to start from the synthetic Spamuel canon.
+In `config_simulation.yaml`, set `base_checkpoint: null` to start from the
+[synthetic Spamuel canon][simulation.simulation_launcher.prepare_seed].
+Preflight stops if a configured checkpoint path points to a missing file.
+
+The default plan covers six scenes over three story days. For ongoing play,
+set `open_ended_minecraft: true` in the same file. The launcher keeps Jesse’s
+opening request and the [run engine][simulation.engine.RunEngine.minecraft_player_turn]
+schedules another chat check-in every 30 minutes of story time. She can also
+respond to Spamuel between check-ins.
 
 ## Start the simulation
 
@@ -34,3 +44,8 @@ The last command starts a new world and connects Spamuel to it.
 Keep the terminal open. Use a new run ID for a fresh run.
 Find transcripts and traces under `.runtime/simulation/runs/first-jesse-spamuel-minecraft/`.
 Open the [simulation workspace](simulation-workspace.md) to inspect them.
+
+To check Jesse’s perspective, compare `parameters/plan.json` with the
+[actor’s draft and review](../subsystems/simulation.md) in
+`attempts/<number>/actor-cases/<id>/`. The plan holds her role in
+`director.actor_guidance`. Each draft records the conversation she could use.

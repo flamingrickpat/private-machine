@@ -12,6 +12,7 @@ See ``workflows/inner_thought/host.py`` for the loop overview.
 """
 from __future__ import annotations
 
+from pm.utils.llm_validation import format_error
 from pm.llm.generation import GenerationSettings
 
 from dataclasses import dataclass
@@ -97,7 +98,8 @@ def render_integration(request: IntegrationEnvelope, prompts: IntegrationPrompts
             citable_source_ids=", ".join(str(key) for key in perspective.citable_source_ids), existing_claims=claims)
     return select_private_evidence(PrivatePromptInput("private integration",
         prompts.system_prompt.format(companion_name=request.request.companion_name), required,
-        private_source_blocks(request.request, required_ids=frozenset(pinned)), correction), settings)
+        private_source_blocks(request.request, required_ids=frozenset(pinned)), correction,
+        frame_id=request.request.main_frame.frame_id, outcome=request.graph_outcome_rules), settings)
 
 
 def run(context: RoleContext) -> PrivateRoleResult:
@@ -111,10 +113,9 @@ def run(context: RoleContext) -> PrivateRoleResult:
     while True:
         render_input = IntegrationRenderInput(request, prompts, correction)
         rendered = render_integration(request, prompts, settings, correction)
-        raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
-        known = {item.record_id for item in rendered.evidence if item.included}
-        if request.request.main_frame.frame_id is not None:
-            known.add(request.request.main_frame.frame_id)
+        raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct,
+            enable_thinking=False, fresh_sample=bool(correction)))
+        known = set(rendered.visible_source_ids)
         quote_ids = {item.record_id for item in rendered.evidence if item.included and item.reason != "source excerpt"}
         source_texts = {item.knoxel_id: item.text for item in request.request.candidates if item.knoxel_id in quote_ids}
         try:
@@ -126,7 +127,7 @@ def run(context: RoleContext) -> PrivateRoleResult:
                 validate_graph_outcome_rules(result, request.graph_outcome_rules, known)
         except (ValidationError, JsonOutputError, ValueError) as error:
             attempt += 1
-            correction = str(error)
+            correction = format_error(error)
             context.runtime.environment.write_text(f"scratch/integration-rejected-{attempt:03}.txt", raw + "\n" + correction)
             continue
         break

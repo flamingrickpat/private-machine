@@ -23,7 +23,7 @@ class LiveReconsolidationImportTests(unittest.TestCase):
             "import-resume-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:8])
         output.mkdir(parents=True)
         print(f"Import resume evidence in {output}", flush=True)
-        config_path = OperatingSystem.environment.get("PM_TEST_MODEL_CONFIG", str(root / "config.example.yaml"))
+        config_path = OperatingSystem.environment.get("PM_TEST_MODEL_CONFIG", str(root / "config.yaml.example"))
         config = live_model_config(Path(config_path), output)
         home = CharacterHome(output / "character")
         card = output / "card.md"
@@ -61,6 +61,6 @@ class LiveReconsolidationImportTests(unittest.TestCase):
             record = reopened.get_knoxel_by_id(record_id)
             self.assertIsNotNone(record)
             assert record is not None
-            self.assertTrue(record.embedding)
+            self.assertTrue(reopened.stored_vector(record_id))
         with self.assertRaisesRegex(ValueError, "already imported"):
             import_chat(home, csv, str(config), now=now)

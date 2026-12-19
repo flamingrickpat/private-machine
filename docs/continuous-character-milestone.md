@@ -8,7 +8,7 @@
 Beta includes this specification and directly related implementation work.
 The name identifies the development scope. It does not assert that the target is complete.
 The preserved pre-beta baseline is Git tag `alpha-baseline-20261109` at commit `2b17cf8`.
-The implementation plan is `dev/work_items/beta.md` in the repository.
+The implementation plan is `dev/work_items/beta/beta.md` in the repository.
 Later work can use the milestone name gamma after its scope is defined.
 
 **Owner clarification, 2026-11-05:** Critical triage can require blocking full reconsideration before dialogue resumes.

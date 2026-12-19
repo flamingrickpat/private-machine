@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from itertools import chain
 import math
@@ -24,11 +25,12 @@ from pydantic import BaseModel, ConfigDict
 
 from pm import vclock
 from pm.memory.references import referenced_ids
+from pm.memory.entity_history import ENTITY_CONTEXT_RECEIPT, EntityContextProposal, read_entity_receipt
 from pm.memory.cluster_membership import ClusterMembership, cluster_source_links, episode_participant_ids, is_episode_cluster
 from pm.memory.evidence import memory_kind as memory_kind, evidence_role as evidence_role
 from pm.records.base import RecordBase
 from pm.records.memory_records import DeclarativeFactRecord, Entity, Feature, MemoryClusterRecord, Narrative, SemanticRecord, Stimulus
-from pm.records.enums import ClusterType
+from pm.records.enums import ClusterType, FeatureType, SourceKind
 from pm.records.cognitive_records import Intention, BeliefRecord, ExpectationRecord, OntologyBindingRecord
 from pm.memory.evidence import EvidenceItem, EvidenceScoreComponents
 from pm.records.graph_records import GraphNode, GraphEdge, ConceptNode
@@ -96,14 +98,17 @@ def record_text(raw: RecordBase) -> str:
     return "\n".join(dict.fromkeys(text for text in fields if text))
 
 
-def episode_search_text(view: Snapshot, cluster: MemoryClusterRecord, frontier: tuple[int, int] | None) -> str:
+def episode_search_text(view: Snapshot, cluster: MemoryClusterRecord, frontier: tuple[int, int] | None,
+                        *, through_sequence: int | None = None) -> str:
     """Index a shared episode under visible participant identities, including their aliases."""
     terms = [record_text(cluster)]
     for participant_id in episode_participant_ids(cluster):
         participant = view.get_knoxel_by_id(participant_id)
         if not isinstance(participant, Entity) or participant.scope != cluster.scope:
             continue
-        if frontier is not None and (participant.tick_id, participant.sub_tick_id) > frontier:
+        if through_sequence is not None and view.commit_order(participant.id).sequence > through_sequence:
+            continue
+        if frontier is not None and participant.is_beyond_frontier(frontier[0], frontier[1]):
             continue
         terms.append(participant.content)
         terms.extend(participant.aliases)
@@ -118,12 +123,15 @@ class ScopedRecords(NamedTuple):
 
 
 def scoped_records(view: Snapshot, *, frontier: tuple[int, int] | None = None,
+                   through_sequence: int | None = None,
                    scopes: set[tuple[int, str]] | None = None,
                    record_types: Iterable[str] = MEMORY_TYPES) -> ScopedRecords:
     """Filter before indexing. A scope contains a reality ID and a frame name.
 
     Linked summaries are eligible only when every original record is visible
     and within the frontier. This prevents a summary from exposing hidden data.
+    Main recall ends at the entire transaction containing the newest stimulus.
+    Logical tick limits remain available for explicit tool grants.
     """
     # A current claim cites prior occurrences. Their canonical back-pointers
     # still name the exact version published with each occurrence. Historical
@@ -133,9 +141,9 @@ def scoped_records(view: Snapshot, *, frontier: tuple[int, int] | None = None,
     eligible: dict[int, RecordBase] = {}  # pm-lint: allow PM004 -- visible source records keyed by knoxel ID
     rejected: dict[int, str] = {}  # pm-lint: allow PM004 -- exclusion reason by knoxel ID
     for key, raw in chain(view.all_knoxels.items(), view.historical_records.items()):
-        position = (raw.tick_id, raw.sub_tick_id)
         scope = raw.scope
-        if frontier is not None and position > frontier:
+        if ((through_sequence is not None and view.commit_order(key).sequence > through_sequence)
+                or (frontier is not None and raw.is_beyond_frontier(frontier[0], frontier[1]))):
             rejected[key] = "beyond_frontier"
         elif scopes is not None and (scope.reality_id, scope.frame.value) not in scopes:
             rejected[key] = "different_scope"
@@ -202,6 +210,16 @@ class CandidateMetadata(BaseModel):
 
 def evidence_sources(view: Snapshot, raw: RecordBase) -> set[int]:
     """Resolve evidence through canonical claims without treating an entire episode as support for one fact."""
+    return _walk_evidence(view, raw, None)
+
+
+def _walk_evidence(view: Snapshot, raw: RecordBase,
+                   direct_links: dict[int, set[int]] | None) -> set[int]:  # pm-lint: allow PM004 -- outgoing record IDs by knoxel in one filter pass
+    """Event recall can reuse direct links across overlapping paths in one frozen view.
+
+    Every root keeps its own visited set and citations. Each traversal still reads
+    its sources through the snapshot, including historical records.
+    """
     membership = ClusterMembership.from_snapshot(view)
     source_ids: set[int] = set()
     visited = {raw.id}
@@ -220,10 +238,12 @@ def evidence_sources(view: Snapshot, raw: RecordBase) -> set[int]:
                 # cast of participants cannot substantiate this specific fact.
                 source_ids.add(current.source_cluster_id)
             continue
-        if isinstance(current, SemanticRecord):
-            links = set(current.source_knoxel_ids)
+        if direct_links is not None and current.id in direct_links:
+            links = direct_links[current.id]
         else:
-            links = referenced_ids(current)
+            links = set(current.source_knoxel_ids) if isinstance(current, SemanticRecord) else referenced_ids(current)
+            if direct_links is not None:
+                direct_links[current.id] = links
         for source_id in links - visited:
             visited.add(source_id)
             source_ids.add(source_id)
@@ -300,12 +320,19 @@ class RetrievalQueryRewrite(BaseModel):
     evidence_use: Literal["event", "utterance", "general"] = "general"
     status: str = "rewritten"
 
+    def for_input(self, original: str) -> RetrievalQueryRewrite:
+        """Use the original text if the rewriter found no search terms."""
+        if self.query.strip():
+            return self
+        return RetrievalQueryRewrite(query=original, evidence_use=self.evidence_use, status="original")
+
 
 class RetrievalTrace(BaseModel):
     requested_method: str
     effective_method: str
     query: str
     frontier: tuple[int, int] | None
+    through_sequence: int | None = None
     scopes: tuple[tuple[int, str], ...] | None
     coverage: RetrievalCoverage
     semantic: RetrievalSemantic
@@ -316,7 +343,14 @@ class RetrievalTrace(BaseModel):
     original_query: str = ""
     query_rewrite: RetrievalQueryRewrite | None = None
     speech_only_excluded_ids: tuple[int, ...] = ()
+    current_event_ids: tuple[int, ...] = ()
+    preferred_source_ids: tuple[int, ...] = ()
+    fitted_ids: tuple[int, ...] = ()
     context_selected_ids: tuple[int, ...] = ()
+    retained_ids: tuple[int, ...] = ()
+    pruned_ids: tuple[int, ...] = ()
+    goal_context_ids: tuple[int, ...] = ()
+    activated_goals: tuple[str, ...] = ()
 
 
 class RetrievalResult(BaseModel):
@@ -324,12 +358,104 @@ class RetrievalResult(BaseModel):
     trace: RetrievalTrace
 
 
+@dataclass(frozen=True, slots=True)
+class RecallPolicy:
+    """Additional restrictions of a cognition cycle, independent of direct search."""
+
+    current_event_ids: frozenset[int]
+    observer_entity_id: int | None
+    event_evidence: bool
+    through_sequence: int | None = None
+
+
+@dataclass(slots=True)
+class RecallSources:
+    """Short list of primary evidence from the already authorized record set."""
+
+    preferred: dict[int, str] = field(default_factory=dict[int, str])  # pm-lint: allow PM004 -- reason by record ID
+    corrected: set[int] = field(default_factory=set[int])
+    speech_only: set[int] = field(default_factory=set[int])
+    receipts: dict[int, EntityContextProposal] = field(default_factory=dict[int, EntityContextProposal])  # pm-lint: allow PM004 -- visible family receipts by event ID
+
+    def filter(self, view: Snapshot, scoped: ScopedRecords, policy: RecallPolicy) -> None:
+        """Filter before ranking so every excluded candidate frees its slot."""
+        for key in policy.current_event_ids:
+            if scoped.records.pop(key, None) is not None:
+                scoped.rejected[key] = "current_event"
+        for key, raw in list(scoped.records.items()):
+            if ENTITY_CONTEXT_RECEIPT in raw.metadata:
+                receipt = read_entity_receipt(raw).receipt.proposal
+                if receipt.key.observer_entity_id != policy.observer_entity_id:
+                    scoped.rejected[key] = "different_observer"
+                    del scoped.records[key]
+                else:
+                    self.receipts[key] = receipt
+            elif (isinstance(raw, Feature) and raw.feature_type == FeatureType.Dialogue
+                    and policy.observer_entity_id is not None and raw.entity_id != policy.observer_entity_id
+                    and raw.addressee_entity_id not in {0, policy.observer_entity_id}):
+                scoped.rejected[key] = "different_addressee"
+                del scoped.records[key]
+        if not policy.event_evidence:
+            return
+        roles = {key: evidence_role(view, raw) for key, raw in scoped.records.items()}
+        originals = {key for key, role in roles.items() if role in {"user_report", "runtime_event", "world_observation"}}
+        direct_links: dict[int, set[int]] = {}  # pm-lint: allow PM004 -- outgoing record IDs in this snapshot only
+        for key, role in roles.items():
+            if (role in {"companion_utterance", "intent", "imagined", "interpretation"}
+                    or role == "derived" and originals.isdisjoint(
+                        _walk_evidence(view, scoped.records[key], direct_links))):  # pm-lint: allow PM005 -- direct links keyed by knoxel ID
+                self.speech_only.add(key)
+                scoped.rejected[key] = "speech_only"
+                del scoped.records[key]
+
+    def prefer(self, view: Snapshot, scoped: ScopedRecords, relevant: set[int], ranked: list[int]) -> None:
+        """Pair a matching report with its replacement even when wording changed."""
+        records = scoped.records
+        reports: list[int] = []
+        workflows: list[tuple[datetime, int]] = []
+        claim_sources: dict[str, set[int]] = {}  # pm-lint: allow PM004 -- evidence IDs indexed by immutable claim ID
+        replacements: list[tuple[list[str], set[int]]] = []
+        for key in sorted(self.receipts):
+            proposal = self.receipts[key]
+            for claim in proposal.claims:
+                claim_sources[claim.claim_id] = {item.source.record_id for item in claim.evidence}
+            if proposal.retract_claim_ids:
+                replacements.append((proposal.retract_claim_ids,
+                                     {item.source.record_id for item in proposal.correction_evidence}))
+        for key in ranked:
+            raw = records[key]
+            if key not in relevant or not isinstance(raw, Feature):
+                continue
+            if raw.feature_type == FeatureType.Dialogue and evidence_role(view, raw) == "user_report":
+                reports.append(key)
+            elif (raw.provenance is not None and raw.provenance.source_kind == SourceKind.Workflow
+                    and memory_kind(raw) == "executed_event" and evidence_role(view, raw) == "runtime_event"):
+                workflows.append((raw.timestamp_world_begin, key))
+        corrections: set[int] = set()
+        # Follow chains in publication order, without reading future or hidden
+        # receipts. A retracted source remains visible as a historical report.
+        for targets, sources in replacements:
+            previous = {key for target in targets for key in claim_sources.get(target, ()) if key in records}
+            self.corrected.update(previous)
+            if previous.intersection(relevant) or previous.intersection(corrections) or sources.intersection(relevant):
+                corrections.update(key for key in sources if key in records and evidence_role(view, records[key]) == "user_report")
+        for key in sorted(corrections - self.corrected, reverse=True)[:2]:
+            self.preferred[key] = "correction_source"
+        if workflows:
+            _, latest = max(workflows)
+            self.preferred[latest] = "workflow_outcome"
+        if reports:
+            for key in (reports[0], max(reports)):
+                self.preferred.setdefault(key, "original_report")
+
+
 
 async def retrieve(view: Snapshot, query: str, embeddings: EmbeddingService | None = None, *,
                    frontier: tuple[int, int] | None = None, scopes: set[tuple[int, str]] | None = None,
                    limit: int = 24, cancel: Event | None = None,
                    record_types: Iterable[str] = MEMORY_TYPES,
-                   method: str = "combined", reserve_context: bool = True) -> RetrievalResult:
+                   method: str = "combined", reserve_context: bool = True,
+                   recall: RecallPolicy | None = None) -> RetrievalResult:
     """Rank visible evidence with stored record vectors and lexical terms.
 
     Returns ``matches`` (see :func:`candidate`) and ``trace``: the requested and
@@ -343,7 +469,13 @@ async def retrieve(view: Snapshot, query: str, embeddings: EmbeddingService | No
         raise ValueError("The retrieval limit must be between 1 and 64.")
     if method not in {"lexical", "semantic", "combined"}:
         raise ValueError("Search method must be lexical, semantic, or combined.")
-    records, rejected = scoped_records(view, frontier=frontier, scopes=scopes, record_types=record_types)
+    through_sequence = recall.through_sequence if recall is not None else None
+    scoped = scoped_records(view, frontier=frontier, through_sequence=through_sequence,
+                            scopes=scopes, record_types=record_types)
+    sources = RecallSources()
+    if recall is not None:
+        sources.filter(view, scoped, recall)
+    records, rejected = scoped
     terms = distinctive_terms(query)
     if not reserve_context:
         # Direct queries need short names such as oak, tea, and API.
@@ -353,7 +485,7 @@ async def retrieve(view: Snapshot, query: str, embeddings: EmbeddingService | No
     texts: dict[int, str] = {}  # pm-lint: allow PM004 -- indexed search text by visible knoxel ID
     for key, raw in records.items():
         if isinstance(raw, MemoryClusterRecord) and is_episode_cluster(raw):
-            texts[key] = episode_search_text(view, raw, frontier)
+            texts[key] = episode_search_text(view, raw, frontier, through_sequence=through_sequence)
         else:
             texts[key] = record_text(raw)
     # Inverse document frequency over the visible set, so a term that appears
@@ -367,7 +499,12 @@ async def retrieve(view: Snapshot, query: str, embeddings: EmbeddingService | No
     if method != "lexical" and embeddings is None and not reserve_context:
         semantic_status = RetrievalSemantic(status="unavailable", reason="embedding_service_not_configured", fallback="lexical")
     coverage = RetrievalCoverage(indexed=0, total=len(texts), missing=len(texts))
-    if method != "lexical" and embeddings is not None and texts:
+    if method != "lexical" and not query.strip():
+        # A nonverbal event can have no search text even before rewriting.
+        # Keep the ordinary recent-context selection without an empty POST.
+        semantic_status = RetrievalSemantic(status="disabled", reason="empty_query",
+                                            fallback="lexical_and_recent" if reserve_context else "lexical")
+    elif method != "lexical" and embeddings is not None and texts:
         typed = records
         try:
             ranked = await embeddings.search(excerpt(query, terms, limit=2000), typed,
@@ -409,7 +546,10 @@ async def retrieve(view: Snapshot, query: str, embeddings: EmbeddingService | No
             archive_ids.append(key)
     original_ids = [key for key in archive_ids if evidence_role(view, records[key]) == "user_report"]
     episode_ids = [key for key in archive_ids if records[key].type.value in {"MemoryClusterKnoxel", "CauseEffectKnoxel"}]
-    source_pool = list(dict.fromkeys([*episode_ids[:source_reserve // 2], *original_ids]))[:source_reserve]
+    if recall is not None and reserve_context:
+        sources.prefer(view, scoped, {key for key in ranked_ids if lexical[key]}, ranked_ids)
+        source_reserve = max(source_reserve, min(limit - reserve, len(sources.preferred)))
+    source_pool = list(dict.fromkeys([*sources.preferred, *episode_ids[:source_reserve // 2], *original_ids]))[:source_reserve]
     # Selection order is part of the result: ranked heads first, then the
     # source pool and the recent reserve that keep recall out of a feedback
     # loop, then the remaining ranked IDs to fill the limit.
@@ -422,11 +562,20 @@ async def retrieve(view: Snapshot, query: str, embeddings: EmbeddingService | No
     ]) for key in selected]
     for match in matches:
         key = match.knoxel_id
+        if key in sources.preferred:
+            match.reasons.append(sources.preferred[key])
+        if key in sources.corrected:
+            match.reasons.append("contains_corrected_claim")
+            match.text = "[An assertion in this report was later corrected.] " + match.text
         match.score_components = EvidenceScoreComponents(lexical=lexical[key] / lex_max, semantic=semantic.get(key))
     trace = RetrievalTrace(requested_method=method,
         effective_method=method if semantic_ready or method == "lexical" else "lexical",
-        query=query, frontier=frontier, scopes=tuple(sorted(scopes)) if scopes is not None else None,
+        query=query, frontier=frontier, through_sequence=through_sequence,
+        scopes=tuple(sorted(scopes)) if scopes is not None else None,
         coverage=coverage, semantic=semantic_status, selected_ids=tuple(selected),
+        speech_only_excluded_ids=tuple(sorted(sources.speech_only, reverse=True)[:40]),
+        current_event_ids=tuple(sorted(recall.current_event_ids)) if recall is not None else (),
+        preferred_source_ids=tuple(key for key in sources.preferred if key in selected),
         rejected_counts=dict(Counter(rejected.values())),
         rejected=tuple(RetrievalRejection(id=key, reason=reason) for key, reason in list(rejected.items())[:40]),
         competing=tuple(RetrievalCompetitor(id=key, score=round(scores[key], 6), reason="below_limit")

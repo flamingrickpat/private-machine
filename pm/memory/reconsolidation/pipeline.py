@@ -76,7 +76,8 @@ class ReconsolidationPass:
         self.prompts = prompts or load_prompts()
         self.now = now if now is not None else vclock.utcnow()
         self.cancel = cancel if cancel is not None else Event()
-        self.calls = ModelCalls(complete, cancel=self.cancel)
+        self.calls = ModelCalls(complete, cancel=self.cancel,
+                                retry_exhausted_answers=self.config.retry_exhausted_answers)
         self.progress = progress
         self.report = ReconsolidationReport(run_id=uuid4().hex[:12], forced=force)
         with store.lock:

@@ -26,5 +26,5 @@ The renderer fits the prompt to the serving budget and records evidence selectio
 See [context planning](context-planning.md) and the [triage renderer][workflows.main_cognition.phases.triage.render_triage].
 
 The runtime commits the cycle before releasing action requests.
-Use [the overnight baseline](../workflows/spamuel-baseline.md) to follow a cycle
+Use [the memory debugger](../workflows/inspect-spamuel.md) to follow a cycle
 from its workspace into its workflow and model receipts.

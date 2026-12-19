@@ -1,7 +1,9 @@
 """Act role: run one specialist session for the selected leaf and record its world effects."""
 from __future__ import annotations
+from pm.utils.llm_validation import format_error
 from workflows.minecraft_project.schemas import ProjectPhaseResult
 from workflows.minecraft.runtime import require_minecraft_runtime
+from workflows.minecraft.host import MinecraftContextOwner
 from pm.runs.managed_boundary import BoundaryReadSettings
 
 from dataclasses import replace
@@ -74,6 +76,8 @@ def act(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
     if runtime.managed_boundary is None:
         raise TypeError("Minecraft actor dispatch requires a managed PMWorkflowRuntime.")
     parent_revision = store.state["instruction_revision"]
+    if not isinstance(parent_revision, int):
+        raise TypeError("Project instruction_revision must be an integer.")
     child_boundary = runtime.managed_boundary.for_leaf(LeafBoundarySettings(node.instruction, parent_revision))
     endpoint = require_minecraft_runtime(runtime).minecraft_transport.settings.endpoint
     lease = runtime.body_lease if runtime.body_lease.ownership is not None else MinecraftBodyLease(endpoint, child_id, leases=runtime.minecraft_transport.leases)
@@ -121,7 +125,8 @@ def act(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
     actor_identity.actor_attempt = attempt_id
     payload = MinecraftRequest(mode="actor", goal=node.instruction, instruction=node.instruction, body_id=req.body_id,
         project_intent=decision_intent(context, store), specialist=node.specialist,
-        persona_context=req.persona_context, include_image=req.include_image,
+        persona_context=MinecraftContextOwner("minecraft").refresh(runtime, req.persona_context),
+        include_image=req.include_image,
         acceptance=acceptance, task_reference=actor_identity).model_dump(mode="json")
     runner = WorkflowRunner(ROOT / "workflows/minecraft/minecraft.workflow.md", store.root / "kernel-children", namespace="minecraft_leaf")
     try:
@@ -133,7 +138,7 @@ def act(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
     except (ValidationError, json.JSONDecodeError) as error:
         # Native output is untrusted. Cleanup has finished before invoke raises.
         # Keep the rejected candidate and world calls; never invent missing data.
-        attempt.update(state="invalid", summary=f"{type(error).__name__}: {error}",
+        attempt.update(state="invalid", summary=format_error(error),
                        journal=relative + "/scratch/actor-journal.jsonl")
         store.save()
         return ProjectPhaseResult(status="replan", summary="The native completion contract was rejected. "
@@ -155,12 +160,13 @@ def act(context: RoleContext, store: TreeStore) -> ProjectPhaseResult:
     attempt["progress_digest"] = digest(progress_facts(final))
     store.save()
     from workflows.minecraft.steps import build_world
+    from workflows.minecraft_body.episode_artifact import write_episode_world
     req.goal = store.state["goal"]
     world = build_world(req, {"result": report["final_observation"]}, None, [])
     world["outcome"] = "progress"
     world["episodes"][0].update(goal=node.instruction, outcome="unverified", source_attempt=attempt_id)
     world["episodes"][0]["gameplay"] = report.get("gameplay", {})
-    context.runtime.environment.write_text("outbox/world.yaml", yaml_util.safe_dump(world, allow_unicode=True, sort_keys=False))
+    write_episode_world(context.runtime.environment, world, revision=parent_revision)
     runtime.managed_boundary.milestone(attempt_id, report["summary"], attempt["journal"])
     if not boundary(context, store):
         return ProjectPhaseResult(status="replan", summary="The project changed before actor completion was accepted.")

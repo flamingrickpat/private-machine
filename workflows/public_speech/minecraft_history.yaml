@@ -1,0 +1,5 @@
+﻿# Frozen selection weights. The host owns scope, source frontier and tool provenance.
+records: 6
+returns_per_record: 5
+coverage_weight: 10
+text_weight: 1

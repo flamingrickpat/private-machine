@@ -1,34 +1,4 @@
-/* Light reading surface by default, dark on request. No external fonts,
-   scripts, or styles: the page runs alone, and the CSP allows only its own
-   files. The theme is one attribute on <html>, set by app.js and remembered
-   per browser, because the maintainer reads these pages for a long time. */
-:root {
-  --bg: #f6f7f9;
-  --bg-2: #ffffff;
-  --bg-3: #eceff3;
-  --line: #d3d9e0;
-  --fg: #1b222c;
-  --fg-dim: #64707f;
-  --accent: #1f6f9c;
-  --token: #8a6212;
-  --waste: #b03434;
-  --good: #2c7a44;
-  --violet: #6a4fa3;
-  --mono: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
-}
-html[data-theme="dark"] {
-  --bg: #12151a;
-  --bg-2: #171c23;
-  --bg-3: #1e242d;
-  --line: #2b333f;
-  --fg: #d7dee8;
-  --fg-dim: #8a97a8;
-  --accent: #7fc8f0;
-  --token: #e0b872;
-  --waste: #ef7d7d;
-  --good: #8ed09b;
-  --violet: #9a86c9;
-}
+/* Record detail pages share the memory debugger's workspace palette. */
 * { box-sizing: border-box; }
 body {
   margin: 0; background: var(--bg); color: var(--fg);
@@ -52,7 +22,6 @@ nav { display: flex; gap: 4px; flex-wrap: wrap; }
 }
 #tabs a:hover { color: var(--fg); background: var(--bg-3); }
 #tabs a.active { color: var(--fg); border-color: var(--line); background: var(--bg-3); }
-#theme { margin-left: auto; }
 .crumbs {
   padding: 7px 16px; background: var(--bg-2); border-bottom: 1px solid var(--line);
   font-size: 12px; color: var(--fg-dim); display: flex; gap: 6px; flex-wrap: wrap;

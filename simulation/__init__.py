@@ -19,8 +19,8 @@ Two runtimes live here, and they must not be confused:
   ``participant`` runs one assembled application behind the shared public and
   control APIs; ``client`` owns that subprocess and speaks to it.
 
-Durable run artifacts (``state.json``, ``plan.json``, ``attempts/<n>/``,
-``checkpoints/``, ``actors/``) are the source of truth. Actor profiles remain
+Durable run artifacts (``state.json``, ``parameters/plan.json``, ``attempts/<n>/``,
+``checkpoints/``, ``metadata/actors/``) are the source of truth. Actor profiles remain
 fixed across attempts. Browser views are detached copies.
 Owner feedback is stored beside captured evidence, never inside it.
 
@@ -36,7 +36,7 @@ state; ``engine`` refuses that restore instead of producing mixed evidence.
 director guidance into an editable exact plan. ``analysis`` rates completed
 public conversation through independent evaluator calls and retains citations.
 Rating failure does not rerun or invalidate completed companion execution.
-The server mounts the reusable ``pm.tools.timeline`` debugger on the same origin.
+The Memory debugger tab mounts the character-home inspector on the simulation origin.
 
 Shared invariants: input and routing receipts are durable before delivery; a
 restart resumes from the last coordinated checkpoint; a run that ends without

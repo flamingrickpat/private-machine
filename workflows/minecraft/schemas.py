@@ -18,6 +18,7 @@ class MinecraftRequest(BaseModel):
     schema_version: Literal["pm.minecraft-request.v1"] = "pm.minecraft-request.v1"
     run_id: str = ""
     instruction: str = ""
+    original_request: str = Field(default="", validation_alias="_public_original_request")
     artifact_path: str = ""
     answer: str = ""
     goal: str = ""
@@ -28,13 +29,32 @@ class MinecraftRequest(BaseModel):
     allowed_tools: list[str] = Field(default_factory=list)
     mode: Literal["whole_goal", "actor", "boundary_check"] = "whole_goal"
     specialist: Literal["gatherer", "navigator", "recovery", "builder", "miner"] = "gatherer"
-    persona_context: MinecraftPersona = Field(default_factory=MinecraftPersona)
+    persona_context: MinecraftPersona
     acceptance: ActorAcceptance = Field(default_factory=ActorAcceptance)
     task_reference: DecisionIdentity | None = None
     project_intent: ProjectIntent | None = None
     include_image: bool = True
     wait_for_cancel: bool = False
     wait_for_update: bool = False
+
+
+def render_goal(goal: str, revision: int, original_request: str) -> str:
+    """Disambiguate the delegated action without expanding it or reviving an old order."""
+    if not original_request.strip():
+        return f"Current task (revision {revision})\n{goal}"
+    if revision or original_request.strip() == goal.strip():
+        return f"Current player request (revision {revision})\n{goal}"
+    return (f"Companion's delegated task (revision 0)\n{goal}\n"
+            f"Player's exact wording for this task\n{original_request}\n"
+            "Use the player's wording to resolve ambiguity in the delegation. Keep the requested scope. "
+            "Do not turn a figure of speech into an extra world action or a condition for success.")
+
+
+class PlanningResult(TypedDict):
+    """Kernel transition after preparing a read-only gameplay plan."""
+
+    status: Literal["strategize", "play"]
+    summary: str
 
 
 class BodyRoleResult(TypedDict):

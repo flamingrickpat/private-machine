@@ -16,7 +16,7 @@ The package overview is in ``simulation/__init__.py``.
 from __future__ import annotations
 
 from asyncio import CancelledError
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -34,12 +34,15 @@ from contextlib import closing
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from pm.host.durable_files import ProcessLock, atomic_json, runtime_status
-from pm.memory.checkpoint import read_checkpoint
-from simulation.agents import ActorContext, Agents, StageContext
+from pm.memory.checkpoint import copy_database, read_checkpoint
+from pm.llm.config import load_config
+from simulation.actor_writer import ActorWriterRecipe
+from simulation.agents import ActorContext, Agents, SimulationAgentSettings, StageContext
 from simulation.actors import ActorProfile, ConversationTurn, DeliveryEvidence, identity, load_profile
 from simulation.client import PMProcess
 from pm.memory.store import MemoryStore
-from simulation.evidence import capture_participant
+from simulation.evidence import capture_participant, package_participant
+from simulation.study_archive import ControllerHistory, ControllerSnapshot, IncompleteScene, StudyArchive, StudyProfile
 from simulation.local_world import ServiceReceipt
 
 #: How often virtual time is pushed to the participants. One push per second
@@ -73,7 +76,8 @@ def replied_after(rows: Sequence[Mapping[str, JsonValue]], delivery_id: str, sou
             return True
     return False
 from simulation.personas import fork_home
-from simulation.plans import ActorPacing, ScenarioPlan, SimulationTiming, Step, facts_for_scene
+from simulation.plans import ActorPacing, FactKind, ScenarioPlan, SceneCompletion, SimulationTiming, StageJudgment, Step, facts_for_scene, future_facts
+from simulation.run_files import RunFiles
 from simulation.source import FrozenSource, freeze_source
 from simulation.analysis import AnalysisSettings, analyze_run
 
@@ -84,6 +88,26 @@ class BetweenSceneReply(BaseModel):
     content: str
     delivery_id: str
     output_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class CountedTurn:
+    """Scheduled world time and one-based position of a delivered or pending user input."""
+
+    number: int
+    at: datetime
+
+    @classmethod
+    def schedule(cls, step: Step, run_id: str, delivery_id: str, deliveries: Iterable[DeliveryEvidence]) -> CountedTurn:
+        """A delivered input awaiting its completion receipt retains its original time on retry."""
+        prefix = f"{run_id}:stage:{step.id}:turn:"
+        earlier = 0
+        for row in deliveries:
+            if row.kind == "actor" and row.delivery_id and row.delivery_id.startswith(prefix) and row.delivery_id != delivery_id:
+                earlier += 1
+        if earlier >= step.minimum_turns:
+            raise RuntimeError(f"Scene {step.id} already received {earlier} of {step.minimum_turns} messages.")
+        return cls(earlier + 1, step.at + timedelta(seconds=earlier * step.message_interval_seconds))
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +124,54 @@ class ParticipantSelection:
     id: str
     home: str
     minecraft_mcp_url: str | None = None
+
+
+class PendingActorInput(BaseModel):
+    """Public input persisted before the participant can acknowledge delivery."""
+
+    content: str
+    target: str
+    speaker: str
+    delivery_id: str
+
+
+class StagePosition(BaseModel):
+    """Fields from the controller journal that determine which turn executes next."""
+
+    turn: int
+    step_index: int
+    clock: datetime
+    pending_input: PendingActorInput | None
+    participants: list[ParticipantSelection]
+    timeline: list[DeliveryEvidence]
+
+
+@dataclass(frozen=True, slots=True)
+class StageTransition:
+    """Directive applied after one successful delivery, before the next turn."""
+
+    scene_turns: int
+    new_fact_ids: tuple[str, ...]
+    advance: bool
+    incomplete: IncompleteScene | None
+
+
+def stage_transition(run_id: str, step: Step, deliveries: Sequence[DeliveryEvidence],
+                     delivered_facts: set[str], judgment: StageJudgment) -> StageTransition:
+    """Apply the director's fact and minimum-turn gates without saving or starting another turn."""
+    if judgment.failure:
+        raise RuntimeError(f"Scenario director reported failure: {judgment.failure}")
+    new_facts = tuple(key for key in judgment.supported_fact_ids if key not in delivered_facts)
+    turns = sum(step.owns_delivery(run_id, row) for row in deliveries)
+    missing = tuple(key for key in step.fact_ids if key not in delivered_facts and key not in new_facts)
+    complete = judgment.step_complete and not missing and turns >= step.minimum_turns
+    incomplete = None
+    # Give the actor a focused follow-up after the minimum. Each new fact earns room
+    # to continue. Repeated attempts without new evidence should not crowd out later scenes.
+    if not complete and turns > step.minimum_turns and not new_facts:
+        incomplete = IncompleteScene(scene_id=step.id, turns=turns, missing_fact_ids=missing,
+                                     reason="No new evidence on follow-up. " + judgment.reason)
+    return StageTransition(turns, new_facts, complete, incomplete)
 
 
 def participant_body_endpoint(participant: Mapping[str, JsonValue]) -> str | None:
@@ -127,6 +199,7 @@ class RunEngine:
 
     def __init__(self, root: Path) -> None:
         self.root: Path = root
+        self.files: RunFiles = RunFiles.existing(root)
         self.state_path: Path = root / "state.json"
         self._lock = threading.RLock()
         # The controller document is mutable browser state, not a fixed record:
@@ -134,7 +207,7 @@ class RunEngine:
         self.state: dict[str, JsonValue] = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.time_multiplier: float = SimulationTiming.model_validate(self.state).time_multiplier
         self.actor_pacing: ActorPacing = SimulationTiming.model_validate(self.state).actor_pacing
-        self.plan: ScenarioPlan = ScenarioPlan.model_validate_json((root / "plan.json").read_text(encoding="utf-8"))
+        self.plan: ScenarioPlan = ScenarioPlan.model_validate_json((self.files.parameters / "plan.json").read_bytes())
         self.processes: dict[str, PMProcess] = {}
         self.thread: threading.Thread | None = None
         self.request: threading.Event = threading.Event()
@@ -145,7 +218,7 @@ class RunEngine:
     @classmethod
     def create(cls, root: Path, plan: ScenarioPlan, participants: Sequence[ParticipantSelection],
                edges: Sequence[Mapping[str, str]], config: str, *, time_multiplier: float = 1.0,
-               actor_pacing: ActorPacing = ActorPacing()) -> RunEngine:
+               actor_pacing: ActorPacing = ActorPacing(), profile_capture: bool = False) -> RunEngine:
         """Fork every source home, then publish the new run as ready.
 
         ``participants`` are selections that each name run-local ``id``, the
@@ -182,25 +255,32 @@ class RunEngine:
                 raise ValueError("The scenario speaker must match the selected character's user name.")
             profiles[item.id] = profile
         root.mkdir(parents=True, exist_ok=False)
+        files = RunFiles.create(root)
+        if profile_capture:
+            from simulation.source import SimulationConfigOverrides, copy_simulation_config
+            private_config = files.parameters / "model-config.yaml"
+            copy_simulation_config(Path(config), private_config, SimulationConfigOverrides(profile=True))
+            config = str(private_config)
         prepared: list[dict[str, JsonValue]] = []
         for item in participants:
             home = fork_home(Path(item.home), root / "participants" / item.id)
-            atomic_json(root / "actors" / f"{item.id}.json", profiles[item.id].model_dump(mode="json"))
-            data = read_checkpoint(home.ghost_db)
+            atomic_json(files.metadata / "actors" / f"{item.id}.json", profiles[item.id].model_dump(mode="json"))
+            data = read_checkpoint(home.ghost_db, include_records=False)
             history = data.causal_history
             last = max(history.transactions.values(), key=lambda row: row.sequence, default=None) if history else None
-            cursor = f"{last.sequence}:{len(last.created_ids)}" if last else f"0:{len(data.state.knoxels)}"
+            cursor = f"{last.sequence}:{len(last.created_ids)}" if last else f"0:{len(data.revisions)}"
             prepared.append({"id": item.id, "source_home": item.home, "home": str(home.root.resolve()),
                              "minecraft_mcp_url": item.minecraft_mcp_url,
                              "first_record_id": data.current_knoxel_id + 1, "cursor": cursor})
-        atomic_json(root / "plan.json", plan.model_dump(mode="json"))
-        atomic_json(root / "analysis-settings.json", AnalysisSettings().model_dump(mode="json"))
+        atomic_json(files.parameters / "plan.json", plan.model_dump(mode="json"))
+        atomic_json(files.parameters / "analysis-settings.json", AnalysisSettings().model_dump(mode="json"))
         initial_state: dict[str, JsonValue] = {
             "id": root.name, "title": plan.title, "time_multiplier": timing.time_multiplier,
             "actor_pacing": timing.actor_pacing.model_dump(mode="json"), "status": "ready",
             "created_at": datetime.now(timezone.utc).isoformat(), "config": str(Path(config).resolve()),
             "participants": prepared, "edges": list(edges), "step_index": 0, "turn": 0, "attempt": 0,
             "clock": plan.start_time.isoformat(), "timeline": [], "transit": [], "facts": {},
+            "study_attempts": [], "scene_windows": [], "incomplete_scenes": [],
             "pending_input": None, "reports": [], "failures": []}
         atomic_json(root / "state.json", initial_state)
         engine = cls(root)
@@ -217,7 +297,7 @@ class RunEngine:
             snapshot.parent.mkdir(parents=True, exist_ok=True)
             # Copy the ghost and its clock receipt together, so the baseline
             # snapshot and the timers that resume from it describe one instant.
-            shutil.copyfile(home / "ghost.db", snapshot)
+            copy_database(home / "ghost.db", snapshot)
             clock_path = home / "runtime/clock.json"
             saved = json.loads(clock_path.read_text(encoding="utf-8")) if clock_path.exists() else None
             clock: dict[str, JsonValue] = (
@@ -286,13 +366,13 @@ class RunEngine:
                 self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
                 self._finish_restore()
                 if self.state["status"] == "failed" and len(self.state["participants"]) > 1:
-                    self._refuse_body_restore()
+                    # This local run keeps its Minecraft world at the last saved state.
                     barriers = list((self.root / "attempts").glob("*/coordinated-checkpoint.json"))
                     checkpoint = (max(barriers, key=lambda path: int(path.parent.name)) if barriers
                                   else self.root / "checkpoints/initial.json")
                     self._prepare_restore(checkpoint)
-                if self.state["status"] == "completed":
-                    raise ValueError("Fork a completed run to start a different scenario.")
+                if self.state["status"] in {"completed", "incomplete"}:
+                    raise ValueError("The schedule has ended. Fork a new run or restore an earlier checkpoint.")
             except BaseException:
                 self._run_lock.close()
                 raise
@@ -357,7 +437,7 @@ class RunEngine:
                 # the old ghost or the restored ghost, never a partial file.
                 archive = home / f"ghost.before-restore-{intent['token']}.db"
                 if not archive.exists():
-                    shutil.copyfile(home / "ghost.db", archive)
+                    copy_database(home / "ghost.db", archive)
                 staged = home / f"ghost.restoring-{intent['token']}.tmp"
                 shutil.copyfile(snapshot, staged)
                 staged.replace(home / "ghost.db")
@@ -368,7 +448,7 @@ class RunEngine:
         atomic_json(intent_path, {**intent, "status": "completed"})
 
     def pause(self, *, stop: bool = False) -> None:
-        """Request a boundary after current work finishes. Stop also permits resume.
+        """Pause drains admitted work. Stop interrupts it. Both permit resume.
 
         Any dashboard may read any run, but only the process that runs an
         attempt may pause it. When this process owns no live attempt, the
@@ -504,16 +584,17 @@ class RunEngine:
                 if now < latest.timestamp + timedelta(seconds=latency):
                     continue
                 profile = ActorProfile.model_validate_json(
-                    (self.root / "actors" / f"{target_id}.json").read_text(encoding="utf-8"))
+                    (self.files.metadata / "actors" / f"{target_id}.json").read_text(encoding="utf-8"))
                 context = ActorContext(identity=identity(profile), at=now, minecraft_recipient=self.minecraft_recipient(target_id),
                     scene="Between scheduled events, the companion has sent a message.",
                     intent="React naturally to the latest message in light of the conversation so far.",
-                    current_facts=[fact for fact in self.plan.facts if fact.id in self.state["facts"]],
+                    current_facts=[fact for fact in self.plan.facts
+                                   if fact.kind == FactKind.Commitment and fact.id in self.state["facts"]],
                     conversation=[ConversationTurn(speaker=row.speaker, at=row.timestamp.isoformat(),
                                                   text=row.content) for row in evidence],
                     guidance=self.plan.director.actor_guidance)
                 if agents.wants_to_reply(context):
-                    draft = agents.actor(context, [fact for fact in self.plan.facts if fact.at and fact.at > now],
+                    draft = agents.actor(context, future_facts(self.plan, sum(step.at <= now for step in self.plan.steps)),
                                          profile=profile, home=Path(participant["home"]))
                     reply = BetweenSceneReply(target=target_id, speaker=profile.speaker_name, content=draft.content,
                                               delivery_id=delivery_id, output_id=latest.output_id)
@@ -561,8 +642,33 @@ class RunEngine:
                 return
             time.sleep(ADVANCE_TICK_SECONDS)
 
+    def wait_counted_turn(self, participant: PMProcess, delivery_id: str) -> None:
+        """A reply lets Jesse continue while background cognition finishes independently."""
+        quiet_since: float | None = None
+        while not self.request.is_set():
+            self.collect(route=True)
+            deliveries = TypeAdapter(list[DeliveryEvidence]).validate_python(self.state["timeline"])
+            saw_input = False
+            for row in deliveries:
+                if row.delivery_id == delivery_id:
+                    saw_input = True
+                elif saw_input and row.kind == "speech" and row.source == participant.id:
+                    return
+            if not saw_input:
+                raise RuntimeError(f"Public input {delivery_id} is missing from the simulation ledger.")
+            if participant.state()["idle"]:
+                if quiet_since is None:
+                    quiet_since = time.monotonic()
+                elif time.monotonic() - quiet_since >= .25:
+                    # The normal companion can deliberately finish a turn without speaking.
+                    self.collect(route=False)
+                    return
+            else:
+                quiet_since = None
+            self.request.wait(.25)
+
     def minecraft_player_turn(self, turn: int) -> Step:
-        """Invite each player on entry, then revisit play every half hour of story time."""
+        """Check in by chat every half hour without assigning the human a Minecraft body."""
         openings = self.plan.steps
         opening = openings[turn % len(openings)]
         if turn < len(openings):
@@ -571,10 +677,11 @@ class RunEngine:
                         if row.get("delivery_id") == self.minecraft_turn_id(turn - 1))
         return Step(id=f"free-play-{turn}", at=previous.timestamp + timedelta(minutes=30),
                     target=opening.target, speaker=opening.speaker,
-                    instruction="You are playing Minecraft together. Pick up where your conversation left off.",
-                    actor_intent="Use what the player told you to suggest a concrete next survival goal. "
-                                 "Give work in progress room to finish. Ask what happened if you haven't heard.",
-                    completion="Deliver one player message.")
+                    instruction="Catch up by chat on your companion's Minecraft session. "
+                                "Pick up where your conversation left off.",
+                    actor_intent="Use what your companion told you. You can ask how things went, suggest "
+                                 "a survival goal or talk about your own day. Give ongoing work room to finish.",
+                    completion="Deliver one chat message.")
 
     def minecraft_turn_id(self, turn: int) -> str:
         """Identify an open-play invitation across controller restarts."""
@@ -595,77 +702,126 @@ class RunEngine:
 
     def _stage(self, agents: Agents) -> None:
         """Run one conversational turn and review actual recorded responses."""
-        turn = self.state["turn"]
+        position = StagePosition.model_validate(self.state)
+        turn = position.turn
         if self.plan.open_ended_minecraft:
             step = self.minecraft_player_turn(turn)
             delivery_id = self.minecraft_turn_id(turn)
         else:
-            step = self.plan.steps[self.state["step_index"]]
+            step = self.plan.steps[position.step_index]
             delivery_id = f"{self.root.name}:stage:{step.id}:turn:{turn}"
-        self.advance(step.at, agents)
+        counted: CountedTurn | None = None
+        if step.completion_mode is SceneCompletion.MessageCount:
+            counted = CountedTurn.schedule(step, self.root.name, delivery_id, position.timeline)
+            for participant in self.processes.values():
+                clock = TypeAdapter(datetime).validate_python(participant.state()["clock"])
+                if clock < counted.at:
+                    participant.post("/control/advance-step", {"to": counted.at.isoformat()})  # pm-lint: allow PM005 -- participant HTTP clock control
+            self.collect(route=True)
+            self.state["clock"] = max(position.clock, counted.at).isoformat()
+        else:
+            self.advance(step.at, agents)
         if self.request.is_set():
             return
+        # Open the scene before generating its first actor draft. A rejected
+        # draft has no delivery ID from which to infer the scene afterwards.
+        history = ControllerHistory.model_validate(self.state)
+        if history.enter(self.root.name, step.id, datetime.now(timezone.utc)):
+            self.state.update(history.model_dump(mode="json"))  # pm-lint: allow PM007 -- persist scene identity
+            self.save()
         profile = ActorProfile.model_validate_json(
-            (self.root / "actors" / f"{step.target}.json").read_text(encoding="utf-8"))
+            (self.files.metadata / "actors" / f"{step.target}.json").read_text(encoding="utf-8"))
         conversation: list[ConversationTurn] = []
-        for row in self.state["timeline"]:
-            evidence = DeliveryEvidence.model_validate(row)
+        position = StagePosition.model_validate(self.state)
+        for evidence in position.timeline:
             if evidence.target == step.target or evidence.source == step.target:
                 conversation.append(ConversationTurn(speaker=evidence.speaker,
                     at=evidence.timestamp.isoformat(), text=evidence.content))
-        turn_time = datetime.fromisoformat(self.state["clock"])
+        turn_time = position.clock
+        facts = self.state["facts"]
+        if not isinstance(facts, dict):
+            raise TypeError("The simulation fact ledger must be keyed by fact ID.")
+        delivered_facts = set(facts)
+        guidance = self.plan.director.actor_guidance
+        if step.fact_ids and any(step.owns_delivery(self.root.name, row) for row in position.timeline):
+            if any(key not in delivered_facts for key in step.fact_ids):
+                guidance += (" Pick up any part of the current topic you haven't shared yet in this message. "
+                             "Use the conversation to avoid repeating what you've already said.")
+            else:
+                guidance += (" You've already brought this up. Follow their actual response, add a small "
+                             "development or let the exchange wind down without repeating the request.")
         context = ActorContext(identity=identity(profile), at=turn_time, minecraft_recipient=self.minecraft_recipient(step.target),
             scene=step.instruction, intent=step.actor_intent,
-            current_facts=facts_for_scene(self.plan, step),
-            conversation=conversation, guidance=self.plan.director.actor_guidance)
-        pending = self.state["pending_input"]
+            current_facts=facts_for_scene(self.plan, step, delivered_facts),
+            conversation=conversation, guidance=guidance)
+        pending = position.pending_input
         if pending is None:
             # ActorTurn rejects a blank message inside the call, so the actor is asked again.
-            home = next(Path(item["home"]) for item in self.state["participants"] if item["id"] == step.target)
-            actor = agents.actor(context, [fact for fact in self.plan.facts if fact.at is not None and fact.at > step.at],
+            home = next(Path(item.home) for item in position.participants if item.id == step.target)
+            actor = agents.actor(context, future_facts(self.plan, position.step_index + 1),
                                  profile=profile, home=home)
-            pending = {"content": actor.content, "target": step.target, "speaker": step.speaker,
-                       "delivery_id": delivery_id}
-            self.state["pending_input"] = pending
+            pending = PendingActorInput(content=actor.content, target=step.target, speaker=step.speaker, delivery_id=delivery_id)
+            self.state["pending_input"] = pending.model_dump()  # pm-lint: allow PM007 -- persist delivery before external submission
             self.save()
-        process = self.processes[pending["target"]]
+        process = self.processes[pending.target]
         if self.request.is_set():
             return
-        delivered = process.post("/control/delivery", {"delivery_id": pending["delivery_id"]})
+        delivered = process.post("/control/delivery", {"delivery_id": pending.delivery_id})
         if not delivered["present"]:
-            process.post("/v1/chat/completions", {"messages": [{"role": "user", "content": pending["content"]}],
-                "user": pending["speaker"], "delivery_id": pending["delivery_id"]})
-        if not any(item.get("delivery_id") == pending["delivery_id"] for item in self.state["timeline"]):
-            self.state["timeline"].append({**pending, "kind": "actor", "wall_at": datetime.now(timezone.utc).isoformat(), "timestamp": self.state["clock"]})
+            process.post("/v1/chat/completions", {"messages": [{"role": "user", "content": pending.content}],
+                "user": pending.speaker, "delivery_id": pending.delivery_id})
+        if not any(item.delivery_id == pending.delivery_id for item in position.timeline):
+            journal = self.state["timeline"]
+            if not isinstance(journal, list):
+                raise TypeError("The simulation delivery ledger must be a list.")
+            journal.append({"content": pending.content, "target": pending.target, "speaker": pending.speaker,
+                            "delivery_id": pending.delivery_id, "kind": "actor",
+                            "wall_at": datetime.now(timezone.utc).isoformat(), "timestamp": turn_time.isoformat()})
             self.save()
         if self.plan.open_ended_minecraft:
             # The next advance pumps both public speech routes while gameplay continues.
-            self.state["turn"] += 1
+            history.complete_scene(self.root.name, step.id)
+            self.state.update(history.model_dump(mode="json"))  # pm-lint: allow PM007 -- invitation delivered
+            self.state["turn"] = turn + 1
             self.state["pending_input"] = None
             self.save()
             return
-        self.wait_actor_turn(pending["delivery_id"], step.target)
-        delivered = process.post("/control/delivery", {"delivery_id": pending["delivery_id"]})
+        if counted is not None:
+            self.wait_counted_turn(process, pending.delivery_id)
+        else:
+            self.wait_actor_turn(pending.delivery_id, step.target)
+        if self.request.is_set():
+            return
+        delivered = process.post("/control/delivery", {"delivery_id": pending.delivery_id})
         if not delivered["accepted"]:
             raise RuntimeError("Main cognition did not admit the delivered scenario input.")
-        delivered_facts = set(self.state["facts"])
+        if counted is not None:
+            if counted.number == step.minimum_turns:
+                history.complete_scene(self.root.name, step.id)
+                self.state.update(history.model_dump(mode="json"))  # pm-lint: allow PM007 -- required turns delivered
+                self.state["step_index"] = position.step_index + 1
+            self.state["turn"] = turn + 1
+            self.state["pending_input"] = None
+            self.save()
+            return
+        deliveries = TypeAdapter(list[DeliveryEvidence]).validate_python(self.state["timeline"])
 
-        judgment = agents.judge(StageContext(scenario=self.plan, stage=step,
+        judgment = agents.judge(StageContext(run_id=self.root.name, scenario=self.plan, stage=step,
             companion_name=profile.companion_name,
-            conversation=[DeliveryEvidence.model_validate(row) for row in self.state["timeline"]],
-            delivered_fact_ids=list(self.state["facts"])))
-        if judgment.failure:
-            raise RuntimeError(f"Scenario director reported failure: {judgment.failure}")
-        supported = set(judgment.supported_fact_ids)
-        for fact_id in supported - delivered_facts:
+            conversation=deliveries, delivered_fact_ids=list(facts)))
+        transition = stage_transition(self.root.name, step, deliveries, delivered_facts, judgment)
+        for fact_id in transition.new_fact_ids:
             evidence = judgment.fact_evidence[fact_id]
-            self.state["facts"][fact_id] = {"delivery_id": evidence[0], "delivery_ids": evidence, "reason": judgment.reason}
-        scene_prefix = f"{self.root.name}:stage:{step.id}:turn:"
-        scene_turns = sum(1 for row in self.state["timeline"]
-                          if row.get("kind") == "actor" and row["delivery_id"].startswith(scene_prefix))
-        if judgment.step_complete and set(step.fact_ids).issubset(self.state["facts"]) and scene_turns >= step.minimum_turns:
-            self.state["step_index"] += 1
-        self.state["turn"] += 1
+            facts[fact_id] = {"delivery_id": evidence[0], "delivery_ids": list[JsonValue](evidence), "reason": judgment.reason}
+        if transition.advance:
+            history.complete_scene(self.root.name, step.id)
+        elif transition.incomplete:
+            history.incomplete_scenes.append(transition.incomplete)
+            print(f"Scene {step.id} incomplete after {transition.scene_turns} turns: {transition.incomplete.reason}", flush=True)
+        if transition.advance or transition.incomplete:
+            self.state.update(history.model_dump(mode="json"))  # pm-lint: allow PM007 -- retain actual scene outcome
+            self.state["step_index"] = position.step_index + 1
+        self.state["turn"] = turn + 1
         self.state["pending_input"] = None
         self.save()
 
@@ -677,16 +833,25 @@ class RunEngine:
         replaced only by an explicit pause, stop, or completion, so an unexpected
         exit can never look like a finished scenario.
         """
+        if self._run_lock is None:
+            raise RuntimeError("The simulation controller must own the run lock.")
         with closing(self._run_lock):
-            self.state["attempt"] += 1
-            attempt = self.root / "attempts" / str(self.state["attempt"])
+            number = TypeAdapter(int).validate_python(self.state["attempt"]) + 1
+            self.state["attempt"] = number
+            attempt = self.root / "attempts" / str(number)
             attempt.mkdir(parents=True, exist_ok=False)
             self.state["status"] = "starting"
             self.save()
             outcome: str = "failed"
             source: FrozenSource | None = None
             try:
-                source = freeze_source(attempt / "source", Path(self.state["config"]))
+                history = ControllerHistory.model_validate(self.state)
+                history.start_attempt(self.root, number, datetime.now(timezone.utc))
+                self.state.update(history.model_dump(mode="json"))  # pm-lint: allow PM007 -- controller branch journal
+                self.save()
+                source = freeze_source(attempt / "source", TypeAdapter(Path).validate_python(self.state["config"]))
+                recipe = self.plan.director.actor_writer_recipe or ActorWriterRecipe.load(source.source / "simulation/actor_writer.yaml")
+                StudyProfile.capture(source.revision, load_config(source.config), recipe).save(attempt, source.source)
                 selection = TypeAdapter(ParticipantSelection)
                 for item in self.state["participants"]:
                     participant = selection.validate_python(item)
@@ -698,7 +863,9 @@ class RunEngine:
                     process.listen(item["cursor"])
                 self.state["status"] = "running"
                 self.save()
-                agents = Agents(str(source.config), attempt, cancel=self.request)
+                agent_settings = SimulationAgentSettings(actor_writer_recipe=recipe,
+                    review_recipes=source.source / "simulation/review_recipes")
+                agents = Agents(str(source.config), attempt, cancel=self.request, settings=agent_settings)
                 while not self.request.is_set() and (self.plan.open_ended_minecraft or self.state["step_index"] < len(self.plan.steps)):
                     try:
                         self._stage(agents)
@@ -707,9 +874,11 @@ class RunEngine:
                             raise
                         break
                 outcome = self.requested_status if self.request.is_set() else "completed"
+                if outcome == "completed" and self.state["incomplete_scenes"]:
+                    outcome = "incomplete"
                 if outcome == "completed" and set(self.state["facts"]) != {item.id for item in self.plan.facts}:
                     raise RuntimeError("The scenario ended without every mandatory fact.")
-                self._checkpoint(attempt)
+                self._checkpoint(attempt, stop=outcome == "stopped")
             except BaseException as error:
                 outcome = "failed"
                 self.state["failures"].append({"attempt": self.state["attempt"], "error": repr(error)})
@@ -726,7 +895,7 @@ class RunEngine:
                 self.state["requested_status"] = None
                 self.save()
                 self._report(attempt)
-            settings_path = self.root / "analysis-settings.json"
+            settings_path = self.files.parameters / "analysis-settings.json"
             if self.state["status"] == "completed" and settings_path.exists():
                 settings = AnalysisSettings.model_validate_json(settings_path.read_text(encoding="utf-8"))
                 if settings.automatic:
@@ -738,21 +907,28 @@ class RunEngine:
                         atomic_json(self.root / "analysis-failure.json", {
                             "error": repr(error), "traceback": traceback.format_exc()})
 
-    def _checkpoint(self, attempt: Path) -> None:
+    def _checkpoint(self, attempt: Path, *, stop: bool = False) -> None:
         """Freeze every participant and the transit ledger at one clock barrier.
 
         Every participant is frozen and settled before any snapshot is taken, so
         the stored ghosts, clocks, and controller document describe one instant
         and a restore can resume the whole world without replaying speech.
+        Explicit stop fences and cancels all participants before waiting on
+        any of them. A pause or natural completion keeps its ordinary drain.
         """
+        path = "/control/stop-for-snapshot" if stop else "/control/freeze"
         for process in self.processes.values():
-            process.post("/control/freeze", {})
+            process.post(path, {})  # pm-lint: allow PM005 -- participant HTTP control request
         self.settle()
         snapshots: dict[str, dict[str, JsonValue]] = {}
         for participant in self.state["participants"]:
             process = self.processes[participant["id"]]
             snapshots[participant["id"]] = process.post("/control/snapshot", {"name": f"attempt-{self.state['attempt']}"})
         self.collect(route=False)
+        history = ControllerHistory.model_validate(self.state)
+        history.barrier(datetime.now(timezone.utc))
+        self.state.update(history.model_dump(mode="json"))  # pm-lint: allow PM007 -- close only after all work settles
+        self.save()
         atomic_json(attempt / "coordinated-checkpoint.json", {"clock": self.state["clock"],
             "snapshots": snapshots, "controller": self.view()})
 
@@ -762,12 +938,33 @@ class RunEngine:
         A capture failure downgrades the run to ``failed`` but keeps every other
         participant's evidence, so a partial capture never claims a clean result.
         """
-        captured: dict[str, dict[str, JsonValue]] = {}
-        for item in self.state["participants"]:
+        captured: dict[str, JsonValue] = {}  # pm-lint: allow PM004 -- browser receipts by participant
+        state = ControllerSnapshot.model_validate(self.state)
+        failures = self.state["failures"]
+        if not isinstance(failures, list):
+            raise TypeError("The simulation failure ledger must be a list.")
+        # Publish every study home first. Packaging long histories for the
+        # browser can be slow and must not strand the other participants.
+        for item in state.participants:
             try:
-                captured[item["id"]] = capture_participant(Path(item["home"]), attempt / "evidence" / item["id"], item["first_record_id"])
+                home = self.root / "participants" / item.id
+                destination = attempt / "evidence" / item.id
+                capture_participant(home, destination, state)
+                StudyArchive.publish(self.root, state, item.id, destination)
+                captured[item.id] = {"study_archive": "study-archive.json"}
             except BaseException as error:
-                self.state["failures"].append({"attempt": self.state["attempt"], "capture_error": repr(error)})
+                failures.append({"attempt": state.attempt, "participant": item.id, "capture_error": repr(error)})  # pm-lint: allow PM005 -- failure ledger
+                self.state["status"] = "failed"
+        for item in state.participants:
+            if item.id not in captured:
+                continue
+            try:
+                home = self.root / "participants" / item.id
+                destination = attempt / "evidence" / item.id
+                evidence = package_participant(home, destination, item.first_record_id)
+                captured[item.id] = evidence.model_dump(mode="json")  # pm-lint: allow PM007 -- browser capture receipt
+            except BaseException as error:
+                failures.append({"attempt": state.attempt, "participant": item.id, "package_error": repr(error)})  # pm-lint: allow PM005 -- failure ledger
                 self.state["status"] = "failed"
         report: dict[str, JsonValue] = {
             "schema": "pm.simulation-report.v1", "run": self.view(),

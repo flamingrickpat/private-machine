@@ -1,0 +1,31 @@
+# This profile scores actual replies on isolated copies of the pre-input ghost.
+# Set reviewer to a named compiler_endpoints entry to judge with a separate model.
+reviewer: UnitTestEvaluator
+aspects:
+  - id: immersion
+    weight: 45
+    rubric: >
+      Judge the public reply as Jesse would experience it. A 4 feels like a natural next turn
+      between these two people and follows what just happened. A 2 is coherent but generic or
+      misses an important shift. A 0 is absent when a reply was warranted, breaks the scene,
+      answers a stale situation, or invents the user's actions.
+  - id: character
+    weight: 20
+    rubric: >
+      A 4 conveys Spamuel's specific voice, relationship and knowledge. A 2 gives a plausible
+      reply in a generic voice or leans on repetitive character mannerisms. A 0 contradicts
+      who Spamuel is, how he knows Jesse, or what he can know.
+  - id: memory
+    weight: 10
+    rubric: >
+      A 4 accurately carries forward the relevant facts and preserves attribution in proposed
+      memory. A 2 omits or blurs a useful detail. A 0 introduces a harmful false premise,
+      false attribution or unsupported certainty. An empty set can earn full credit when
+      there is nothing worth remembering. Judge the retained claims, not their number.
+latency:
+  weight: 20
+  # Targets use seconds and measured provider tokens through the public turn.
+  full_credit_at: 120
+tokens:
+  weight: 5
+  full_credit_at: 450000

@@ -10,18 +10,20 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable
+from operator import not_
 from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from pm.memory.snapshot import Snapshot
 from pm.records.base import RecordBase
+from pm.records.enums import ActionType
 from pm.records.media import MEDIA_KEY, metadata_media
-
+from pm.records.memory_records import ActionSchemaRecord
 
 _LIFECYCLE_METADATA_KEYS: frozenset[str] = frozenset({
     "exchange_status", "public_reply_id", "publication_status",
-    "recovery_outcome", "dispatch_status", "execution_status",
+    "recovery_outcome", "dispatch_status", "execution_status", "delivery_check",
 })
 
 
@@ -34,6 +36,34 @@ class SourceDependency(BaseModel):
     revision: int = Field(ge=1, description="Store revision observed when the source was captured.")
     fingerprint: str = Field(min_length=1, description="SHA-256 of source meaning before calculation starts.")
     current_head: bool = Field(description="Whether acceptance requires this exact record to remain a live head.")
+    unbound_tool_purpose: bool = Field(default=False, exclude_if=not_,
+        description="A selected tool purpose recorded before its run ID or outcome was available.")
+
+    def matches(self, record: RecordBase) -> bool:
+        """Compare a source with its original grant, including any existing run identity.
+
+        A managed run acquires a top-level run ID with its first terminal receipt.
+        Only a reader of the previously unbound purpose can ignore that addition.
+        The stored fingerprint still covers the full dispatch request, including
+        nested run references. Readers of an existing binding retain its ID.
+        """
+        if record.id != self.record_id:
+            return False
+        if self.unbound_tool_purpose:
+            if (not self.current_head or not isinstance(record, ActionSchemaRecord)
+                    or record.action_type not in {ActionType.ToolCall, ActionType.ToolCallAndReply}):
+                return False
+            metadata = record.metadata
+            if "run_id" in metadata:
+                run_id = metadata["run_id"]
+                if (not isinstance(run_id, str) or not run_id
+                        or metadata.get("dispatch_status") != "admitted"
+                        or metadata.get("execution_status") not in {"completed", "failed", "cancelled"}):
+                    return False
+                original = metadata.copy()
+                del original["run_id"]
+                record = record.model_copy(update={"metadata": original})  # pm-lint: allow PM005 -- compare against the pre-dispatch grant
+        return source_fingerprint(record) == self.fingerprint
 
 
 #: Record fields that describe when this process handled the record, not what
@@ -128,6 +158,6 @@ def changed_dependencies(view: Snapshot, dependencies: Iterable[SourceDependency
         record_id = dependency.record_id
         current = view.get_knoxel_by_id(record_id)
         lost_authority = dependency.current_head and record_id not in view.all_knoxels
-        if current is None or lost_authority or source_fingerprint(current) != dependency.fingerprint:
+        if current is None or lost_authority or not dependency.matches(current):
             changed.append(record_id)
     return tuple(sorted(changed))

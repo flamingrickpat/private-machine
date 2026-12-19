@@ -95,7 +95,7 @@ An explicit raw load supports debugging.
 A clean export writes a new file and preserves the source history:
 
 ```powershell
-uv run --locked python main.py --home YOUR-HOME --clean .runtime/clean-ghost.db
+uv run --locked python start_pm.py --home YOUR-HOME --clean .runtime/clean-ghost.db
 ```
 
 The destination must not exist.

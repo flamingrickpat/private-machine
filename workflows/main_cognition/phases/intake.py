@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from pm.constants import WORKSPACE_TAIL_TOKENS
+from pm import shard_constants
 from pm.records.cycle_records import StimulusGroup
 from pm.records.cycle_state import CycleState
 from pm.records.workspace import SELF_SHARD, GlobalWorkspace, ShardKey
@@ -85,6 +85,9 @@ def start(request: CycleRequest) -> CycleWork:
     # Copy, so the request keeps the previous state for the appraise phase.
     previous = request.previous_state
     state = deepcopy(previous) if previous is not None else CycleState(tick_id=0)
+    # Fast turns refresh dialogue tails separately and retain this main-cycle boundary.
+    for shard in state.workspace.all_shards():
+        shard.latest_screenshot = request.latest_screenshot
     state.csm.decay_step()
     decay_registry(state.codelets)
     state.stimulus_groups = group_stimuli(request)
@@ -113,11 +116,23 @@ def set_tails(work: CycleWork) -> None:
 
 def refresh_workspace_tails(workspace: GlobalWorkspace, request: CycleRequest) -> None:
     """Update the named workspace from this selection's frozen streams."""
+    # A previous main snapshot can predate a withdrawal or a local answer.
+    # Never carry its projection into a different scope or read grant.
+    for existing in workspace.entity_shards.values():
+        existing.conversation = None
+    for conversation in request.conversations:
+        # One entity shard has no scope axis. A mixed-frame batch keeps its
+        # separate contexts on the request instead of exposing a merged view.
+        if sum(item.partner_entity_id == conversation.partner_entity_id for item in request.conversations) != 1:
+            continue
+        key = ShardKey(kind="entity", ref=str(conversation.partner_entity_id))
+        shard = workspace.ensure_shard(key)
+        shard.conversation = conversation
     exclude = {item.knoxel_id for item in request.stimuli}
     for stream in request.streams:
         shard = workspace.ensure_shard(stream.key)
         token_costs = {record_id: record_tokens(request.records, record_id) for record_id in stream.record_ids}
-        shard.tail_ids = select_tail(stream.record_ids, token_costs, WORKSPACE_TAIL_TOKENS, exclude)
+        shard.tail_ids = select_tail(stream.record_ids, token_costs, shard_constants.WORKSPACE_TAIL_TOKENS, exclude)
 
 
 __all__ = ["group_key", "group_stimuli", "set_tails", "start"]

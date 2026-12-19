@@ -8,7 +8,7 @@ import unittest
 
 from pydantic import ValidationError
 
-from simulation.analysis import AnalysisSettings, RatingCriterion, SectionRating
+from simulation.analysis import AnalysisSettings, ConversationEvidence, PublicDelivery, RatingCriterion, RatingInput, SectionAssessment, SectionRating
 from simulation.plans import DirectorSettings, Fact, FactKind, ScenarioPlan, Step
 from simulation.templates import SimulationTemplate, TemplateConnection, TemplateParticipant
 
@@ -40,6 +40,15 @@ class TemplateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "no numerical score"):
             SectionRating(status="insufficient_evidence", score=5, summary="Cannot tell")
         self.assertIsNone(SectionRating(status="insufficient_evidence", summary="No relevant exchange").score)
+
+    def test_section_reviewer_cannot_cite_preceding_context_as_a_rated_delivery(self) -> None:
+        delivery = PublicDelivery(kind="speech", speaker="Ash", timestamp=datetime.now(timezone.utc), content="Hi.")
+        case = RatingInput(criterion=AnalysisSettings().criteria[0], context="chat", participants=["Ash"],
+                           historical_reference=[], preceding_context=[ConversationEvidence(index=2, delivery=delivery)],
+                           section=[ConversationEvidence(index=3, delivery=delivery)])
+        with self.assertRaisesRegex(ValidationError, "exact numbered delivery"):
+            SectionAssessment.model_validate_json('{"status":"rated","earned":5,"summary":"Warm greeting.",'
+                '"citations":[{"index":2,"quote":"Hi.","explanation":"A greeting."}],"finding":null}', context=case)
 
     def test_ambiguous_director_and_duplicate_rating_ids_are_rejected(self) -> None:
         with self.assertRaisesRegex(ValidationError, "last conversation hour"):

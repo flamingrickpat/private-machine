@@ -7,6 +7,7 @@ from threading import Event
 from collections.abc import Sequence
 from uuid import uuid4
 
+from pm.utils.llm_validation import format_error
 from pm.context_render.prompt import RenderSettings, RendererCaptureSettings, require_rendered_prompt
 from pm.context_render.budget import TokenEstimator, evidence_excerpt
 from pm.context_render.turns import Role, Turn
@@ -23,6 +24,8 @@ class ModelSession:
     yield_requested: Event | None = None
     _settings: RenderSettings | None = field(default=None, init=False)
 
+    _settings_epoch: int = field(default=-1, init=False)
+
     @property
     def validation_attempts(self) -> int:
         return self.model.connection.io.validation_attempts
@@ -33,7 +36,8 @@ class ModelSession:
         output_tokens = max_tokens if max_tokens is not None else connection.completion_token_limit
         if output_tokens is None:
             raise ValueError("Prompt rendering requires an explicit output token allowance.")
-        if self._settings is None:
+        if self._settings is None or self._settings_epoch != self.model.owner.load_epoch:
+            self._settings_epoch = self.model.owner.load_epoch
             context_window, _source = asyncio.run(serving_context(
                 connection, self.cancel if self.cancel is not None else Event(), live_test=self.model.live_test))
             self._settings = RenderSettings(context_window=context_window,
@@ -122,7 +126,7 @@ class ModelSession:
                     notes = self.complete(fitted.turns, generation.for_request(fresh_sample=budget.used > 0), budget=budget).strip()
                 except AnswerAttemptsExhausted as error:
                     notes = ""
-                    logging.getLogger(__name__).warning("Summary generation exhausted for %s: %s", source_label, error)
+                    logging.getLogger(__name__).warning("Summary generation exhausted for %s: %s", source_label, format_error(error))
                     break
                 if notes and estimator.text_tokens(notes) <= target_tokens:
                     break

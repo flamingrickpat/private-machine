@@ -1,19 +1,19 @@
 """Codelet mechanics of A19F step 5. No model calls except the scripted ones.
 
-Covers the activation score and cooldown, base-level activation, pathway
+Covers the activation score and use fatigue, base-level activation, pathway
 boosts across unregistered codelets, the output variant count, the
 mini-appraisal of percepts, and the CSM boost from two endorsers.
 """
 from __future__ import annotations
 
-import random
 import unittest
 from unittest import mock
 
 from pm.constants import (
     CODELET_BASE_ACTIVATION,
     CODELET_BASE_LEARN_RATE,
-    CODELET_COOLDOWN_FACTOR,
+    CODELET_SUPPORT_HALF_LIFE,
+    CODELET_USE_HALF_LIFE,
     CODELET_W_BASE,
     CSM_BOOST,
     PATHWAY_BOOST_SCALE,
@@ -29,54 +29,78 @@ from workflows.main_cognition.affect import percept_affect
 from workflows.main_cognition.codelet_pathways import CodeletActivation
 from workflows.main_cognition.codelet_percepts import CodeletFamily, MODEL_BY_TYPE, CodeletPerceptType
 from workflows.main_cognition.codelet_registry import (
-    CodeletDefinition, activation_score, apply_pathway_boost, decay_registry, load_definitions, mark_fired,
+    CodeletCompetition, CodeletDefinition, add_rating, apply_pathway_boost, decay_registry, load_definitions, mark_fired,
     pathway_boosts, reinforce, wave_sizes,
 )
 from workflows.main_cognition.phases.attention import FocusEvidence
+from workflows.main_cognition.schemas import ActivationScore
 
 DEFINITION = CodeletDefinition(name="BoredomThresholdCross", families=[CodeletFamily.Appraisals],
                                stimulus_kinds=["user.input"])
 
 
-def score(runtime: CodeletRuntimeState, tick: int = 10):
-    """Score the test definition without noise."""
-    rng = mock.Mock(random=lambda: 0.0)
-    return activation_score(DEFINITION, runtime, tick=tick, stimulus_kinds=["user.input"],
-                            state=FullMentalState(), similarity=0.5, rng=rng)
+def score(runtime: CodeletRuntimeState, stimulus: str = "user.input", state: FullMentalState | None = None) -> ActivationScore:
+    """Score one contender with no competing spread and therefore no additive noise."""
+    registry = CodeletRegistryState()
+    registry.codelets[DEFINITION.name] = runtime
+    sampler = CodeletCompetition.prepare(
+        {DEFINITION.name: DEFINITION}, [stimulus], state or FullMentalState(),  # pm-lint: allow PM005 -- one-name catalogue
+        {DEFINITION.name: 0.5}, "activation")  # pm-lint: allow PM005 -- fixed cosine for the single competitor
+    return sampler.rank(registry, [DEFINITION.name], 1)[0]
 
 
 class ActivationTests(unittest.TestCase):
-    def test_cooldown_lowers_the_score_after_a_run(self):
-        fresh = score(CodeletRuntimeState(name=DEFINITION.name))
-        runtime = CodeletRuntimeState(name=DEFINITION.name)
+    def test_partial_memory_survives_execution_then_recedes_on_idle_cycles(self) -> None:
+        registry = CodeletRegistryState()
+        runtime = registry.runtime(DEFINITION.name)
+        add_rating(runtime, 1.0)
+        incoming = 1.0 - 2 ** (-1 / CODELET_SUPPORT_HALF_LIFE)
+        self.assertAlmostEqual(runtime.activation, incoming)
         mark_fired(runtime, 9, [-2])
-        cooling = score(runtime, tick=10)
-        self.assertTrue(cooling.cooling)
-        self.assertLess(cooling.score, fresh.score * CODELET_COOLDOWN_FACTOR + 1e-9)
-        # After the cooldown the factor no longer applies. The recency penalty is small.
-        later = score(runtime, tick=9 + runtime.cooldown_ticks)
-        self.assertFalse(later.cooling)
-        self.assertGreater(later.score, cooling.score)
+        self.assertAlmostEqual(runtime.activation, incoming)
         self.assertEqual(runtime.total_runs, 1)
-        self.assertEqual(runtime.activation, 0.0)
+        self.assertEqual(runtime.last_percept_ids, [-2])
+        use = runtime.recent_use
+        self.assertGreater(use, 0)
+        for _ in range(5):
+            decay_registry(registry)
+        self.assertAlmostEqual(runtime.recent_use, use * 2 ** (-5 / CODELET_USE_HALF_LIFE))
+        self.assertAlmostEqual(runtime.activation, incoming * 2 ** (-5 / CODELET_SUPPORT_HALF_LIFE))
 
-    def test_stored_activation_and_stimulus_match_raise_the_score(self):
+    def test_back_to_back_ratings_use_the_full_sample_once(self) -> None:
+        registry = CodeletRegistryState()
+        runtime = registry.runtime(DEFINITION.name)
+        add_rating(runtime, 0.1)
+        decay_registry(registry)
+        add_rating(runtime, 0.95)
+        retained = 2 ** (-1 / CODELET_SUPPORT_HALF_LIFE)
+        self.assertAlmostEqual(runtime.activation, (1 - retained) * (0.1 * retained + 0.95))
+        previous = runtime.activation
+        decay_registry(registry)
+        add_rating(runtime, 0.0)
+        self.assertAlmostEqual(runtime.activation, previous * retained)
+
+    def test_stored_activation_and_stimulus_match_raise_the_score(self) -> None:
         low = score(CodeletRuntimeState(name=DEFINITION.name))
         high = score(CodeletRuntimeState(name=DEFINITION.name, activation=0.2))
-        self.assertAlmostEqual(high.score - low.score, 0.2, places=3)
-        unmatched = activation_score(DEFINITION, CodeletRuntimeState(), tick=10, stimulus_kinds=["thought.created"],
-                                     state=FullMentalState(), similarity=0.5, rng=mock.Mock(random=lambda: 0.0))
+        self.assertAlmostEqual(high.score - low.score, 0.2)
+        unmatched = score(CodeletRuntimeState(), stimulus="thought.created")
         self.assertEqual(unmatched.stimulus, 0.0)
         self.assertLess(unmatched.score, low.score)
 
-    def test_state_match_reads_the_families(self):
+    def test_state_match_reads_the_families(self) -> None:
         state = FullMentalState()
         state.state_emotions.boredom = 0.9
-        bored = activation_score(DEFINITION, CodeletRuntimeState(), tick=10, stimulus_kinds=["user.input"],
-                                 state=state, similarity=0.5, rng=mock.Mock(random=lambda: 0.0))
+        bored = score(CodeletRuntimeState(), state=state)
         self.assertAlmostEqual(bored.state, 0.9)
 
-    def test_base_level_activation_rises_on_entry_and_decays_slowly(self):
+    def test_nearby_scores_above_one_remain_distinguishable(self) -> None:
+        low = score(CodeletRuntimeState(activation=2.0))
+        high = score(CodeletRuntimeState(activation=2.000001))
+        self.assertGreater(low.score, 1.0)
+        self.assertAlmostEqual(high.score - low.score, 0.000001)
+
+    def test_base_level_activation_rises_on_entry_and_decays_slowly(self) -> None:
         registry = CodeletRegistryState()
         runtime = registry.runtime(DEFINITION.name)
         self.assertEqual(runtime.base_activation, CODELET_BASE_ACTIVATION)
@@ -139,8 +163,8 @@ class DefinitionTests(unittest.TestCase):
         }
         self.assertTrue(original_names.issubset(names), original_names.difference(names))
         agents = sorted(name for name, item in names.items() if item.mode() == "agent")
-        self.assertEqual(agents, ["AbandonmentFearAppraisal", "AnalogousEpisodeRecall", "IdentitySpecialNarrative",
-                                  "ToMVignetteSimulator"])
+        self.assertEqual(agents, ["AbandonmentFearAppraisal", "AnalogousEpisodeRecall", "IdentitySpecialNarrative"])
+        self.assertEqual(names["ToMVignetteSimulator"].mode(), "vignette")
         text = " ".join(item.prompt + item.description + " ".join(item.data_aquisation) for item in names.values())
         for name in ("Spamuel", "Jesse", "{user_name}"):
             self.assertNotIn(name, text)
@@ -195,12 +219,12 @@ class MiniAppraisalTests(unittest.TestCase):
 
 
 class CsmEndorsementTests(unittest.TestCase):
-    def test_two_codelets_endorsing_one_record_raise_its_activation(self):
+    def test_two_codelets_endorsing_one_record_raise_its_activation(self) -> None:
         model = SituationalModel()
-        embeddings = {7: [1.0, 0.0]}
-        model.add_or_boost(SituationalItem(record_id=7, activation=0.5), "retrieval", embeddings.__getitem__)
-        model.add_or_boost(SituationalItem(record_id=7), "BoredomThresholdCross", embeddings.__getitem__)
-        model.add_or_boost(SituationalItem(record_id=7), "HumorousRemarkPlanner", embeddings.__getitem__)
+        item = SituationalItem(record_id=7, activation=0.5)
+        embeddings = {item.record_id: [1.0, 0.0]}
+        for name in ("retrieval", "BoredomThresholdCross", "HumorousRemarkPlanner"):
+            model.add_or_boost(item, name, embeddings)  # pm-lint: allow PM005 -- vectors keyed by record id
         self.assertAlmostEqual(model.items[7].activation, 0.5 + 2 * CSM_BOOST)
         self.assertEqual(model.items[7].endorsers, ["retrieval", "BoredomThresholdCross", "HumorousRemarkPlanner"])
 

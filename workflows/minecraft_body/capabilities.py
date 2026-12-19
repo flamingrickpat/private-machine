@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pm import vclock
+from pm.memory.observations import CameraContinuity
 from workflows.minecraft_body.lease import BODY_LEASES
 from workflows.minecraft_body.mcp_client import MinecraftTransport
 from workflows.minecraft_body.world_text import render_world_observation
@@ -94,6 +95,7 @@ class CapabilityEvidenceLimit(BaseModel):
 
 
 class CapabilitySnapshot(BaseModel):
+    camera: CameraContinuity | None = None
     runtime_orientation: str = ""
     model_config = ConfigDict(extra="forbid")
     text: bool = True
@@ -109,6 +111,52 @@ class CapabilitySnapshot(BaseModel):
     self_model: CapabilityInspection = Field(default_factory=CapabilityInspection)
     emotion_state: StateEmotions | None = None
     evidence_limit: CapabilityEvidenceLimit = Field(default_factory=CapabilityEvidenceLimit)
+
+    def public_authority(self) -> tuple[str, tuple[str, ...], str, str | int | None, int | None]:
+        """Changes that retire a reply, independent of ordinary movement or new pictures."""
+        camera = self.camera
+        return (self.minecraft.status, tuple(self.minecraft.tools),
+                camera.session if camera else "", camera.life if camera else None, camera.deaths if camera else None)
+
+    def passive_body_summary(self) -> str:
+        """A last dated measurement for thought, without active assignments or tool menus."""
+        body = self.minecraft
+        if body.status == "connected" and body.observation_summary:
+            return f"Minecraft observation. {body.observation_summary}"
+        if body.status == "disconnected":
+            return "The Minecraft body is disconnected."
+        return ""
+
+    def body_abilities(self, name: str) -> list[str]:
+        """Only describe an assigned body. Image evidence has its own record channel."""
+        body = self.minecraft
+        if not body.endpoint and body.status == "unknown" and not body.username:
+            return []
+        lines: list[str] = []
+        if body.username is not None and not self.runtime_orientation:
+            lines.append(f"- Your Minecraft username is {body.username}.")
+        lines.append(f"- Minecraft connection right now: {body.status}.")
+        if body.status == "connected":
+            lines.append(f"- {name} can act inside Minecraft through connected game tools.")
+            lines.append("- A connection alone does not establish an observation or completed action.")
+        return lines
+
+    def body_status(self, *, life_changed: bool) -> list[str]:
+        """Keep game-specific advice with the provider that understands its measurements."""
+        body = self.minecraft
+        lines: list[str] = []
+        if body.active_work:
+            lines.extend(["Minecraft at the time of this reply", *body.progress_lines(),
+                          ("Report only observed progress. Private thoughts can imagine a finished build "
+                           "while the avatar is still scouting.")])
+        elif body.status == "connected" and body.observation_summary:
+            lines.extend(["Latest Minecraft observation", body.observation_summary,
+                          "No Minecraft job is active. Use this dated reading for the current situation."])
+        if life_changed:
+            lines.append("Your character in Minecraft died after the scene in your earlier thoughts. "
+                         "Give a brief update from the latest reading. The cause of death and the fate "
+                         "of structures, creatures and dropped gear require separate observations.")
+        return lines
 
 
 class BodyConnection(BaseModel):
@@ -178,11 +226,13 @@ class CapabilitySnapshotOwner:
 
     def orientation(self, snapshot: CapabilitySnapshot, active: tuple[str, ...]) -> str:
         from pm.introspection.runtime_state import RuntimeSelfState, machine_identity
-        body = snapshot.minecraft.status if self.endpoint else "no assigned body"
-        if snapshot.minecraft.username is not None:
-            body += f". Your Minecraft username is {snapshot.minecraft.username}"
-        if snapshot.minecraft.observation_summary:
-            body += ". " + snapshot.minecraft.observation_summary
+        body = None
+        if self.endpoint:
+            body = f"Minecraft avatar: {snapshot.minecraft.status}"
+            if snapshot.minecraft.username is not None:
+                body += f". Your Minecraft username is {snapshot.minecraft.username}"
+            if snapshot.minecraft.observation_summary:
+                body += ". " + snapshot.minecraft.observation_summary
         return RuntimeSelfState(machine_identity(), snapshot.configured,
             ("dialogue_story", "self_management", "focus_management", "theory_of_mind", *snapshot.managed_workflows),
             tuple(self.suite_status(name) for name in self.suites), body, active).render()
@@ -190,10 +240,15 @@ class CapabilitySnapshotOwner:
     def snapshot(self) -> CapabilitySnapshot:
         from workflows.introspection.inspection_owner import capability_inspection
         snapshot = capability_snapshot(self.store, self.supervisor.workflows)
+        # A text-only launch can reopen a checkpoint from a body session.
+        snapshot.camera = CameraContinuity(connected=False, session="")
         active: list[str] = []
         body_work: list[ActiveMinecraftWork] = []
         for row in self.store.read_run_receipts().values():
             if row["state"] in ACTIVE_STATES:
+                # A checkpoint can retain work from a previously assigned body.
+                if not self.endpoint and row["workflow_name"] in {"minecraft", "minecraft_project"}:
+                    continue
                 active.append(f"{row['workflow_name']} {row['run_id']} ({row['state']})")
                 if self.endpoint and row["workflow_name"] in {"minecraft", "minecraft_project"}:
                     body_work.append(ActiveMinecraftWork.from_receipt(ManagedRunReceipt.from_dict(row)))
@@ -201,15 +256,20 @@ class CapabilitySnapshotOwner:
             with self.transport.read_lock:
                 reading = self.transport.latest
                 connected = self.transport.connected
+                snapshot.camera = CameraContinuity(connected=connected is True,
+                    session=reading.observation.body_session if reading else "",
+                    life=reading.observation.player.life_id if reading else None,
+                    deaths=reading.observation.death_count if reading else None,
+                    changed_at=self.transport.view_changed_at)
                 avatar = self.transport.avatar_identity
                 play_observation = ""
                 if reading is not None and body_work:
-                    play_observation = (f"Observed at {reading.observed_at.isoformat()}\n"
-                                        + render_world_observation(reading.observation))
+                    play_observation = (f"Observed at {reading.measurement_time.isoformat()}\n"
+                                        + render_world_observation(reading.observation, include_area_counts=False))
                 snapshot.minecraft = MinecraftCapabilityState(endpoint=self.endpoint, tools=self.transport.tools,
                     username=avatar.username if avatar is not None else None,
                     status="unknown" if connected is None else ("connected" if connected else "disconnected"),
-                    observed_at=reading.observed_at if reading else None,
+                    observed_at=reading.measurement_time if reading else None,
                     observation_summary=reading.summary() if reading else "", play_observation=play_observation,
                     active_work=tuple(body_work))
 

@@ -7,7 +7,6 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
-import yaml
 from pydantic import Field
 
 from pm.host.durable_files import ProcessLock
@@ -21,6 +20,7 @@ from simulation.local_world import LocalWorld, Settings, SetupError
 from simulation.personas import CANON, DEFAULT_RUNS, canon_home, write_home
 from simulation.plans import ScenarioPlan
 from simulation.source import SimulationConfigOverrides, copy_simulation_config
+from simulation.templates import SimulationTemplate
 
 
 class Installation(Settings):
@@ -40,7 +40,7 @@ class Installation(Settings):
 def model_settings(source: Path, destination: Path) -> None:
     """Keep credentials local and enable trace capture in the run's private model configuration."""
     if not source.is_file():
-        raise SetupError(f"Create {source} from {REPO_ROOT / 'config.example.yaml'}. Set chat and embedding endpoints there.")
+        raise SetupError(f"Create {source} from {REPO_ROOT / 'config.yaml.example'}. Set chat and embedding endpoints there.")
     try:
         settings = load_config(source)
         for connection in settings.chat.values():
@@ -51,7 +51,7 @@ def model_settings(source: Path, destination: Path) -> None:
     copy_simulation_config(source, destination, SimulationConfigOverrides(profile=True))
 
 
-def prepare_seed(checkpoint: Path | None, destination: Path) -> Path:
+def prepare_seed(checkpoint: Path | None, destination: Path, config: Path) -> Path:
     """Use a staged home so an interruption cannot leave a partially written seed."""
     if checkpoint is not None and checkpoint.name == "ghost.db":
         home = checkpoint.parent
@@ -60,7 +60,7 @@ def prepare_seed(checkpoint: Path | None, destination: Path) -> Path:
     with TemporaryDirectory(dir=destination.parent) as temporary:
         home = Path(temporary) / "seed"
         if checkpoint is None:
-            canon_home(home)
+            canon_home(home, config=config)
         else:
             write_home(MemoryStore.from_checkpoint(checkpoint), home)
         # This seed belongs to the exact launch, including retries after a setup error.
@@ -70,7 +70,25 @@ def prepare_seed(checkpoint: Path | None, destination: Path) -> Path:
     return destination
 
 
-def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_services: bool) -> None:
+def open_ended_minecraft_plan(template: SimulationTemplate) -> ScenarioPlan:
+    """Keep the original cast, actor perspective and one invitation per body for free play."""
+    plan = template.plan
+    if plan is None:
+        raise SetupError("Open-ended play requires a versioned Minecraft scenario.")
+    openings = [next(step for step in plan.steps if step.target == member.id).model_copy()
+                for member in template.participants]
+    for step in openings:
+        step.at = plan.start_time
+    opening_facts = {key for step in openings for key in step.fact_ids}
+    facts = [fact.model_copy() for fact in plan.facts if fact.id in opening_facts]
+    for fact in facts:
+        fact.at = plan.start_time
+    return ScenarioPlan(title=plan.title, brief=f"{plan.title}. Ongoing survival play.",
+                        start_time=plan.start_time, facts=facts, steps=openings,
+                        director=plan.director, open_ended_minecraft=True)
+
+
+def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_services: bool, resume: bool) -> bool:
     config = config.resolve()
     if not config.is_file():
         raise SetupError(f"Missing {config}. Copy config_simulation.yaml.example to {config}. "
@@ -86,22 +104,19 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
     campaign = BaselineCampaign(run_id, config, scenario)
     run = campaign.runs[0]
     if installation.open_ended_minecraft:
-        plan = run.template.plan
-        if scenario not in (Scenario.Coplay, Scenario.Multiplayer) or plan is None:
+        if scenario not in (Scenario.Coplay, Scenario.Multiplayer):
             raise SetupError("Open-ended play requires a versioned Minecraft scenario.")
-        openings = [next(step for step in plan.steps if step.target == member.id)
-                    for member in run.template.participants]
-        steps = [step.model_copy(update={"at": plan.start_time}) for step in openings]
-        opening_facts = {key for step in steps for key in step.fact_ids}
-        facts = [fact.model_copy(update={"at": plan.start_time}) for fact in plan.facts if fact.id in opening_facts]
-        run.template.plan = ScenarioPlan(title=plan.title, brief="Ongoing survival play with Jesse.",
-            start_time=plan.start_time, facts=facts, steps=steps, director=plan.director, open_ended_minecraft=True)
+        run.template.plan = open_ended_minecraft_plan(run.template)
+        run.template.brief = run.template.plan.brief
     if installation.time_multiplier is not None:
         run.template.time_multiplier = installation.time_multiplier
     root = DEFAULT_RUNS / "instances" / run.root.name
     with ProcessLock(root / "launcher.lock"):
-        if run.root.exists() and not preflight and not check_services:
+        if run.root.exists() and not preflight and not check_services and not resume:
             raise SetupError(f"Run {run.root.name} already exists. Choose a new -RunId to start another simulation.")
+        if resume and run.root.exists() and run.progress().status == "incomplete":
+            print(f"{run.root.name} ended incomplete. Review Required facts in the simulation browser.")
+            return False
         source = (config.parent / installation.model_config_path.expanduser()).resolve()
         campaign.config = root / "model-config.yaml"
         model_settings(source, campaign.config)
@@ -117,13 +132,15 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
         if setup is not None:
             purpose = "service-checks" if check_services else "launches"
             work_root = root / purpose / datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+            if not check_services:
+                work_root = root / "world"
             world = LocalWorld(root, work_root, (config.parent / installation.server_installation.expanduser()).resolve(),
                                (config.parent / installation.mcp_checkout.expanduser()).resolve(), config, setup)
             world.validate()
         print(f"{run.root.name}\nScenario: {sim_config}\nLocal settings and service logs: {root}\nPM evidence: {run.root}", flush=True)
         if preflight:
             print("Local preflight passed. Start without -Preflight to launch. Paid endpoints were not contacted.")
-            return
+            return True
         if (world is not None or not check_services) and not OperatingSystem.install_child_cleanup():
             raise SetupError("Windows could not attach the child processes to a cleanup job. Run the launcher in PowerShell.")
         try:
@@ -140,14 +157,17 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
             if check_services:
                 campaign.check_bodies([run], layout)
                 print("Service check passed. Closing the check world. No simulation started.")
-                return
-            seed = prepare_seed(checkpoint, root / "seed")
+                return True
+            seed = root / "seed"
+            if not resume or not run.root.exists():
+                seed = prepare_seed(checkpoint, seed, campaign.config)
             for member in run.template.participants:
                 member.home = str(seed)
             from simulation.current import append_current
             append_current(f"{run.root.name} · starting scenario · evidence in {run.root}")
-            campaign.launch(resume=False, layout=layout, services=world)
+            confirmed = campaign.launch(resume=resume, layout=layout, services=world)
             append_current(f"{run.root.name} · {run.progress().status}")
+            return confirmed
         finally:
             if world is not None:
                 world.close()
@@ -161,13 +181,15 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--preflight", action="store_true")
     mode.add_argument("--check-services", action="store_true")
+    mode.add_argument("--resume", action="store_true")
     arguments = parser.parse_args()
     try:
-        launch(arguments.config, arguments.sim_config, arguments.run_id, arguments.preflight, arguments.check_services)
+        confirmed = launch(arguments.config, arguments.sim_config, arguments.run_id,
+                           arguments.preflight, arguments.check_services, arguments.resume)
     except SetupError as error:
         print(error, file=sys.stderr)
         return 2
-    return 0
+    return 0 if confirmed else 1
 
 
 if __name__ == "__main__":

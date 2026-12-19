@@ -47,7 +47,8 @@ def experience_turns(input: ExperienceRenderInput, selection: ExperienceSelectio
 def render_experience(input: ExperienceRenderInput, settings: RenderSettings) -> RenderedPrompt:
     story = input.story
     if story.situations:
-        story = replace(story, guidance=render_cognition_guidance(list(story.situations), settings), situations=())
+        story = replace(story, guidance=render_cognition_guidance(list(story.situations), settings,
+                        represented_ids=story.represented_ids()), situations=())
         input = replace(input, story=story)
     required: set[int] = set()
     optional: set[int] = set()
@@ -56,7 +57,9 @@ def render_experience(input: ExperienceRenderInput, settings: RenderSettings) ->
             required.update(shard.tail_ids[-2:])
         optional.update(shard.item_ids)
         optional.update(shard.tail_ids)
-    required.difference_update(story.new_ids)
+    shared: set[int] = set(story.window.source_ids) if story.window is not None else set()
+    required.difference_update(story.new_ids | shared)
+    optional.difference_update(shared)
     selected = ExperienceSelection(frozenset(), frozenset(required))
     estimator = TokenEstimator(estimate_factor=settings.estimate_factor)
     turns = experience_turns(input, selected)
@@ -74,19 +77,21 @@ def render_experience(input: ExperienceRenderInput, settings: RenderSettings) ->
     entered_ceiling = baseline.estimated_tokens + (settings.input_ceiling - baseline.estimated_tokens) * 2 // 3
     decisions = [EvidenceDecision(record_id, input.priorities[record_id], True, "mandatory current experience")
                  for record_id in sorted(required | set(story.new_ids))]
-    seen = {input.records[record_id].content.strip() for record_id in required | set(story.new_ids)}
+    for record_id in sorted(shared):
+        included = input.story.window is not None and record_id in input.story.window.source_ids
+        decisions.append(EvidenceDecision(record_id, 7, included,
+            "recent shard context" if included else "shortened to fit the model"))
+    seen = required | set(story.new_ids) | shared
     ranks = sorted(ExperienceEvidenceRank(-input.priorities[record_id], record_id) for record_id in input.entered_ids)
     for rank in ranks:
         record_id = rank.record_id
-        text = input.records[record_id].content.strip()
-        if text in seen:
-            decisions.append(EvidenceDecision(record_id, -rank.negative_priority, False, "already shown current evidence"))
+        if record_id in seen:
             continue
         trial = ExperienceSelection(selected.entered_ids | {record_id}, selected.story_ids - {record_id})
         included = estimator.estimate(experience_turns(input, trial)) <= entered_ceiling
         if included:
             selected = trial
-            seen.add(text)
+            seen.add(record_id)
         decisions.append(EvidenceDecision(record_id, -rank.negative_priority, included,
             "newly conscious salience" if included else "new awareness allocation"))
     focus_terms = set(distinctive_terms(story.new_events + " " + story.feeling))
@@ -96,8 +101,7 @@ def render_experience(input: ExperienceRenderInput, settings: RenderSettings) ->
         if record_id in required or record_id in selected.entered_ids or record_id in story.new_ids:
             continue
         record = input.records[record_id]
-        if record.content.strip() in seen:
-            decisions.append(EvidenceDecision(record_id, -rank.negative_priority, False, "duplicate experience evidence"))
+        if record_id in seen:
             continue
         if not focus_terms.intersection(distinctive_terms(record.content)):
             decisions.append(EvidenceDecision(record_id, -rank.negative_priority, False, "unrelated to current event or feeling"))
@@ -106,7 +110,7 @@ def render_experience(input: ExperienceRenderInput, settings: RenderSettings) ->
         included = estimator.estimate(experience_turns(input, trial)) <= settings.input_ceiling
         if included:
             selected = trial
-            seen.add(record.content.strip())
+            seen.add(record_id)
         decisions.append(EvidenceDecision(record_id, -rank.negative_priority, included,
             "current experience relevance" if included else "experience context allocation"))
     groups = ("workspace evidence pins relaxed",) if relax_pins else ()

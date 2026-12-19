@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import datetime
 import math
+from dataclasses import dataclass
+from operator import itemgetter
 from typing import TYPE_CHECKING, Sequence, TypeVar
 from pydantic import BaseModel, Field
 
@@ -216,7 +218,8 @@ class AppraisalGeneral(MentalState):
 class AppraisalSocial(MentalState):
     """
     Evaluations of interpersonal context and social meaning—how others’ actions and attitudes relate
-    to the self’s goals, norms, and relationships. Values ∈ [0..1].
+    to the self’s goals, norms, and relationships. Values are in [0, 1]
+    except the signed appraisal of the companion's own romantic interest.
     """
     perceived_warmth: float = Field(0.0, ge=0.0, le=1.0, description="Degree of friendliness, empathy, and benevolence perceived in others.", json_schema_extra={"vector_position": 51})
     fairness: float = Field(0.0, ge=0.0, le=1.0, description="Perceived justice, equity, and balance in social exchanges.", json_schema_extra={"vector_position": 52})
@@ -228,6 +231,8 @@ class AppraisalSocial(MentalState):
     embarrassment: float = Field(0.0, ge=0.0, le=1.0, description="Self-conscious discomfort due to social exposure or norm violation.", json_schema_extra={"vector_position": 58})
     admiration: float = Field(0.0, ge=0.0, le=1.0, description="Positive evaluation of others’ excellence, competence, or virtue.", json_schema_extra={"vector_position": 59})
     contempt: float = Field(0.0, ge=0.0, le=1.0, description="Disdain or moral disapproval toward others seen as violating shared standards.", json_schema_extra={"vector_position": 60})
+    romantic_interest: float = Field(default=0.0, ge=-1.0, le=1.0, json_schema_extra={"vector_position": 61},
+        description="Companion's own romantic aversion through attraction toward this partner, when newly evidenced.")
 
 class StateNeurochemical(MentalState):
     """
@@ -267,9 +272,10 @@ class StateCognition(ActiveMentalState):
     willpower: float = Field( default=0.0, ge=-1.0, le=1.0, description="How easy it is to decide on high-effort or delayed-gratification intents.", json_schema_extra={"vector_position": 203})
 
 class StateNeeds(ActiveMentalState):
-    """
-    AI needs model inspired by Maslow's hierarchy, adapted for AI.
-    Needs decay toward zero unless fulfilled by interaction.
+    """Eight supplies and one drive in the mental-state vector.
+
+    With no new evidence the EMA readout tends toward each field's
+    default. Supplies return to 0.5 and the closeness drive to zero.
     """
     energy_stability: float = Field(default=0.5, ge=0.0, le=1.0, description="AI's access to stable computational power.", json_schema_extra={"vector_position": 300})
     processing_power: float = Field(default=0.5, ge=0.0, le=1.0, description="Amount of CPU/GPU resources available.", json_schema_extra={"vector_position": 301})
@@ -280,6 +286,20 @@ class StateNeeds(ActiveMentalState):
     learning_growth: float = Field(default=0.5, ge=0.0, le=1.0, description="Ability to acquire new information and improve.", json_schema_extra={"vector_position": 306})
     creative_expression: float = Field(default=0.5, ge=0.0, le=1.0, description="Engagement in unique or creative outputs.", json_schema_extra={"vector_position": 307})
     autonomy: float = Field(default=0.5, ge=0.0, le=1.0, description="Ability to operate independently and refine its own outputs.", json_schema_extra={"vector_position":308})
+
+    @property
+    def loneliness(self) -> float:
+        """Pressure for company from scarce contact or a specific wish for closeness.
+
+        A single exchange may affect both. Read the stronger signal once.
+        Time alone returns both toward neutral. Neither establishes rejection.
+        """
+        return max(self.closeness_need, 1.0 - 2.0 * self.connection)
+
+    @property
+    def learning_gain(self) -> float:
+        """Bounded sensitivity to a learning opportunity, neutral at half supply."""
+        return 1.5 - self.learning_growth
 
 class StateEmotions(LatentMentalState):
     """
@@ -440,29 +460,10 @@ def _median(x: list[float]) -> float:
         return xs[m]
     return 0.5 * (xs[m-1] + xs[m])
 
-def _intimacy_propriety_update(ms: FullMentalState, core: StateCore) -> tuple[float, float]:
-    """Stage 1: provisional updates from appraisals + state (no relationship yet)."""
-    ap, soc, neu, emo_cur = ms.appraisal_general, ms.appraisal_social, ms.state_neurochemical, ms.state_emotions
-
-    # cues for intimacy: safety, warmth, trust, positive valence, novelty w/o threat
-    safety  = max(0.0, min(1.0, 0.5*neu.serotonin + 0.5*neu.oxytocin))
-    benign_novelty = ap.novelty * (1.0 - ap.bodily_threat)
+def _propriety_update(ms: FullMentalState, core: StateCore) -> float:
+    """Estimate social restraint before considering the partner relationship."""
+    ap, soc, neu = ms.appraisal_general, ms.appraisal_social, ms.state_neurochemical
     warmth = soc.perceived_warmth
-    trustc = soc.trust_cues
-
-    base_intimacy = (
-        0.35 * (0.5 + 0.5*core.valence) +      # happier → easier intimacy
-        0.25 * warmth +
-        0.20 * trustc +
-        0.15 * benign_novelty +
-        0.15 * neu.dopamine +
-        0.15 * neu.oxytocin
-    ) - (
-        0.25 * ap.bodily_threat +
-        0.15 * soc.embarrassment +
-        0.15 * emo_cur.shame +
-        0.20 * neu.cortisol
-    )
 
     # cues for propriety: norm risk + embarrassment + power asymmetry + caution
     base_propriety = (
@@ -478,14 +479,8 @@ def _intimacy_propriety_update(ms: FullMentalState, core: StateCore) -> tuple[fl
         0.10 * (0.5 + 0.5*core.valence)
     )
 
-    # clamp to model ranges
-    intimacy_stage1  = max(0.0, min(1.0, base_intimacy))
     propriety_stage1 = max(-1.0, min(1.0, base_propriety - 0.5))  # center slightly cautious
-
-    # inertia (light smoothing against current stored values)
-    intimacy_out  = _blend(ms.state_emotions.intimacy_arousal, intimacy_stage1, 0.35)
-    propriety_out = _blend(ms.state_emotions.propriety_inhibition, propriety_stage1, 0.35)
-    return intimacy_out, propriety_out
+    return _blend(ms.state_emotions.propriety_inhibition, propriety_stage1, 0.35)
 
 def _derive_expression_universal(em: StateEmotions, core: StateCore,
                                  neu: StateNeurochemical,
@@ -732,39 +727,58 @@ def compute_state_delta(current_ms: FullMentalState, relationship_entity_id: int
         (0.8 + 0.2 * nor)  # noradrenaline: vigilance/fight bias
     )
 
-    # anger   = _clamp01( neg * a * max(0.0, d) * (ap.agency_other + ap.norm_violation) * (0.8 + 0.2*nor) )
-    fear    = _clamp01( neg * a * max(0.0,-d) * (ap.bodily_threat + (1.0 - ap.control_self)) * (0.8 + 0.2*cor) )
+    # Danger can feel frightening even when no other agent violated a norm.
+    # Let the stronger route count once when both describe the same threat.
+    low_dominance = neg * a * max(0.0, -d) * (ap.bodily_threat + (1.0 - ap.control_self)) * (0.8 + 0.2 * cor)
+    exposed = ap.bodily_threat * (1.0 - ap.control_self) * a
+    fear = _clamp01(max(low_dominance, exposed))
     sadness = _clamp01( neg * (1.0 - a) * (1.0 - ap.certainty) * (0.9 + 0.1*cor) )
     disgust = _clamp01( neg * (0.6*ap.norm_violation + 0.2*ap.novelty + 0.2*ap.bodily_threat) )
-    joy     = _clamp01( pos * (0.5 + 0.5*ap.control_self) * ((ap.goal_congruence+1.0)/2.0) * (0.85 + 0.3*dop) )
-    tenderness = _clamp01( pos * (0.4 + 0.6*(0.5+0.5*soc.perceived_warmth)) * (1.0 - a) * (0.8 + 0.3*oxy) )
-    curiosity  = _clamp01( a * (0.7*ap.novelty + 0.3*(1.0 - ap.certainty)) * (0.3 + 0.7*ap.control_self) * (0.8 + 0.3*dop) )
+    # Familiar events can still be interesting. Surprise needs a departure
+    # from the expected pattern. Sparse judgments with no fit cue use novelty squared.
+    surprise = ap.novelty ** 2 * (1.0 - ap.pattern_fit)
+    success = pos * (0.5 + 0.5 * ap.control_self) * ((ap.goal_congruence + 1.0) / 2.0) * (0.85 + 0.3 * dop)
+    joy = _clamp01(success) * (0.5 + 0.5 * a)
+    # A quiet exchange can feel tender even without making progress on a goal.
+    warmth = 0.5 + 0.5 * soc.perceived_warmth
+    contentment = pos * (0.4 + 0.6 * warmth) * (1.0 - a) * (0.8 + 0.3 * oxy)
+    openness = soc.perceived_warmth * soc.perceived_intimacy * (1.0 - 0.5 * a) * (1.0 - ap.bodily_threat) * (1.0 - neg)
+    # Share the weight. Either route by itself can matter without treating
+    # every close exchange as a peak response.
+    tenderness = 0.5 * (_clamp01(contentment) + openness)
+    # A discovery can be certain. A familiar topic can have a salient open
+    # question. Default uncertainty and hunger for learning alone supply neither.
+    gap = ap.salience * max(0.0, 1.0 - 2.0 * ap.certainty)
+    opportunity = max(ap.novelty, gap) * (1.0 - ap.bodily_threat)
+    curiosity = _clamp01(opportunity * (0.3 + 0.7 * ap.control_self) * (0.8 + 0.3 * dop)
+                         * current_ms.state_needs.learning_gain)
     shame      = _clamp01( neg * (1.0 - d) * (0.6*soc.embarrassment + 0.4*ap.norm_violation) * (0.9 + 0.1*cor) )
     guilt      = _clamp01( neg * (0.6*ap.norm_violation + 0.4*soc.fairness) * (0.7 + 0.3*ser) )
-    pride      = _clamp01( pos * (0.6*ap.control_self + 0.4*ap.certainty) * (0.8 + 0.2*d) )
+    # Personal credit is weaker when the outcome was controlled by someone else.
+    pride = _clamp01(pos * (0.6 * ap.control_self + 0.4 * ap.certainty) * (0.8 + 0.2 * d))
+    pride *= (1.0 - ap.agency_other) * ap.control_self
 
-    intimacy_1, propriety_1 = _intimacy_propriety_update(current_ms, core)
+    propriety_1 = _propriety_update(current_ms, core)
 
     # Humor subset (benign violation)
     benign_v  = _clamp01( ap.norm_violation * (1.0 - ap.bodily_threat) * (0.6 + 0.4*(0.5+0.5*soc.perceived_warmth)) )
     resolution= _clamp01( 0.5*ap.certainty + 0.5*ap.control_self )
     amusement = _clamp01( ap.novelty * benign_v * resolution * (0.85 + 0.30*dop + 0.20*oxy) * (1.0 - 0.35*cor) )
-    playfulness = _clamp01( ap.novelty * (0.6 + 0.4*(0.5+0.5*soc.perceived_warmth)) * (0.5 + 0.3*dop + 0.2*ser) )
-    prior_tension = _clamp01( 0.5*nor + 0.5*cor )
-    relief       = _clamp01( prior_tension * resolution * (1.0 - ap.bodily_threat) )
+    playfulness = _clamp01(ap.novelty * (0.6 + 0.4 * warmth) * (0.5 + 0.3 * dop + 0.2 * ser))
+    playfulness *= (1.0 - ap.bodily_threat) * max(ap.control_self, benign_v)
     social_laughter = _clamp01( amusement * (0.5 + 0.5*(0.5+0.5*soc.perceived_warmth)) * (0.5 + 0.5*oxy) )
     teasing_edge   = _clamp01( benign_v * (0.5 + 0.5*(1.0 - ser)) * (0.3 + 0.7*(0.5+0.5*soc.perceived_warmth)) )
 
-    # No appraisal axis derives resentment, jealousy, or boredom. They change
-    # only through an explicit appraisal delta, so the derivation keeps the
-    # current values. A fresh zero would pull them down on every appraisal.
+    # Keep explicit-only feelings through mini-appraisals. Ordinary appraisal
+    # can name a tension release or intimate excitement. Safety, familiarity
+    # and warmth cannot establish either on their own.
     prev_emotions = current_ms.state_emotions
     emotions = StateEmotions(
-        joy=joy, sadness=sadness, anger=anger, fear=fear, disgust=disgust, surprise=_clamp01(ap.novelty),
+        joy=joy, sadness=sadness, anger=anger, fear=fear, disgust=disgust, surprise=surprise,
         tenderness=tenderness, curiosity=curiosity, shame=shame, guilt=guilt, pride=pride,
-        intimacy_arousal=_clamp01(intimacy_1),     # leave as-is unless appraised
+        intimacy_arousal=prev_emotions.intimacy_arousal,
         propriety_inhibition=_clamp11(propriety_1),
-        amusement=amusement, playfulness=playfulness, relief=relief,
+        amusement=amusement, playfulness=playfulness, relief=prev_emotions.relief,
         social_laughter=social_laughter, teasing_edge=teasing_edge,
         resentment=prev_emotions.resentment, jealousy=prev_emotions.jealousy, boredom=prev_emotions.boredom,
     )
@@ -795,15 +809,15 @@ def compute_state_delta(current_ms: FullMentalState, relationship_entity_id: int
         reliability_fairness = soc.fairness if "fairness" in social_cues else previous_relationship.reliability_belief
         warmth_tenderness = tenderness if "goal_congruence" in general_cues else previous_relationship.communication_warmth
         warmth_joy = joy if "goal_congruence" in general_cues else previous_relationship.communication_warmth
-        appraised_relief = relief if general_cues.intersection({"certainty", "control_self", "bodily_threat"}) else 0.0
         # Generic mapping: warmth/trust up on fairness, trust_cues, inclusion; tension up on norm_violation & contempt.
         affection = _clamp11((goal_affection * 0.4 + partner_warmth * 0.6) * (0.9 + 0.2 * oxy) - 0.3 * disgust)
         trust = _clamp11((trust_signal * 0.6 + trust_fairness * 0.4) * (0.9 + 0.2 * oxy) - 0.4 * ap.norm_violation)
         reliability_belief = _clamp11(reliability_fairness * 0.7 + reliability_signal * 0.3 - 0.5 * ap.norm_violation)
-        romantic_affection = _clamp11(affection * (0.5 + 0.5 * current_ms.state_emotions.intimacy_arousal))
+        romantic_affection = (soc.romantic_interest if "romantic_interest" in social_cues
+                              else previous_relationship.romantic_affection)
         privacy_trust = _clamp11( trust * (0.6 + 0.4*(0.5+0.5*soc.perceived_intimacy)) )
         attachment_strength = _clamp01( (0.6*affection + 0.4*trust) * (0.8 + 0.3*oxy) )
-        conflict_tension = _clamp01(0.6 * anger + 0.5 * disgust + 0.4 * soc.contempt - 0.5 * appraised_relief - 0.3 * social_laughter)
+        conflict_tension = _clamp01(0.6 * anger + 0.5 * disgust + 0.4 * soc.contempt - 0.3 * social_laughter)
         communication_warmth = _clamp11((0.6 * warmth_tenderness + 0.4 * warmth_joy) - 0.4 * anger - 0.3 * disgust)
         aversive_association = _clamp01( 0.6*disgust + 0.4* soc.contempt )
 
@@ -822,10 +836,6 @@ def compute_state_delta(current_ms: FullMentalState, relationship_entity_id: int
         if not social_cues.intersection({"trust_cues", "fairness"}):
             rel.trust = previous_relationship.trust
             rel.reliability_belief = previous_relationship.reliability_belief
-        if not social_cues.intersection({"perceived_warmth", "perceived_intimacy"}):
-            rel.romantic_affection = previous_relationship.romantic_affection
-        else:
-            rel.romantic_affection = _clamp11(rel.affection * (0.5 + 0.5 * current_ms.state_emotions.intimacy_arousal))
         if not social_cues.intersection({"trust_cues", "fairness", "perceived_intimacy"}):
             rel.privacy_trust = previous_relationship.privacy_trust
         else:
@@ -850,25 +860,13 @@ def compute_state_delta(current_ms: FullMentalState, relationship_entity_id: int
             rel.communication_warmth = previous_relationship.communication_warmth
         if not general_cues.intersection({"norm_violation", "bodily_threat", "goal_congruence"}):
             conflict_contempt = soc.contempt if "contempt" in social_cues else previous_relationship.conflict_tension
-            rel.conflict_tension = _clamp01(0.6 * previous_relationship.conflict_tension + 0.4 * conflict_contempt
-                                           - 0.5 * appraised_relief)
+            rel.conflict_tension = _clamp01(0.6 * previous_relationship.conflict_tension + 0.4 * conflict_contempt)
         if not social_cues.intersection({"perceived_warmth", "contempt"}):
             rel.conflict_tension = previous_relationship.conflict_tension
         if "contempt" not in social_cues:
             rel.aversive_association = previous_relationship.aversive_association
         elif not general_cues.intersection({"norm_violation", "bodily_threat", "goal_congruence"}):
             rel.aversive_association = _clamp01(0.6 * previous_relationship.aversive_association + 0.4 * soc.contempt)
-        # --- small, stable feedback pass (stage 2) ---
-        # more intimacy if warmth/trust/attachment high & tension low
-        target_intimacy = (
-                0.30 * (0.5 + 0.5 * rel.communication_warmth) +
-                0.30 * max(0.0, rel.trust) +
-                0.25 * rel.attachment_strength +
-                0.15 * max(0.0, rel.romantic_affection) -
-                0.20 * rel.conflict_tension -
-                0.15 * emotions.shame
-        )
-
         # more propriety if low warmth + high tension + power gap; less if playfulness high
         target_propriety = (
                                    0.30 * (0.5 - 0.5 * rel.communication_warmth) +
@@ -880,12 +878,7 @@ def compute_state_delta(current_ms: FullMentalState, relationship_entity_id: int
                                    0.10 * emotions.relief
                            ) - 0.10  # slight bias toward relaxed
 
-        # blend softly (avoid runaway); then clamp
-        intimacy_2 = _clamp01(_blend(emotions.intimacy_arousal, target_intimacy, 0.15))
-        propriety_2 = _clamp11(_blend(emotions.propriety_inhibition, target_propriety, 0.15))
-
-        emotions.intimacy_arousal = intimacy_2
-        emotions.propriety_inhibition = propriety_2
+        emotions.propriety_inhibition = _clamp11(_blend(emotions.propriety_inhibition, target_propriety, 0.15))
 
         state_result.state_relationship = rel
 
@@ -963,6 +956,76 @@ def _naive_utc(value: datetime.datetime) -> datetime.datetime:
     return value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
 
 
+@dataclass(frozen=True, slots=True)
+class EmaDeviations:
+    """Transient distances from the moving baseline in raw vector units."""
+
+    current: list[float]
+    """Last level minus its baseline, including elapsed time after the last sample."""
+    samples: dict[int, list[float]]  # pm-lint: allow PM004 -- scale observations keyed by vector position
+    """Per-axis distances at sample times, used to estimate each axis's scale."""
+
+
+def _advance_baseline(
+    level: list[float],
+    baseline: list[float],
+    axes: list[int],
+    elapsed_seconds: float,
+    half_life_s: float,
+) -> None:
+    """Bring the baseline up to the next sample time before applying that sample."""
+    alpha = 1.0 - math.exp(-math.log(2.0) * max(0.0, elapsed_seconds) / max(EPS, half_life_s))
+    for axis in axes:
+        baseline[axis] += alpha * (level[axis] - baseline[axis])
+
+
+def ema_deviations(
+    history: list[tuple[datetime.datetime, list[float]]],
+    *,
+    axes: list[int],
+    start_level: list[float],
+    half_life_s: float,
+    now: datetime.datetime | None,
+    ignore_zero_deltas: bool = False,
+    floor_at_baseline: frozenset[int] = frozenset(),
+) -> EmaDeviations:
+    """Replay the supplied causal history in world time, preserving ties.
+
+    The normalizer and the needs limiter must agree on the amount that
+    has accumulated before adaptive scaling. Each can supply just the axes
+    it needs. Keep zero observations in the scale unless explicitly omitted.
+    For axes in ``floor_at_baseline``, a decrease can extinguish the response
+    but cannot accumulate below its moving baseline and cancel a later event.
+    The final catch-up to ``now`` advances the clock without creating a sample.
+    Neither the history nor the starting vector changes.
+    """
+    level = start_level.copy()
+    baseline = start_level.copy()
+    trace = EmaDeviations(
+        current=[0.0] * len(level),
+        samples={i: [] for i in axes},  # pm-lint: allow PM005 -- samples by vector position
+    )
+    if not history:
+        return trace
+
+    ordered = sorted(history, key=itemgetter(0))
+    previous = ordered[0][0]
+    for timestamp, delta in ordered:
+        _advance_baseline(level, baseline, axes, (timestamp - previous).total_seconds(), half_life_s)
+        previous = timestamp
+        for i in axes:
+            level[i] += delta[i]
+            if i in floor_at_baseline and level[i] < baseline[i]:
+                level[i] = baseline[i]
+            if not ignore_zero_deltas or delta[i] != 0.0:
+                trace.samples[i].append(level[i] - baseline[i])
+    if now is not None:
+        _advance_baseline(level, baseline, axes, (now - previous).total_seconds(), half_life_s)
+    for i in axes:
+        trace.current[i] = level[i] - baseline[i]
+    return trace
+
+
 def ema_baselined_normalize(
     history: list[tuple[datetime.datetime, list[float]]],
     vec_len: int,
@@ -975,6 +1038,7 @@ def ema_baselined_normalize(
     tanh_gain: float = MENTAL_STATE_TANH_GAIN,
     *,
     ignore_zero_deltas: bool = False,
+    floor_at_baseline: frozenset[int] = frozenset(),
 ) -> list[float]:
     """Return the time-aware, EMA-baselined readout of a delta history.
 
@@ -986,7 +1050,8 @@ def ema_baselined_normalize(
        seconds. Before each sample, ``ema += alpha * (level - ema)`` with
        ``alpha = 1 - exp(-ln 2 * dt / half_life_s)`` for the time ``dt``
        since the previous sample. Then the sample adds its delta to the level.
-    3. ``level - ema`` after each sample is one deviation sample. With
+    3. For axes in ``floor_at_baseline``, stop the level at the EMA on
+       the way down. Then ``level - ema`` is one deviation sample. With
        ``ignore_zero_deltas``, only a nonzero delta on that axis adds a
        deviation sample. Other axes still catch up through elapsed time.
     4. ``now`` (optional) adds a last catch-up step from the newest sample to
@@ -1009,33 +1074,16 @@ def ema_baselined_normalize(
     if not history:
         return [float(axis_defaults[i]) if i in axis_defaults else 0.0 for i in range(vec_len)]
 
-    history = sorted(history, key=lambda p: p[0])
     axes = sorted(axis_defaults)
-    level = [0.0] * vec_len if start_level is None else start_level[:]
-    ema = level[:]
-    last_t = history[0][0]
-    ln2 = math.log(2.0)
-    half_life = max(EPS, half_life_s)
-
-    def catch_up(dt: float) -> None:
-        alpha = 1.0 - math.exp(-ln2 * dt / half_life)
-        for i in axes:
-            ema[i] += alpha * (level[i] - ema[i])
-
-    dev_samples: dict[int, list[float]] = {i: [] for i in axes}
-    for t, delta in history:
-        catch_up(max(0.0, (t - last_t).total_seconds()))
-        last_t = t
-        for i in axes:
-            level[i] += delta[i]
-            if not ignore_zero_deltas or delta[i] != 0.0:
-                dev_samples[i].append(level[i] - ema[i])
-    if now is not None:
-        catch_up(max(0.0, (now - last_t).total_seconds()))
+    trace = ema_deviations(
+        history, axes=axes, start_level=[0.0] * vec_len if start_level is None else start_level,
+        half_life_s=half_life_s, now=now, ignore_zero_deltas=ignore_zero_deltas,
+        floor_at_baseline=floor_at_baseline,
+    )
 
     out = [0.0] * vec_len
     for i in axes:
-        samples = dev_samples[i]
+        samples = trace.samples[i]
         if len(samples) >= 2:
             mean = sum(samples) / len(samples)
             var = sum((d - mean) ** 2 for d in samples) / (len(samples) - 1)
@@ -1045,7 +1093,7 @@ def ema_baselined_normalize(
         med = _median(samples)
         mad = _median([abs(d - med) for d in samples])
         effective_sigma = max(std, 1.4826 * mad, sigma_floor)
-        z = math.tanh((level[i] - ema[i]) / (2.0 * effective_sigma) * tanh_gain)
+        z = math.tanh(trace.current[i] / (2.0 * effective_sigma) * tanh_gain)
         ge, le = axis_bounds[i]
         default = axis_defaults[i]
         out[i] = default + z * (le - default) if z >= 0.0 else default + z * (default - ge)
@@ -1167,8 +1215,9 @@ def features_to_history(features: list["Feature"],
     Only causal records count: they entered the story. A codelet percept
     becomes causal when attention puts it into a workspace shard (A19F step
     6). Until then its mini-appraisal delta does not change the mental
-    state. A record without a delta still counts, because its deviation
-    sample shapes the scale.
+    state. A recommendation carries the sum of its percepts. If both are
+    present, only the recommendation contributes the delta. Keep the
+    constituent's timestamp and zero sample because it shapes the scale.
 
     The old ``_compute_mental_state`` also kept only the features of one
     partner, with the id 2 written into the code. Here the whole history
@@ -1176,7 +1225,13 @@ def features_to_history(features: list["Feature"],
     by entity.
     """
     samples = [feature_state_sample(feature) for feature in features if feature.causal]
-    samples += [percept_state_sample(percept) for percept in percepts if percept.was_in_workspace()]
+    admitted = [percept for percept in percepts if percept.was_in_workspace()]
+    admitted_ids = {percept.id for percept in admitted}
+    for percept in admitted:
+        sample = percept_state_sample(percept)
+        if percept.metadata.get("recommendation_id") in admitted_ids:
+            sample.delta.clear()
+        samples.append(sample)
     return sorted(samples, key=lambda sample: sample.timestamp)
 
 
@@ -1212,7 +1267,9 @@ def compute_mental_state(
     - ``ema_k = ema_(k-1) + alpha_k * (level_(k-1) - ema_(k-1))`` with
       ``alpha_k = 1 - 2 ** (-dt_k / half_life_s)``, for the time ``dt_k``
       since the previous sample;
-    - ``dev_k = level_k - ema_k``.
+    - For feelings whose default and minimum are zero, set
+      ``level_k = max(level_k, ema_k)`` before taking ``dev_k = level_k - ema_k``.
+      Signed inhibition, core affect, needs and relationships retain both directions.
 
     One last catch-up step moves the EMA from the newest sample to ``now``.
     So the deviation fades while no feature arrives: the time between
@@ -1228,9 +1285,15 @@ def compute_mental_state(
     Call :func:`derive_expression` after the relationship is set, so the
     expression readouts match the state.
     """
+    bounds = _collect_axis_bounds()
+    defaults = _collect_axis_defaults()
+    intensities = frozenset(
+        pos for pos in StateEmotions.get_vector_positions().values()
+        if bounds[pos][0] == defaults[pos] == 0.0
+    )
     vector = ema_baselined_normalize(
         [(sample.timestamp, sample.vector()) for sample in samples],
-        VectorModelReservedSize, half_life_s, _collect_axis_bounds(), _collect_axis_defaults(), now=now)
+        VectorModelReservedSize, half_life_s, bounds, defaults, now=now, floor_at_baseline=intensities)
     state = FullMentalState(state_personality=personality.model_copy())
     for part in (state.state_core, state.state_emotions, state.state_needs):
         part.from_vector(vector)

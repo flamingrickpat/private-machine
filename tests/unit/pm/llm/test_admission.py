@@ -1,8 +1,10 @@
 ﻿"""Real admission synchronization; no model or fabricated endpoint."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from threading import Barrier, Event
 import unittest
-from pm.llm.concurrency import InferenceAdmission, InferenceRole, inference_role, background_inference, ordered_parallel_map
+from pm.llm.concurrency import InferenceAdmission, InferenceRole, inference_role, background_inference, wait_model_futures
 
 class AdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_configured_slots_can_be_occupied(self) -> None:
@@ -70,6 +72,7 @@ class WorkerContextTests(unittest.TestCase):
                 return index
         def operation(index: int) -> int:
             return asyncio.run(use(index))
-        with background_inference():
-            self.assertEqual(ordered_parallel_map(operation, [0, 1], workers=2, cancel=Event()), [0, 1])
+        with ThreadPoolExecutor(max_workers=2) as workers, background_inference():
+            tasks = [workers.submit(copy_context().run, operation, index) for index in (0, 1)]  # pm-lint: allow PM003 -- standard executor runs the captured thread context
+            self.assertEqual(wait_model_futures(tasks, Event()), [0, 1])
         self.assertFalse(admission.background_active)

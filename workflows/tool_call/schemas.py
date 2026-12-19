@@ -13,6 +13,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pm.context_render.records import RecordEvidence
+from pm.context_render.window import ShardContextWindow
 from pm.records.media import RecordImage
 
 REPORT_SCHEMA = "pm.tool-call-report.v1"
@@ -63,8 +64,8 @@ class SourceAction(BaseModel):
     """The action that started the run, as the source cycle stored it.
 
     ``decision`` is the companion's own decision text, unchanged.
-    ``shard_story`` is the shard part of the source cycle's story prefix: the
-    conscious content that the decision read. ``workspace`` is the cycle's
+    ``evidence`` contains the native shard sources outside the captured
+    dialogue and thought window. ``workspace`` is the cycle's
     subjective experience for the group, and ``affect`` its feeling in words.
     """
 
@@ -120,10 +121,10 @@ class ToolCallContext(BaseModel):
     companion_name: str
     user_name: str
     character_card: str
+    shard_window: ShardContextWindow
     source_action: SourceAction | None = None
     gwt_turns: list[TurnSummary] = Field(default_factory=list[TurnSummary])
     records: list[ContextRecord] = Field(default_factory=list[ContextRecord])
-    missing_record_ids: list[int] = Field(default_factory=list[int])
     images: tuple[RecordImage, ...] = ()
     related_run_id: str = ""
     original_assignment: str = ""

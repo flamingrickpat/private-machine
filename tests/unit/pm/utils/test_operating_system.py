@@ -100,7 +100,7 @@ class OperatingSystemTests(unittest.TestCase):
         self.assertEqual(OperatingSystem.output_text([PYTHON, "-c", "print('text-result')"]).strip(), "text-result")
 
     def test_the_historical_worker_stop_removes_real_descendants(self) -> None:
-        from dev.work_items.a18b.supervision import run_worker
+        from dev.work_items.alpha.a18b.supervision import run_worker
 
         with TemporaryDirectory() as directory:
             root = Path(directory)

@@ -8,7 +8,6 @@ import httpx
 from pydantic import BaseModel
 
 from pm.llm.config import ConnectionConfig, LlmPreset, ModelConfig
-from pm.paths import REPO_ROOT
 
 class ConnectionRow(BaseModel):
     """One probed endpoint as the console shows it.
@@ -61,8 +60,4 @@ async def connection_status(config: ModelConfig, source: Path) -> ConnectionRepo
 
 def default_config_path() -> str:
     """Select the main local configuration when the caller omits --config."""
-    for filename in ("config.local.yaml", "config.yaml"):
-        path = REPO_ROOT / filename
-        if path.is_file():
-            return str(path)
-    return str(REPO_ROOT / "config.example.yaml")
+    return str(Path.cwd() / "config.yaml")

@@ -225,11 +225,8 @@ class GraphHostTests(unittest.TestCase):
         history = inquiry_history(restored.snapshot(capture=False), "private-sketch")
         self.assertEqual(history[-1].record.id, accepted.record.id)
 
-        def commit_restored(projection: WriteBatch) -> None:
-            """Apply the actual durable projection through the restored store."""
-            restored.commit(projection)
-
-        restored_owner = PrivateInquiryOwner(restored, commit=commit_restored, cancel=Event(), limits=ControlConfig())
+        restored_owner = PrivateInquiryOwner(restored, commit_owner=PrivateCommitOwner(restored, None, 0),
+            cancel=Event(), limits=ControlConfig())
         restored_owner.ensure_inner_turn(history[-1])
         first_projection = self.path.read_bytes()
         restored_owner.ensure_inner_turn(history[-1])
@@ -245,16 +242,19 @@ class GraphHostTests(unittest.TestCase):
         restored = MemoryStore.load(self.path)
         accepted = inquiry_history(restored.snapshot(capture=False), "private-sketch")[-1]
 
-        def commit_restored(projection: WriteBatch) -> None:
-            """Persist the derived projection against the actual restored store."""
-            restored.commit(projection)
-
-        restored_owner = PrivateInquiryOwner(restored, commit=commit_restored, cancel=Event(), limits=ControlConfig())
+        restored_owner = PrivateInquiryOwner(restored, commit_owner=PrivateCommitOwner(restored, None, 0),
+            cancel=Event(), limits=ControlConfig())
         restored_owner.ensure_inner_turn(accepted)
         after_repair = self.path.read_bytes()
         restored_owner.ensure_inner_turn(accepted)
         self.assertEqual(self.path.read_bytes(), after_repair)
         self.assertEqual(restored.snapshot(capture=False).get(operation_id).model_dump_json(), original_operation)
+        self.assertEqual(restored.snapshot(capture=False).get(operation_id).sub_tick_id, 1)
+        history = restored.causal_history
+        assert history is not None
+        projection = history.transactions[f"inquiry-gwt:{accepted.record.id}"]
+        self.assertIsNotNone(projection.subtick)
+        self.assertEqual(projection.subtick, history.transactions["generation"].subtick)
         self.assertEqual(restored.gwt_turns_of("inner", limit=1)[0].knoxel_ids, [operation_id])
         self.assertEqual(len(inquiry_history(restored.snapshot(capture=False), "private-sketch")), 2)
 
@@ -305,11 +305,8 @@ class GraphHostTests(unittest.TestCase):
         self.assertEqual(restored.read_cycles()[-1].mental_state.state_emotions.joy, 0.9)
         retained = inquiry_history(restored.snapshot(capture=False), "private-sketch")[-1]
 
-        def commit_restored(projection: WriteBatch) -> None:
-            """Persist the derived turn through the actual restored store."""
-            restored.commit(projection)
-
-        owner = PrivateInquiryOwner(restored, commit=commit_restored, cancel=Event(), limits=ControlConfig())
+        owner = PrivateInquiryOwner(restored, commit_owner=PrivateCommitOwner(restored, None, 0),
+            cancel=Event(), limits=ControlConfig())
         owner.ensure_inner_turn(retained)
         turn = restored.gwt_turns_of("inner", limit=1)[0]
         cycle = next(item for item in restored.read_cycles() if item.tick_id == turn.tick_id)
@@ -438,11 +435,8 @@ class GraphHostTests(unittest.TestCase):
         restored = MemoryStore.load(self.path)
         history = inquiry_history(restored.snapshot(capture=False), "private-sketch")
 
-        def commit_restored(projection: WriteBatch) -> None:
-            """Persist the derived turn through the actual restored store."""
-            restored.commit(projection)
-
-        owner = PrivateInquiryOwner(restored, commit=commit_restored, cancel=Event(), limits=ControlConfig())
+        owner = PrivateInquiryOwner(restored, commit_owner=PrivateCommitOwner(restored, None, 0),
+            cancel=Event(), limits=ControlConfig())
         owner.ensure_inner_turn(history[-1])
         after_repair = self.path.read_bytes()
         owner.ensure_inner_turn(history[-1])
@@ -523,15 +517,18 @@ class GraphHostTests(unittest.TestCase):
         selected = self.begin()
         request = graph_thought_request(self.store.snapshot(capture=False), InnerRequest(), selected,
                                        self.owner.execution_grant(selected))
-        generation = self.generation()
-        self.assertEqual(validate_graph_step(request, generation), generation)
-        explained = generation.model_copy(update={"next_operation": "memory_search — recall the label"})  # pm-lint: allow PM005 -- reproduce the invalid model field on a typed proposal
+        proposal = self.generation()
+        self.assertEqual(validate_graph_step(request, proposal), proposal)
+        self.assertEqual(validate_graph_step(request, proposal, displayed=frozenset({self.source.id})), proposal)
+        with self.assertRaisesRegex(ModelProposalError, rf"unsupported evidence_ids \[{self.source.id}\]"):
+            validate_graph_step(request, proposal, displayed=frozenset())
+        explained = proposal.model_copy(update={"next_operation": "memory_search — recall the label"})  # pm-lint: allow PM005 -- reproduce the invalid model field on a typed proposal
         with self.assertRaisesRegex(ModelProposalError, "exact catalogue name"):
             validate_graph_step(request, explained)
         with self.assertRaises(ModelProposalError):
-            validate_graph_step(request, generation.model_copy(update={"evidence_ids": (999999,)}))
+            validate_graph_step(request, proposal.model_copy(update={"evidence_ids": (999999,)}))  # pm-lint: allow PM005 -- malformed model citation
         with self.assertRaises(ModelProposalError):
-            validate_graph_step(request, generation.model_copy(update={"outcome": "finding", "next_operation": ""}))
+            validate_graph_step(request, proposal.model_copy(update={"outcome": "finding", "next_operation": ""}))  # pm-lint: allow PM005 -- unsupported model finding
 
     def test_discrimination_claim_names_the_wrong_operation_mode_separately_from_the_count(self) -> None:
         generation = self.generation().model_copy(update={"next_operation": "counterfactual"})
@@ -632,7 +629,8 @@ class MetacognitionDeliveryTests(GraphHostTests):
         selected = self.owner.accept_attention([records[0].record.id],
             ThoughtAttentionDecision(nomination_id=records[0].record.id, disposition="select",
                 reason="Inspect the returning reply."),
-            commit_id="attention", episode_id="private-return", now_utc=self.now)
+            commit_id="attention", episode_id="private-return", now_utc=self.now,
+            focus=captured_private_focus(self.store.snapshot(capture=False), self.now))
         assert selected.inquiry is not None
         return selected.inquiry
 

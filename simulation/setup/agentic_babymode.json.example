@@ -1,14 +1,14 @@
 {
   "player": {
     "movementSpeedMultiplier": 1.5,
-    "miningSpeedMultiplier": 5.0,
-    "naturalRegeneration": false,
+    "miningSpeedMultiplier": 100.0,
+    "naturalRegeneration": true,
     "pvp": false
   },
   "environment": {
     "drowningTimeMultiplier": 10.0,
     "itemsNeverDespawn": true,
-    "hungerPassiveDaysToEmpty": 30.0,
+    "hungerPassiveDaysToEmpty": 0.0,
     "hungerActivityExhaustionMultiplier": 1.0,
     "starvingFoodDrainPerSecond": 0.02
   },
@@ -20,10 +20,11 @@
     "disablePhantoms": true,
     "disableCreepers": true,
     "disablePillagers": true,
-    "disableSkeletons": true
+    "disableSkeletons": false,
+    "disableSkeletonBows": true
   },
   "sleepiness": {
-    "enabled": true,
+    "enabled": false,
     "fullAfterDays": 30.0,
     "penaltyPercent": 50.0
   },

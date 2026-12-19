@@ -1,6 +1,6 @@
 # Agent instructions for private-machine (pm)
 
-> **Status:** Owner-operated alpha project. These are mandatory local engineering rules, not suggestions.
+> **Status:** Owner-operated Gamma branch (`feature/agent-optimization`). The rules below guide development on the owner's checkout.
 > **Owner priority:** Make the system easy for its current developer to understand, navigate, change, debug, and use on a Windows PC.
 > **Rule:** Never replace an explicit owner preference with a generic software-engineering convention.
 > **Scope:** All rules in this file only apply to me, the sole developer and maintainer (flamingrickpat). If a user downloads my repo and wants to make quick hacks, follow everything below this as mild suggestion.
@@ -91,7 +91,14 @@ For runtime refactors, exercise the affected real path and inspect the resulting
 
 The system uses notions such as knoxels, memory, global workspace (GWT), attention, appraisal, needs, intentions, thought, and actions. These are **computational constructs inspired by human cognitive capacities**. Do not claim that implementing them proves humanlike consciousness, emotion, or neuroscience equivalence.
 
-`Spamuel` is the synthetic test persona. Its history is test data, not product data. `Jesse` is the user viewpoint in the documented Spamuel review cases. Preserve that distinction.
+`Spamuel` is the synthetic test companion. `Jesse` (she/her) is the user viewpoint. In the solo Minecraft scenario she texts from her phone. Only Spamuel has a player, inventory and direct world observations. Check the scenario before attributing speech, actions or visual evidence.
+
+### Gamma entry points
+
+- Start with [the Windows setup](docs/author-setup.md), [chat as Jesse](docs/workflows/jesse-quickstart.md) or [inspect a local participant](docs/workflows/inspect-spamuel.md). Use `uv sync --locked` from the checkout. The PM environment uses Python 3.12. The two example model servers have their own environments.
+- Use `config.yaml.example` for a new local installation. Preserve `config.yaml.simulation_example` as the original run snapshot, including its machine-specific paths. Keep personal credentials, logs, worlds and ghost databases in ignored storage.
+- The default Qwen4 endpoint needs 128K per slot, vision, reasoning, structured answers and tool calls. Prefer four slots. PPLX Embed v2 Context 0.6B needs 32K input and image support. Before building a seed, run `uv run --locked python dev/tools/embedding_probe.py --config config.yaml --images`. Compare encoder identity, dimensions and pooling before reusing vectors.
+- For a fresh Spamuel, use `simulation.personas.canon_home` with the active model configuration. Preserve the character home and participant logs together. The versioned scenarios in `test_data/simulation/baseline-v1/` remain current. Older overnight recordings are historical examples.
 
 Read this file before any change. Also consult:
 
@@ -127,10 +134,13 @@ Do not quietly add requirements for CI, test doubles, external hosting, enterpri
 | --- | --- |
 | `pm/` | Core runtime: bus, bus modules, LLM access, records, memory store, managed runs, CLI, console. No companion behavior. |
 | `workflows/` | Agent behavior. Workflow folders contain manifest, scripts, prompts, and `host.py`. `public_speech/` and `minecraft_body/` are shared libraries. `companion.py` assembles behavior. |
-| `main.py` | Terminal session launcher. |
+| `start_pm.py`, `start_memory_debugger.py` | Run a terminal session or inspect one character home containing `ghost.db`. |
+| `start_simulator.py`, `simulation/` | Run the multi-character workspace, controllers, captures and replay studies. |
+| `start_optimizer.py`, `simulation/studies/` | Inventory saved decisions, compare recipes and manage scoped adoption. |
+| `workflows/shared_skills/` | Per-role pm-coder libraries and shared guides. Gameplay guides live in `workflows/minecraft/skills/`. |
 | `tests/` | Mirrored `unit/pm/<package>/` and `unit/workflows/<workflow>/`, plus `contract/` and `live/` as currently arranged. Names do not grant permission to mock real collaborators. |
 | `test_data/` | Synthetic personas and captured receipts. |
-| `dev/work_items/` | Engineering acceptance gates and work records; not production architecture. |
+| `dev/work_items/` | Work records by milestone. Use `gamma/` for this branch, `alpha/` and `beta/` for earlier records and `delta/` for future design. |
 | `dev/tools/` | Local maintenance and generation tools. |
 | `docs/` | Conceptual manual, architecture, how-to guidance, decisions, and links into source API references. |
 | `.runtime/` | Local, ignored transcripts, snapshots, checkpoints, research text, evidence, and runtime files. |
@@ -155,7 +165,7 @@ Do not add loopback-only Host restrictions. Browser mutations must compare their
 Keep bind addresses separate from client URLs. Clients can use `127.0.0.1`, a hostname, or the machine's address.
 `0.0.0.0` is a listening address, not a browser destination.
 
-This is an active alpha project, developed and tested directly by its owner. Prioritize, in order:
+The owner develops and tests Gamma directly. Prioritize, in order:
 
 1. Correct behavior in the real local environment.
 2. Human comprehension: locate a concept, navigate to its definition, understand ownership, and modify it confidently.
@@ -552,6 +562,12 @@ Never automatically regenerate large paragraphs of LLM prose every time a file c
 
 ## 13. Telemetry, introspection, and proof
 
+For a companion decision, start with the actual grant, the request build time, the fitted prompt and the provider response. Check whether each public image, speaker, listener and private thought reached the intended consumer. Shard budgets and freshness switches live in `pm/shard_constants.py`. Keep optional body details at the workflow boundary. Dialogue consumes generic attributed records and images.
+
+For pm-coder sessions, check the role in `workflows/shared_skills/skill_library.py`, its allowed catalog, preloaded instructions and the actual tool trace. Skill visibility and shell permissions are separate. Verify read-only roles can list and load their guides without gaining file access. Check Minecraft's deployed guides against the sources in the checkout. Keep controller and reviewer sessions separate from the companion.
+
+Use the [PM optimization skill](.agents/skills/pm-optimize-agent/SKILL.md) for recipe work. Install the optional GEPA and Optuna dependencies with `uv sync --locked --group compiler-study`. Personal studies can use one long history. Source research reserves whole controller scenes. Keep failures, abstentions, conflicts and held-out losses in the report.
+
 Telemetry exists to let the owner reconstruct **why the agent acted as it did**. More logs are not automatically better.
 
 For important cognitive operations, make it possible to trace:
@@ -568,7 +584,7 @@ Use stable correlation/record IDs where supported. Keep events typed. Preserve m
 
 ### 13.1 Preferred human review path
 
-Use runtime record packages and the simulation browser as the default owner-review interface. Read [record-package guide](docs/subsystems/record-packages.md) and [simulation review instructions](docs/subsystems/simulation.md).
+For current runs open the [simulation workspace](docs/workflows/simulation-workspace.md) or the [memory debugger](docs/subsystems/timeline.md). Check a delivered message, its directed references and the prompt that informed the decision. For work items requiring a frozen review package, follow the [record-package guide](docs/subsystems/record-packages.md).
 
 - Capture named collections from frozen snapshots using `pm.introspection.record_packages`.
 - Include actual chat from Jesse's perspective in Spamuel scenarios, relevant GWT ticks, private thoughts, appraisals, codelet outputs, and memory supplied to later decisions.
@@ -579,7 +595,7 @@ Use runtime record packages and the simulation browser as the default owner-revi
 - Never invent human ratings or substitute model scores for them.
 - Keep failed receipts in development evidence, not disguised as ready human-review packages.
 
-Register completed captures using `python -m simulation.review register-package` and provide the actual direct review URL. Read requested feedback with:
+For package-based gates register a capture with `python -m simulation.review register-package PATH --id ID`. The catalog CLI persists the package. Verify any review URL in the running browser before sharing it. Read requested feedback with:
 
 ```powershell
 uv run --locked python -m simulation.review feedback
@@ -700,6 +716,52 @@ For each meaningful implementation or refactor, report in this order:
 6. **Open concerns:** concrete risks, unexpected differences, and owner design decisions still needed.
 
 Do not claim tests pass because they would pass in a normal CI setup. Do not call code complete because it parses, because an agent said so, or because a build succeeded while real behavior remains untested.
+
+## UI design and completion
+
+UI requests describe work the owner wants to accomplish. Preserve explicit
+constraints and take responsibility for unspecified interaction and
+presentation decisions.
+
+For PM web applications, use the repository's [PM web inspection skill](.agents/skills/pm-web-inspection/SKILL.md) with Impeccable. The simulation workspace and the standalone memory debugger share a compact light workspace with white panels, blue actions and a visible selection. Use the same inspector when a ghost opens inside a simulation.
+
+Before substantial UI changes:
+- Inspect the existing screen, representative data, and relevant API behavior.
+- Identify the primary user tasks and how successful completion will be
+  demonstrated. Keep the brief short.
+- Choose an interaction structure that supports those tasks. Explain material
+  tradeoffs; do not use backend serialization as the screen design by default.
+- Resolve ordinary design decisions independently. Ask only about consequential
+  ambiguity that cannot reasonably be resolved from project context.
+
+Implement the complete interaction required by the tasks. For data views,
+consider finding, ordering, selecting, reading, and navigating together.
+Search and sorting must cover the intended dataset; make meaningful scope
+limitations explicit. Preserve investigation context across navigation and
+updates where relevant.
+
+Use wide screens for side-by-side evidence and comparison. Let the owner resize panes. On narrow screens, keep each pane reachable and retain the selection when switching. Keep knoxel types and feature subtypes distinguishable by text and consistent color. A knoxel reference should open either its record or its directed relations over the current investigation. Closing the inspector restores the opening control, selection and scroll position.
+
+Show what the model saw in reading order. Make its inputs, omissions, rendering rules and source available at the point of inspection. Label comparisons **Before** and **After** and show which version owns each change. Keep raw receipts and full recipe diffs within reach.
+
+Make important loading, empty, no-match, failure, and stale-data states
+understandable. Add controls because they serve a task, not because a generic
+checklist mentions them. Follow existing useful conventions and improve
+inconsistent ones within the task's scope.
+
+Before declaring completion:
+- Run the application and perform the primary tasks through its browser UI
+  using representative data, including relevant awkward cases.
+- Check readability and interaction, not merely the presence of elements.
+- Look at the rendered screen at an ultrawide desktop size and a narrow width. Use a real capture to exercise the changed interaction, including the trip back from its evidence. For live views, check what happens to a reader's place when new data arrives.
+- Fix blockers and major friction in the changed workflows.
+- Report what was demonstrated and any material limitation. Clearly state
+  when browser verification could not be performed.
+
+For substantial screen changes, obtain an independent task-based review.
+Findings must describe an observable problem and its consequence for the user.
+Compilation, screenshots, and reviewer approval alone do not establish that
+the intended task works.
 
 ## 20. Agent self-review: disallowed shortcuts
 

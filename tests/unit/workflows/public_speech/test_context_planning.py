@@ -6,14 +6,16 @@ history keep their source IDs and their prompt roles through final Story fitting
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 import unittest
 
 from pm.memory.store import MemoryStore
 from pm.context_render.turns import Role
+from pm.context_render.window import ShardContextRequest
 from pm.records.base import RecordBase
 from pm.records.cycle_state import PersonaConfig
-from pm.records.enums import FeatureType
-from pm.records.memory_records import new_feature
+from pm.records.enums import EntityClass, FeatureType, InterlocusType, SourceKind
+from pm.records.memory_records import Entity, new_feature
 from workflows.dialogue_story.context import select_story_prompt
 from workflows.dialogue_story.schemas import StoryRequest
 from workflows.dialogue_story.steps import load_prompts
@@ -37,6 +39,22 @@ class ContextPlanningTests(unittest.TestCase):
         focus = FocusInput(current_message=self.current.content, exclude_ids=[self.current.id],
                            current_ids=(self.current.id,), required_ids=list(required_ids))
         return asyncio.run(plan_reply_context(self.ghost.snapshot(), "story", focus))
+
+    def test_scoped_retrieval_cannot_reintroduce_an_alternative_or_another_mind(self) -> None:
+        proposal = new_feature(self.ghost, "A rejected interpretation of the leaf.", FeatureType.Thought,
+            source="Spamuel", metadata={"inquiry_alternative": True})
+        foreign = new_feature(self.ghost, "Frank's private interpretation.", FeatureType.InnerMonologue,
+            source="Frank", source_kind=SourceKind.Agent)
+        audience = ShardContextRequest(companion_name="Spamuel", user_name="Jesse", main_tick=None,
+                                       as_of_utc=foreign.timestamp_world_begin + timedelta(seconds=1))
+        focus = FocusInput(current_message=self.current.content, exclude_ids=[self.current.id],
+                           current_ids=(self.current.id,), audience=audience)
+        planned = asyncio.run(plan_reply_context(self.ghost.snapshot(), "story", focus))
+        assert planned.temporal_history is not None
+        retained = {item.record_id for item in planned.temporal_history.items}
+        retained.update(item.knoxel_id for item in planned.evidence)
+        self.assertIn(self.thought.id, retained)
+        self.assertTrue(retained.isdisjoint({proposal.id, foreign.id}))
 
     def test_story_window_keeps_spoken_dialogue_and_private_thought_in_their_roles(self) -> None:
         planned = self.plan()
@@ -65,6 +83,36 @@ class ContextPlanningTests(unittest.TestCase):
         self.assertIn(self.current.id, lanes)
         assert context.plan is not None
         self.assertEqual(context.plan.plan, "story")
+
+    def test_only_public_entity_words_enter_recent_and_temporal_transcripts(self) -> None:
+        jesse = self.ghost.store_knoxel(Entity(content="Jesse", entity_class=EntityClass.Human, aliases=[]))
+        migrated = new_feature(self.ghost, "first line\n  second line", FeatureType.Dialogue, source="Jesse",
+            entity_id=jesse.id, source_kind=SourceKind.Migration, interlocus=InterlocusType.Public)
+        private = new_feature(self.ghost, "secret draft", FeatureType.Dialogue, source="Jesse",
+                              interlocus=InterlocusType.PrivateInternal)
+        reviewer = new_feature(self.ghost, "review finding", FeatureType.Dialogue, source="Jesse",
+                               source_kind=SourceKind.Workflow, interlocus=InterlocusType.Public)
+        mislabeled = new_feature(self.ghost, "generated paraphrase", FeatureType.WorldEvent, source="Jesse",
+                                 metadata={"memory_kind": "utterance"})
+        planned = self.plan(required_ids=(private.id, reviewer.id, mislabeled.id, migrated.id))
+        selected = {row.knoxel_id: row.text for row in planned.dialogue}
+        self.assertEqual(selected[migrated.id], migrated.content)
+        for record in (private, reviewer, mislabeled):
+            self.assertNotIn(record.id, selected)
+        assert planned.temporal_history is not None
+        temporal = {row.record_id: row for row in planned.temporal_history.items}
+        self.assertTrue(temporal[migrated.id].public_utterance)
+        self.assertFalse(temporal[private.id].public_utterance)
+        self.assertFalse(temporal[reviewer.id].public_utterance)
+        story = StoryRequest(companion_name="Spamuel", partner_name="Jesse", character_card_story="Dry.",
+            current_user_message=self.current.content, current_message_id=self.current.id, input_budget_tokens=12000,
+            public_context=PublicContext(companion_name="Spamuel", user_name="Jesse", temporal_history=planned.temporal_history))
+        rendered = select_story_prompt(story, load_prompts())
+        speech = "\n".join(turn.content.text for turn in rendered.selection.turns if turn.role is Role.Assistant)
+        self.assertIn(migrated.content, speech)
+        self.assertNotIn(private.content, speech)
+        self.assertNotIn(reviewer.content, speech)
+        self.assertNotIn(mislabeled.content, speech)
 
     def test_empty_history_does_not_enter_the_standalone_transcript(self) -> None:
         blanks = [self.say(text, source="Spamuel", kind=kind).id

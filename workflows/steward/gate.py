@@ -59,22 +59,38 @@ class Steward:
     # ---------------------------------------------------------- operations
 
     def describe_progress(self, receipt: ManagedRunData) -> str:
-        detail = receipt["latest_event"]
+        """Report observed progress. Keep accumulated Minecraft orders on the worker receipt."""
+        workflow = receipt["workflow_name"]
+        minecraft = workflow in {"minecraft", "minecraft_project"}
+        latest_event = receipt["latest_event"]
+        detail = latest_event
         for event in reversed(receipt["events"]):
             message = event["message"]
             if message.get("event") == "gameplay_progress" and str(message.get("evidence", "")).startswith("scratch/actor-journal.jsonl#"):
                 detail = f"{message['detail']} ({message['evidence']})"
+                if minecraft and message.get("observed_at"):
+                    detail = f"recorded at {message['observed_at']}: {detail}"
                 break
             if str(message.get("evidence", "")).startswith("verification/"):
                 detail = f"verified at {message.get('observed_at') or 'unknown time'}: {message['detail']}"
                 break
-        summary = f"{receipt['instructions']} ({receipt['state']}; {detail})."
-        if self.body is not None and (receipt["workflow_name"] in {"minecraft", "minecraft_project"}
-                                      or self.body.owner() == receipt["run_id"]):
+        if minecraft:
+            revision = f"instruction revision {receipt['revision']}"
+            status_parts = [receipt["state"]]
+            if not latest_event.startswith(revision + " "):
+                status_parts.append(revision)
+            if latest_event != receipt["state"]:
+                status_parts.append(latest_event)
+            if detail != latest_event:
+                status_parts.append(detail)
+            summary = f"{workflow} ({'; '.join(status_parts)})."
+        else:
+            summary = f"{receipt['instructions']} ({receipt['state']}; {detail})."
+        if self.body is not None and (minecraft or self.body.owner() == receipt["run_id"]):
             with self.body.transport.read_lock:
                 reading = self.body.transport.latest
                 summary += " " + (reading.summary() if reading is not None else "Current body state unknown.")
-        if receipt["state"] == "waiting_for_input":
+        if not minecraft and receipt["state"] == "waiting_for_input":
             summary += f" {receipt['latest_event']}. Answer the question, ask the run to yield, or terminate it."
         return summary
 

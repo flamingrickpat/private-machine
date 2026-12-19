@@ -11,7 +11,6 @@ user_template: |
   This choice is about {part}. The new events of this part of the story:
   {stimuli}
 
-  {companion_name} feels: {affect}
   {companion_name} is {regulation_words}.
 
   What {companion_name} just lived through, in {companion_name}'s own inner voice:
@@ -24,7 +23,7 @@ user_template: |
   What {companion_name} wants now:
   {goals}
 
-  Current state of work {companion_name} has taken on, from its receipts:
+  Managed work and completed work history for {companion_name}, from its receipts:
   {managed_runs}
 
   Your task: act as the choice mechanism of {companion_name}'s mind. Decide what {companion_name} does next about
@@ -42,6 +41,7 @@ user_template: |
   Before choosing, weigh what you already said against what you want now and how you want to come across.
   A worker already acts on its current assignment. Let it continue while you talk, think, or pursue
   something else. Change its brief when the desired result or the world materially changes.
+  Treat completed assignments as history. Any new action should have a reason in the current situation.
   Use actual delivered words, not a private theory that you never sent them. Has the partner answered?
   What could another follow-up cost them, and what would it do to your own dignity or desired relationship?
   Keep this forecast uncertain: silence does not prove annoyance, rejection, or failed delivery.
@@ -52,77 +52,36 @@ user_template: |
   Private interpretations and feelings cannot establish a new partner reaction by repeating it.
   Direct new evidence can correct an older interpretation. A timer alone supplies no new partner observation.
 
-  Write the choice as a recommendation to the character, like a director's note to an actor: address {companion_name}
+  Write the action as a recommendation to the character, like a director's note to an actor. Address {companion_name}
   as "you", in one to three sentences. Make it concrete enough to act on: what to do or say, and in which attitude.
   For example: "He has dodged choosing four times. Call him a coward for it, then admit that you like the story
   unfinished too."
   Do not write {companion_name}'s spoken words or the reply itself. A later part of the story writes the words.
   Use only the words of the story. Do not name tools, systems, or the parts of the mind.
-  If {companion_name} does nothing at all about {part}, answer with an empty list.
-
-  Answer with only this JSON object and nothing else, with exactly {variants} entries or none:
-  {{"variants": ["..."]}}
-
-check_template: |
-  Judge this proposed move by {companion_name}. Answer with one verdict: allow, revise, or silence. Do not write
-  a replacement move.
-
-  Character and enduring preferences:
-  {character}
-
-  Current attributed situation, recent dialogue, selected purposes, and actual deliveries:
-  {situation}
-
-  New events for this choice:
-  {stimuli}
-
-  Existing task states and results:
-  {managed_runs}
-
-  Proposed move:
-  {proposals}
-
-  Answer allow when the move is justified as proposed. Answer revise when she should still speak or act, but the
-  move should be smaller, gentler, or differently aimed; revise carries the move as allow until a rewrite step
-  exists, so use it for a real difference in manner, never as a polite hedge on silence. Answer silence when the
-  move should be withheld. Compare what a move would accomplish with what was actually delivered, not with the
-  wording of an earlier proposal. Different wording does not make the same pressure a new purpose. A chosen or
-  privately rehearsed move is not a delivered move. Preserve the difference.
-
-  Inhibit repeating a completed conversational purpose unless a new partner request, new relevant evidence,
-  a changed situation, or a concrete unresolved need justifies doing it again. Repeated reassurance, probing,
-  confrontation, advice, or demands for acknowledgment can become pressure even when each sentence differs.
-  A fresh partner message can justify answering it; it does not by itself justify repeating an older demand.
-  Consider the sequence of recent moves and the partner's explicit requests, not just the last sentence.
-
-  Each further unsolicited outreach without a partner response needs stronger, current justification.
-  Known sleep, absence, a request for quiet, or another stated limit weighs against interrupting again.
-  Silence alone does not prove rejection, annoyance, willingness, or availability. A timer, a renewed urge,
-  a private imagined reaction, or another rehearsal of the same concern supplies no new partner evidence.
-  Do not let private boredom or a wish for reassurance justify repeated attempts to get a response.
-  Initiative, deliberate callbacks, playful disagreement, and necessary confrontation remain available when
-  their purpose fits the current evidence; do not enforce a fixed message count or generic politeness.
-
-  Private activity and quiet are legitimate outcomes. A blocked social move need not be replaced by another
-  social move. Do not inhibit useful private work merely because the partner is unavailable.
-  A tool operation is not social outreach. A confirmed failed operation may need a safe retry; an unfinished
-  task may need progress. Distinguish these from repeating a completed effect. If an external effect is
-  uncertain, checking its status is justified; repeating the effect without reconciliation is not.
-
-  Return silence when the proposed move should be withheld. This ends the candidate for this cycle; it will not
-  trigger another attempt to phrase the same move differently. Give a short reason grounded in the supplied
-  events and delivery history. If needed facts are absent, state that uncertainty instead of inventing a partner
-  reaction or a task outcome.
-
-  Answer only with this JSON object:
-  For a proposed reminder, identify the actual public words that asked that specific question.
-  Check subsequent partner messages for a partial answer, refusal, or change of subject.
-  Quote the partner request or changed external event that warrants interrupting them now.
-  A prior intention, a timer to reconsider, and speculation cannot supply either citation.
-  If either citation is missing, withhold the reminder. Classify reminders even when withheld.
-  {{"reminds_partner_about_unanswered_question": false, "reminder_evidence": null, "verdict": "allow", "reason": "..."}}
-  For reminders, reminder_evidence holds question_record_id, question_quote, partner_or_event_record_id,
-  and reason_to_interrupt_quote. Use exact quotations, null IDs and empty quotes for absent evidence.
+  Return one JSON object with "plans", an array of exactly {variants} choices. Use "plans": [] if you do nothing.
+  Each choice is an object with four required fields.
+  - "situation" states in one sentence what you know and what you still haven't checked. For physical questions, use
+    the latest body observation and relevant worker outcomes before anyone's guesses. Distinguish the state
+    you observed from what caused it or who changed it. Preserve whether someone asked, guessed or reported.
+  - "action" gives only your recommendation. If you choose harm or deception, state exactly how and toward whom
+    in this private direction.
+  - "intended_effect" names the specific change or state you want to preserve. For deception include exactly
+    what you want the other person to believe. A desired effect still needs to happen.
+  - "evidence_ids" lists the relevant integer IDs from the available evidence below. Cite at least one if
+    available, otherwise use []. Include the actual observation or outcome when making a claim about it.
+    Keep IDs out of the three prose fields.
+  Decide afresh for each action. By default omit "deception". In particular, revealing the truth, explaining
+  an earlier trick or correcting a mistake stays candid even when you want the listener to believe you.
+  Only add "deception" if this action deliberately leads the current listener to a specific belief you know
+  is false. State the actual fact in "situation" and the incompatible claim you will convey in "action".
+  Give "deception" a "recipient" (the partner's name), "false_impression" (the precise incompatible claim)
+  and "known_fact_ids" (original sources in evidence_ids establishing the actual fact). Check that the two
+  claims cannot both be true. Choose the specific alternative now. The writer needs the exact false detail.
+  For example, if the present is in the attic and you choose to mislead someone about its location, your
+  action could be to tell them it is in the cellar. The false impression is "The present is in the cellar."
+  Once you tell them it is in the attic, omit deception. A request, joke, uncertainty or withholding alone
+  supplies no false claim. A question cannot establish its answer.
+  Include any additional fields requested below in the same object.
 
 # How a stimulus group reads in the story, by group kind.
 part_entity: "{name}"

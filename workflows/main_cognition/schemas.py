@@ -10,9 +10,11 @@ The request and the shared phase state are in
 from __future__ import annotations
 
 from pm.memory.evidence import EvidenceItem as MemoryCandidate
+from pm.context_render.window import ShardContextWindow, WindowReceipt
 from pm.memory.reconsolidation.coordination import ReconsolidationMode
 
 from enum import StrEnum
+from operator import not_
 from typing import Annotated, Literal, Self
 from workflows.public_speech.task_receipts import TaskReceipt, read_optional_task_receipt
 
@@ -21,14 +23,18 @@ from pydantic import (
 )
 
 from pm.constants import CODELET_BUDGET_DEFAULT, CODELET_BUDGET_MAX, DECISION_VARIANTS, EXPECTATION_COUNT
+from pm.llm.structured import JsonInputCheck, JsonOutputError
 from pm.records.mental_state import AppraisalGeneral, AppraisalSocial, FullMentalState, StateEmotions, StateNeeds
 from pm.records.codelet_records import StructureRelation
+from pm.records.cycle_records import ActionDecision, ActionPlan, StimulusGroup
 from pm.records.global_workspace import ShardChange
 from pm.context_render.story import RecordView
 from pm.records.workspace import ShardKey, WorkspaceShard
+from pm.records.base import RecordScope
 from workflows.cognitive_control.schemas import FocusProposal, FocusState, WaitRequest
 from workflows.public_speech.public_context import ActionOrigin, Presentation
-from workflows.public_speech.dependencies import WorkDependencies
+from workflows.public_speech.dependencies import ConversationFrontier, WorkDependencies
+from workflows.public_speech.situational_guidance import GuidanceDisposition
 from workflows.entity_context.schemas import EntityContextView, EntityClaimLayer
 
 
@@ -47,6 +53,7 @@ class Stimulus(BaseModel):
     correlation_id: str = ""
     kind: str = "user.input"
     entity_id: int | None = None
+    scope: RecordScope | None = None
 
 
 class PhaseReceipt(BaseModel):
@@ -54,6 +61,11 @@ class PhaseReceipt(BaseModel):
 
     name: str = ""
     summary: str = ""
+
+
+def change_request_id(run_id: str, source_id: int) -> str:
+    """One ordinary management update per source, even across a repeated dispatch."""
+    return f"change:{run_id}:{source_id}"
 
 
 class ActionArguments(BaseModel):
@@ -82,6 +94,14 @@ class ActionArguments(BaseModel):
     minecraft_read: Literal["", "inventory", "state"] = ""
     reconsolidation_mode: ReconsolidationMode = ReconsolidationMode.Background
     timeout_seconds: float | None = Field(default=None, strict=True)
+
+    @field_validator("expected_epoch", "change_source_id", mode="before")
+    @classmethod
+    def reject_boolean_identifiers(cls, value: JsonValue) -> JsonValue:
+        """Preserve quoted IDs while preventing JSON booleans from becoming 0 or 1."""
+        if isinstance(value, bool):
+            raise ValueError("Supply an integer or null instead of a boolean.")
+        return value
 
     @model_serializer(mode="wrap")
     def _supplied_only(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
@@ -138,10 +158,12 @@ class ActionDispatch(BaseModel):
     workflow_name: str = ""
     action_type: str = "Reply"
     content: str = ""
+    plan: ActionPlan | None = None
     arguments: ActionArguments = Field(default_factory=ActionArguments)
     depends_on: list[str] = Field(default_factory=list[str])
     requires_completed: list[str] = Field(default_factory=list[str])
     gwt_tick_id: int | None = None
+    answer_ids: list[int] | None = None
     status: str = "proposed"  # proposed | dispatched | queued | rejected
     rejection_reason: str = ""
     presentation: Presentation = Field(default_factory=Presentation)
@@ -186,8 +208,9 @@ class ActionRequest(BaseModel):
       companion is an entity like the user.
     - ``shards`` are the self shard, the partner's entity shard, and the
       group's own shard when it is a workflow shard, each with its tail.
-      The public workflows build their context from these shards. They do
-      not retrieve memory again.
+      The public workflows refresh speech and private activity when drafting.
+      The receipt contains IDs and settings. A pinned tool may also carry
+      the exact text that the deciding cycle read.
     - ``workspace`` is the subjective experience of the cycle. ``affect`` and
       ``regulation`` are the feeling in words and the regulation mode.
 
@@ -204,12 +227,16 @@ class ActionRequest(BaseModel):
     action_id: str = ""
     workflow_name: str = ""
     content: str = ""
+    plan: ActionPlan | None = None
     arguments: ActionArguments = Field(default_factory=ActionArguments)
     group: ShardKey = Field(default_factory=ShardKey)
     partner_entity_id: int | None = None
     partner_name: str = ""
     stimuli: list[Stimulus] = Field(default_factory=list[Stimulus])
     shards: list[RequestShard] = Field(default_factory=list[RequestShard])
+    shard_window: ShardContextWindow | None = None
+    workspace_receipt: WindowReceipt | None = Field(default=None,
+        description="Sources read at dispatch. The main tick here describes context, not decision authority.")
     presentation: Presentation = Field(default_factory=Presentation)
     workspace: str = ""
     affect: str = ""
@@ -218,8 +245,13 @@ class ActionRequest(BaseModel):
     recovery_outcome: str = ""
     action_origin: ActionOrigin = "main"
     workflow_deferred: bool = False
+    deferred_action: str = Field(default="", exclude_if=not_,
+        description="Proposed work left to main cognition. Only the conversational reply was dispatched.")
     interaction_selection_id: str = ""
     interaction_dependencies: WorkDependencies | None = None
+    conversation_frontier: ConversationFrontier | None = None
+    answer_ids: list[int] | None = Field(default=None,
+        description="Explicit speech targets. An empty list leaves every conversational matter open.")
     entity_contexts: list[EntityContextView] = Field(default_factory=list[EntityContextView])
 
     @field_validator("task_receipt", mode="before")
@@ -297,7 +329,7 @@ class TriageItem(BaseModel):
     relevance: float = 0.0
     reasoning: str = ""
     evidence_ids: list[int] = Field(default_factory=list[int])
-    body_operation: Literal['stop', 'status', 'update', 'resume', 'yield'] | None = None
+    body_operation: Literal['stop', 'status', 'update', 'resume', 'yield', 'reminder'] | None = None
     workflow_task: WorkflowTaskRequest | None = None
 
 
@@ -312,6 +344,12 @@ class TriageCheck(BaseModel):
     classify_body_operation: bool = False
     shown_inputs: dict[int, str] = Field(default_factory=dict[int, str])  # pm-lint: allow PM004 -- rendered utterances by source ID
     original_inputs: dict[int, str] = Field(default_factory=dict[int, str])  # pm-lint: allow PM004 -- original utterances indexed by source knoxel ID
+
+
+def check_new_workflow(category: str, workflow_name: str | None) -> None:
+    """A critical input interrupts existing work before any new workflow can start."""
+    if category == "Critical" and workflow_name is not None:
+        raise ValueError("Critical inputs cannot start a new workflow. Choose null.")
 
 
 class TriageResult(BaseModel):
@@ -349,7 +387,8 @@ class TriageResult(BaseModel):
                 task = item.workflow_task
                 if task is None:
                     continue
-                if item.category == "Critical" or task.workflow_name not in info.context.workflow_task_names:
+                check_new_workflow(item.category, task.workflow_name)
+                if task.workflow_name not in info.context.workflow_task_names:
                     raise ValueError("Set workflow_task to null for Critical inputs or unavailable workflows.")
                 original = info.context.original_inputs[item.knoxel_id]
                 shown = info.context.shown_inputs.get(item.knoxel_id, original)
@@ -359,19 +398,11 @@ class TriageResult(BaseModel):
         return self
 
 
-class AppraisalResult(BaseModel):
-    """The model answer of the appraise phase.
-
-    ``appraisal`` holds the appraisal axes by their ``AppraisalGeneral`` and
-    ``AppraisalSocial`` field names. ``emotion_delta`` and ``need_delta`` use
-    the ``StateEmotions`` and ``StateNeeds`` field names. An unknown name or
-    a value outside the axis bounds is invalid model output. The repair loop
-    asks the model to fix it.
-    """
+class AppraisalDraft(BaseModel):
+    """Typed first judgment. Axis names and levels still need the mental-state checks."""
 
     feeling: str = ""
     emotion_delta: dict[str, float] = Field(default_factory=dict[str, float])
-    need_delta: dict[str, float] = Field(default_factory=dict[str, float])
     appraisal: dict[str, float] = Field(
         default_factory=dict[str, float],
         description="Optional appraisal axes. Keys match AppraisalGeneral or AppraisalSocial fields.",
@@ -382,6 +413,13 @@ class AppraisalResult(BaseModel):
     )
     reasoning: str = ""
     evidence_ids: list[int] = Field(default_factory=list[int])
+
+
+class AppraisalResult(AppraisalDraft):
+    """Validated judgment accepted by the affect calculation and memory commit."""
+
+    need_delta: dict[str, float] = Field(default_factory=dict[str, float],
+        description="Signed amounts supplied by the separate needs specialist before the shared gain.")
 
     @model_validator(mode="after")
     def _known_names(self) -> Self:
@@ -453,49 +491,31 @@ class BeliefUpdate(BaseModel):
     correction_target_ids: list[str] = Field(default_factory=list[str])
 
 
-class RecallValidationContext(BaseModel):
-    """The memory candidates that one recall answer may select.
+class CorrectionCheck(BaseModel):
+    """A verdict binds one displayed target to one exact, attributed report."""
 
-    The retrieve phase passes this as the pydantic validation context of
-    :class:`ContextResult`. A selected id outside the supplied candidates is
-    then a schema violation, so :func:`pm.llm.structured.complete_json` rejects
-    the answer and asks the model again in its own repair loop. The phase does
-    not run a separate check afterwards, which would end the cycle.
-    """
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    candidate_ids: frozenset[int]
+    source_id: int
+    speaker_entity_id: int | None
+    subject_entity_id: int
+    target_id: str
+    quote: str
+    belief_key: str
+    verdict: Literal["replace", "unrelated", "uncertain"]
+    review_build_id: str | None = None
 
 
 class ContextResult(BaseModel):
-    """One model answer to the retrieval prompt."""
+    """Resolved recall result preserved in a checkpoint and read by the CSM and host."""
 
     memories: list[str] = Field(default_factory=list[str])
     active_goals: list[str] = Field(default_factory=list[str])
     capabilities: list[str] = Field(default_factory=list[str])
     candidate_ids: list[int] = Field(default_factory=list[int])
     belief_updates: list[BeliefUpdate] = Field(default_factory=list[BeliefUpdate], max_length=4)
-
-    @model_validator(mode="after")
-    def check_candidate_ids(self, info: ValidationInfo) -> Self:
-        """Reject a selected id that was never offered as a candidate.
-
-        The recall prompt shows many record ids that are not selectable, so
-        copying an id out of the story is a common answer. The message names
-        the offending id and the marker to copy, because the repair turn shows
-        the model this exact problem.
-        """
-        context = info.context
-        if isinstance(context, RecallValidationContext):
-            for candidate_id in self.candidate_ids:
-                if candidate_id not in context.candidate_ids:
-                    raise ValueError(
-                        f"candidate_ids contains {candidate_id}, which is not a supplied memory candidate. Copy"
-                        " each id from the 'candidate_id=' marker that opens a memory. Numbers elsewhere, inside a"
-                        " memory's text or in the story, are evidence sources and record references, not"
-                        " selectable candidates.")
-        return self
+    correction_checks: list[CorrectionCheck] = Field(default_factory=list[CorrectionCheck])
+    fitted_ids: tuple[int, ...] = ()
+    retained_ids: tuple[int, ...] = ()
+    pruned_ids: tuple[int, ...] = ()
 
 
 class VariantPercept(BaseModel):
@@ -564,7 +584,8 @@ class CodeletOutput(BaseModel):
 class ActivationScore(BaseModel):
     """The activation score of one codelet and its parts, for the trace.
 
-    See ``workflows.main_cognition.codelet_registry.activation_score``.
+    ``score`` is the unrounded rank value after subtracting ``fatigue``
+    and adding the signed ``noise``. See ``CodeletCompetition.rank``.
     """
 
     codelet: str = ""
@@ -574,9 +595,9 @@ class ActivationScore(BaseModel):
     state: float = 0.0
     vector: float = 0.0
     base: float = 0.0
-    recency: float = 0.0
+    recent_use: float = 0.0
+    fatigue: float = 0.0
     noise: float = 0.0
-    cooling: bool = False
 
 
 class PathwayBoost(BaseModel):
@@ -641,6 +662,7 @@ class CodeletsResult(BaseModel):
     definitions_digest: str = ""
     budget: int = 0
     scores: list[ActivationScore] = Field(default_factory=list[ActivationScore])
+    ranking_seed: str = ""
     ratings: dict[str, float] = Field(default_factory=dict[str, float])
     patterns: str = ""
     echo_ids: list[int] = Field(default_factory=list[int])
@@ -743,39 +765,20 @@ class StructureDraft(BaseModel):
     salience: float = 0.0
 
 
-class BoundRelation(BaseModel):
-    """One relation of a binder answer: the source record, the link in words, the target record."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    source_id: int = 0
-    relation: str = ""
-    target_id: int = 0
+class BinderDisposition(StrEnum):
+    InsufficientMembers = "insufficient_members"
+    NoGroup = "no_group"
+    Bound = "bound"
+    Exhausted = "exhausted"
 
 
-class BoundStructure(BaseModel):
-    """One structure in the answer of the structure binder.
+class BinderReceipt(BaseModel):
+    """The fitted member list and the model disposition for this cycle."""
 
-    ``record_ids`` are ids of the MIND list. ``reason`` states why the
-    records belong together, for example a matching topic and a similar
-    feeling at that time. ``target`` is one shard label of the story.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    theme: str = Field(default="", min_length=1)
-    reason: str = Field(default="", min_length=1)
-    record_ids: list[int] = Field(default_factory=list[int], min_length=2)
-    relations: list[BoundRelation] = Field(default_factory=list[BoundRelation])
-    target: str = "self"
-
-
-class BinderAnswer(BaseModel):
-    """The answer of the structure binder call."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    structures: list[BoundStructure] = Field(default_factory=list[BoundStructure])
+    disposition: BinderDisposition
+    displayed_ids: tuple[int, ...]
+    build_id: str | None = None
+    attempt_id: str | None = None
 
 
 class StructuresResult(BaseModel):
@@ -790,6 +793,7 @@ class StructuresResult(BaseModel):
     view_ids: list[int] = Field(default_factory=list[int])
     clusters: int = 0
     calls: int = 0
+    binder: BinderReceipt | None = None  # Older reports predate binder receipts.
 
 
 class StructureRating(BaseModel):
@@ -930,6 +934,8 @@ ACTION_TYPES = ("Reply", "ToolCall", "ToolCallAndReply", "Ignore", "Idle", "Slee
 #: Action types that make no dispatch. They stay in the decision record only.
 QUIET_ACTIONS = frozenset({"Ignore", "Idle", "Sleep"})
 
+DIALOGUE_WORKFLOWS = frozenset({"dialogue_story", "dialogue_assistant"})
+
 #: Openings of planner or ticket text. A decision is a choice in the story, not a task for an assistant.
 TICKET_OPENINGS = ("generate", "validate", "acknowledge", "provide", "ensure", "respond to", "offer",
                    "continue the conversation", "engage", "address")
@@ -949,17 +955,15 @@ class InhibitionVerdict(StrEnum):
 class DecisionInhibition(BaseModel):
     """A retained judgment on whether a proposed move is justified now.
 
-    ``revise`` is the model's "she should speak, but differently". It behaves as
-    ``allow`` until a rewrite step exists, so the gate no longer has to choose
-    between an unsuitable move and silence.
+    A revision regenerates the proposed move from its original evidence and a short private note.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     verdict: InhibitionVerdict = Field(
-        description="allow the move as proposed, revise for a smaller or gentler move that is treated as allow "
-        "for now, or silence to withhold the move.")
+        description="Allow the move, revise it with private direction, or withhold it for this cycle.")
     reason: str = Field(min_length=1, description="Reason grounded in actual events and delivery history.")
+    director_note: str = ""
 
 
 class ReminderEvidence(BaseModel):
@@ -978,7 +982,7 @@ class InhibitionAssessment(DecisionInhibition):
     reminder_evidence: ReminderEvidence | None
 
 
-class DecisionCheck(BaseModel):
+class DecisionCheck(JsonInputCheck):
     """The validation context of one decide answer.
 
     ``workflow_names`` are the configured workflow names. A decision that
@@ -986,11 +990,58 @@ class DecisionCheck(BaseModel):
     """
 
     workflow_names: list[str] = Field(default_factory=list[str])
+    eligible_answer_ids: frozenset[int] = frozenset()
+    evidence_ids: frozenset[int] = frozenset()
+    recipient: str = ""
+    known_fact_ids: frozenset[int] = frozenset()
     allow_imperfect: bool = False
+
+    def prepare_fields(self, fields: dict[str, JsonValue], schema: type[BaseModel]) -> None:  # pm-lint: allow PM004 -- raw model JSON before validation
+        """Keep a single plan's explicit choices before JSON repair can discard them.
+
+        A misplaced refusal of task authority can only keep authority off.
+        A positive request must always be made at the decision level.
+        """
+        plans = fields.get("plans")
+        decision_keys = {"answer_ids", "guidance_disposition", "guidance_reason", "explicit_workflow_request"}
+        if not isinstance(plans, list) or not any(isinstance(p, dict) and decision_keys.intersection(p) for p in plans):
+            return
+        if len(plans) != 1 or not isinstance(plans[0], dict):
+            raise JsonOutputError("Keep decision fields alongside plans, outside the individual plans.")
+        plan = plans[0]
+        misplaced = plan.keys() - ActionPlan.model_fields.keys()
+        if not misplaced.issubset(decision_keys) or not misplaced.issubset(schema.model_fields):
+            raise JsonOutputError("Only put action plan fields inside plans. Keep decision fields alongside plans.")
+        if "explicit_workflow_request" in plan:
+            if plan["explicit_workflow_request"] is not False or fields.get("explicit_workflow_request", False) is not False:
+                raise JsonOutputError("Give explicit_workflow_request only at the decision level.")
+            fields["explicit_workflow_request"] = plan.pop("explicit_workflow_request")
+        if "guidance_disposition" in plan or "guidance_reason" in plan:
+            for key in ("guidance_disposition", "guidance_reason"):
+                if key in plan:
+                    if not isinstance(plan[key], str) or (key in fields and fields[key] != plan[key]):
+                        raise JsonOutputError(f"Give one consistent {key} alongside plans.")
+                    fields[key] = plan.pop(key)
+            disposition = fields.get("guidance_disposition")
+            reason = fields.get("guidance_reason", "")
+            if not isinstance(disposition, str) or disposition not in GuidanceDisposition:
+                raise JsonOutputError("Give guidance_disposition as follow, decline or suspend alongside plans.")
+            if not isinstance(reason, str) or (disposition != GuidanceDisposition.Follow and not reason.strip()):
+                raise JsonOutputError("Give a guidance_reason when declining or suspending guidance.")
+        if "answer_ids" not in plan:
+            return
+        nested = plan["answer_ids"]
+        if not isinstance(nested, list) or any(type(key) is not int or key not in self.eligible_answer_ids for key in nested):
+            raise JsonOutputError("Use only listed integer question IDs in answer_ids, or [] for none.")
+        if "answer_ids" in fields:
+            outer = fields["answer_ids"]
+            if not isinstance(outer, list) or any(type(key) is not int for key in outer) or outer != nested:
+                raise JsonOutputError("Conflicting answer_ids. Give one list at the same level as plans.")
+        fields["answer_ids"] = plan.pop("answer_ids")
 
 
 class DecisionAnswer(BaseModel):
-    """The answer of one decide call: zero or ``DECISION_VARIANTS`` decision texts.
+    """One complete plan per alternative. Old captures only contain ``variants``.
 
     An empty list means that the character does nothing about this group.
     A choice to stay silent or to wait is a decision too, and the route
@@ -1001,18 +1052,47 @@ class DecisionAnswer(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    plans: tuple[ActionPlan, ...] = ()
     variants: list[str] = Field(default_factory=list[str])
+    answer_ids: list[int] | None = None
+
+    def action_decision(self, group: StimulusGroup) -> ActionDecision:
+        """Both selection paths choose the first complete alternative."""
+        return ActionDecision(group=group.key, text=self.variants[0], variants=self.variants,
+                              plans=self.plans, stimulus_ids=group.stimulus_ids, answer_ids=self.answer_ids)
 
     @model_validator(mode="after")
     def _story_words(self, info: ValidationInfo) -> Self:
+        if self.plans:
+            choices = [plan.action for plan in self.plans]
+            if self.variants and self.variants != choices:
+                raise ValueError("Keep each action in its own plan. Omit variants.")
+            self.variants = choices
         if info.context is None:
             # A stored decision may have been retained after generation exhausted its wording checks.
             return self
         check = info.context
         if not isinstance(check, DecisionCheck):
             raise TypeError("Decision validation requires DecisionCheck.")
+        if self.answer_ids:
+            if not self.variants or not set(self.answer_ids).issubset(check.eligible_answer_ids):
+                raise ValueError("Only select listed answer_ids for a spoken move. For silence return an empty list.")
+            self.answer_ids = list(dict.fromkeys(self.answer_ids))
+        if "plans" not in self.model_fields_set or (self.variants and not self.plans):
+            raise ValueError("Return plans with situation, action, intended_effect and evidence_ids.")
+        for plan in self.plans:
+            if not check.evidence_ids.issuperset(plan.evidence_ids) or (check.evidence_ids and not plan.evidence_ids):
+                raise ValueError("Cite one or more listed sources in evidence_ids, or [] when none are listed.")
+            if plan.deception is not None and not plan.permits_deception(check.recipient, check.known_fact_ids):
+                raise ValueError("Deliberate deception must name the current recipient and cite original sources "
+                                 "among this plan's evidence_ids. Otherwise omit deception.")
+        if check.eligible_answer_ids and self.variants and self.answer_ids is None:
+            if not check.allow_imperfect:
+                raise ValueError("Include answer_ids next to plans, outside the plan object. Use [] for none.")
+            self.answer_ids = []
         if check.allow_imperfect:
-            self.variants = [text.strip() for text in self.variants if text.strip()][:DECISION_VARIANTS]
+            self.plans = self.plans[:DECISION_VARIANTS]
+            self.variants = self.variants[:DECISION_VARIANTS]
             return self
         if len(self.variants) not in (0, DECISION_VARIANTS):
             raise ValueError(f"Write exactly {DECISION_VARIANTS} decision variants, or an empty list.")
@@ -1041,6 +1121,9 @@ class RouteCheck(BaseModel):
     player_body_requests: dict[str, int] = Field(default_factory=dict[str, int])
     partner_sources: frozenset[int] = frozenset()
     change_sources: frozenset[int] = frozenset()
+    plan: ActionPlan | None = None
+    recipient: str = ""
+    known_fact_ids: frozenset[int] = frozenset()
 
 
 class RouteChoice(BaseModel):
@@ -1072,6 +1155,8 @@ class RouteAnswer(RouteChoice):
 
     model_config = ConfigDict(extra="forbid")
 
+    # Stored RouteChoice defaults to Idle. A live router must explicitly choose it.
+    action_type: str = Field()
     parallel_inquiry: str = Field(default="", description="Independent private assistant inquiry to perform alongside this managed task.")
 
     @model_validator(mode="after")
@@ -1081,13 +1166,35 @@ class RouteAnswer(RouteChoice):
         check = info.context if info.context is not None else RouteCheck()
         if not isinstance(check, RouteCheck):
             raise TypeError("Route validation requires RouteCheck.")
+        if self.presentation.mode == "deceive" and info.context is not None:
+            plan = check.plan
+            if (self.action_type != "Reply" or plan is None or plan.deception is None
+                    or not plan.permits_deception(check.recipient, check.known_fact_ids)):
+                raise ValueError("Deception requires an explicit decision to mislead this recipient and cited "
+                                 "original facts for this reply. Otherwise use candid or withhold.")
+            intent = plan.deception
+            self.presentation = Presentation(mode="deceive", known_fact_ids=list(intent.known_fact_ids),
+                purpose=f"{plan.intended_effect} Intended impression for {intent.recipient}: {intent.false_impression}")
+        elif info.context is not None:
+            # The router cannot inject unrelated memory IDs or decorate a candid reply with a new purpose.
+            if self.presentation.mode == "withhold":
+                self.presentation.known_fact_ids = []
+            else:
+                self.presentation = Presentation()
         args = self.arguments
         if (self.action_type == "Reply" and not self.workflow_name and not args.model_fields_set
                 and "dialogue_story" in check.workflow_names):
             self.workflow_name = "dialogue_story"
+        if self.action_type == "Reply" and self.workflow_name not in DIALOGUE_WORKFLOWS:
+            raise ValueError("A spoken reply requires a dialogue workflow.")
+        if self.action_type in {"ToolCall", "ToolCallAndReply"}:
+            target = self.workflow_name
+            if target == "self_management" and args.operation == "start":
+                target = args.workflow_name
+            if target in DIALOGUE_WORKFLOWS:
+                raise ValueError("A tool action requires a worker. For a private hold choose Idle. "
+                                 "Use Reply only if this decision calls for speech now.")
         if check.allow_imperfect:
-            if self.action_type == "Reply" and self.workflow_name not in {"dialogue_story", "dialogue_assistant"}:
-                raise ValueError("A spoken reply requires a dialogue workflow.")
             if self.workflow_name == "self_management" and args.operation in {"terminate", "answer", "status", "resume"} and args.run_id not in check.visible_run_ids:
                 raise ValueError("The management target must be a visible run.")
             if self.workflow_name == "self_management" and args.operation == "start" and args.workflow_name not in check.workflow_names:
@@ -1168,6 +1275,8 @@ class RoutedDecision(BaseModel):
     stimulus_ids: list[int] = Field(default_factory=list[int])
     correlation_id: str = ""
     decision: str = ""
+    plan: ActionPlan | None = None
+    answer_ids: list[int] | None = None
     route: RouteChoice = Field(default_factory=RouteChoice)
 
 
@@ -1216,6 +1325,8 @@ class OpenExpectation(BaseModel):
         description="Which loop recorded the expectation. Main cognition checks both kinds.")
     counted_observation_ids: list[int] = Field(
         description="Observed records already rated against this expectation; the check skips them.")
+    eligible_observation_ids: tuple[int, ...] | None = Field(default=None,
+        description="Observed stimuli attributable to this action and speaker. Empty means no eligible events.")
 
 
 class ExpectationFulfillment(BaseModel):
@@ -1288,6 +1399,10 @@ class ManagedRunView(BaseModel):
     revision: int = 0
     applied_revision: int = 0
     updates_open: bool = True
+    outcome: str = ""
+    outcome_id: int | None = None
+    audience_id: int | None = None
+    authority_scope: RecordScope | None = None
 
 
 class GoalRecordView(BaseModel):
@@ -1370,9 +1485,8 @@ __all__ = [
     "TriageResult",
     "VariantPercept",
     "WorkflowOption",
-    "BinderAnswer",
-    "BoundRelation",
-    "BoundStructure",
+    "BinderDisposition",
+    "BinderReceipt",
     "RatedStructure",
     "ShardRatings",
     "ShardStream",

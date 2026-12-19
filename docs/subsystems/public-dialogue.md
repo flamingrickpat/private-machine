@@ -48,9 +48,8 @@ This reserve prevents recent recall questions and generated answers from consumi
 A reply that main cognition chose reads the workspace shards of its cycle ([shard context](context-planning.md#shard-context)).
 The reply addresses the partner of the action request: the user, or another entity such as a second companion.
 The prompt names the partner, and the transcript is the dialogue with that partner.
-The [context planner](context-planning.md) selects the dialogue window and the memory lanes only for the standalone Story situation.
+The [context planner](context-planning.md) can add scoped memories to a runtime reply. A standalone Story situation can use the planner on its own.
 The canonical records remain complete.
-This bound gives original evidence space beside conversational voice examples.
 Current input IDs are excluded from that prior transcript.
 Only actual dialogue of the user or another agent appears as the current message ([`partner_stimuli`][workflows.public_speech.public_dialogue.PublicDialogue.partner_stimuli]). Private and system events keep their attribution.
 Both builders repeat original reports at the answer boundary after the voice context.
@@ -75,14 +74,18 @@ The selected workspace guides speech but does not grant raw thought disclosure.
 
 ## Two generation paths
 
-Story uses three messages: a story-writer system message, a user message with all derived context, and an assistant message with only verbatim dialogue and the open companion prefill.
-[Story speech](story-speech.md) describes the layout and the one agentic review.
+Story is directed fiction. Every entity's public utterance goes into assistant history. The opening user turn gives a stable character frame. Later user turns supply the dated features, GWT and private direction. Read [Story speech](story-speech.md) for the role contract and retry example.
 Earlier generated speech cannot independently establish its described event.
 
 Assistant preserves normal user, assistant, and tool messages.
 The action selection set does not offer it, so it answers direct requests and recovered task replies.
-Its derived context has a separate turn. The final user turn contains the current message verbatim.
-The review receives that message and the same spoken history as generation.
+Its derived context has a separate turn. The current partner message stays verbatim.
+For task replies, [the frozen exchange][workflows.dialogue_assistant.host.task_reply_history] keeps the partner's speech before the original question.
+If the companion has already acknowledged that exact task, the acknowledgment follows the question in its original place.
+Later unrelated requests stay out. Assistant keeps a contiguous recent exchange without a keyword filter.
+Direct and recovered replies require the same workspace sources as other live replies.
+The review receives the partner message and spoken history separately from tool results.
+After a successful automatic Minecraft state read, a private turn asks for a direct spoken answer. It does not become a new partner message or evidence for review.
 An automatic terminal reply reports existing work and receives only tools marked `read_only`.
 It can inspect status or fresh game state, but it cannot repeat the original task through a new management call.
 New user actions retain the full management grant.
@@ -121,8 +124,7 @@ Game movement differs from a human body.
 The current public contract declares no human smell, taste, hearing, touch, or sight.
 `persistent_memory=true` describes the actual retained Ghost store.
 Missing human senses do not imply missing memory.
-`visual_interpretation` remains false without interpreted pixel evidence.
-An image path alone cannot grant vision.
+The [visual instruction](multimodal-records.md#story-and-assistant-allowances) follows the pictures actually present in each fitted call. An image path or a connection alone gives the speaker no visual evidence.
 
 Implemented emotion names come from `StateEmotions`.
 [The private ontology](private-ontology.md) writes durable terms and bindings for those implemented states.
@@ -156,30 +158,7 @@ Public speech remains an attributed communicative event and cannot automatically
 
 ## Agentic review
 
-Both public paths review a draft once with [`workflows.public_speech.speech_review.review_speech`][].
-Story [revises false task results](story-speech.md#generation-and-correction) until a draft passes.
-After ten follow-ups fail, it starts again with the original generation context.
-There is no total retry limit. Retry progress prints to stdout.
-The review is one model call with a persona-aware prompt.
-It judges the draft against the accepted state, the character card, the abilities, the private ontology, and the task results.
-It returns a short `judgment`, a `reason`, and advisory `findings`.
-Its passing judgments are `accept`, `good_enough`, and `equivalent_or_better`.
-An incidental discrepancy can pass with its reason and finding intact.
-[Review materiality](review-materiality.md) explains practical examples and the evidence boundary.
-Findings name an invented ability, an invented event, an unsupported label, or a private leak.
-A finding stays in the receipt for review. It never blocks a reply and never triggers regeneration.
-
-Story uses the available configured context capacity for relevant evidence.
-Review fits that evidence again against its own complete prompt. Retrieved memories
-remain optional even when generation used them; relevance does not make them required.
-The selector preserves required dialogue, selected action, and workspace shards.
-
-Only a material false task result is a hard block.
-A false task result can change what the user does with a real object.
-Python decides the block from the model's explicit `false_task_result` flag, so an invented kind cannot reject a reply.
-A chosen lie, a tease, an exaggeration, or a metaphor is not a false task result.
-The accepted reply records `review.reason` beside its durable utterance and in the published reply.
-The A09 claim-by-claim review and its grounding recovery were removed on 2026-10-13.
+Story and Assistant share a reviewer for speech quality and material claims. Ordinary slips leave the spoken words intact. Two compatible material judgments supply a private factual or voice direction for another sample. Story preserves the original scene and adds that direction only at the end of the last user turn. The diagnostic receipt retains each flagged passage separately. See the [review policy and replay instructions](story-speech.md#agentic-review).
 
 ## Model-output failures
 
@@ -191,34 +170,18 @@ The shared completion client retries empty, truncated, and other recoverable gen
 It retries only the completion. Any tool effects from earlier turns remain in the transcript.
 HTTP transport retries keep their existing client policy.
 
-Story permits one [empty-output recovery](story-speech.md#completion-echoes) with the original context.
-Review syntax, findings, and speech-span errors enter the existing context-bounded JSON repair loop.
-The draft stays unchanged during review repair.
-When a review exceeds its budget, the renderer can omit the wider situation and character context.
-The full draft, the latest partner message, and the task and tool receipts are required.
-If those cannot fit, the exchange stays pending and the runtime records the failure.
-The standalone Story adapter binds context measurement to the same active client as generation.
-Its reviews can therefore repair invalid JSON or speech spans without a missing-measurement error.
-Assistant stores completed tool receipts before requesting more model output.
-An empty Assistant result cannot cause those tools to run again.
+Story can retry [empty output](story-speech.md#completion-echoes) with the original context and remaining generation budget.
+The checker repairs invalid output against the same frozen draft and observations. It preserves the
+full draft, latest partner message and selected task and tool receipts, then fits optional earlier dialogue.
+A mandatory input that exceeds the model window raises a context error with the required size and ceiling.
+Assistant stores its completed tool receipts before generating any correction. Regeneration changes only speech.
 
-[Reply recovery][workflows.public_speech.reply_recovery.ReplyRecovery] handles only declared model-output exhaustion:
-
-- [`ProviderCompletionError`][pm.llm.http_client.ProviderCompletionError]: the provider failed or filtered generation. Partial text never reaches publication.
-- [`SpeechOutputError`][workflows.public_speech.speech_text.SpeechOutputError]: the speech workflow exhausted its usable-output attempts.
-- [`ModelFormatError`][pm.llm.structured.ModelFormatError]: the model response could not be repaired within the input budget, or the speech review's required evidence exceeded that budget.
-
-The host writes `<runtime>/<module>/<invocation>/speech-failure.json` before it publishes a `generation_failed` action receipt.
-This file retains the request and scratch evidence, including Story attempts or completed Assistant tool receipts.
-No public reply commits. The exchange stays pending for a later action or restart recovery.
-The module continues with the next mailbox action and releases its inference reservation.
-The host does not publish an invented explanation as companion speech.
-
-This boundary does not catch ordinary `TypeError`, `KeyError`, `ValueError`, or filesystem errors.
-Faulty source lookup, broken callbacks, and failed evidence writes still stop the application with their original tracebacks.
-Cancellation also retains its existing signal boundary.
-A valid review that reports a false task result enters a correction loop.
-Story and Assistant each revise their own draft there until one draft passes.
+When the configured validation attempts run out, the
+[public dialogue host][workflows.public_speech.public_dialogue.PublicDialogue] records
+`speech_validation_exhausted`, rejects the action and leaves the exchange without a public utterance.
+Story's per-attempt receipts preserve the drafts and verdicts. The checker build contains the rendered input,
+samples and generation costs. [Task reply recovery][workflows.public_speech.reply_recovery.ReplyRecovery]
+uses durable action and task receipts to resume work that still owes a public reply.
 
 Focused checks:
 

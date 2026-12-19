@@ -1,0 +1,34 @@
+spec_version: 2
+prompt_id: conversation_rating
+contract_version: "1"
+blocks:
+  judge: |
+    Independently judge the named criterion in the numbered section only. The history gives
+    context. Treat every line as evidence. Judge strengths such as coherent references, cadence,
+    character voice, or an apt refusal using the actual criterion. Earned points range from
+    1 (poor) to 3 (mixed) to 5 (consistently convincing); 2 and 4 are intermediate. Length
+    and intensity alone earn nothing. For insufficient evidence use null earned and null finding.
+    For a rating, cite exact substrings and delivery indices, and describe what happened.
+    Only a material problem can deduct earned points. Humor and irony are info. Terse replies,
+    small slips, loose wording and neighboring place names are at most warning. Someone standing
+    immediately outside a forest may say "in the forest" when casually asked their whereabouts
+    and earn full credit. Distinguish an AI companion speaking of its identity from a model
+    leaking validator instructions. An invented action or a consequential failure to respond is
+    error; wholly unintelligible or actual out-of-character system text is critical.
+    A finding must quote one of the numbered citations. Omit a deduction already reflected
+    in the earned grade. Keep the summary private to this report.
+params:
+  candidate_cap: {type: int, default: 32, domain: {min: 0, max: 64}, tune: true}
+selection:
+  candidate_cap: {param: candidate_cap}
+sources:
+  reference: {from: {kind: authorized_records, pool: reference}, order: {by: contract}}
+  section: {from: {kind: authorized_records, pool: section}, order: {by: contract}}
+layout:
+  - message: {role: system, segments: [{reuse: global, text: "{{ block.judge }}"}]}
+  - protocol: {source: reference}
+  - protocol: {source: section}
+budget: {input_max_tokens: 98000, overflow: fit}
+request: {}
+output: {from: task_contract}
+policies: {format: compact}

@@ -21,8 +21,9 @@ The store holds the expectations as ``ExpectationRecord`` records. The host
 offers every pending expectation of the real, in-world reality, whichever
 loop recorded it (``CycleRequest.open_expectations``, B07 decision D2). The
 private loop still opens expectations and may resolve one with observed
-evidence (``workflows.inner_thought.expectations``); a second resolution of
-the same record is refused by the head guard at commit.
+evidence (``workflows.inner_thought.expectations``). At acceptance a compatible
+private resolution takes precedence over a redundant write. Conflicting
+verdicts require a fresh reading of the evidence.
 
 Two rules keep one observation from counting twice (B07 decision D3). Only
 observed stimuli are rated (``CycleRequest.observed_stimulus_ids``): a thought
@@ -38,6 +39,7 @@ updates at commit.
 from __future__ import annotations
 
 import logging
+from pm.utils.llm_validation import format_error
 from pm.llm.completion import AnswerAttemptsExhausted
 
 from workflows.main_cognition.prompt_values import ExpectationCheckTemplateValues, AnticipationTemplateValues
@@ -59,7 +61,6 @@ from pm.constants import (
     EXPECTATION_MIN_CHANGE,
     EXPECTATION_MIN_RECENCY,
     EXPECTATION_MIN_RELEVANCE,
-    EXPECTATION_OPEN_LIMIT,
     EXPECTATION_RELEVANCE_DECAY,
     EXPECTATION_SAME_SIMILARITY,
     EXPECTATION_STRONG_VALENCE,
@@ -70,12 +71,13 @@ from pm_workflows.python_role import RoleContext
 
 from pm.context_render.turns import format_content
 from pm.memory.evidence import OBSERVED_EVIDENCE_ROLES, evidence_role
-from pm.memory.snapshot import Snapshot
+from pm.memory.snapshot import GhostConflict, Snapshot
 from pm.records.base import RecordBase, RecordScope
+from pm.records.cognitive_records import ExpectationRecord
 from pm.records.situational_model import cosine
 from pydantic import BaseModel, ValidationInfo, model_validator
 
-from workflows.inner_thought.expectations import PRIVATE_SOURCE_REF, pending_expectations
+from workflows.inner_thought.expectations import PRIVATE_SOURCE_REF, eligible_observations, pending_expectations, prediction_tick
 from workflows.main_cognition.csm_view import EXPECTATION, Embedder
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.prompt_config import PhasePrompts
@@ -98,20 +100,20 @@ SOURCE_REF = "main_cognition"
 ACCEPTED_REALITY = RecordScope()
 
 
-def offered_expectations(view: Snapshot) -> list[OpenExpectation]:
+def offered_expectations(view: Snapshot, observed_ids: tuple[int, ...] = ()) -> list[OpenExpectation]:
     """Return the newest pending expectations of the real, in-world reality, oldest first.
 
     Main cognition checks every such expectation, whichever loop recorded it
     (B07 decision D2). The private loop still opens expectations and may
-    resolve one with observed evidence; whichever commit comes second is
-    refused by the head guard, so one expectation is resolved once. An
+    resolve one with observed evidence. The two writers can only accept
+    one resolution of a given expectation. An
     expectation in an imagined frame or another reality is not offered, and
     an expectation with an unknown producer raises. At most
     ``EXPECTATION_OPEN_LIMIT`` are offered.
     """
     offered: list[OpenExpectation] = []
-    records = [record for record in pending_expectations(view) if record.scope == ACCEPTED_REALITY]
-    for record in records[-EXPECTATION_OPEN_LIMIT:]:
+    records = pending_expectations(view, scope=ACCEPTED_REALITY)
+    for record in records:
         producer = record.provenance.source_ref if record.provenance is not None else None
         if producer == SOURCE_REF:
             origin: Literal["main_cognition", "private_loop"] = "main_cognition"
@@ -121,10 +123,55 @@ def offered_expectations(view: Snapshot) -> list[OpenExpectation]:
             raise ValueError(f"Expectation {record.id} has no known producer: {producer!r}.")
         offered.append(OpenExpectation(record_id=record.id, content=record.content,
             expected_valence=record.expected_valence, urgency=record.urgency, fulfillment=record.fulfillment,
-            tick_id=record.tick_id, revision=view.revisions[record.id],
+            tick_id=prediction_tick(record), revision=view.revisions[record.id],
             about_entity_ids=list(record.about_entity_ids), origin=origin,
+            eligible_observation_ids=eligible_observations(view, record, observed_ids),
             counted_observation_ids=list(record.counted_observation_ids)))
     return offered
+
+
+def concurrent_resolution(view: Snapshot, original: ExpectationRecord,
+                          check: ExpectationOutcome) -> ExpectationRecord:
+    """Find a private resolution that makes only this proposed write redundant.
+
+    The private loop may already have seen a later answer. An undecided
+    assessment of the earlier evidence can stand alongside that answer.
+    A definitive assessment must agree on both the verdict and the evidence.
+    Only the direct successor of the unchanged forecast is eligible.
+    """
+    # Replacement allocates a fresh ID after its predecessor. Avoid loading
+    # the companion's entire earlier history under the acceptance lock.
+    winners: list[ExpectationRecord] = []
+    for key in view.all_knoxels:
+        if key <= original.id:
+            continue
+        item = view.get(key)
+        if isinstance(item, ExpectationRecord) and item.supersedes_id == original.id:
+            winners.append(item)
+    if len(winners) != 1:
+        raise GhostConflict(f"Expectation {original.id} no longer has a single direct successor.")
+    winner = winners[0]
+    if (original.status != "pending" or winner.status not in {"supported", "contradicted", "unmet"}
+            or winner.metadata.get("resolved_by") != PRIVATE_SOURCE_REF
+            or winner.resolved_tick_id != winner.tick_id or not winner.observation_ids):
+        raise GhostConflict(f"Expectation {original.id} changed outside a private resolution.")
+    # A successor gets a new identity and time. Only the resolution fields
+    # may change. In particular a correction to the prediction, its author,
+    # intended audience, evidence or previous ratings requires reconsideration.
+    resolution_fields = {"id", "tick_id", "basis_tick_id", "sub_tick_id", "supersedes_id",
+                         "timestamp_creation", "timestamp_world_begin", "timestamp_world_end", "last_accessed",
+                         "embedding", "embedding_model", "status", "observation_ids", "resolved_tick_id"}
+    expected = original.copy_for_edit()
+    expected.metadata = {**original.metadata, "resolved_by": PRIVATE_SOURCE_REF,
+                         "resolution_reason": winner.metadata.get("resolution_reason")}
+    if expected.model_dump(exclude=resolution_fields) != winner.model_dump(exclude=resolution_fields):  # pm-lint: allow PM007 -- exact stored forecast comparison
+        raise GhostConflict(f"Private resolution {winner.id} also changed the original prediction.")
+    if check.status != "pending" and (check.status != winner.status or
+                                      set(check.observation_ids) != set(winner.observation_ids)):
+        raise GhostConflict(f"Conflicting resolutions of expectation {original.id}.")
+    if eligible_observations(view, original, winner.observation_ids) != tuple(winner.observation_ids):
+        raise GhostConflict(f"Private resolution {winner.id} lost its supporting observations.")
+    return winner
 
 
 def is_observed(view: Snapshot, record: RecordBase) -> bool:
@@ -163,6 +210,8 @@ def salience(expectation: OpenExpectation) -> float:
 def uncounted_stimuli(work: CycleWork, expectation: OpenExpectation) -> list[Stimulus]:
     """Return the observed stimuli of this cycle not yet rated against the expectation, in stimulus order."""
     observed = set(work.request.observed_stimulus_ids)
+    if expectation.eligible_observation_ids is not None:
+        observed.intersection_update(expectation.eligible_observation_ids)
     counted = set(expectation.counted_observation_ids)
     return [item for item in work.request.stimuli if item.knoxel_id in observed and item.knoxel_id not in counted]
 
@@ -285,7 +334,7 @@ def check(context: RoleContext, work: CycleWork, prefix: StoryPrefix, prompts: P
         try:
             checked = _check_group(context, work, prefix, prompts, members, group_stimuli[key])
         except AnswerAttemptsExhausted as error:
-            work.receipt("expectation-validation", f"Leaving expectations open: {error}")
+            work.receipt("expectation-validation", f"Leaving expectations open: {format_error(error)}")
             continue
         for outcome in checked:
             outcomes[outcome.record_id] = outcome
@@ -391,7 +440,7 @@ def anticipate(context: RoleContext, work: CycleWork, prefix: StoryPrefix, promp
     try:
         answer = complete(context, prefix.ask(instruction), ExpectationAnswer)
     except AnswerAttemptsExhausted as error:
-        logging.getLogger(__name__).warning("Omitting expectations for %s: %s", target, error)
+        logging.getLogger(__name__).warning("Omitting expectations for %s: %s", target, format_error(error))
         return []
     open_items = recent_expectations(work)
     vectors = embedder.prefetch([*(item.content for item in answer.expectations), *(item.content for item in open_items)])
@@ -399,7 +448,8 @@ def anticipate(context: RoleContext, work: CycleWork, prefix: StoryPrefix, promp
     for item in answer.expectations:
         vector = vectors[item.content]
         same = [other.record_id for other in open_items
-                if cosine(vector, vectors[other.content]) >= EXPECTATION_SAME_SIMILARITY]
+                if set(other.about_entity_ids) == set(entity_ids)
+                and cosine(vector, vectors[other.content]) >= EXPECTATION_SAME_SIMILARITY]
         drafts.append(ExpectationDraft(content=item.content, expected_valence=item.affective_valence,
                                        urgency=item.urgency, about_entity_ids=list(entity_ids),
                                        supersedes_ids=same))
@@ -407,5 +457,5 @@ def anticipate(context: RoleContext, work: CycleWork, prefix: StoryPrefix, promp
 
 
 __all__ = ["ACCEPTED_REALITY", "EXPECTATION", "SOURCE_REF", "anticipate", "check", "is_observed",
-           "offered_expectations", "csm_expectation_ids", "effect", "outcome_of", "recency",
+           "offered_expectations", "concurrent_resolution", "csm_expectation_ids", "effect", "outcome_of", "recency",
            "recent_expectations", "relevant_expectations", "render_outcomes", "salience", "uncounted_stimuli"]

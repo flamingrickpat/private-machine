@@ -85,13 +85,13 @@ class MessageContractTests(unittest.TestCase):
             "*(22 May 2026)*", 'Spamuel says: "b"'])
         self.assertEqual(clean_reply('Fine."\n*(23 May 2026)*\nJesse says: "x"', "Spamuel", "Jesse"), "Fine.")
 
-    def test_derived_context_lives_in_system_and_user_turns(self):
+    def test_derived_context_lives_in_director_turns(self):
         messages = build_story_messages(example_request(), load_prompts())
         system_text = messages[0].content.text
         user_text = "\n".join(m.content.text for m in messages if m.role.value == "user")
         assistant_text = "\n".join(m.content.text for m in messages if m.role.value == "assistant")
-        # Abilities and architecture in system turn.
-        self.assertIn("I cannot directly act in the physical world.", system_text)
+        self.assertIn("I cannot directly act in the physical world.", user_text)
+        self.assertNotIn("I cannot directly act in the physical world.", system_text)
         # Character card and time in user turns.
         self.assertIn("Spamuel is a brash, theatrical companion.", user_text)
         self.assertIn("29 September 2026, 12:00", user_text)

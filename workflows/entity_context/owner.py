@@ -17,7 +17,7 @@ chains and invalid internal contracts fail loudly.
 Reading map: schemas defines model drafts and accepted contracts; projection
 folds this stream into compact current context and compares relevant meaning.
 The conceptual manual is docs/subsystems/entity-context.md. Engineering choices
-and verification remain in dev/work_items/beta-b04.md.
+and verification remain in dev/work_items/beta/beta-b04.md.
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ import hashlib
 from pm.memory.entity_history import (
     EntityModelState as EntityModelState, EntityReceiptMetadata as EntityReceiptMetadata,
     EntityReceiptRecord as EntityReceiptRecord, family_key as family_key, model_state as model_state,
-    receipt_chain as receipt_chain,
+    fold_receipts, receipt_chain as receipt_chain,
 )
 
 from pm.memory.dependencies import source_fingerprint
@@ -67,6 +67,73 @@ class EntityContextOwner:
         chain = receipt_chain(view, key)
         return chain[-1].record.id if chain else None
 
+    def _effective_view(self, batch: WriteBatch, live: Snapshot) -> Snapshot:
+        """Include staged appends without hiding a concurrent family update."""
+        batch_view = batch.view()
+        records = dict(live.all_knoxels)
+        for record_id in batch.created_ids:
+            records[record_id] = batch_view.get(record_id)
+        return Snapshot(records, {}, dict(live.revisions), commit_ids=live.commit_ids,  # pm-lint: allow PM005 -- snapshot records and revisions keyed by knoxel ID
+                        historical_records=live.historical_records)
+
+    def fresh_correction(self, batch: WriteBatch, original: EntityContextProposal,
+                         deferred: EntityUpdateResult) -> EntityContextProposal | None:
+        """Reissue one verified replacement across unrelated appends only.
+
+        The original stale outcome survives. The caller stages the new child
+        through stage_update, including its ordinary parent and source guards.
+        There is no model call or retry loop inside the commit boundary.
+        """
+        if (deferred.proposal_id != original.proposal_id or deferred.reason != "stale_parent"
+                or deferred.disposition != "deferred" or original.producer != "main"
+                or original.parent_receipt_id is None or len(original.claims) != 1
+                or not original.retract_claim_ids or original.challenge_claim_ids):
+            return None
+        claim = original.claims[0]
+        if (claim.epistemic_kind != "report" or len(claim.evidence) != 1
+                or claim.evidence != original.correction_evidence or claim.claim_id):
+            return None
+        evidence = claim.evidence[0]
+        batch.check_cancelled()
+        if batch.store is not self.store:
+            raise ValueError("An entity owner cannot reissue updates in another memory store.")
+        with self.store.lock:
+            view = self._effective_view(batch, self.store.snapshot(capture=False))
+            source = view.get_knoxel_by_id(evidence.source.record_id)
+            if (source is None or source.id not in view.all_knoxels or source.scope != original.key.scope
+                    or source_fingerprint(source) != evidence.source.fingerprint
+                    or not self._valid_observer(view, original.key)
+                    or not self._report_evidence(view, evidence, original.key)
+                    or not claim.statement.strip() or claim.statement != evidence.exact_quote
+                    or claim.statement not in source.content):
+                return None
+            state = model_state(view, original.key)
+            parent_index = next((i for i, item in enumerate(state.receipts)
+                                 if item.record.id == original.parent_receipt_id), None)
+            if parent_index is None or parent_index == len(state.receipts) - 1:
+                return None
+            previous = fold_receipts(state.receipts[:parent_index + 1])
+            targets = set(original.retract_claim_ids)
+            if len(targets) != len(original.retract_claim_ids) or not targets.issubset(previous.claims):
+                return None
+            keys = {claim.claim_key, *(previous.claims[target].claim_key for target in targets)}
+            # One retry identity per source proposal. Repeated acceptance finds
+            # that exact child even after later, independent appends.
+            identity = "correction-" + hashlib.sha256(original.proposal_id.encode()).hexdigest()
+            for item in state.receipts[parent_index + 1:]:
+                intervening = item.receipt.proposal
+                if intervening.proposal_id == identity:
+                    return original.model_copy(update={"proposal_id": identity,  # pm-lint: allow PM005 -- preserve the original parent of the accepted retry
+                                                       "parent_receipt_id": intervening.parent_receipt_id})
+                if (targets.intersection(intervening.retract_claim_ids + intervening.challenge_claim_ids)
+                        or any(row.claim_key in keys for row in intervening.claims)):
+                    return None
+            parent = state.receipts[-1].record.id
+            if (parent != deferred.current_parent_receipt_id or targets.intersection(state.challenged_claim_ids)
+                    or any(state.claims.get(target) != previous.claims[target] for target in targets)):
+                return None
+            return original.model_copy(update={"proposal_id": identity, "parent_receipt_id": parent})  # pm-lint: allow PM005 -- reissue without changing subject or evidence
+
     def stage_update(self, batch: WriteBatch, proposal: EntityContextProposal) -> EntityUpdateResult:
         """Stage a private append, or return an explicit expected rejection.
 
@@ -79,13 +146,7 @@ class EntityContextOwner:
             raise ValueError("An entity owner cannot stage updates in another memory store.")
         with self.store.lock:
             live_view = self.store.snapshot(capture=False)
-            batch_view = batch.view()
-            records = dict(live_view.all_knoxels)
-            for record_id in batch.created_ids:
-                records[record_id] = batch_view.get(record_id)
-            effective_view = Snapshot(records, {}, dict(live_view.revisions),
-                                      commit_ids=live_view.commit_ids,
-                                      historical_records=live_view.historical_records)
+            effective_view = self._effective_view(batch, live_view)
             state = model_state(effective_view, proposal.key)
             parent = state.receipts[-1].record.id if state.receipts else None
             for previous in state.receipts:

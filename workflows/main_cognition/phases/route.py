@@ -28,42 +28,52 @@ expectations at commit and publishes the released dispatches after it.
 """
 from __future__ import annotations
 
-from workflows.main_cognition.prompt_values import RouteTemplateValues
-
-from pm.llm.role_model import role_model
-from pm.llm.completion import AnswerAttemptsExhausted
-
-from pm_workflows.python_role import RoleContext
-
-from copy import deepcopy
-
-import logging
-import random
-from dataclasses import dataclass
-from pydantic import ValidationError
-from pm.llm.structured import JsonOutputError, extract_json
 import hashlib
 import json
+import logging
+import random
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime
+
+from pm_workflows.python_role import RoleContext
+from pydantic import ValidationError
 
 from pm.constants import EXPECTATION_COUNT
 from pm.context_render.shards import fit_shard_instruction
 from pm.context_render.turns import Turn
-from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
+from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.concurrency import wait_model_futures
-from pm.records.cycle_records import ActionDecision, ActionDispatchRef, StimulusGroup
+from pm.llm.role_model import role_model
+from pm.llm.structured import JsonOutputError, extract_json
+from pm.records.cycle_records import (
+    ActionDecision,
+    ActionDispatchRef,
+    ActionPlan,
+    StimulusGroup,
+)
+from pm.records.media import IMAGE_TAG
 from pm.records.workspace import ShardKey
-
+from pm.utils.llm_validation import format_error
 from workflows.inference_settings import DECISION_WORKERS
 from workflows.main_cognition import expectations
 from workflows.main_cognition.csm_view import Embedder
-from workflows.main_cognition.rendering import render_managed_runs, render_goal_changes
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.dispatch import resolve_prerequisites, resolve_same_cycle
-from workflows.main_cognition.prompt_config import PhasePrompts
-from workflows.main_cognition.phases.decide import available_workflows, group_part
+from workflows.main_cognition.phases.decide import (
+    available_workflows,
+    decision_sources,
+    group_part,
+)
+from workflows.main_cognition.phases.intake import group_stimuli
 from workflows.main_cognition.phases.model import complete, phase_prompts
+from workflows.main_cognition.phases.selection_input import additional_memories
 from workflows.main_cognition.phases.triage import CATEGORIES
+from workflows.main_cognition.prompt_config import PhasePrompts
+from workflows.main_cognition.prompt_values import RouteTemplateValues
+from workflows.main_cognition.rendering import render_goal_changes, render_managed_runs
 from workflows.main_cognition.schemas import (
     QUIET_ACTIONS,
     ActionArguments,
@@ -106,21 +116,36 @@ def stable_action_id(dispatch: ActionDispatch, index: int) -> str:
 
 
 def group_of(work: CycleWork, decision: ActionDecision) -> StimulusGroup:
-    """Return the stimulus group of a decision. A decision without its group is a bug and raises."""
-    return next(group for group in work.state.stimulus_groups if group.key == decision.group)
+    """Recompute attribution when another owner took part of the original group."""
+    group = next(group for group in work.state.stimulus_groups if group.key == decision.group)
+    if group.stimulus_ids == decision.stimulus_ids:
+        return group
+    selected = [item for item in work.request.stimuli if item.knoxel_id in decision.stimulus_ids]
+    request = work.request.model_copy(update={"stimuli": selected})  # pm-lint: allow PM005 -- Pydantic copy of a typed cycle request
+    remaining = group_stimuli(request)
+    if len(remaining) != 1 or remaining[0].key != group.key:
+        raise ValueError("A routed decision must still belong to its selected stimulus group.")
+    return remaining[0]
 
 
 def render_group_stimuli(work: CycleWork, group: StimulusGroup) -> str:
-    """Return the group's stimuli with their ids, source, and kind, so routing can cite them."""
-    lines = [f"- id={item.knoxel_id} source={item.source} kind={item.kind} text={work.prompt_summaries.get(item.knoxel_id, item.text)!r}"
-             for item in work.request.stimuli if item.knoxel_id in group.stimulus_ids]
+    """Index the new events in story order so routing can cite them without repeating their bodies."""
+    events = [item for item in work.request.stimuli if item.knoxel_id in group.stimulus_ids]
+    order: list[tuple[bool, datetime, int]] = []
+    for index, event in enumerate(events):
+        timestamp = work.records[event.knoxel_id].timestamp
+        order.append((timestamp is None, timestamp or work.request.cycle_time, index))
+    lines: list[str] = []
+    for _, _, index in sorted(order):
+        item = events[index]
+        lines.append(f"- event {len(lines) + 1} id={item.knoxel_id} source={item.source} kind={item.kind}")
     return "\n".join(lines) or "(none)"
 
 
-def render_memories(work: CycleWork) -> str:
-    """Return the selected memories with their ids and evidence roles."""
+def render_memories(work: CycleWork, prefix: StoryPrefix) -> str:
+    """Return additional memories with their ids and evidence roles."""
     lines = [f"- id={item.knoxel_id} kind={item.memory_kind} evidence_role={item.evidence_role} text={item.text!r}"
-             for item in work.selected_memories]
+             for item in additional_memories(work, prefix)]
     return "\n".join(lines) or "(none)"
 
 
@@ -128,13 +153,22 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
     """Return the shared story prefix and then the routing instruction for one decision as the last turn."""
     request = work.request
     group = group_of(work, decision)
+    chosen = decision.text
+    plan = decision.plan
+    if plan is not None:
+        # Infer presentation from the move independently. RouteCheck still needs the original
+        # declaration and sources before it can grant a deliberate exception.
+        chosen = IMAGE_TAG.sub("[picture reference]", plan.private_description(include_deception=False))
+        originals = [f"{item.record_id}  {item.label}" for item in decision_sources(work, group)
+                     if item.original and item.record_id in plan.evidence_ids]
+        chosen += "\nOriginal sources cited for this choice\n" + ("\n".join(originals) or "(none)")
     values = RouteTemplateValues(
         part=group_part(work, prompts, prefix, group),
-        decision=decision.text,
+        decision=chosen,
         stimuli=render_group_stimuli(work, group),
-        memories=render_memories(work),
+        memories=render_memories(work, prefix),
         goals=render_goal_changes(work.goals) if work.goals.changes else "(none)",
-        managed_runs=render_managed_runs(request.managed_runs) if request.managed_runs else "(none)",
+        managed_runs=render_managed_runs(request.runs_for(group)),
         capabilities="\n".join(f"- {item}" for item in request.capabilities) or "(none)",
         workflows="\n".join(f"- {item.name}: {item.description}" for item in available_workflows(work)),
         wait_default_seconds=request.wait_default_seconds)
@@ -147,14 +181,17 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
 def route(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix,
           decision: ActionDecision) -> RouteAnswer:
     """Run the routing call of one decision. Runs in a worker thread and does not change ``work``."""
-    runs = work.request.managed_runs
     changed_goal = any(item.change in {"add", "complete", "defer", "refuse", "reprioritize"}
                        for item in work.goals.changes)
     change_sources = {item.knoxel_id for item in work.request.stimuli
                       if item.knoxel_id in decision.stimulus_ids and
                       (item.kind in {"user.input", "minecraft.world", "workflow.question", "workflow.event"}
                        or changed_goal and item.kind == "thought.created")}
+    group = group_of(work, decision)
+    runs = work.request.runs_for(group)
     check = RouteCheck(workflow_names=[item.name for item in available_workflows(work)],
+        plan=decision.plan, recipient=shard_label(group.key, work.request) if group.key.kind == "entity" else "",
+        known_fact_ids=frozenset(item.record_id for item in decision_sources(work, group) if item.original),
         visible_run_ids=frozenset(run.run_id for run in runs if run.run_id),
         updatable_run_ids=frozenset(run.run_id for run in runs if run.run_id and run.updates_open
             and run.state in {"running", "accepted", "waiting_for_input"}),
@@ -165,12 +202,12 @@ def route(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix: 
         change_sources=frozenset(change_sources))
     try:
         return complete(context, build_messages(work, prompts, prefix, decision), RouteAnswer,
-                        validation_context=check)
+                        validation_context=check, require_valid_json=True)
     except AnswerAttemptsExhausted as error:
         assert context.runtime is not None
         decision_key = hashlib.sha256(decision.model_dump_json().encode()).hexdigest()[:16]
         context.runtime.environment.write_text(f"scratch/route-rejected-{decision_key}.txt",
-            f"{error}\n\n{error.raw_answer}")
+            f"{format_error(error)}\n\n{error.raw_answer}")
         fallback = retained_route(error.samples, check, partner_reply=bool(check.partner_sources.intersection(decision.stimulus_ids)))
         logging.getLogger(__name__).warning("Route validation exhausted for %s: %s. Using %s %s.",
                                              decision_key, error, fallback.action_type, fallback.workflow_name)
@@ -220,14 +257,20 @@ def routed_decisions(work: CycleWork, answers: list[RouteAnswer]) -> list[Routed
     routed: list[RoutedDecision] = []
     for decision, answer in zip(work.state.decisions, answers, strict=True):
         group = group_of(work, decision)
-        routed.append(RoutedDecision(group=group.key, stimulus_ids=list(decision.stimulus_ids),
-                                     correlation_id=group.correlation_id, decision=decision.text,
+        plan = decision.plan
+        routed.append(RoutedDecision(group=group.key, stimulus_ids=list(decision.stimulus_ids), answer_ids=decision.answer_ids,
+                                     correlation_id=group.correlation_id, decision=decision.text, plan=plan,
                                      route=RouteChoice(action_type=answer.action_type, workflow_name=answer.workflow_name,
                                          arguments=answer.arguments, presentation=answer.presentation, reasoning=answer.reasoning)))
         if answer.parallel_inquiry:
             related = answer.arguments.related_run_id or answer.arguments.run_id
+            inquiry = None
+            if plan is not None:
+                inquiry = ActionPlan(situation=plan.situation, action=answer.parallel_inquiry,
+                    intended_effect="Obtain a private observation for the open question.",
+                    evidence_ids=plan.evidence_ids)
             routed.append(RoutedDecision(group=group.key, stimulus_ids=list(decision.stimulus_ids),
-                correlation_id=group.correlation_id, decision=answer.parallel_inquiry,
+                correlation_id=group.correlation_id, decision=answer.parallel_inquiry, plan=inquiry,
                 route=RouteChoice(action_type="ToolCall", workflow_name="assistant",
                                   arguments=ActionArguments(related_run_id=related),
                                   reasoning="Independent observation selected with the task.")))
@@ -247,9 +290,10 @@ def action_dispatches(routes: list[RoutedDecision], decision_tick: int) -> list[
         if answer.action_type in QUIET_ACTIONS:
             continue
         dispatch = ActionDispatch(
-            workflow_name=answer.workflow_name, action_type=answer.action_type, content=item.decision,
+            workflow_name=answer.workflow_name, action_type=answer.action_type, content=item.decision, plan=item.plan,
             arguments=decision_goal_arguments(answer.workflow_name, answer.arguments),
             presentation=deepcopy(answer.presentation),
+            answer_ids=item.answer_ids if answer.action_type == "Reply" else None,
             group=item.group, stimulus_ids=list(item.stimulus_ids), correlation_id=item.correlation_id)
         dispatch.action_id = stable_action_id(dispatch, index)
         if dispatch.workflow_name == "memory_reconsolidation" and not dispatch.arguments.run_id:

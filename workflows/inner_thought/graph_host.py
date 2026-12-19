@@ -52,6 +52,7 @@ from pm.memory.write_batch import WriteBatch
 from pm.records.cycle_state import CycleState
 from pm.records.global_workspace import GwtTurnRecord
 from pm.records.base import Provenance
+from pm.records.cognitive_records import ExpectationRecord
 from pm.records.enums import EntityClass, FeatureType, InterlocusType, SourceKind
 from pm.records.lineage import RecordLineage
 from pm.records.memory_records import Entity, Feature
@@ -66,6 +67,7 @@ from workflows.inner_thought.inquiry import (
     stage_inquiry_outdated, stage_inquiry_resume, stage_inquiry_step,
 )
 from workflows.inner_thought.metacognition import METACOGNITION_OPERATIONS
+from workflows.inner_thought.expectations import eligible_observations
 from workflows.inner_thought.nominations import extend_inquiry_grant
 from workflows.inner_thought.nominations import NominationBatchRecord, stage_nomination_batch
 from workflows.inner_thought.request_views import ThoughtActivityView
@@ -589,6 +591,7 @@ class PrivateInquiryOwner:
     def accept_step(self, parent: InquiryRecord, step: InquiryStep, *, grant: InquiryGrant,
                     commit_id: str, active_seconds: float, now_utc: datetime,
                     mental_state: FullMentalState, control_generation: int,
+                    main_basis_tick: int = 0,
                     outcome: GraphOutcomePayload | None = None,
                     activity: ThoughtActivityView | None = None) -> InquiryRecord:
         """Commit the graph atomically, then derive its inner GWT projection.
@@ -607,6 +610,7 @@ class PrivateInquiryOwner:
         with self.store.lock:
             deliberate = deliberate_admission(self.store.snapshot(capture=False), parent.receipt.state)
             batch = self.store.begin_batch(commit_id, thread_name="inner_thought", new_tick=True, embed=False, cancel=self.cancel)
+            batch.start_subtick(main_basis_tick)
             accepted = stage_inquiry_step(batch, parent_receipt_id=parent.record.id, step=step, grant=grant,
                 active_seconds=active_seconds, now_utc=now_utc, limits=self.limits)
             operation_id = accepted.receipt.operation_record_id
@@ -661,6 +665,7 @@ class PrivateInquiryOwner:
                 return
             batch = self.store.begin_batch("inquiry-gwt:" + str(accepted.record.id),
                                             new_tick=True, embed=False, cancel=self.cancel)
+            batch.continue_subtick(operation_id)
             batch.depend_on([accepted.record.id, operation_id])
             operation = batch.view().get(operation_id)
             if not isinstance(operation, Feature):
@@ -669,7 +674,17 @@ class PrivateInquiryOwner:
             outcome = read_graph_outcome(operation)
             stale_note_ids: list[int] = []
             if outcome is not None:
-                stale_ids = changed_dependencies(batch.view(), outcome.sources)
+                outcome_view = batch.view()
+                stale_ids = changed_dependencies(outcome_view, outcome.sources)
+                update = outcome.integration.expectation
+                if not stale_ids and update.action == "resolve" and update.expectation_id is not None:
+                    target = outcome_view.get(update.expectation_id)
+                    if isinstance(target, ExpectationRecord):
+                        eligible = eligible_observations(outcome_view, target, update.observation_ids)
+                        if eligible != tuple(update.observation_ids):
+                            # The action or its delivery may no longer be
+                            # accepted after a restart. Keep the finding.
+                            stale_ids = (target.id,)
                 if stale_ids:
                     # The graph root was accepted, then a source of its outcome
                     # changed before this projection (a restart between the two
@@ -678,7 +693,7 @@ class PrivateInquiryOwner:
                     # effect, and a receipt says which effect was not applied.
                     stale_note_ids.append(stage_stale_outcome_note(batch, operation, outcome, stale_ids).id)
                 else:
-                    stage_graph_outcome(batch, batch.view(), operation, step, outcome)
+                    stage_graph_outcome(batch, outcome_view, operation, step, outcome)
             sample = projection.felt_state
             if sample is None:
                 quale_ids: list[int] = []

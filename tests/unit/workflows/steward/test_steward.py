@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -11,6 +13,7 @@ from pm_workflows.runtime import WorkflowRuntime
 
 from pm.memory.store import MemoryStore
 from pm.records.cycle_state import PersonaConfig
+from pm.runs.run_receipt import ManagedRunReceipt
 from pm.runs.supervisor import ManagedRunSupervisor
 from pm.runs.workflow_spec import WorkflowSpec
 from workflows.steward.gate import Steward
@@ -75,6 +78,57 @@ class StewardTests(unittest.TestCase):
         # It never sets the cancellation signal.
         self.assertNotEqual(self.supervisor.status(receipt["run_id"])["state"], "cancelled")
         self.supervisor.terminate(receipt["run_id"])
+
+    def test_minecraft_progress_keeps_amendments_on_the_worker_receipt(self) -> None:
+        run = ManagedRunReceipt(
+            run_id="shelter", action_id="build", workflow_name="minecraft", parent_correlation="exchange",
+            state="running", latest_event="workflow started", artifact_path=str(self.root / "shelter"),
+            instructions="Build a shelter.", applied_revision=0,
+        )
+        changes = self.ghost.begin_batch("shelter", embed=False)
+        changes.set_run_receipt(run.run_id, asdict(run))
+        self.ghost.commit(changes)
+        self.supervisor.update(run.run_id, "Use a wooden roof.", amend=True)
+        self.supervisor.update(run.run_id, "Make the roof from dirt instead.", amend=True)
+        receipt = self.supervisor.status(run.run_id)
+        summary = self.steward.describe_progress(receipt)
+        self.assertIn("minecraft", summary)
+        self.assertIn("running", summary)
+        self.assertIn("instruction revision 2 queued", summary)
+        self.assertEqual(summary.count("instruction revision 2"), 1)
+        self.assertEqual(receipt, self.supervisor.status(run.run_id))
+        for direction in (run.instructions, "Use a wooden roof.", "Make the roof from dirt instead."):
+            self.assertIn(direction, receipt["instructions"])
+            self.assertNotIn(direction, summary)
+
+        observed_at = datetime(2026, 12, 13, 19, 45, tzinfo=timezone.utc)
+        self.supervisor.milestone(run.run_id, 1, "post", "One post placed", "scratch/actor-journal.jsonl#7", observed_at)
+        progress = self.steward.describe_progress(self.supervisor.status(run.run_id))
+        self.assertIn("instruction revision 2 queued", progress)
+        self.assertIn("One post placed (scratch/actor-journal.jsonl#7)", progress)
+        self.assertIn(observed_at.isoformat(), progress)
+        self.assertNotIn("Latest player instruction", progress)
+
+    def test_project_progress_keeps_verification_and_outstanding_question_once(self) -> None:
+        run = ManagedRunReceipt(
+            run_id="project", action_id="build", workflow_name="minecraft_project", parent_correlation="exchange",
+            state="waiting_for_input", latest_event="waiting for answer: Which corner?", artifact_path="",
+            instructions="Build a shelter.", revision=3, applied_revision=3,
+        )
+        run.events = [{
+            "message": {"event": "gameplay_progress", "evidence": "verification/roof.json",
+                        "observed_at": "2026-12-13T19:46:00+00:00", "detail": "Roof still open"},
+            "published": True,
+        }]
+        summary = self.steward.describe_progress(run.to_dict())
+        self.assertIn("minecraft_project", summary)
+        self.assertIn("waiting_for_input", summary)
+        self.assertIn("instruction revision 3", summary)
+        self.assertIn("verified at 2026-12-13T19:46:00+00:00: Roof still open", summary)
+        self.assertEqual(summary.count(run.latest_event), 1)
+        self.assertNotIn(run.instructions, summary)
+        run.events.clear()
+        self.assertEqual(self.steward.describe_progress(run.to_dict()).count(run.latest_event), 1)
 
     def test_active_status_is_evidence_backed(self):
         receipt = self._start("action-1")

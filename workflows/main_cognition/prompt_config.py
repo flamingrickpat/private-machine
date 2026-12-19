@@ -28,7 +28,6 @@ class PhasePrompts(BaseModel):
     aperture_broad: str = ""
     aperture_default: str = ""
     view_template: str = ""
-    conversion_template: str = ""
     selector_template: str = ""
     echo_template: str = ""
     # The appraise phase: the expectation check. The route phase: the anticipation call.

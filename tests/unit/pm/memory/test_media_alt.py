@@ -90,6 +90,20 @@ class AltTextTests(unittest.TestCase):
         complete_alt_text(self.store, [self.image.id], model)
         self.assertEqual(len(model.calls), 3)
 
+    def test_identical_frame_staged_before_caption_keeps_it_with_new_provenance(self) -> None:
+        second = image_from_bytes(png())
+        second.provenance.run_id = "second-visit"
+        batch = self.store.begin_batch("second-visit", embed=False)
+        duplicate = batch.create(Feature(content=second.tag, feature_type=FeatureType.Dialogue))
+        attach_images(duplicate.metadata, [second])
+        self.store.annotate_alt_text(second.id, "A grey cat.", "model")
+        self.store.commit(batch)
+        reopened = MemoryStore.from_checkpoint(self.root / "ghost.pickle", raw=True)
+        latest = reopened.find_image(second.id)
+        assert latest is not None
+        self.assertEqual(latest.alt_text, "A grey cat.")
+        self.assertEqual(latest.provenance.run_id, "second-visit")
+
     def test_a_stale_replacement_keeps_the_alt_text(self):
         batch = self.store.begin_batch("stale")
         record = batch.view().get(self.feature.id).copy_for_edit()

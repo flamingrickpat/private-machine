@@ -7,10 +7,24 @@ from graphlib import TopologicalSorter, CycleError
 import hashlib
 import json
 from pathlib import Path
+from typing import NotRequired, TypedDict, cast
 import time
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 from workflows.minecraft_project.schemas import Condition, Node, TaskTree
+
+
+class StoredProjectDecision(TypedDict):
+    """Fields in the task's on-disk decision index. Older decisions predate compiled builds."""
+
+    role: str
+    path: str
+    identity: dict[str, JsonValue]
+    build_id: NotRequired[str]
+
+
+class ProjectDecisionIndex(TypedDict):
+    decisions: list[StoredProjectDecision]
 
 
 def digest(value: object) -> str:
@@ -190,6 +204,11 @@ class TreeStore:
         self.path = self.root / "planning/state.json"
         self.state = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {
             "revision": 0, "acceptances": {}, "attempts": [], "decisions": [], "feedback": "", "instruction_revision": -1}
+
+    @property
+    def decisions(self) -> list[StoredProjectDecision]:
+        """Return the mutable decision list of the current persisted planning state."""
+        return cast(ProjectDecisionIndex, self.state)["decisions"]
 
     def write(self, relative: str, value: object) -> None:
         """Commit JSON atomically; retry a file lock without replaying a role.

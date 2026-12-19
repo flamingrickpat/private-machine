@@ -1,88 +1,91 @@
-"""Agentic review of one public reply.
+"""Review material claims before Story or Assistant publishes a draft.
 
-The review is one model call with a persona-aware prompt. It judges the reply
-against the accepted state, the abilities, the private ontology, and the task
-results. It returns a short ``judgment`` and a ``reason``.
-
-The review is not a fixed policy. There are no per-kind weights and no score.
-An advisory ``finding`` records something that looks unsupported, such as an
-invented ability or an invented event. A finding stays in the receipt for
-review. It never blocks a reply and never triggers regeneration.
-
-Only a material ``false_task_result`` is a hard block. A false task result can change the
-user's actions on a real object. A persona-driven reply, including a chosen
-lie or a metaphor, must not become a false task result. Python decides the
-block from the model's explicit ``false_task_result`` flag, so an invented
-kind cannot reject a reply.
-
-The caller records ``review.reason`` beside every accepted reply. The review
-can select a verbatim speech span when narration surrounds it.
+The checker evaluates the claim against the same dated Minecraft history, body
+observations and task receipts available for speech. It identifies the clause
+and sources that justify a correction. Regeneration remains with the owning
+workflow. The older general review renderer remains available to inspect
+historical review captures.
 """
 from __future__ import annotations
 
-from pm.context_render.correction import render_regeneration_feedback
-
-from pathlib import Path
-from dataclasses import dataclass, field, replace
-from pm.context_render.prompt import RenderSettings, RenderedPrompt, EvidenceDecision, require_rendered_prompt
-from pm.records.media import RecordImage
-from pm.context_render.budget import evidence_excerpt, StoryTokenEstimator
-from pm.context_render.images import ImageCatalog, resolve_media
+import asyncio
 from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Literal, TypedDict
-from pm.constants import Sampler
-from pm.context_render.turns import Role, Turn
-import logging
-from pm.llm.session import ModelSession
-from pm.llm.generation import GenerationSettings
 
-from pm.utils import yaml_util
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, with_config, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, with_config
 
-from workflows.public_speech.situational_guidance import render_situational_guidance
-
-from workflows.public_speech.public_context import (
-    DialogueTurn, PublicContext, EvidenceItem, ToolEvidence, ability_lines, memory_lines, task_lines,
+from pm.context_render.budget import StoryTokenEstimator, evidence_excerpt
+from pm.context_render.correction import render_regeneration_feedback
+from pm.context_render.images import ImageCatalog, resolve_media
+from pm.context_render.prompt import (
+    EvidenceDecision,
+    RenderedPrompt,
+    RenderSettings,
+    require_rendered_prompt,
 )
+from pm.context_render.turns import Media, MediaKind, Role, Text, Turn
+from pm.llm.session import ModelSession
+from pm.records.media import RecordImage, image_from_bytes
+from pm.runs.review import FindingSeverity
+from pm.utils import yaml_util
+from workflows.public_speech.claim_review import (
+    ClaimDecision,
+    ClaimVerdict,
+    FindingKind,
+    capture_claim_request,
+    check_public_claims,
+)
+from workflows.public_speech.public_context import (
+    DialogueTurn,
+    EvidenceItem,
+    PublicContext,
+    ToolEvidence,
+    ability_lines,
+    memory_lines,
+    task_lines,
+)
+from workflows.public_speech.situational_guidance import render_situational_guidance
+from workflows.public_speech.speech_slip import PossibleSlip
 
 REVIEW_FILE = Path(__file__).resolve().parent / "speech_review.yaml"
 
-# The previous local gate returned empty review text at zero temperature.
-# The shared instruct sampler replaces that tested setting.
-# Transport repair never regenerates the reply.
-REVIEW_TEMPERATURE = Sampler.TempInstruct
-
 
 class ReviewFinding(BaseModel):
-    """One advisory observation about the reply. It never blocks publication."""
+    """A retained diagnostic; old capture rows can omit severity."""
 
     model_config = ConfigDict(extra="ignore")
 
     kind: str = ""
     quote: str = ""
     why: str = ""
+    severity: FindingSeverity | None = None
 
 
 class SpeechReview(BaseModel):
-    """The result of one agentic review.
+    """A publication decision and the private scene notes permitted on a fresh generation.
 
-    ``judgment`` distinguishes supported, sufficient, equivalent, and blocked
-    replies. Minor discrepancies retain their findings and permit publication.
-    ``blocked`` is the runtime's
-    decision and depends only on ``false_task_result``. ``findings`` are
-    advisory and stay visible for human review.
+    Historical captures can include a spoken span and advisory diagnostics. A new review
+    always preserves the complete passing draft. Only serious findings supply director notes.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: str = "pm.speech-review.v2"
+    schema_version: str = "pm.speech-review.v3"
     judgment: Literal["accept", "good_enough", "equivalent_or_better", "block"] = "accept"
     reason: str = ""
     false_task_result: bool = False
     spoken_text: str | None = None
     findings: list[ReviewFinding] = Field(default_factory=list[ReviewFinding])
     raw: str = ""
+    claim_build_id: str | None = None
+    confirmation_build_id: str | None = None
+    claim_verdict: ClaimVerdict | None = None
     reviewed_evidence_ids: tuple[int, ...] = ()
+    director_notes: tuple[str, ...] = ()
+    review_diagnostic: str = ""
+    possible_slip: PossibleSlip | None = None
 
 
 def select_spoken_text(candidate: str, review: SpeechReview) -> str:
@@ -204,12 +207,14 @@ def parse_review(raw: str) -> SpeechReview:
 
 
 def is_blocked(review: SpeechReview) -> bool:
-    """Return True only for a false task result. Findings never block."""
-    return bool(review.false_task_result)
+    """Read the current publication decision, including legacy false-task receipts."""
+    return review.judgment == "block" or review.false_task_result
 
 
 def block_reason(review: SpeechReview) -> str:
-    """Return a short reason for a blocking receipt."""
+    """Return a human-facing diagnostic; the writer receives only director_notes."""
+    if review.director_notes:
+        return "; ".join(f"{finding.kind}: {finding.quote}" for finding in review.findings)
     if review.reason:
         return review.reason
     for finding in review.findings:
@@ -347,89 +352,149 @@ def render_speech_review(input: SpeechReviewRenderInput, settings: RenderSetting
     return require_rendered_prompt("speech review", turns, settings, tuple(decisions), selected_groups=tuple(groups))
 
 
-async def review_speech(complete: ModelSession, candidate: str, context: PublicContext, *,
-                        conversation: Sequence[DialogueTurn] = (),
-                        receipts: Sequence[ToolEvidence] = (),
-                        prompts: ReviewPrompts | None = None,
-                        prepared_messages: Sequence[Turn] | None = None,
-                        images: tuple[RecordImage, ...] = (),
-                        minecraft_death_record_id: int | None = None) -> SpeechReview:
-    body = context.capabilities.minecraft
-    task = context.task_receipt
-    managing_body = task is not None and any(work.run_id == task.run_id for work in body.active_work)
-    active_gameplay_chat = bool(body.active_work) and context.action_origin in ("main", "interaction")
-    body_receipt_reply = context.action_origin == "task_reply" and task is not None and task.workflow_name == "minecraft"
-    if not (body_receipt_reply or managing_body or active_gameplay_chat or minecraft_death_record_id is not None):
-        return SpeechReview(judgment="accept", reason="Dialogue review bypassed.")
-    from pm.llm.completion import AnswerAttemptsExhausted
-    instruction = Turn(Role.System,
-        "Check one Minecraft chat update. Decide whether the draft claims concrete game "
-        "actions, inventory, terrain or completed work beyond the supplied game evidence. A player request "
-        "states a goal. Even if the player repeats a previous chat claim, that claim is not a game receipt. "
-        "A management acknowledgment records a change to that request. Only a recorded "
-        "observation or game action supports a physical result. Missing evidence leaves a past event "
-        "unknown. Admission confirms that the worker received instructions. For a finished job, check "
-        "the reported action against the scope of the world checks and recorded results. Inspecting a "
-        "remote block does not establish that the player reached it, mined it or entered a cave. "
-        "A dated admission observation describes that earlier moment. Nearby air can be open sky. "
-        "It cannot establish a cave or make a cave likely without evidence of an underground opening. "
-        "An empty inventory alone cannot prove an item was never harvested. Allow plans, questions, "
-        "uncertainty, unrelated conversation and jokes. Check each factual clause, including the last one. "
-        "A numerical health claim must match its unit: one heart equals two HP. "
-        "Block a wrong heart count even when the rest of the update is accurate. "
-        "A correct progress report can still invent a nearby block, distance or landmark. "
-        "Block a claim of having seen, gathered or built something without supporting evidence. "
-        "In the JSON response write reason first. Briefly compare the claimed facts with the recorded facts. "
-        "Then give the verdict that follows from that comparison: for a material mismatch set "
-        "false_task_result to true and judgment to block; otherwise use false and accept.")
-    facts = "\n".join(dict.fromkeys([*body.progress_lines(), *task_lines(context, receipts)]))
-    question = ""
-    if minecraft_death_record_id is not None:
-        instruction = Turn(Role.System, instruction.content.text
-            + " For this post-death reply, check denials as carefully as assertions: the cause of death is unknown "
-            "unless the evidence names it. If only part of the draft is accurate, you can accept a verbatim "
-            "contiguous passage of complete sentences that answers the speaker's question and contains only supported "
-            "claims. Put that exact passage in spoken_text. If no such answer exists, block the draft. "
-            "A question or something said in chat is not a game observation.")
-        if conversation and conversation[-1].speaker == context.partner_name:
-            question = f"\n\nPlayer's message\n{conversation[-1].text}"
-        facts += (f"\nWorld event {minecraft_death_record_id} recorded a death after the speaker's earlier guidance. "
-                  "That guidance predates the death. The speaker can say they died. "
-                  "Full health after a death supports saying health is back to full. When the reading says alive, "
-                  "a claim to be dead now is contradicted, even if the avatar died earlier. "
-                  "An empty nearby-entity scan supports saying a mob is gone from view. "
-                  "It cannot establish a kill. An empty inventory or a new position cannot establish "
-                  "the destruction of a building or the fate of dropped gear at the old location. "
-                  "Use the latest observation for present health, inventory and nearby entities. "
-                  "A death counter alone does not establish the cause of death.")
-        if not body.active_work:
-            facts += " No Minecraft job is active."
-    draft = Turn(Role.User, f"Recorded game evidence\n{facts}{question}\n\nDraft chat message\n{candidate}")
-    turns = (instruction, draft)
-    for attempt in range(1, complete.validation_attempts + 1):
-        rendered = require_rendered_prompt("Minecraft progress update", turns, complete.settings)
-        generation = GenerationSettings(temperature=REVIEW_TEMPERATURE, enable_thinking=False, fresh_sample=attempt > 1)
-        raw = await complete.complete_async(rendered.turns, settings=generation)
-        try:
-            result = parse_review(raw)
-            result.reviewed_evidence_ids = rendered.visible_source_ids
-            if minecraft_death_record_id is not None:
-                if result.spoken_text is not None and not result.false_task_result:
-                    passage = result.spoken_text.strip()
-                    if not passage or passage not in candidate:
-                        raise ValueError("An accepted spoken_text must be a nonempty verbatim passage from the draft.")
-                result.reviewed_evidence_ids = (*result.reviewed_evidence_ids, minecraft_death_record_id)
-            return result
-        except ValueError as error:
-            problem = str(error)
-            correction = render_regeneration_feedback("Minecraft progress check", problem, complete.settings)
-            turns = (instruction, draft, Turn(Role.User, correction.text))
-            logging.getLogger(__name__).warning("Speech review rejected on attempt %s/%s: %s",
-                                                attempt, complete.validation_attempts, problem)
-            if attempt == complete.validation_attempts:
-                raise AnswerAttemptsExhausted(raw, f"Speech review: {problem}") from error
-    raise AssertionError("A speech review requires at least one attempt.")
+def publication_review(decision: ClaimDecision) -> SpeechReview:
+    """Keep distinct body findings separate and send only host-owned direction to the writer."""
+    first = decision.primary
+    second = decision.confirmation
+    result = SpeechReview(claim_build_id=first.build_id, confirmation_build_id=second.build_id if second else None,
+                          reviewed_evidence_ids=decision.reviewed_evidence_ids)
+    answer = first.answer
+    if not decision.valid or answer is None:
+        result.reason = "Review produced no usable judgment. Original draft accepted."
+        result.review_diagnostic = first.diagnostic or (second.diagnostic if second else "Missing confirmation.")
+        return result
+    if not decision.confirmed or second is None or second.answer is None:
+        result.possible_slip = decision.possible_slip()
+        if result.possible_slip is not None and result.possible_slip.source_id is not None:
+            result.reviewed_evidence_ids = (result.possible_slip.source_id,)
+        result.reason = "No agreement on a material error." if answer.material else "Draft accepted."
+        return result
 
+    # Keep private intent, generated rationales and quoted text away from the next writer.
+    name = decision.request.character
+    if answer.kind == FindingKind.Attribution and second.answer.kind == FindingKind.Attribution:
+        direction = f"{name} keeps each choice and statement with its original speaker and respects later corrections."
+        result.claim_verdict = ClaimVerdict.Contradicted
+    elif answer.kind == FindingKind.Voice:
+        direction = f"{name} answers in their own voice, without reviewer instructions or model commentary."
+        result.claim_verdict = ClaimVerdict.NoClaim
+    elif answer.kind == FindingKind.Contradiction and second.answer.kind == FindingKind.Contradiction:
+        direction = f"{name} distinguishes current readings from earlier results and reports only what happened."
+        # A single, short, agreed server return can ground a new answer.
+        # Never pass along a worker summary, a draft excerpt or generated advice.
+        if answer.line == second.answer.line and answer.source == second.answer.source:
+            receipt = decision.request.facts[int(answer.source[1:]) - 1]
+            for result_row in decision.request.server_returns:
+                if result_row.record_id == receipt.record_id and result_row.text in receipt.text.splitlines():
+                    direction = result_row.text
+                    break
+        result.claim_verdict = ClaimVerdict.Contradicted
+        result.false_task_result = True
+    else:
+        direction = f"{name} leaves unverified work or inspections open. Report only known results or uncertainty."
+        result.claim_verdict = ClaimVerdict.Unsupported
+        result.false_task_result = True
+    cited_body = decision.request.body_snapshot and any(
+        reading.kind == FindingKind.Contradiction and reading.source == "E1" for reading in (answer, second.answer)
+    )
+    if result.false_task_result and decision.request.deferred_action:
+        direction = (
+            "Answer the conversational question in your own voice. The proposed work is still undecided. "
+            "Keep any new action in the future. Speak from the last confirmed situation without inventing "
+            "a result, a new observation or a promise to act."
+        )
+    elif result.false_task_result and (decision.request.measured_reply or cited_body):
+        direction = (
+            "Answer only the newest question as a friend in ONE short spoken sentence. Your answer must still "
+            "be true if nothing else happened and no further inspection was possible. Do not narrate a new "
+            "action, infer unseen surroundings, list status, speculate about a result, or recap old work. "
+            "Where the requested detail is unverified, admit exactly what you cannot tell yet, in character."
+        )
+    quote = decision.request.spans[answer.line - 1]
+    kind = answer.kind
+    if answer.line == second.answer.line and answer.kind != second.answer.kind:
+        # Agree only on the missing support, never on a stronger diagnosis.
+        kind = FindingKind.Unsupported
+    result.findings = [ReviewFinding(kind=kind.value, quote=quote, severity=FindingSeverity.Critical)]
+    result.judgment = "block"
+    result.reason = "Two reviewers flagged the same passage."
+    if second.answer.line != answer.line:
+        other = decision.request.spans[second.answer.line - 1]
+        result.findings.append(ReviewFinding(kind=second.answer.kind.value, quote=other, severity=FindingSeverity.Critical))
+        result.reason = "Both readings requested a factual rewrite of the body report, citing different passages."
+    result.director_notes = (direction,)
+    if (answer.kind == second.answer.kind == FindingKind.Contradiction and answer.line == second.answer.line
+            and answer.source == second.answer.source):
+        source = int(answer.source[1:])
+        request = decision.request
+        # A precise reminder must be recoverable from the writer's own evidence.
+        # Neither the rejected utterance nor either reviewer supplies its wording.
+        reminder = ""
+        if source == 1 and request.body_snapshot and source in request.slip_rows:
+            reading = request.body_snapshot.partition(". ")[2]
+            sample = " ".join(reading.splitlines()[:3])
+            if len(sample) > 200:
+                sample = sample[:196].rsplit(" ", 1)[0] + "..."
+            reminder = f"Check your present-tense claim against this body reading before answering. {sample}"
+        elif any(item.number == source for item in request.images):
+            reminder = ("Check exactly what was visible in the latest frame." if source in request.slip_rows else
+                        "A picture from an earlier moment cannot establish what is visible now.")
+        elif source in request.slip_rows:
+            stamp = request.facts[source - 1].text.partition(". ")[0]
+            reminder = f"{stamp}. Recheck that particular outcome at its own time before reporting it."
+        if reminder:
+            result.director_notes += (reminder,)
+    return result
+
+
+def writer_images(turns: Sequence[Turn], images: Sequence[RecordImage]) -> tuple[RecordImage, ...]:
+    """Use the exact displayed bytes, even if a preview replaced the original."""
+    records = {image.id: image for image in images}
+    displayed: dict[str, RecordImage] = {}
+    for turn in turns:
+        for part in turn.content.parts:
+            if not isinstance(part, Media) or part.kind is not MediaKind.Image or part.name in displayed:
+                continue
+            image = records[part.name]
+            if part.data is None:
+                raise ValueError("A dialogue image must carry its own pixels.")
+            if part.data != image.data():
+                source = image.provenance.model_copy()
+                source.original_image_id = image.id
+                image = image_from_bytes(part.data, part.mime_type, provenance=source,
+                                         alt_text=image.alt_text, alt_text_source=image.alt_text_source)
+            displayed[part.name] = image
+    return tuple(displayed.values())
+
+
+def writer_captions(turns: Sequence[Turn], images: Sequence[RecordImage]) -> tuple[str, ...]:
+    """Preserve written fallback evidence without letting the reviewer see extra pixels."""
+    from pm.context_render.images import omitted_picture
+    text = "\n".join(part.text for turn in turns for part in turn.content.parts if isinstance(part, Text))
+    return tuple(dict.fromkeys(image.alt_text for image in images if image.alt_text and omitted_picture(image) in text))
+
+
+def review_public_draft(complete: ModelSession, candidate: str, context: PublicContext, *,
+                        conversation: Sequence[DialogueTurn] = (), receipts: Sequence[ToolEvidence] = (),
+                        minecraft_death_record_id: int | None = None,
+                        images: Sequence[RecordImage] = (), captions: Sequence[str] = ()) -> SpeechReview:
+    request = capture_claim_request(candidate, context, conversation, receipts, minecraft_death_record_id, images, captions)
+    if request is None:
+        return SpeechReview(reason="Ordinary greeting accepted.")
+    database = complete.model.owner.database
+    if database is None:
+        database = complete.model.capture_options.directory / "public-speech-claims.sqlite"
+    return publication_review(check_public_claims(complete, database, request))
+
+
+async def review_speech(complete: ModelSession, candidate: str, context: PublicContext, *,
+                        conversation: Sequence[DialogueTurn] = (), receipts: Sequence[ToolEvidence] = (),
+                        prompts: ReviewPrompts | None = None, prepared_messages: Sequence[Turn] | None = None,
+                        images: tuple[RecordImage, ...] = (), minecraft_death_record_id: int | None = None) -> SpeechReview:
+    """Async entry for existing external callers. The workflow workers call the synchronous checker directly."""
+    return await asyncio.to_thread(review_public_draft, complete, candidate, context,
+        conversation=conversation, receipts=receipts, minecraft_death_record_id=minecraft_death_record_id,
+        images=writer_images(prepared_messages or (), images), captions=writer_captions(prepared_messages or (), images))
 
 
 __all__ = [
@@ -441,5 +506,6 @@ __all__ = [
     "is_blocked",
     "load_prompts",
     "parse_review",
+    "review_public_draft",
     "review_speech",
 ]

@@ -127,7 +127,11 @@ class RecoveryRootTests(unittest.TestCase):
         self.assertEqual(set(projection.all_knoxels), {source.id})
         self.assertEqual(projection.get(source.id).content, "Accepted source")
         self.assertNotIn("publication_status", projection.get(source.id).metadata)
-        self.assertIsNone(projection.embedding_index)
+        # The shared persisted index may contain provisional vectors. The
+        # recovery view must enforce membership before asking it for any ID.
+        self.assertEqual(projection.stored_vector(source.id), [])
+        with self.assertRaises(KeyError):
+            projection.stored_vector(successor.id)
         self.assertEqual(set(self.store.snapshot().all_knoxels), before)
         self.assertIn(successor.id, before)
 

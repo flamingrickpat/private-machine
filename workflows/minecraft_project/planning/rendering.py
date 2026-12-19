@@ -25,6 +25,7 @@ class ProjectDecisionRenderInput:
     problem: str = ""
     context: DecisionContext | None = None
     native: bool = False
+    companion_context: str = ""
 
 
 def render_project_decision(input: ProjectDecisionRenderInput, settings: RenderSettings) -> RenderedPrompt:
@@ -53,6 +54,8 @@ def render_project_decision(input: ProjectDecisionRenderInput, settings: RenderS
     retained = max((len(section.text) for section in required), default=0)
     while True:
         selected = [f"{section.name}:\n{evidence_excerpt(section.text, retained)}" for section in required]
+        if input.companion_context:
+            selected.append(input.companion_context)
         turns = (Turn(Role.System, input.system_prompt), Turn(Role.User, "\n\n".join(selected)), *correction)
         if estimator.estimate(turns) <= budget.input_ceiling:
             break

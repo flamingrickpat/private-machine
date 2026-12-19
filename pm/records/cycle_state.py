@@ -11,22 +11,35 @@ the checkpoint (see ``pm.memory.store`` and ``pm.memory.yaml_codec``).
 field must fail loudly instead of silently loading a partial mental state.
 Read ``pm.records.base`` for the package overview.
 """
-from pm import vclock
 from datetime import datetime
+from operator import not_
 from typing import Any
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, SerializeAsAny
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SerializeAsAny,
+)
 
+from pm import vclock
 from pm.records.base import RecordBase
 from pm.records.codelet_records import CodeletRegistryState
-from pm.records.cycle_records import ActionDecision, ActionDispatchRef, BroadcastRef, StimulusGroup
+from pm.records.cycle_records import (
+    ActionDecision,
+    ActionDispatchRef,
+    BroadcastRef,
+    StimulusGroup,
+)
 from pm.records.mental_state import FullMentalState, PersonalityProfile
 from pm.records.qualia_records import QualeChannelState
 from pm.records.situational_model import SituationalModel
 from pm.records.workspace import GlobalWorkspace
 
 
-def _unset(value: object) -> bool:
+def _unset(value: int | None) -> bool:
     """Return True for an optional field that a state from before its introduction never carried."""
     return value is None
 
@@ -64,11 +77,15 @@ class CycleState(BaseModel):
 
     control_generation: int = Field(default=0, description="Cognitive control generation that admitted this cycle. It survives restarts.")
     qualia_channels: dict[str, QualeChannelState] = Field(default_factory=dict, description="Qualia channel states of a private cycle, keyed by channel id.")
-    interval_reviewed_through: int | None = Field(default=None, exclude_if=_unset,
-        description="Highest record id that this main cycle's interval review read: the next main cycle reviews "
-                    "only actions and guidance receipts with a higher id. None means no accepted main cycle recorded "
-                    "a review (a state from before B07, or a private cycle). Absent from the serialized state while "
-                    "unset, so older checkpoints load and save unchanged.")
+    interval_reviewed_through: int | None = Field(default=None, exclude_if=_unset,  # pm-lint: allow PM003 -- preserve legacy checkpoint fingerprints
+        description="Highest record ID in the accepted main cycle's request view. Story guidance uses this ID. "
+                    "None means no accepted interval review.")
+    interval_reviewed_sequence: int | None = Field(default=None, ge=0, exclude_if=_unset,  # pm-lint: allow PM003 -- preserve legacy checkpoint fingerprints
+        description="Last producer transaction visible to the accepted review. A lower record ID can commit later. "
+                    "Older checkpoints carry only interval_reviewed_through.")
+    interval_pending_action_ids: tuple[int, ...] = Field(default=(), exclude_if=not_,
+        description="Previously reviewed speech actions whose delivery or failure still needs review. "
+                    "Acknowledging delivery changes a record in place and leaves its producer sequence unchanged.")
 
     def claimed_ids(self) -> list[int]:
         """Return the ids of the stimuli that this cycle claimed, in group order."""

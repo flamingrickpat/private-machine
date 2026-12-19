@@ -4,6 +4,10 @@ workflow_requests: |
   such as "could you gather three logs?" can still be a direct request to do the work.
   A capability question, current-state question, quoted request, joke, hypothetical,
   request to change or check an existing run, or Critical input has workflow_task: null.
+  Check earlier reports for the same object and task. Encouragement to finish something
+  already done, or asking what to call it, is conversation. Leave workflow_task null.
+  A request for another instance, a change to the result or a specific repair can be new work.
+  Even a failed task can have successful inspections. A failed look alone shows no change.
   When one available worker can perform the requested work and answer an accompanying question
   from its observations, select that worker now. Pass both parts as one task. Its admission
   gets an immediate acknowledgment and its eventual result gets a separate reply. Leave genuinely
@@ -11,16 +15,45 @@ workflow_requests: |
   Use the current speaker's words. Do not take an earlier request, private thought, or persona
   idea as permission. Do not add, relax, or infer requirements. Use the workflow's exact name.
   The task object has the fields workflow_name and constraints.
+  For a new task, set body_operation to null. When a current run is shown, an explicit
+  progress question has body_operation: status and workflow_task: null. Reporting status
+  leaves the run in its current state.
   In workflow_task.constraints, copy exact quotes from that input for explicit quantities,
   items, locations, return conditions, and other task boundaries. Use [] if there are none.
   The worker receives the whole original message, including any requirements you do not quote.
 
+conversation: |
+  Add conversation_changes beside items. Use [] unless a partner raises or changes a genuine
+  question or asks for quiet. A question may wait, be declined or go unanswered.
+  For each change, copy the new input's integer knoxel_id. Examples of the shape only:
+  {"knoxel_id": 1, "action": "open", "topic": "What did the message mean to you?"}
+  {"knoxel_id": 2, "action": "defer", "target": "Q1"}
+  Use at most one open action per knoxel_id. Combine questions from one turn into one
+  concise topic, up to 160 characters. Use the speaker's meaning.
+  Keep an earlier question under its displayed Q reference. Use revise with a corrected topic
+  for corrections, reminders or renewed questions, defer for "it can wait", withdraw for
+  "forget I asked". A choice to drop it is still open. Keep any unrelated questions intact.
+  Use quiet only for an explicit demand to stop talking (Critical), resume for an invitation
+  to speak again during quiet. Neither takes a target. "No need to fill the silence" permits
+  silence and leaves speech possible. Opening a new question counts as a fresh invitation to
+  answer. If the partner explicitly asks for quiet in that same turn, include quiet as well.
+  Treat these summaries as private interpretations. Never infer permission to perform work.
+  Skip body controls, worker requests, rhetorical banter and already retracted questions.
+
 extraction: |
   In this same answer, also supply entity_extraction: {"claims": []}.
-  Propose at most four useful entity claims across the new inputs. An empty list is valid.
+  Dialogue history already remembers this exchange.
+  Add up to four person updates only if a later decision needs them. Each update must be
+  about a person and remain useful after this input has been answered.
+  A passing question, compliment, joke, or reaction to what the companion owns, sees, says
+  or does belongs in dialogue only. Repetition alone does not turn it into a pattern.
+  Always preserve a new personal fact such as someone's job or preference even in banter.
+  Keep corrections, commitments, boundaries and availability updates. Reserve open_question
+  for unresolved issues that matter after this turn.
   Every claim requires subject_entity_id (integer), source_ids (list of evidence integers), layer,
   claim_key, statement (short attributed assertion), epistemic_kind, and confidence (number from 0 to 1).
-  Use source_ids, never source_id. Use epistemic_kind: observation, report, inference, or hypothetical.
+  Copy the subject_entity_id. Omit observer_entity_id. Always include source_ids as an array.
+  Use epistemic_kind: observation, report, inference, or hypothetical.
   A report also requires exact_quote containing a verbatim substring from its source.
   This is evidence maintenance, not a decision about permission to speak or act.
   Use only subject entity IDs and source IDs supplied in the frozen context.
@@ -30,11 +63,17 @@ extraction: |
   Preserve who asks and who should act. If someone repeats the companion's description, cite it as a reply to that description.
   Use the layer background, relationship, pattern, situation, perspective, or open_question as appropriate.
   Give claim_key a stable, meaningful proposition name. Reuse a supplied key for the same proposition.
+  When a speaker explicitly identifies themselves, record a background report about that speaker.
+  Use identity.name for a chosen name, identity.pronouns for stated pronouns and identity.gender
+  for a stated gender. Quote only the short, complete self-description. Keep corrections on the
+  same key and identify the claim they replace. Never infer one field from another, a name,
+  a quoted character, a third party, a hypothetical or a model's previous description.
   Confidence describes support for this attributed claim, not certainty about another mind.
   Use perspective_entity_id only for a claim about another entity's attributed knowledge or belief.
   Receiving and responding differ. Use interaction.dimension receive or respond only when this estimate has evidence.
   Use interaction.ability can, cannot, or unknown. Recent sending does not establish future receiving or responding.
   When a claim describes an evidenced ability to receive or respond, include its structured interaction estimate.
+  If they can read but cannot answer, supply separate receive/can and respond/cannot claims.
   Prose alone does not maintain that estimate. Keep the dimension separate from activity or willingness.
   When replacing an existing interaction claim, include the replacement dimension and ability on the new claim.
   If the evidence withdraws the old estimate without supporting a replacement, use unknown rather than inventing an ability.
@@ -46,4 +85,8 @@ extraction: |
   A competing interpretation can use challenge_target_ids. Do not retract an unrelated claim or an entire topic by matching words.
   When no existing target is supplied, preserve the report as new evidence without inventing a correction ID.
   Never invent claim IDs, proposal IDs, fingerprints, commit IDs, or hashes. The host supplies these fields.
-  Add entity_extraction beside the existing items and codelet_budget fields. Return only the combined JSON object.
+  Before returning, remove every claim that merely says the person asked, noticed, agreed,
+  joked or commented on the current scene. "Still wearing the same hat? Very you!" yields
+  no claims. "Still wearing it? I'm off shift and can reply now" updates only the speaker's
+  ability to respond. An empty claims list is often the best answer.
+  Add entity_extraction alongside all other requested fields. Return only the combined JSON object.

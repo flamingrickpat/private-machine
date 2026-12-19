@@ -148,6 +148,11 @@ class RecordKind(StrEnum):
     SemanticRecord = "SemanticRecordKnoxel"
 
 
+def uses_physical_tick(value: int | None) -> bool:
+    """Keep earlier source fingerprints intact for records with just a physical tick."""
+    return value is None
+
+
 class RecordBase(BaseModel):
     _trace_tags: set[str] = PrivateAttr(default_factory=set)
     _owner: RecordOwner | None = PrivateAttr(default=None)
@@ -155,7 +160,11 @@ class RecordBase(BaseModel):
 
     id: int = -1
     tick_id: int = -1
-    sub_tick_id: int = 0
+    basis_tick_id: int | None = Field(default=None, ge=0, exclude_if=uses_physical_tick,  # pm-lint: allow PM003 -- Pydantic serialization preserves original fingerprints
+        description="Original main tick if it differs from the physical GWT tick.")
+    sub_tick_id: int = Field(default=0, ge=0, description=(
+        "Auxiliary turn number on its main basis. Main turns start at zero. "
+        "Regular writes retain the current main basis's progress."))
     supersedes_id: int | None = None
     tombstone: bool = False
     content: str
@@ -177,19 +186,25 @@ class RecordBase(BaseModel):
     def type(self) -> RecordKind:
         return RecordKind[self.__class__.__name__]
 
+    @property
+    def logical_position(self) -> tuple[int, int]:
+        """Sort by main tick first, then by the turn on that specific snapshot."""
+        basis = self.tick_id if self.basis_tick_id is None else self.basis_tick_id
+        return basis, self.sub_tick_id
+
     def is_beyond_frontier(self, frontier_tick: int, frontier_subtick: int) -> bool:
         """
-        Future-ness is computed, not stored (spec v2 §1.4).
+        Compare logical positions for retrieval within a frozen read grant.
 
-        A run's frontier is the tick/sub_tick of the temporally latest
-        knoxel already part of the current inbox/execution batch. Knoxels
-        beyond it were generated detached from the current causal state
-        (fast-path dialogue, async cycles); retrieval for that run excludes
-        them and the next cycle rationalizes them post-hoc.
+        A delayed output can share a position with another record or finish
+        after the main basis advances. For exact observation order use the
+        snapshot's membership and the producer transaction sequence.
         """
-        if self.tick_id > frontier_tick:
-            return True
-        return self.tick_id == frontier_tick and self.sub_tick_id > frontier_subtick
+        return self.logical_position > (frontier_tick, frontier_subtick)
+
+    def chronological_key(self) -> tuple[datetime, int, int, int]:
+        """Break ties at frozen world time using the whole logical position."""
+        return self.timestamp_world_begin, *self.logical_position, self.id
 
     @property
     def subtype(self) -> RecordSubtypeBase:
@@ -230,6 +245,8 @@ class RecordBase(BaseModel):
         """
         super().__setstate__(state)
         self._committed = False
+        if "basis_tick_id" not in self.__dict__:  # pm-lint: allow PM006 -- old Pydantic pickle payloads predate the optional field
+            self.basis_tick_id = None
         self.__dict__.setdefault("supersedes_id", None)
         self.__dict__.setdefault("tombstone", False)
         self.__dict__.setdefault("embedding_model", "")

@@ -10,6 +10,8 @@ const state = { session: null, name: "", lastId: 0, lastDate: "", typing: null, 
 // The server checks the same limits; these give an early, clear message.
 const MAX_IMAGES = 6;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+// A 1024-square RGBA PNG fits the upload limit even for noisy photographs.
+const UPLOAD_PREVIEW_EDGE = 1024;
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 const $ = (id) => document.getElementById(id);
 
@@ -81,7 +83,7 @@ function renderAttachments() {
     const img = el("img");
     img.src = image.url;
     img.alt = image.name;
-    img.title = image.name;
+    img.title = image.resized ? image.name + " (resized for upload)" : image.name;
     const remove = el("button", "", "×");
     remove.type = "button";
     remove.title = "Remove";
@@ -92,29 +94,64 @@ function renderAttachments() {
   box.hidden = state.images.length === 0;
 }
 
-function addFiles(files) {
-  for (const file of files) {
-    if (!IMAGE_TYPES.includes(file.type)) {
-      $("status").textContent = file.name + ": only PNG, JPEG, WebP, or GIF images.";
-      continue;
+async function attachment(file) {
+  const resized = file.size > MAX_IMAGE_BYTES;
+  let url;
+  if (resized) {
+    const bitmap = await createImageBitmap(file);
+    try {
+      const scale = Math.min(1, UPLOAD_PREVIEW_EDGE / Math.max(bitmap.width, bitmap.height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      const context = canvas.getContext("2d");
+      context.imageSmoothingQuality = "high";
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      url = canvas.toDataURL("image/png");
+      if (!url.startsWith("data:image/png;base64,")) throw new Error("could not resize this image");
+    } finally {
+      bitmap.close();
     }
-    if (file.size > MAX_IMAGE_BYTES) {
-      $("status").textContent = file.name + ": larger than " + (MAX_IMAGE_BYTES >> 20) + " MB.";
+  } else {
+    url = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+  }
+  return { name: file.name || "pasted image", media_type: resized ? "image/png" : file.type,
+           resized, url, data_b64: url.slice(url.indexOf(",") + 1) };
+}
+
+// Keep paste order while decoding one large file at a time. Enter waits for this queue.
+let pendingImages = Promise.resolve();
+
+function addFiles(files) {
+  const selected = Array.from(files);
+  const gen = state.gen;
+  pendingImages = pendingImages.then(() => prepareImages(selected, gen));
+}
+
+async function prepareImages(files, gen) {
+  for (const file of files) {
+    if (gen !== state.gen || shutdownRequested) return;
+    if (!file || !IMAGE_TYPES.includes(file.type)) {
+      $("status").textContent = "Only PNG, JPEG, WebP, or GIF images.";
       continue;
     }
     if (state.images.length >= MAX_IMAGES) {
       $("status").textContent = "At most " + MAX_IMAGES + " images per message.";
       break;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      // A data URL is "data:<type>;base64,<data>". The server gets the data part.
-      const url = String(reader.result);
-      state.images.push({ name: file.name || "pasted image", media_type: file.type, url: url,
-                          data_b64: url.slice(url.indexOf(",") + 1) });
+    try {
+      const image = await attachment(file);
+      if (gen !== state.gen || shutdownRequested) return;
+      state.images.push(image);
       renderAttachments();
-    };
-    reader.readAsDataURL(file);
+    } catch (error) {
+      $("status").textContent = "Unable to attach " + file.name + ". " + error.message;
+    }
   }
 }
 
@@ -198,12 +235,16 @@ async function shutdown() {
 
 async function send(event) {
   event.preventDefault();
-  if (shutdownRequested) return;
+  if (shutdownRequested || $("send").disabled) return;
+  const gen = state.gen;
   const box = $("text");
-  const text = box.value.trim();
-  if (!text && !state.images.length) return;
   $("send").disabled = true;
   try {
+    await pendingImages;
+    if (shutdownRequested || gen !== state.gen) return;
+    const text = box.value.trim();
+    if (!text && !state.images.length) return;
+    const attached = new Set(state.images);
     const images = state.images.map((image) => ({ media_type: image.media_type, data_b64: image.data_b64, name: image.name }));
     const response = await fetch("/api/messages", {
       method: "POST",
@@ -212,8 +253,9 @@ async function send(event) {
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error);
-    box.value = "";
-    state.images = [];
+    if (gen !== state.gen) return;
+    if (box.value.trim() === text) box.value = "";
+    state.images = state.images.filter((image) => !attached.has(image));
     renderAttachments();
     resize();
     scrollDown();
@@ -276,6 +318,9 @@ async function start() {
   });
   $("logout").addEventListener("click", () => {
     clearTimeout(state.timer);
+    state.gen += 1;
+    state.images = [];
+    renderAttachments();
     showLogin();
   });
   $("shutdown").hidden = !state.session.can_shutdown;

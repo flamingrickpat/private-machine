@@ -49,6 +49,7 @@ from pm.memory.reconsolidation.publication import MemoryUnitReceipt
 from pm.memory.store import MemoryStore
 from pm.records.media import RecordImage
 from simulation.client import ParticipantFailure
+from simulation.control_stall import ControlStall, INSPECT_AFTER_SECONDS
 from workflows.interaction.records import MainSelectionMetadata, interaction_receipts
 from workflows.interaction.schemas import InteractionOutcome
 
@@ -113,6 +114,8 @@ class Participant:
         self.starting: bool = False
         self.closed: threading.Event = threading.Event()
         self._lock = threading.RLock()
+        self.control_started: float = time.monotonic()
+        self.stall = ControlStall(failure_file.with_suffix(".stall.json"))
         self._telemetry_lock = threading.Lock()
         self._home_lock: ProcessLock = ProcessLock(self.home / ".simulation-process.lock")
         self._home_lock.acquire()
@@ -218,6 +221,25 @@ class Participant:
             self.starting = False
             self.ready.set()
 
+    def inspect_control(self) -> None:
+        """Check independently of the web thread. Never wait for its control lock."""
+        now = time.monotonic()
+        started = self.control_started
+        if now - started < INSPECT_AFTER_SECONDS:
+            return
+        if self._lock.acquire(blocking=False):
+            self._lock.release()
+            return
+        if not self.stall.inspect(started, now) or self.control_started != started or self.closed.is_set():
+            return
+        if self._lock.acquire(blocking=False):
+            self._lock.release()
+            return
+        # A normal close would have to wait for the same deadlocked worker.
+        # Exiting only this process breaks its controller's pending HTTP call.
+        self.save_failure(RuntimeError(f"Persistent publication and caption lock cycle. See {self.stall.path}"))
+        OperatingSystem.exit_immediately(1)
+
     def control(self, path: str, body: dict[str, JsonValue]) -> dict[str, JsonValue]:
         """Handle contributor-compatible process controls and runtime controls.
 
@@ -229,6 +251,7 @@ class Participant:
                                           "/control/shutdown", "/control/stop"}:
             self.ready.wait()
         with self._lock:
+            self.control_started = time.monotonic()
             if path in {"/control/shutdown", "/control/stop"} and self.app is None:
                 self.closed.set()
                 return {"status": "stopped"}
@@ -260,6 +283,11 @@ class Participant:
                         "idle": False, "error": repr(self.error) if self.error else None}
             if self.app is None:
                 raise ValueError("Start this participant first.")
+            if path == "/control/stop-for-snapshot":
+                # This participant stays online for its last clock + ghost
+                # receipt. Only the simulator owns the matching final close.
+                self.app.request_shutdown(stop_for_checkpoint=True)
+                return TypeAdapter(dict[str, JsonValue]).validate_python(self.app.runtime_control.state())  # pm-lint: allow PM004 -- simulator HTTP response
             if path == "/control/source-cycle":
                 source_id = TypeAdapter(int).validate_python(body["source_id"])
                 status = source_cycle_status(self.app.runtime_control.ghost, source_id)
@@ -474,6 +502,7 @@ def main() -> int:
     atomic_json(args.ready_file, {"url": participant.server.url, "home": str(participant.home), "pid": OperatingSystem.process_id()})
     try:
         while not participant.closed.wait(.1):
+            participant.inspect_control()
             if participant.app is not None and participant.app.shutdown_event.is_set() and not participant.starting:
                 break
     finally:

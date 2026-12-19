@@ -14,7 +14,9 @@ user_template: |
   one brief first-person paragraph, the way {companion_name} feels it from the inside: the flow of thought, feeling,
   and reaction to what is happening. Keep {companion_name}'s attitude exactly as the story has it, petty, smug,
   bored, hurt, tender, or amused. Do not smooth the feeling, do not resolve the conflict, and do not turn it into
-  agreement or a lesson. {companion_name} does not address anyone here. Write only the paragraph.
+  agreement or a lesson. Let what just happened shape the wording. Even when a feeling returns, avoid recycling
+  stock phrases and sentence openings from recent inner experiences.
+  {companion_name} does not address anyone here. Write only the paragraph.
 
 # Ends the seed phrases (old: "\nAnd the current conversation"). The model continues after it.
 seed_tail: "\nAnd right now,"
@@ -47,36 +49,33 @@ seed_phrases:
     - axis: willpower
       low_origin: 0.0
       low: {template: "I feel {word}, it's hard to muster the energy...", tiers: [[0.4, "completely drained"], [0.2, "mentally tired"]]}
-  # The dominant feeling. Bipolar axes name the positive or the negative pole.
-  # The old affection and trust axes are relationship axes now; the old
-  # self-worth axis is pride against shame; the old anxiety is fear.
+  # Rank transient emotions. A fresh rise can double an emotion's salience.
+  # Let the story supply the opening when nothing stands out.
   emotion_threshold: 0.4
-  bipolar:
-    - {path: state_core.valence, positive: happiness, negative: sadness}
-    - {path: state_relationship.affection, positive: affection, negative: dislike}
-    - {path: state_relationship.trust, positive: trust, negative: distrust}
-  unipolar:
-    - {path: state_emotions.pride, name: pride}
-    - {path: state_emotions.shame, name: shame}
-    - {path: state_emotions.disgust, name: disgust}
-    - {path: state_emotions.anger, name: anger}
-    - {path: state_emotions.resentment, name: resentment}
-    - {path: state_emotions.jealousy, name: jealousy}
-    - {path: state_emotions.boredom, name: boredom}
-    - {path: state_emotions.amusement, name: amusement}
-    - {path: state_emotions.playfulness, name: playfulness}
-    - {path: state_emotions.tenderness, name: tenderness}
-    - {path: state_emotions.curiosity, name: curiosity}
-    - {path: state_emotions.guilt, name: guilt}
-    - {path: state_emotions.surprise, name: surprise}
-  # Fear gets the old anxiety sentence.
-  fear: {path: state_emotions.fear, name: anxiety}
+  emotions: [joy, sadness, relief, pride, shame, disgust, anger, resentment, jealousy,
+             boredom, amusement, playfulness, tenderness, curiosity, guilt, surprise, fear]
   emotion_tiers: [[0.9, "an overwhelming"], [0.8, "an intense"], [0.7, "a deep"], [0.5, "a clear"]]
   emotion_template: "A feeling of {name} is {adverb} present..."
   emotion_adverbs: {"an overwhelming": "overwhelmingly", "an intense": "intensely", "a deep": "deeply", "a clear": "clearly", "a": "noticeably"}
-  fear_template: "{word} wave of {name} washes over me..."
+  fear_template: "{word} wave of anxiety washes over me..."
   # The most pressing need. A supply need presses when it is low (intensity 1 - value).
   # The closeness drive presses when it is high (intensity = value).
-  drives: [closeness_need]
   need_tiers: [[0.9, "an overwhelming"], [0.8, "a desperate"], [0.7, "a deep"], [0.6, "a distinct"]]
   need_template: "I feel {word} need for {name} right now..."
+  need_names:
+    data_access: "a way to get the information I'm missing"
+    connection: "someone to share this with"
+    closeness_need: "closeness"
+    relevance: "something I do to matter"
+    learning_growth: "a better understanding of this"
+    creative_expression: "creative expression"
+    autonomy: "a choice of my own"
+  # A newly noticed want may be slight even when worth attending to.
+  need_onset:
+    data_access: "I wish I had a way to check that..."
+    connection: "I could use a little more back and forth..."
+    closeness_need: "I'm noticing how much I want company..."
+    relevance: "I want to feel like what I do makes a difference..."
+    learning_growth: "There's a piece of this I still want to understand..."
+    creative_expression: "I'm itching to make something of my own..."
+    autonomy: "I want a little more say in this..."

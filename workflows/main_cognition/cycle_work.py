@@ -21,9 +21,15 @@ No phase writes the memory store. The host owns the store and the bus.
 """
 from __future__ import annotations
 
+from operator import not_
+
 from pm.llm.session import ModelSession
+from pm.context_render.identity import IdentityContext
+from pm.context_render.window import ShardContextWindow
 
 from pm.memory.retrieval import RetrievalTrace
+from pm.memory.observations import ChoiceView
+from pm.records.workspace import ScreenshotReference
 
 from pm import vclock
 from pm.records.media import RecordImage
@@ -34,6 +40,7 @@ from pydantic import BaseModel, Field
 
 
 from pm.records.cycle_records import StimulusGroup
+from pm.records.conversation import ConversationContext
 from pm.records.cycle_state import CycleState
 from pm.records.mental_state import MentalStateSample, PersonalityProfile
 from workflows.cognitive_control.schemas import FocusState, WaitRequest
@@ -64,8 +71,10 @@ from workflows.main_cognition.schemas import (
     TriageResult,
     WorkflowOption,
 )
+from workflows.public_speech.minecraft_history import MinecraftHistorySelection
 from workflows.public_speech.public_context import PublicContext
 from workflows.main_cognition.interval_review import IntervalReview
+from workflows.main_cognition.needs_contract import NeedHistory, NeedsReview
 from pm.memory.reconsolidation.assessment import MemoryWorkAssessment
 from workflows.public_speech.situational_guidance import SituationalGuidance
 
@@ -90,8 +99,9 @@ class CycleRequest(BaseModel):
 
     ``self_entity_id`` is the entity record of the companion, or None.
     ``entity_names`` maps the entity of each stimulus group to its name.
-    ``narrative_ids`` are the newest narrative records of the self and of the
-    group entities. The retrieve phase puts them into the CSM. ``streams``
+    ``identity`` freezes the companion and the partners in this decision.
+    ``narrative_ids`` are their newest visible narrative records, including
+    the relevant relationship. The retrieve phase puts them into the CSM. ``streams``
     hold the newest stream records of each shard, for the shard tails.
     ``open_expectations`` are the newest pending expectations of the real,
     in-world reality, recorded by either loop, with the revisions that the
@@ -124,8 +134,11 @@ class CycleRequest(BaseModel):
     stimuli: list[Stimulus] = Field(default_factory=list[Stimulus])
     memory_candidates: list[MemoryCandidate] = Field(default_factory=list[MemoryCandidate])
     memory_trace: RetrievalTrace | None = None
+    minecraft_histories: tuple[MinecraftHistorySelection, ...] = ()
     latest_body_observation: str = ""
     latest_body_observation_id: int | None = None
+    choice_view: ChoiceView | None = None
+    shard_view: ChoiceView | None = Field(default=None, exclude_if=not_)
     runtime_orientation: str = ""
     capabilities: list[str] = Field(default_factory=list[str])
     available_workflows: list[WorkflowOption] = Field(default_factory=list[WorkflowOption])
@@ -138,6 +151,7 @@ class CycleRequest(BaseModel):
     active_goal_records: list[GoalRecordView] = Field(default_factory=list[GoalRecordView])
     seconds_since_user_input: float | None = None
     character_card: str = ""
+    identity: IdentityContext | None = None
     images: tuple[RecordImage, ...] = ()
     # Path of a codelet definitions file. Empty selects codelets.yaml.
     codelet_definitions: str = ""
@@ -149,6 +163,9 @@ class CycleRequest(BaseModel):
     recent_dialogue_ids: list[int] = Field(default_factory=list[int])
     narrative_ids: list[int] = Field(default_factory=list[int])
     streams: list[ShardStream] = Field(default_factory=list[ShardStream])
+    shard_window: ShardContextWindow | None = None
+    latest_screenshot: ScreenshotReference | None = Field(default=None, exclude_if=not_)
+    conversations: tuple[ConversationContext, ...] = ()
     open_expectations: list[OpenExpectation] = Field(default_factory=list[OpenExpectation])
     #: Stimuli that report an observed event. A thought, a reconsideration
     #: marker, or another derived stimulus is left out and moves no expectation.
@@ -158,6 +175,8 @@ class CycleRequest(BaseModel):
     #: or goals phase (grouping helpers, triage, the interaction fast path),
     #: and those phases raise when it is missing.
     interval_review: IntervalReview | None = None
+    needs_history: NeedHistory | None = Field(default=None,
+        description="Granted event origins and accepted appraisals. Absent on pre-specialist captures.")
     active_focus: FocusState | None = None
     focus_proposals: list[FocusProposalRef] = Field(default_factory=list[FocusProposalRef])
     mental_proposals: list[MentalProposal] = Field(default_factory=list[MentalProposal])
@@ -169,6 +188,19 @@ class CycleRequest(BaseModel):
     interaction_source_ids: list[int] = Field(default_factory=list[int])
     #: Explicit partner requests whose task dispatch was committed by early triage.
     workflow_request_source_ids: list[int] = Field(default_factory=list[int])
+
+    def camera_views(self) -> tuple[ChoiceView, ...]:
+        return tuple(frame for frame in (self.choice_view, self.shard_view) if frame is not None)
+
+    def runs_for(self, group: StimulusGroup) -> list[ManagedRunView]:
+        """Keep a partner's task evidence and control grants within their own scope."""
+        if group.key.kind != "entity":
+            return self.managed_runs
+        partner_id = int(group.key.ref)
+        scopes = [item.scope for item in self.stimuli if item.knoxel_id in group.stimulus_ids and item.scope]
+        return [run for run in self.managed_runs if
+                (run.audience_id == partner_id and (not scopes or run.authority_scope in scopes))
+                or (run.authority_scope is None and not run.outcome_id and run.audience_id is None)]
 
     def reserved_selection_sources(self) -> set[int]:
         """Return sources main cognition can appraise without selecting another action."""
@@ -216,6 +248,7 @@ class CycleWork(BaseModel):
     phases: list[PhaseReceipt] = Field(default_factory=list[PhaseReceipt])
     triage: TriageResult = Field(default_factory=TriageResult)
     appraisal: AppraisalResult = Field(default_factory=AppraisalResult)
+    needs_review: NeedsReview | None = None
     affect: AppraisalAffect = Field(default_factory=AppraisalAffect)
     context: ContextResult = Field(default_factory=ContextResult)
     selected_memories: list[MemoryCandidate] = Field(default_factory=list[MemoryCandidate])

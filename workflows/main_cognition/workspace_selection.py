@@ -25,12 +25,8 @@ from dataclasses import dataclass, field
 
 from pydantic import BaseModel, Field
 
-from pm.constants import (
-    FOCUS_MAX_SHARE,
-    WORKSPACE_HOLD_BONUS,
-    WORKSPACE_MIN_RATING,
-    WORKSPACE_SHARD_TOKENS,
-)
+from pm import shard_constants
+from pm.constants import FOCUS_MAX_SHARE
 from pm.records.global_workspace import LeftItem, ShardChange
 from pm.records.situational_model import SituationalModel
 from pm.records.workspace import (
@@ -227,9 +223,9 @@ class _ShardFill:
 
     def refusal(self, record_id: int, tokens: int, focus: bool, policy: WorkspaceSelectionPolicy) -> str:
         """Return why the record cannot enter, or an empty text when it can."""
-        if self.tokens + tokens > WORKSPACE_SHARD_TOKENS:
-            return f"budget: {self.tokens} of {WORKSPACE_SHARD_TOKENS} tokens used, the record needs {tokens}"
-        if focus and self.focus_tokens + tokens > FOCUS_MAX_SHARE * WORKSPACE_SHARD_TOKENS:
+        if self.tokens + tokens > shard_constants.WORKSPACE_SHARD_TOKENS:
+            return f"budget: {self.tokens} of {shard_constants.WORKSPACE_SHARD_TOKENS} tokens used, the record needs {tokens}"
+        if focus and self.focus_tokens + tokens > FOCUS_MAX_SHARE * shard_constants.WORKSPACE_SHARD_TOKENS:
             return f"focus share: deliberate focus already fills {self.focus_tokens} tokens"
         for requirement in self.requirements:
             if not policy.matches(requirement, record_id, self.shard.key):
@@ -238,7 +234,7 @@ class _ShardFill:
             if requirement.max_items is not None and len(members) >= requirement.max_items:
                 return f"cap {requirement.name}: {requirement.max_items} items"
             if requirement.max_token_share is not None:
-                limit = requirement.max_token_share * WORKSPACE_SHARD_TOKENS
+                limit = requirement.max_token_share * shard_constants.WORKSPACE_SHARD_TOKENS
                 if sum(item.tokens for item in members) + tokens > limit:
                     return f"cap {requirement.name}: {requirement.max_token_share:g} of the budget"
         return ""
@@ -321,7 +317,7 @@ def select_shards(selection: SelectionInput, policy: WorkspaceSelectionPolicy) -
             offered = pool[item.record_id] if item.record_id in pool else None
             base = max(active(item.record_id), offered.priority if offered is not None else 0.0)
             pool[item.record_id] = Candidate(
-                record_id=item.record_id, key=fill.shard.key, priority=base + WORKSPACE_HOLD_BONUS,
+                record_id=item.record_id, key=fill.shard.key, priority=base + shard_constants.WORKSPACE_HOLD_BONUS,
                 focus_bonus=offered.focus_bonus if offered is not None else 0.0,
                 structure_id=item.structure_id, reason=item.reason, incumbent=True)
 
@@ -351,7 +347,7 @@ def select_shards(selection: SelectionInput, policy: WorkspaceSelectionPolicy) -
                 if taken >= requirement.min_items:
                     break
                 tokens = tokens_of(candidate.record_id)
-                if fill.tokens + tokens > WORKSPACE_SHARD_TOKENS:
+                if fill.tokens + tokens > shard_constants.WORKSPACE_SHARD_TOKENS:
                     continue
                 fill.place(candidate, tokens=tokens, activation=active(candidate.record_id), tick=selection.tick,
                            required_by=requirement.name, focus=False)
@@ -369,9 +365,9 @@ def select_shards(selection: SelectionInput, policy: WorkspaceSelectionPolicy) -
             if placed[candidate.record_id] != candidate.key:
                 reasons.setdefault(candidate.record_id, "moved to another shard with a higher rating")
             continue
-        if candidate.total() < WORKSPACE_MIN_RATING:
+        if candidate.total() < shard_constants.WORKSPACE_MIN_RATING:
             reasons.setdefault(candidate.record_id,
-                               f"faded: priority {candidate.total():.2f} is below {WORKSPACE_MIN_RATING:g}")
+                               f"faded: priority {candidate.total():.2f} is below {shard_constants.WORKSPACE_MIN_RATING:g}")
             continue
         tokens = tokens_of(candidate.record_id)
         focus = candidate.record_id in focus_ids

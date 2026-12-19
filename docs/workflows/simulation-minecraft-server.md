@@ -4,13 +4,23 @@ PM starts Fabric and the Minecraft MCP when you launch a Minecraft scenario.
 Each launch gets its own world, game port, and player. The launcher connects
 Spamuel to the MCP automatically.
 
+Both Minecraft scenarios start new worlds on Java seed
+`8860404904505513277`, selected from [SeedMapView's 1.19 village seeds](https://seedmapview.com/best-seeds/1-19-village-seeds/).
+The spawn area is beside village houses, hay bales, oak trees and water.
+The launcher sets a one-block spawn radius around `(-5, 68, 9)` before
+the first player joins. A wider radius can start a player in the treetops.
+To try a different seed, edit the corresponding world in
+`test_data/simulation/baseline-v1/minecraft.json`. Remove its `spawn`
+field for the normal Minecraft start or choose coordinates for that seed.
+Saved worlds retain their own spawn.
+
 ## Put the mods in your Fabric server folder
 
 Start with your installed Fabric 1.19.4 server and Java 17 or newer. Keep
 `fabric-server-launch.jar`, `server.jar`, `fabric-server-launcher.properties`,
 and `libraries` in the server folder. Use the mod JARs for Minecraft 1.19.4.
-The overnight baseline used [Fabric API 0.87.2](https://github.com/FabricMC/fabric-api/releases/tag/0.87.2%2B1.19.4)
-and [Agentic Babymode 0.6.0](https://github.com/flamingrickpat/pm-agentic-babymode/tree/99fe2aa428bee9d833693989585f3cf728abb18d).
+Use [Fabric API 0.87.2](https://github.com/FabricMC/fabric-api/releases/tag/0.87.2%2B1.19.4)
+and [Agentic Babymode 0.7.0](https://github.com/flamingrickpat/pm-agentic-babymode/tree/132196b6e769ffa59ab62298b53bd7f624f2537b).
 The Agentic Babymode link opens the source and its build instructions.
 
 Open PowerShell in the `private-machine` folder. Paste the commands and enter
@@ -70,6 +80,33 @@ notepad config_simulation.yaml
 Choose [Jesse and Spamuel](simulation-jesse-spamuel-minecraft.md) or
 [two Spamuels](simulation-two-spamuels-minecraft.md). Each guide runs a preflight
 and a service check before it starts the simulation.
+
+## Check healing and difficulty
+
+New simulation instances start in Survival mode on **Peaceful** difficulty.
+Preflight copies `simulation/setup/server.properties.example` only when the
+instance has no `server.properties`. Existing instances keep their settings.
+For a run with hostile mobs, set `difficulty=normal` in the instance's
+`server.properties` before launch.
+
+On Normal difficulty the simulation uses vanilla hunger and natural health regeneration. An injured
+player needs at least 18 food points out of 20 to heal. Healing consumes
+saturation and food, so a badly hurt player may need to eat again. Babymode
+sleepiness and nutrition are disabled. The simulation sets mining speed to
+100×, mob movement to 1/15 speed and disables skeleton bows.
+
+Preflight seeds `agentic_babymode.json` in the instance folder from
+`simulation/setup/agentic_babymode.json.example`. Each start copies the
+instance settings into the world. The installed Fabric server's own config
+doesn't control these rules. For an older instance, set
+`player.naturalRegeneration` to `true` and both `sleepiness.enabled` and
+`nutrition.enabled` to `false` in the instance file before resuming.
+
+Check `minecraft_info.server_rules` or run `/babymode help` in game. Look
+for `natural regen on`, `Sleepiness is disabled` and `Nutrition is disabled`.
+The launcher copies mod JARs when it first creates the world server.
+After a mod upgrade, use a fresh run ID and check the version and hashes
+in `world/services.json` under the instance folder.
 
 ## Fix a preflight error about Java or the browser
 

@@ -17,6 +17,7 @@ from types import TracebackType
 import hashlib
 from threading import Event, RLock
 from typing import TYPE_CHECKING
+from weakref import ref
 
 from fastmcp import FastMCP
 from pathlib import Path
@@ -163,7 +164,7 @@ def _snapshot(config: MemoryToolConfig, grant: MemoryView) -> Snapshot:
     for key, record in original.all_knoxels.items():
         if (record.scope.reality_id, record.scope.frame.value) not in grant.scopes:
             continue
-        if grant.frontier is not None and (record.tick_id, record.sub_tick_id) > grant.frontier:
+        if grant.frontier is not None and record.is_beyond_frontier(grant.frontier[0], grant.frontier[1]):
             continue
         if record.type.value in MEMORY_TYPES | GRAPH_TYPES:
             if grant.categories is not None and memory_kind(record) not in grant.categories:
@@ -430,16 +431,53 @@ class MemoryReadSession:
         self.close()
 
     def server(self) -> FastMCP:
+        """Publish the granted operations without giving the MCP registry ownership of memory."""
         server = FastMCP("memory")
-        server.tool(name="memory_view")(self.view)
-        server.tool(name="memory_search")(self.search)
-        server.tool(name="memory_get")(self.get)
-        server.tool(name="memory_sources")(self.sources)
+        tools = _MemoryTools(self)
+        server.tool(name="memory_view")(tools.view)
+        server.tool(name="memory_search")(tools.search)
+        server.tool(name="memory_get")(tools.get)
+        server.tool(name="memory_sources")(tools.sources)
         if self.config.graph:
-            server.tool(name="memory_neighbors")(self.neighbors)
+            server.tool(name="memory_neighbors")(tools.neighbors)
         if self.config.refresh_scope is not None:
-            server.tool(name="memory_refresh")(self.refresh)
+            server.tool(name="memory_refresh")(tools.refresh)
         return server
+
+
+class _MemoryTools:
+    """FastMCP keeps bound methods and their argument schemas beyond a workflow's lifetime.
+
+    Only the host owns the snapshot between calls. Resolve a strong reference for
+    each call so an in-flight read can finish its normal cancellation checks.
+    """
+
+    def __init__(self, session: MemoryReadSession) -> None:
+        self._owner = ref(session)
+
+    def _session(self) -> MemoryReadSession:
+        session = self._owner()
+        if session is None:
+            raise GhostCancelled("The memory read session is closed.")
+        return session
+
+    def view(self) -> str:
+        return self._session().view()
+
+    async def search(self, query: str, method: str = "auto", limit: int = 8) -> str:
+        return await self._session().search(query, method, limit)
+
+    def get(self, record_id: int, offset: int = 0, length: int = 2000) -> str:
+        return self._session().get(record_id, offset, length)
+
+    def sources(self, record_id: int, offset: int = 0, limit: int = 8) -> str:
+        return self._session().sources(record_id, offset, limit)
+
+    def neighbors(self, record_id: int, direction: str = "both", offset: int = 0, limit: int = 8) -> str:
+        return self._session().neighbors(record_id, direction, offset, limit)
+
+    def refresh(self) -> str:
+        return self._session().refresh()
 
 
 __all__ = ["MemoryView", "MemoryToolConfig", "MemoryReadSession", "guard_revisions"]

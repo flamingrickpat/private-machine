@@ -12,12 +12,12 @@ from pm.context_render.budget import TokenEstimator
 from pm.context_render.prompt import EvidenceDecision, RenderedPrompt, RenderSettings, require_rendered_prompt
 from pm.context_render.turns import Role, Turn
 from simulation.actors import ConversationTurn, DeliveryEvidence, HistoricalTurn
+from simulation.actor_writer import ActorWriterRecipe
 from simulation.plans import Fact, ScenarioPlan, Step
 
 if TYPE_CHECKING:
     from simulation.agents import ActorContext, DraftRequest, PlanRequest, PlanningRequest, ReviewRequest, StageContext
     from simulation.analysis import RatingInput
-    from simulation.observer import Observation
     from simulation.templates import DayRequest
 
 
@@ -49,22 +49,35 @@ class OrderedPromptEvidence:
 class SimulationPromptInput:
     operation: str
     instruction: str
-    output_schema: str
+    output_schema: str | None
     required: str
     evidence: tuple[PromptEvidence, ...] = ()
     correction: str = ""
     rejected_answer: str = ""
+    last_exchange: str = ""
+    director_notes: tuple[str, ...] = ()
+
+    def evidence_text(self, rows: list[PromptEvidence]) -> str:
+        sections = [self.required]
+        if rows:
+            sections.append("Selected evidence:\n" + "\n".join(row.text for row in rows))
+        if self.last_exchange:
+            sections.append(self.last_exchange)
+        if self.director_notes:
+            sections.append("Director notes:\n" + "\n".join(self.director_notes))
+        return "\n\n".join(sections)
 
 
 def render_simulation_prompt(input: SimulationPromptInput, settings: RenderSettings) -> RenderedPrompt:
-    system = input.instruction + (
-        "\nReturn a JSON data instance matching this schema, not the schema itself:\n" + input.output_schema)
+    system = input.instruction
+    if input.output_schema is not None:
+        system += "\nReturn a JSON data instance matching this schema, not the schema itself:\n" + input.output_schema
     correction: tuple[Turn, ...] = ()
     if input.correction:
         feedback = render_regeneration_feedback(input.operation, input.correction, settings)
         correction = (Turn(Role.User, feedback.text),)
         settings = settings.without_correction_reserve()
-    required_turns = (Turn(Role.System, system), Turn(Role.User, input.required), *correction)
+    required_turns = (Turn(Role.System, system), Turn(Role.User, input.evidence_text([])), *correction)
     require_rendered_prompt(input.operation, required_turns, settings)
     estimator = TokenEstimator(estimate_factor=settings.estimate_factor)
     chosen: list[PromptEvidence] = []
@@ -82,16 +95,14 @@ def render_simulation_prompt(input: SimulationPromptInput, settings: RenderSetti
             continue
         ordered = sorted(OrderedPromptEvidence(item.order, item.identity, item) for item in [*chosen, row])
         trial = [item.evidence for item in ordered]
-        text = input.required + "\n\nSelected evidence:\n" + "\n".join(item.text for item in trial)
+        text = input.evidence_text(trial)
         turns = (required_turns[0], Turn(Role.User, text), *correction)
         included = estimator.estimate(turns) <= settings.input_ceiling
         if included:
             chosen = trial
         decisions.append(EvidenceDecision(row.record_id, row.priority, included,
                                           ("selected " if included else "budget excluded ") + row.identity))
-    text = input.required
-    if chosen:
-        text += "\n\nSelected evidence:\n" + "\n".join(item.text for item in chosen)
+    text = input.evidence_text(chosen)
     return require_rendered_prompt(input.operation, (required_turns[0], Turn(Role.User, text), *correction),
                                    settings, tuple(decisions))
 
@@ -160,42 +171,67 @@ def actor_draft_input(request: DraftRequest, instruction: str, schema: str) -> S
     context = request.context
     required = actor_required(context)
     required += "\nLatest exchange:\n" + "\n".join(conversation_text(turn) for turn in context.conversation[-2:])
-    latest = request.rejected_drafts[-1] if request.rejected_drafts else None
     return SimulationPromptInput("simulation actor", instruction, schema, required, actor_evidence(context),
-        correction=latest.reason if latest is not None else "",
-        rejected_answer=latest.draft.content if latest is not None else "")
+                                 director_notes=request.director_notes)
 
 
-def actor_review_input(request: ReviewRequest, instruction: str, schema: str) -> SimulationPromptInput:
+def actor_writer_input(request: DraftRequest, recipe: ActorWriterRecipe) -> SimulationPromptInput:
     context = request.context
-    required = actor_required(context) + "\nDraft to review:\n" + request.draft.content
-    required += "\nLatest exchange:\n" + "\n".join(conversation_text(turn) for turn in context.conversation[-2:])
-    evidence = list(actor_evidence(context, draft=request.draft.content))
-    for index, fact in enumerate(request.future_facts):
-        score = relevance(fact.text, request.draft.content)
+    evidence = actor_evidence(context)
+    # Historical turns precede this run. Rank for selection, then present retained turns in time order.
+    history = sorted(RankedPromptEvidence(-row.priority, row.order, row.identity, row)
+                     for row in evidence if row.record_id)
+    selected_ids = {row.evidence.record_id for row in history[:recipe.history_turns]}
+    ordered: list[PromptEvidence] = []
+    for row in evidence:
+        if row.record_id:
+            priority = row.priority if row.record_id in selected_ids else 0
+            order = row.order - len(context.conversation) - len(context.history)
+            row = PromptEvidence(row.identity, row.text, priority, order, row.record_id)
+        ordered.append(row)
+    exchange = "\n".join(conversation_text(turn) for turn in context.conversation[-2:])
+    latest = "Latest public exchange:\n" + (exchange or "(first contact)")
+    return SimulationPromptInput("simulation actor writer", recipe.instruction, None, actor_required(context),
+                                 tuple(ordered), last_exchange=latest, director_notes=request.director_notes)
+
+
+def actor_review_input(request: ReviewRequest) -> SimulationPromptInput:
+    context = request.context
+    return actor_review_evidence(actor_required(context), request.draft.content, context.conversation,
+                                 actor_evidence(context, draft=request.draft.content), request.future_facts)
+
+
+def actor_review_evidence(frame: str, draft: str, conversation: list[ConversationTurn],
+                          public: tuple[PromptEvidence, ...], future: list[Fact]) -> SimulationPromptInput:
+    """Keep the draft-specific evidence and private future constraints on the checker side."""
+    required = frame + "\nDraft to review:\n" + draft
+    required += "\nLatest exchange:\n" + "\n".join(conversation_text(turn) for turn in conversation[-2:])
+    evidence = list(public)
+    for index, fact in enumerate(future):
+        score = relevance(fact.text, draft)
         evidence.append(PromptEvidence(f"future:{fact.id}", "Future constraint: " + fact_text(fact),
                                        score * 10, 100000 + index))
-    return SimulationPromptInput("simulation actor review", instruction, schema, required, tuple(evidence))
+    return SimulationPromptInput("simulation actor review", "", None, required, tuple(evidence))
 
 
 def facts_input(request: PlanRequest, instruction: str, schema: str) -> SimulationPromptInput:
     required = (f"User: {request.speaker_name}\nCompanion: {request.companion_name}\n"
                 f"Start time: {request.start_time.isoformat()}\nBrief:\n{request.brief}")
-    return SimulationPromptInput("simulation fact extraction", instruction, schema, required, correction=request.correction)
+    return SimulationPromptInput("simulation fact extraction", instruction, schema, required, director_notes=request.director_notes)
 
 
 def planning_input(request: PlanningRequest, instruction: str, schema: str) -> SimulationPromptInput:
     base = facts_input(request, instruction, schema)
     required = base.required + "\nExtracted facts:\n" + "\n".join(fact_text(fact) for fact in request.extracted.facts)
     required += "\nChronology:\n" + "\n".join(f"{event.at.isoformat()}: {event.event}" for event in request.extracted.chronology)
-    return SimulationPromptInput("simulation scene planning", instruction, schema, required, correction=base.correction)
+    return SimulationPromptInput("simulation scene planning", instruction, schema, required, director_notes=request.director_notes)
 
 
-def plan_review_input(plan: ScenarioPlan, instruction: str, schema: str) -> SimulationPromptInput:
+def plan_review_input(plan: ScenarioPlan) -> SimulationPromptInput:
     required = (f"Title: {plan.title}\nBrief: {plan.brief}\nStart time: {plan.start_time.isoformat()}\nFacts:\n"
                 + "\n".join(fact_text(fact) for fact in plan.facts) + "\nScenes:\n"
                 + "\n\n".join(scene_text(scene) for scene in plan.steps))
-    return SimulationPromptInput("simulation plan review", instruction, schema, required)
+    return SimulationPromptInput("simulation plan review", "", None, required)
 
 
 def day_input(request: DayRequest, instruction: str, schema: str) -> SimulationPromptInput:
@@ -212,27 +248,21 @@ def day_input(request: DayRequest, instruction: str, schema: str) -> SimulationP
     return SimulationPromptInput("simulation daily planning", instruction, schema, required, evidence)
 
 
-def stage_input(context: StageContext, instruction: str, schema: str) -> SimulationPromptInput:
+def stage_input(context: StageContext) -> SimulationPromptInput:
+    start = context.scene_start()
     eligible = set(context.stage.fact_ids) | set(context.delivered_fact_ids)
     required = f"Companion: {context.companion_name}\nCurrent scene:\n{scene_text(context.stage)}\nRelevant facts:\n"
     required += "\n".join(fact_text(fact) for fact in context.scenario.facts if fact.id in eligible)
     required += "\nAlready delivered facts: " + ", ".join(context.delivered_fact_ids)
     required += "\nCurrent-stage deliveries:\n" + "\n".join(
-        delivery_text(turn) for turn in context.conversation if turn.timestamp >= context.stage.at)
+        delivery_text(turn) for turn in context.conversation[start:])
     earlier = tuple(PromptEvidence(f"delivery:{index}", delivery_text(turn),
                                   1 + index / max(1, len(context.conversation)), index)
-                    for index, turn in enumerate(context.conversation) if turn.timestamp < context.stage.at)
-    return SimulationPromptInput("simulation stage judgment", instruction, schema, required, earlier)
+                    for index, turn in enumerate(context.conversation[:start]))
+    return SimulationPromptInput("simulation stage judgment", "", None, required, earlier)
 
 
-def observation_input(request: Observation, instruction: str, schema: str) -> SimulationPromptInput:
-    required = (f"Trigger: {request.trigger}\nSituation: {request.situation}\nGoal: {request.goal}"
-                f"\nVirtual time: {request.world_time.isoformat()}\nEvidence:\n")
-    required += "\n".join(f"[{row.id}] {row.text}" for row in request.evidence)
-    return SimulationPromptInput("simulation run observation", instruction, schema, required)
-
-
-def rating_input(request: RatingInput, instruction: str, schema: str) -> SimulationPromptInput:
+def rating_input(request: RatingInput) -> SimulationPromptInput:
     required = (f"Criterion: {request.criterion.name}\nInstructions: {request.criterion.instructions}\n"
                 f"Relationship context: {request.context}\nParticipants: {', '.join(request.participants)}\n"
                 "Section to rate:\n")
@@ -246,4 +276,4 @@ def rating_input(request: RatingInput, instruction: str, schema: str) -> Simulat
             f"Preceding [{row.index}] {turn.speaker}: {turn.content}", 3, row.index))
     for index, turn in enumerate(request.historical_reference):
         evidence.append(PromptEvidence(f"memory:{turn.record_id}", historical_text(turn), 1, -1000 + index, turn.record_id))
-    return SimulationPromptInput("simulation conversation rating", instruction, schema, required, tuple(evidence))
+    return SimulationPromptInput("simulation conversation rating", "", None, required, tuple(evidence))

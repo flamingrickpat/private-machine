@@ -124,7 +124,7 @@ Status of this path:
 - **Implemented, not yet observed:** main cognition selecting `theory_of_mind` by itself from a real message. The catalogue entry and the route rule exist. In the observed runs the action was committed at the dispatch boundary as synthetic input.
 - **Separate decision:** what main cognition does after it appraises the finding. It can ask the subject, and it did so in the observed run. The perspective inquiry itself sends nothing.
 
-The first recorded scenario is `perspective-morning` ([recorded scenario replay](../workflows/scenario-replay.md)); the recorded and live evidence is in the <a href="../../dev/work_items/beta-b06.md">B06 engineering record</a>.
+The first recorded scenario is `perspective-morning` ([recorded scenario replay](../workflows/scenario-replay.md)); the recorded and live evidence is in the <a href="../../dev/work_items/beta/beta-b06.md">B06 engineering record</a>.
 
 ## Holds, failures, and restart
 
@@ -175,4 +175,4 @@ That is the current step contract of every inquiry. Letting each step propose th
 - The recorded scenario `deliberate-entry` runs the real thought and integrate stages against the configured provider; see [recorded scenario replay](../workflows/scenario-replay.md). It supplies the action at the dispatch boundary, so it cannot establish that main cognition selects such an action.
 - Not verified in a real run: the default first operation `memory_search`, main attention accepting graph focus advice, an accepted wait holding admission, and Critical displacement of a deliberate episode.
 
-The <a href="../../dev/work_items/beta-b05.md">B05 engineering record</a> holds the results and their limits.
+The <a href="../../dev/work_items/beta/beta-b05.md">B05 engineering record</a> holds the results and their limits.
