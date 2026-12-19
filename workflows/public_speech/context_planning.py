@@ -295,10 +295,11 @@ async def plan_reply_context(view: Snapshot, plan_name: str, focus: FocusInput,
 
     queries = focus_queries(focus)
     embedded_focus = await _embed_focus(embeddings, queries, cancel)
-    temporal_history = freeze_temporal_history(view, records, focus, embedded_focus, vectors)
-    spec = spec.model_copy(deep=True)
-    spec.lanes = [lane for lane in spec.lanes if lane.name != "history"]
-    spec.priority = [name for name in spec.priority if name != "history"]
+    temporal_history = None
+    if any(lane.name == "history" for lane in spec.lanes):
+        temporal_history = freeze_temporal_history(view, records, focus, embedded_focus, vectors)
+        spec.lanes = [lane for lane in spec.lanes if lane.name != "history"]
+        spec.priority = [name for name in spec.priority if name != "history"]
     focus_model = Focus(texts=queries, vectors=embedded_focus.vectors, required_ids=focus.required_ids, exclude_ids=focus.exclude_ids)
     now = now or vclock.utcnow()
     plan = plan_context(records, spec, focus_model, vectors=vectors, token_costs=token_costs, now=now,

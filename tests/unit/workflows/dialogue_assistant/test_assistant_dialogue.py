@@ -62,15 +62,21 @@ def completion(*messages) -> dict:
 
 
 class MessageTests(unittest.TestCase):
-    def test_roles_are_system_prior_then_user(self):
+    def test_context_calls_surround_conversation(self) -> None:
         messages = steps.build_messages(example_request(), steps.load_prompts())
         self.assertEqual(
             [message.role for message in messages],
-            ["system", "user", "assistant", "user", "user"],
+            ["system", "user", "assistant", "tool", "assistant", "user", "assistant", "tool"],
         )
         self.assertIn("Spamuel", messages[0].content)
         self.assertIn("Cannot see", messages[0].content)
-        self.assertEqual("did you start that task?", messages[-1].content)
+        self.assertEqual("get_history", messages[2].tool_calls[0].function.name)
+        self.assertEqual(messages[2].tool_calls[0].id, messages[3].tool_call_id)
+        self.assertEqual("oh, you again", messages[4].content)
+        self.assertEqual("did you start that task?", messages[5].content)
+        self.assertEqual("get_gwt_content", messages[6].tool_calls[0].function.name)
+        self.assertEqual(messages[6].tool_calls[0].id, messages[7].tool_call_id)
+        self.assertIn("idle", messages[7].content)
 
     def test_tool_schemas_are_function_shaped(self):
         schemas = steps.tool_schemas(example_request())

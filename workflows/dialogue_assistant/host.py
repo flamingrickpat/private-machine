@@ -97,6 +97,7 @@ class AssistantDialogue(PublicDialogue):
 
     DATA_TOPICS = frozenset({"action.request"})
     WORKFLOW_NAME = "dialogue_assistant"
+    CONTEXT_PLAN = "assistant"
 
     def create_runtime(self, environment: WorkingEnvironment, proposal_batch: WriteBatch | None,
                        descriptors: dict[str, McpServerDescriptor] | None) -> AssistantRuntime:

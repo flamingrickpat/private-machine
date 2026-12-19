@@ -73,12 +73,7 @@ def _bullets(items: list[str]) -> str:
 
 
 def render_memories(request: AssistantRequest, prompts: AssistantPrompts) -> str:
-    """Render the shard story and the memory lanes, or the plain memory list without a context.
-
-    A reply that main cognition chose shows the workspace shards of its
-    cycle in the words of the cycle's story prefix. Lines already shown as
-    prior chat turns or as the current message are left out of the lanes.
-    """
+    """Keep the original shards, private thoughts and current evidence together."""
     if request.public_context is None:
         return "## What comes back to you right now\n" + _bullets(request.memories)
     context = request.public_context
@@ -88,7 +83,8 @@ def render_memories(request: AssistantRequest, prompts: AssistantPrompts) -> str
         shown.update(context.shard_story_ids)
     if context.shard_window is not None:
         shown.update(context.shard_window.source_ids)
-    blocks = memory_sections(context, prompts["memory_lanes"], exclude_ids=shown)
+    lanes = [section for section in prompts["memory_lanes"] if section["lane"] != "summaries"]
+    blocks = memory_sections(context, lanes, exclude_ids=shown)
     if context.shard_story.strip():
         title = prompts["shards_title"].format(companion_name=request.companion_name,
                                                partner_name=request.partner_name)
@@ -99,13 +95,16 @@ def render_memories(request: AssistantRequest, prompts: AssistantPrompts) -> str
     return "\n\n".join(blocks) or "## What comes back to you right now\n(nothing in particular)"
 
 
-def build_messages(request: AssistantRequest, prompts: AssistantPrompts) -> list[AssistantMessage]:
-    """Return the system message, the preserved prior transcript, then input.
+def append_context(messages: list[AssistantMessage], name: Literal["get_history", "get_gwt_content"],
+                   content: str) -> None:
+    """Insert a completed prompt-only call without executing a tool or issuing a receipt."""
+    call = AssistantToolCall(id=f"context_{name}", function=AssistantFunctionCall(name=name, arguments="{}"))
+    messages.append(AssistantMessage(role=Role.Assistant, tool_calls=[call]))
+    messages.append(AssistantMessage(role=Role.Tool, tool_call_id=call.id, name=name, content=content))
 
-    A context turn holds the derived sections and task receipts. The current
-    partner turn stays verbatim. A new Minecraft job adds private direction
-    after it. Tool calls and their results follow as normal chat messages.
-    """
+
+def build_messages(request: AssistantRequest, prompts: AssistantPrompts) -> list[AssistantMessage]:
+    """Place summaries after the first user turn and current context after the conversation."""
     system = prompts["system_prompt"].format(
         companion_name=request.companion_name,
         partner_name=request.partner_name,
@@ -119,7 +118,7 @@ def build_messages(request: AssistantRequest, prompts: AssistantPrompts) -> list
     tool_guidance = "Answer in ordinary speech from the supplied observations and task results."
     if request.tool_grant and request.max_tool_turns > 1 and request.initial_observation is None:
         tool_guidance = "Use a granted tool if the reply needs a fresh observation."
-    user = prompts["user_template"].format(
+    gwt = prompts["gwt_template"].format(
         companion_name=request.companion_name,
         partner_name=request.partner_name,
         character_card=request.character_card.strip() or "(none)",
@@ -133,22 +132,30 @@ def build_messages(request: AssistantRequest, prompts: AssistantPrompts) -> list
         current_user_message=request.current_user_message,
     ).strip()
     if request.acknowledged_task:
-        user += ("\n\nYou already responded to this request in the conversation above. "
+        gwt += ("\n\nYou already responded to this request in the conversation above. "
                  "Give a follow-up with what you learned since that reply. "
                  "If the result changes what you said, correct yourself naturally. Do not start the task again.")
-    messages = [AssistantMessage(role=Role.System, content=system)]
-    messages.extend(request.prior_dialogue)
-    messages.append(AssistantMessage(role=Role.User, content=user))
-    if request.current_user_message:
-        messages.append(AssistantMessage(role=Role.User, content=request.current_user_message))
     if admission:
-        # This private direction belongs after the question. It is never a
-        # spoken turn or evidence that the worker has done anything yet.
-        messages.append(AssistantMessage(role=Role.User, content=(
-            "Private direction. Give a quick acknowledgment in character before this task begins. "
-            "One short line about what you'll try, naming the target if clear. Save observations, measurements, "
-            "movement and results for later. If they also asked an independent question, answer it briefly "
-            "from what you know.")))
+        gwt += ("\n\nPrivate direction. Give a quick acknowledgment in character before this task begins. "
+                "One short line about what you'll try, naming the target if clear. Save observations, measurements, "
+                "movement and results for later. If they also asked an independent question, answer it briefly "
+                "from what you know.")
+
+    history = ""
+    if context is not None:
+        lanes = [section for section in prompts["memory_lanes"] if section["lane"] == "summaries"]
+        history = "\n\n".join(memory_sections(context, lanes, exclude_ids=context.shard_story_ids))
+    dialogue = list(request.prior_dialogue)
+    if request.current_user_message:
+        dialogue.append(AssistantMessage(role=Role.User, content=request.current_user_message))
+    messages = [AssistantMessage(role=Role.System, content=system)]
+    history_added = False
+    for message in dialogue:
+        messages.append(message)
+        if not history_added and message.role == Role.User:
+            append_context(messages, "get_history", history or "No earlier summaries.")
+            history_added = True
+    append_context(messages, "get_gwt_content", gwt)
     return messages
 
 

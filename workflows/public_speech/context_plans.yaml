@@ -87,4 +87,25 @@ story:
       latest_per: [narrative_type, entity_id]
       weights: {semantic: 0.5, lexical: 0.2}
 
+assistant:
+  total_tokens: 9000
+  redistribution_rounds: 3
+  priority: [dialogue, summaries]
+  lanes:
+    - name: dialogue
+      budget_share: 0.45
+      max_tokens: 10000
+      select: recent
+      record_types: [Feature]
+      feature_types: [Dialogue]
+    - name: summaries
+      budget_share: 0.55
+      select: score
+      order: time
+      record_types: [MemoryClusterKnoxel]
+      cluster_types: [temporal, topical, graph_episode]
+      before_lane: dialogue
+      max_similarity: 0.93
+      weights: {semantic: 1.0, lexical: 0.35}
+
 # Startup prepares record vectors. The planner embeds temporary focus queries.

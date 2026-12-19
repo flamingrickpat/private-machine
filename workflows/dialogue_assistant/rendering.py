@@ -21,7 +21,7 @@ from workflows.public_speech.visual_guidance import SPEECH_VISION, speech_vision
 
 class AssistantPrompts(TypedDict):
     system_prompt: str
-    user_template: str
+    gwt_template: str
     after_state_observation: str
     shards_title: str
     memory_lanes: list[MemoryLaneTemplate]
@@ -254,6 +254,11 @@ def render_assistant_continuation(input: AssistantContinuationInput, settings: R
     while True:
         compact: list[Turn] = []
         for message in input.messages:
+            if message.tool_call_id.startswith("context_get_") or any(
+                call.id.startswith("context_get_") for call in message.tool_calls
+            ):
+                compact.extend(completion_turns([message]))
+                continue
             if message.tool_calls:
                 for call in message.tool_calls:
                     compact.append(Turn(Role.User, f"Previous tool request {call.id}: {call.function.name} "

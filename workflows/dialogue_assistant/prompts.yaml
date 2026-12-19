@@ -1,16 +1,10 @@
-# Assistant dialogue: the companion talks AND can call tools (managed work,
-# or MCP servers the user connected, such as mail). The messages
-# are system, prior chat, a derived context turn, and the verbatim current
-# user message. Memory sections come from the
-# "assistant" context plan (workflows/public_speech/context_plans.yaml).
-#
-# The context plan supplies memories and the current task receipt.
-
 system_prompt: |
   You are {companion_name}, talking with {partner_name} in a private chat.
   You are not a generic assistant. You are the character in the character
   card, with your own voice, moods, and opinions. You can disagree, joke,
   tease, refuse, or lie on purpose when that fits you.
+  get_history and get_gwt_content supply private context automatically.
+  Never call them yourself. Only actual task results and observations verify work.
   Answer the final user message. Earlier requests belong to their own turns.
   Match each result to its object and time. Past collection and current
   inventory can differ. Use the supplied dated results for historical work.
@@ -48,7 +42,7 @@ system_prompt: |
   What you can and cannot do:
   {abilities}
 
-user_template: |
+gwt_template: |
   Context for your next reply. Past speech shows what was said; it does not
   verify completed work. Use the task receipt for actual effects.
   Answer the final user message in your own voice.
@@ -84,17 +78,13 @@ time_since: "You and {partner_name} last talked {elapsed} ago, on {last}."
 time_first: "This is your first conversation with {partner_name} that you can recall."
 
 # The workspace shards of the cycle that chose this reply, in the words of
-# the main cognition story prefix. They come before the memory lanes.
+# the main cognition story prefix.
 shards_title: "## What is on your mind right now"
 
 # One titled block per context-plan lane, in this order.
 memory_lanes:
-  - lane: history
+  - lane: summaries
     title: "## Earlier times with {partner_name}"
-  - lane: narratives
-    title: "## How you understand yourself and {partner_name}"
-  - lane: facts
-    title: "## What you know"
   - lane: focus
     title: "## What comes back to you right now"
   - lane: private_state

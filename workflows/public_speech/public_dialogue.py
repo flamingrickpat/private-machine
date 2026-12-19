@@ -74,6 +74,7 @@ class PublicDialogue(CognitiveWorkflow):
     """Shared evidence guards and visible failures for public workflows."""
 
     WORKFLOW_NAME: str
+    CONTEXT_PLAN: str = "story"
     capability_owner: CapabilitySnapshotOwner | None = None
     inference_admission = None
 
@@ -237,7 +238,7 @@ class PublicDialogue(CognitiveWorkflow):
         shard_ids = {t.knoxel_id for t in shard.dialogue if t.knoxel_id}
         focus.exclude_ids = sorted(window.request.excluded_ids.union(window.source_ids, shard_ids))
         planned = asyncio.run(plan_reply_context(
-            view, "story", focus, self.context_embeddings,
+            view, self.CONTEXT_PLAN, focus, self.context_embeddings,
             total_tokens=self.context_budget, now=evidence.captured_at,
         ))
         # Merge: shard dialogue stays, planned evidence fills the rest.

@@ -107,7 +107,7 @@ class StopSpeechTests(unittest.TestCase):
     def test_writer_and_claim_review_share_the_same_settled_reading(self) -> None:
         messages = build_messages(self.request, load_prompts())
         description = self.stop.description()
-        self.assertIn(description, messages[-2].content)
+        self.assertIn(description, messages[-1].content)
         self.assertIn("facing north", description)
         self.assertIn("in water=True", description)
         self.assertIn("does not identify the exact block underfoot", description)
