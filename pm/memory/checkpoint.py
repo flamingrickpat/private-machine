@@ -12,6 +12,7 @@ from contextlib import closing
 from tempfile import TemporaryDirectory
 
 import numpy as np
+from pm.memory.database import open_ghost_database
 from pm.records.base import RecordBase
 from pm.records.cycle_state import CycleState
 from pm.memory.causal import Transaction
@@ -128,8 +129,8 @@ def copy_database(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as directory:
         candidate = Path(directory) / "character.db"
-        with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            with closing(sqlite3.connect(candidate)) as target:
+        with closing(open_ghost_database(source.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            with closing(open_ghost_database(candidate)) as target:
                 db.backup(target)
         candidate.rename(destination)
 
@@ -158,7 +159,7 @@ def write_checkpoint(path: Path, checkpoint: Checkpoint, cancel: Event | None = 
 
 
 def _write_character_contents(path: Path, checkpoint: Checkpoint, cancel: Event | None) -> None:
-    with closing(sqlite3.connect(path)) as db, db:
+    with closing(open_ghost_database(path)) as db, db:
         db.executescript("begin immediate;\n" + _SCHEMA)
         store_position(db, checkpoint.current_knoxel_id, checkpoint.current_tick_id, checkpoint.reserved_tick_id)
         db.execute("update character_position set persona=null where id=1")
@@ -198,7 +199,7 @@ def append_commit(path: Path, transaction: Transaction, receipt: CommitReceipt, 
                   knoxel_id: int, tick_id: int, reserved_tick_id: int,
                   published_inputs: set[str]) -> None:
     """Persist all outputs before publishing this commit to readers."""
-    with closing(sqlite3.connect(path)) as db, db:
+    with closing(open_ghost_database(path)) as db, db:
         for record in records:
             store_record(db, record, revisions[record.id])
         assign_thread(db, transaction)
@@ -220,7 +221,7 @@ def append_commit(path: Path, transaction: Transaction, receipt: CommitReceipt, 
 
 def read_checkpoint(path: Path, *, include_records: bool = True) -> Checkpoint:
     """Read a consistent database snapshot and restore the original typed causal history."""
-    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
+    with closing(open_ghost_database(path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
         db.execute("begin")
         header = json.loads(db.execute("select state from character").fetchone()[0])
         if db.execute("select 1 from sqlite_master where type='table' and name='character_position'").fetchone():

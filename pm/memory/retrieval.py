@@ -210,6 +210,16 @@ class CandidateMetadata(BaseModel):
 
 def evidence_sources(view: Snapshot, raw: RecordBase) -> set[int]:
     """Resolve evidence through canonical claims without treating an entire episode as support for one fact."""
+    return _walk_evidence(view, raw, None)
+
+
+def _walk_evidence(view: Snapshot, raw: RecordBase,
+                   direct_links: dict[int, set[int]] | None) -> set[int]:  # pm-lint: allow PM004 -- outgoing record IDs by knoxel in one filter pass
+    """Event recall can reuse direct links across overlapping paths in one frozen view.
+
+    Every root keeps its own visited set and citations. Each traversal still reads
+    its sources through the snapshot, including historical records.
+    """
     membership = ClusterMembership.from_snapshot(view)
     source_ids: set[int] = set()
     visited = {raw.id}
@@ -228,10 +238,12 @@ def evidence_sources(view: Snapshot, raw: RecordBase) -> set[int]:
                 # cast of participants cannot substantiate this specific fact.
                 source_ids.add(current.source_cluster_id)
             continue
-        if isinstance(current, SemanticRecord):
-            links = set(current.source_knoxel_ids)
+        if direct_links is not None and current.id in direct_links:
+            links = direct_links[current.id]
         else:
-            links = referenced_ids(current)
+            links = set(current.source_knoxel_ids) if isinstance(current, SemanticRecord) else referenced_ids(current)
+            if direct_links is not None:
+                direct_links[current.id] = links
         for source_id in links - visited:
             visited.add(source_id)
             source_ids.add(source_id)
@@ -387,9 +399,11 @@ class RecallSources:
             return
         roles = {key: evidence_role(view, raw) for key, raw in scoped.records.items()}
         originals = {key for key, role in roles.items() if role in {"user_report", "runtime_event", "world_observation"}}
+        direct_links: dict[int, set[int]] = {}  # pm-lint: allow PM004 -- outgoing record IDs in this snapshot only
         for key, role in roles.items():
             if (role in {"companion_utterance", "intent", "imagined", "interpretation"}
-                    or role == "derived" and originals.isdisjoint(evidence_sources(view, scoped.records[key]))):
+                    or role == "derived" and originals.isdisjoint(
+                        _walk_evidence(view, scoped.records[key], direct_links))):  # pm-lint: allow PM005 -- direct links keyed by knoxel ID
                 self.speech_only.add(key)
                 scoped.rejected[key] = "speech_only"
                 del scoped.records[key]

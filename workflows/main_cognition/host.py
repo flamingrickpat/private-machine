@@ -158,7 +158,7 @@ from workflows.entity_context.owner import EntityContextOwner, active_claims
 from workflows.entity_context.projection import EntityContextChanged, project_entity_context, validate_entity_context
 from workflows.entity_context.schemas import EntityContextProposal, EntityProjectionQuery, EntityUpdateResult
 from workflows.main_cognition.expectations import SOURCE_REF as EXPECTATION_SOURCE
-from workflows.inner_thought.expectations import guard_effect
+from workflows.inner_thought.expectations import guard_effect, prediction_tick
 from workflows.main_cognition.expectations import concurrent_resolution, is_observed, offered_expectations
 from workflows.main_cognition.interval_review import build_interval_review
 from workflows.public_speech.speech_slip import STIMULUS_KIND as SLIP_STIMULUS, pending_slips
@@ -2226,7 +2226,8 @@ def apply_expectation_outcomes(changes: WriteBatch, view: Snapshot, work: CycleW
             record.status = outcome.status
             record.observation_ids = list(outcome.observation_ids)
             record.resolved_tick_id = changes.tick_id
-        record.metadata = {**record.metadata, "last_check": outcome.model_dump(mode="json"),
+        record.metadata = {**record.metadata, "prediction_tick": prediction_tick(record),
+                           "last_check": outcome.model_dump(mode="json"),
                            "last_check_tick": changes.tick_id, "resolved_by": EXPECTATION_SOURCE}
         changes.replace(record)
     if retained:

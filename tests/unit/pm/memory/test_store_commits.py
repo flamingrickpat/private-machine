@@ -2,12 +2,17 @@
 import tempfile
 import json
 import sqlite3
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import unittest
 from pathlib import Path
 from threading import Event
 
+from pm.context_render.compiler_trace import TraceStore
 from pm.memory.store import MemoryStore
+from pm.memory.membership import RecordMembership
 from pm.memory.checkpoint import JSON_SERIALIZER, read_checkpoint
 from pm.memory.store import GhostConflict, GhostCancelled
 from pm.records.cycle_state import PersonaConfig, CycleState
@@ -30,6 +35,34 @@ class GhostCommitTests(unittest.TestCase):
         self.path = Path(self.directory.name) / "ghost.db"
         self.ghost = small_ghost(self.path)
 
+    def test_lazy_read_recovers_interrupted_writer_without_permitting_edits(self) -> None:
+        batch = self.ghost.begin_batch("before-interruption", new_tick=True, embed=False)
+        feature = batch.create(Feature(feature_type=FeatureType.Dialogue, content="committed"))
+        batch.preserve_on_recovery()
+        self.ghost.commit(batch)
+        reopened = MemoryStore.from_checkpoint(self.path)
+        records = reopened.all_knoxels
+        assert isinstance(records, RecordMembership)
+        self.assertIsNone(records.members[feature.id].cached)
+        # Spill dirty pages, then exit without SQLite cleanup in a separate process.
+        writer = """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute('PRAGMA journal_mode=DELETE')
+db.execute('PRAGMA cache_size=1')
+db.execute('UPDATE knoxels SET payload=zeroblob(1048576) WHERE id=?', (int(sys.argv[2]),))
+os._exit(0)
+"""
+        subprocess.run([sys.executable, "-c", writer, str(self.path), str(feature.id)], check=True)
+        journal = self.path.with_name("ghost.db-journal")
+        self.assertTrue(journal.is_file())
+        self.assertEqual(records[feature.id].content, "committed")
+        self.assertFalse(journal.exists())
+        with closing(records.open_reader()) as reader:
+            with self.assertRaises(sqlite3.OperationalError) as error:
+                reader.execute("DELETE FROM knoxels")
+            self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_READONLY)
+
     def test_proposals_stay_private_until_complete_commit(self):
         batch = self.ghost.begin_batch("turn", new_tick=True)
         feature = batch.create(Feature(feature_type=FeatureType.Dialogue, content="a memory"))
@@ -47,6 +80,31 @@ class GhostCommitTests(unittest.TestCase):
         self.assertEqual(reopened.revisions[feature.id], 1)
         self.assertEqual(self.ghost.commit(batch), receipt)
         self.assertEqual(reopened.commit(reopened.begin_batch("turn")), receipt)
+
+    def test_incoming_message_survives_a_slow_compiler_writer_once(self) -> None:
+        self.ghost.store_knoxel(Feature(feature_type=FeatureType.Dialogue, content="prior"))
+        trace = TraceStore(self.path)
+        batch = self.ghost.begin_batch("incoming-under-contention", new_tick=True)
+        message = batch.create(Feature(feature_type=FeatureType.Dialogue, content="Did you get the wheat?"))
+        batch.set_gwt(GwtTurnRecord(tick_id=batch.tick_id, stimulus_ids=[message.id], knoxel_ids=[message.id]),
+                      CycleState(tick_id=batch.tick_id))
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            with closing(trace.connect()) as db, db:
+                trace.write_blob(db, "Compiler is still recording a build")
+                pending = worker.submit(self.ghost.commit, batch)
+                # Hold the real writer past sqlite3's default five-second busy timeout.
+                with self.assertRaises(TimeoutError):
+                    pending.result(timeout=6)
+            receipt = pending.result(timeout=10)
+        self.assertEqual(self.ghost.commit(batch), receipt)
+        reopened = MemoryStore.from_checkpoint(self.path)
+        saved = reopened.get_knoxel_by_id(message.id)
+        assert saved is not None
+        self.assertEqual(saved.content, message.content)
+        self.assertEqual(receipt.added_ids, (message.id,))
+        with closing(trace.connect()) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM knoxels").fetchone(), (2,))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM commits WHERE id=?", (receipt.commit_id,)).fetchone(), (1,))
 
     def test_snapshot_shares_records_and_explicit_edit_keeps_old_membership(self):
         first = self.ghost.store_knoxel(Feature(feature_type=FeatureType.Dialogue, content="visible"))

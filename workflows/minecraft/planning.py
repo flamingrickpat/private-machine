@@ -16,6 +16,7 @@ from pm_workflows.runtime import AgentModel
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pm.context_render.compiler import BuildSnapshot, Candidate, ResolvedSpec, TaskContract
+from pm.context_render.images import ImageCatalog, resolve_media
 from pm.context_render.turns import Role, Turn
 from pm.host.durable_files import atomic_json
 from pm.host.folder_target import FolderEnvironment
@@ -120,12 +121,22 @@ class PlanningInput(BaseModel):
     revision: int
     character: str
     goal: str
+    guidance: str
     context: str
+    task: str
 
     def snapshot(self, phase: str) -> BuildSnapshot:
-        task = Candidate(key="task", source="task", required=True, turn=Turn(Role.User, self.context))
+        # Planning receives text without an image catalog. Mark references whose pixels are unavailable.
+        guidance_turn, context_turn, task_turn = resolve_media(
+            (Turn(Role.User, self.guidance), Turn(Role.User, self.context), Turn(Role.User, self.task)),
+            ImageCatalog(),
+        )
+        guidance = Candidate(key="guidance", source="task", required=True, turn=guidance_turn)
+        # Conversation and prior reports inform the plan but cannot authorize actions.
+        context = Candidate(key="context", source="task", turn=context_turn)
+        task = Candidate(key="task", source="task", required=True, turn=task_turn)
         return BuildSnapshot(invocation_id=self.owner, phase=phase, scope=self.character, state_revision=self.revision,
-                             query=self.goal, candidates=(task,))
+                             query=self.goal, candidates=(guidance, context, task))
 
 
 @dataclass
@@ -146,11 +157,11 @@ class PlayPlanner:
     def planning_input(self, revision: int, goal: str, background: str) -> PlanningInput:
         """The accepted revision takes precedence over history or operator suggestions."""
         persona = self.request.persona_context
-        context = (background + "\n" + persona.orientation() + "\nConstraints\n"
-                   + "\n".join(self.request.constraints) + "\n"
-                   + render_goal(goal, revision, self.request.original_request))
+        task = ("Constraints\n" + "\n".join(self.request.constraints) + "\n"
+                + render_goal(goal, revision, self.request.original_request))
         return PlanningInput(owner=self.runtime.body_lease.owner, revision=revision,
-                             character=persona.companion_name or self.request.body_id, goal=goal, context=context)
+                             character=persona.companion_name or self.request.body_id, goal=goal,
+                             guidance=background, context=persona.orientation(), task=task)
 
     def plan(self, revision: int, goal: str, discovery: str = "") -> PlayPlan:
         """Read the default skill and the complete catalog before choosing effort and skills."""

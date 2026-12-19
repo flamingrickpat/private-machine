@@ -45,6 +45,13 @@ class _Utterance(BaseModel):
 
 class _Forecast(BaseModel):
     replaces_expectation_ids: tuple[int, ...] = ()
+    prediction_tick: int | None = None
+
+
+def prediction_tick(record: ExpectationRecord) -> int:
+    # The first assessment preserves this tick before WriteBatch.replace dates the successor.
+    original = _Forecast.model_validate(record.metadata).prediction_tick
+    return record.tick_id if original is None else original
 
 
 def effect_id(view: RecordView, record: ExpectationRecord) -> int | None:
@@ -139,16 +146,21 @@ def pending_expectations(record_source: RecordView, *, tick_id: int | None = Non
     for record in record_source.all_knoxels.values():
         if not isinstance(record, ExpectationRecord) or scope is not None and record.scope != scope:
             continue
-        if tick_id is not None and EXPECTATION_RELEVANCE_DECAY ** max(0, tick_id - record.tick_id) < EXPECTATION_MIN_RECENCY:
-            continue
         if effect_id(record_source, record) is None:
             continue
         displaced.update(_Forecast.model_validate(record.metadata).replaces_expectation_ids)
         if record.status == "pending":
             records[record.id] = record
-    order = sorted((item.tick_id, item.id) for item in records.values()
+    order = sorted((prediction_tick(item), item.id) for item in records.values()
                    if item.id not in displaced and item.supersedes_id not in displaced)
-    return [records[key] for _, key in order[-EXPECTATION_OPEN_LIMIT:]]
+    pending: list[ExpectationRecord] = []
+    for original_tick, key in order[-EXPECTATION_OPEN_LIMIT:]:
+        if tick_id is not None:
+            age = max(0, tick_id - original_tick)
+            if EXPECTATION_RELEVANCE_DECAY ** age < EXPECTATION_MIN_RECENCY:
+                continue
+        pending.append(records[key])
+    return pending
 
 
 def open_expectation(batch: WriteBatch, *, anticipation: str, expected_outcome: str, expected_valence: float,
@@ -220,4 +232,4 @@ def guard_effect(batch: WriteBatch, view: Snapshot, record: ExpectationRecord, o
 
 
 __all__ = ["PRIVATE_SOURCE_REF", "effect_id", "eligible_observations", "guard_effect",
-           "open_expectation", "pending_expectations", "resolve_expectation"]
+           "open_expectation", "pending_expectations", "prediction_tick", "resolve_expectation"]

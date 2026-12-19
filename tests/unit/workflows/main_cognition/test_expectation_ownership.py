@@ -29,7 +29,7 @@ from workflows.inner_thought.schemas import ExpectationUpdate, InnerRequest, Int
 from workflows.main_cognition.cycle_commits import apply_goal_changes
 from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
 from workflows.main_cognition.expectations import (
-    SOURCE_REF, is_observed, offered_expectations, outcome_of, relevant_expectations, uncounted_stimuli,
+    SOURCE_REF, is_observed, offered_expectations, outcome_of, recent_expectations, relevant_expectations, uncounted_stimuli,
 )
 from workflows.main_cognition.host import apply_expectation_outcomes
 from workflows.main_cognition.schemas import GoalChange, OpenExpectation, Stimulus
@@ -206,9 +206,9 @@ class ExpectationOwnershipTests(unittest.TestCase):
         self.assertEqual(pending_expectations(view, tick_id=backlog[-1].tick_id + 100), [])
         self.assertIn(backlog[0].id, view.all_knoxels)
 
-    def commit_check(self, work: CycleWork) -> None:
+    def commit_check(self, work: CycleWork, commit_id: str = "main-check") -> None:
         """Stage the check results through the main commit function and accept them."""
-        changes: WriteBatch = self.store.begin_batch("main-check", new_tick=True, embed=False)
+        changes: WriteBatch = self.store.begin_batch(commit_id, new_tick=True, embed=False)
         apply_expectation_outcomes(changes, changes.view(), work)
         self.store.commit(changes)
 
@@ -256,6 +256,35 @@ class ExpectationOwnershipTests(unittest.TestCase):
         changes = self.store.begin_batch("double-count", new_tick=True, embed=False)
         with self.assertRaisesRegex(ValueError, "already counted"):
             apply_expectation_outcomes(changes, changes.view(), second)
+
+    def test_reassessment_keeps_prediction_age_in_both_loops(self) -> None:
+        first = self.work([self.reply.id])
+        original = self.offered(first, self.main_expectation.id)
+        first.expectations = [outcome_of(original, 0.5, 0.0, [self.reply.id])]
+        self.commit_check(first)
+        head = self.head(original.content)
+        self.assertGreater(head.tick_id, original.tick_id)
+        batch = self.store.begin_batch("later response", new_tick=True, embed=False)
+        later = batch.create(Feature(content="We could write after lunch.", feature_type=FeatureType.Dialogue,
+            causal=True, entity_id=self.jesse.id, addressee_entity_id=self.observer.id, interlocus=InterlocusType.Public,
+            provenance=Provenance(source_kind=SourceKind.User)))
+        self.store.commit(batch)
+        second = self.work([later.id])
+        second.expectations = [outcome_of(self.offered(second, head.id), 0.6, 0.8, [later.id])]
+        self.commit_check(second, commit_id="second-check")
+        head = self.head(original.content)
+        self.assertEqual(head.counted_observation_ids, [self.reply.id, later.id])
+        next_work = self.work([])
+        checked = self.offered(next_work, head.id)
+        self.assertEqual(checked.tick_id, original.tick_id)
+        view = self.store.snapshot()
+        # Main cognition evaluates the upcoming tick. Private thought receives it directly.
+        for age in (13, 14):
+            tick = original.tick_id + age
+            next_work.state.tick_id = tick - 1
+            self.assertEqual(checked in recent_expectations(next_work), age == 13)
+            self.assertEqual(head in pending_expectations(view, tick_id=tick), age == 13)
+        self.assertEqual(head.status, "pending")
 
     def test_a_rating_that_does_not_move_the_expectation_still_counts_the_observation(self) -> None:
         work = self.work([self.reply.id])

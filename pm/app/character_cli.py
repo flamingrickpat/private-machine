@@ -34,7 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pm import vclock
 from pm.app.character_home import CharacterFile, CharacterHome, parse_personality
 from pm.constants import DEFAULT_SUPPORTED_CAPABILITIES, DEFAULT_UNSUPPORTED_CAPABILITIES
-from pm.memory.reconsolidation import ReconsolidationReport, reconsolidate
+from pm.memory.reconsolidation import ReconsolidationConfig, ReconsolidationReport, reconsolidate
 from pm.records.enums import FeatureType
 from pm.utils import yaml_util
 from pm.utils.yaml_text import LiteralTextDumper
@@ -272,8 +272,9 @@ def import_chat(home: CharacterHome, csv_path: Path, config_path: str, *, limit:
         stage, embeddings = build_models(config_path, home.ghost_db)
         store.initialize_embeddings(embeddings)
         if do_reconsolidate:
-            receipt.reconsolidation = reconsolidate(store, complete=stage, embeddings=embeddings, force=True,
-                                                    now=now, progress=ReconsolidationProgress(enabled=True))
+            settings = ReconsolidationConfig(retry_exhausted_answers=True)
+            receipt.reconsolidation = reconsolidate(store, complete=stage, embeddings=embeddings, config=settings,
+                                                    force=True, now=now, progress=ReconsolidationProgress(enabled=True))
         receipt.transfer_ids = add_transfer_records(store, import_id=import_id, imported_at=now)
         _embed_records(store, embeddings, receipt.transfer_ids)
         receipt.status = "completed"

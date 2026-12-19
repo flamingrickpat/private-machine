@@ -1,9 +1,12 @@
 """Compiler invariants exercised on typed inputs with no service substitutes."""
 from __future__ import annotations
 
+import sqlite3
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from pm.context_render.budget import RequiredContextTooLarge
 from pm.context_render.compiler import (
@@ -15,6 +18,8 @@ from pm.context_render.compiler import (
 from pm.context_render.compiler.contracts import Comparison, FieldTest, Predicate, PredicateField
 from pm.context_render.compiler.contracts import CitationPriorPolicy, ConditionFlag, ExplorationPolicy, MmrPolicy, OntologyExpansion, PoolRanking
 from pm.context_render.compiler.ranking import CitationObservation, capture_citation_prior
+from pm.context_render.compiler_trace import SavedBuild, TraceStore, encode_built, request_identity
+from pm.context_render.provenance import CodeSite, RuleReturn
 from pm.context_render.prompt import RenderSettings
 from pm.context_render.turns import Content, Media, MediaKind, Role, Text, Turn
 from pm.llm.generation import GenerationSettings
@@ -36,6 +41,43 @@ class CompilerTests(unittest.TestCase):
             turn=Turn(Role.User, "She did <not> win."), dependencies=("current",))
         self.snapshot = BuildSnapshot(invocation_id="i", phase="intake", state_revision=3, scope="ghost-A",
             candidates=(self.stimulus, self.claim), query="Did she win?")
+
+    def test_trace_batch_is_atomic_and_keeps_source_and_identity_indexes(self) -> None:
+        stimulus = Candidate(key="current", source="input", required=True, record_id=51,
+            identity_source_ids=(51, 52, 52), turn=Turn(Role.User, "Who won?"))
+        snapshot = BuildSnapshot(invocation_id="trace", phase="intake", state_revision=3, scope="ghost-A",
+            candidates=(stimulus, self.claim), query="Did she win?")
+        plan = PromptCompiler().compile(self.contract, self.spec, self.binding)
+        prepared = PromptInputs().capture(plan, snapshot)
+        built = plan.build(snapshot, prepared)
+        wire = encode_built(built)
+        build = SavedBuild(plan=plan, snapshot=snapshot, prepared=prepared, built=built, wire=wire,
+                           request_hash=request_identity(self.binding.model_profile, wire))
+        with TemporaryDirectory() as directory:
+            trace = TraceStore(Path(directory) / "ghost.db")
+            site = CodeSite.definition(encode_built)
+            trace.observed_rules = tuple(RuleReturn(site=site, category="render_field", text=f"row {i}",
+                caller=None, source_digest="test") for i in range(410))
+            with closing(trace.connect()) as db, db:
+                db.execute("""CREATE TRIGGER reject_index BEFORE INSERT ON compiler_record_uses
+                              BEGIN SELECT RAISE(ABORT, 'rejected record index'); END""")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "rejected record index"):
+                trace.save(build)
+            with closing(trace.connect()) as db, db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM compiler_blobs").fetchone(), (0,))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM compiler_render_observations").fetchone(), (0,))
+                db.execute("DROP TRIGGER reject_index")
+            trace.save(build)
+            trace.save(build)
+            self.assertEqual(trace.load(built.build_id), build)
+            with closing(trace.connect()) as db:
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM compiler_render_observations").fetchone(), (2,))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM compiler_rule_returns").fetchone(), (410,))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM compiler_source_versions").fetchone(),
+                                 (len(trace.source_files),))
+                rows = db.execute("SELECT record_id,candidate,included FROM compiler_record_uses ORDER BY record_id")
+                self.assertEqual(rows.fetchall(), [(51, "current", 1), (52, "current", 1)])
 
     def test_equal_display_text_retains_distinct_source_coordinates(self) -> None:
         repeated = Turn(Role.User, "🙂 " + "b" * 64)

@@ -1,4 +1,4 @@
-﻿"""Store immutable compiler inputs beside the ghost and reconstruct builds offline.
+"""Store immutable compiler inputs beside the ghost and reconstruct builds offline.
 
 A build records everything needed for selection. Each actual inference has a
 separate attempt ID, exact wire body, validation outcome and one row per POST.
@@ -9,6 +9,8 @@ from __future__ import annotations
 from contextlib import closing
 from datetime import datetime, timezone
 from hashlib import sha256
+from itertools import batched, chain
+import json
 from pathlib import Path
 import sqlite3
 from typing import Literal
@@ -110,6 +112,36 @@ class RenderObservation(BaseModel):
     tracing_warning: str | None = None
 
 
+class TraceBlobs:
+    """Prepare one build's content addresses before reserving the ghost's SQLite writer."""
+
+    def __init__(self) -> None:
+        self.bodies: dict[str, str] = {}  # pm-lint: allow PM004 -- immutable artifact text keyed by SHA-256
+
+    def add(self, body: str) -> str:
+        digest = sha256(body.encode("utf-8")).hexdigest()
+        self.bodies[digest] = body
+        return digest
+
+    def insert(self, db: sqlite3.Connection) -> None:
+        # A step per renderer return can give up the GIL hundreds of times while
+        # blocking all other writers. Bind two parameters per blob, below SQLite's
+        # historical 999-variable limit, without embedding any text in the SQL.
+        for batch in batched(self.bodies.items(), 400):
+            values = ",".join(["(?,?)"] * len(batch))
+            db.execute("INSERT OR IGNORE INTO compiler_blobs VALUES " + values, tuple(chain.from_iterable(batch)))
+
+
+def record_uses_json(built: BuiltPrompt) -> str:
+    """Encode the record index for one set-based SQLite insert, including identity evidence."""
+    selected = set(built.presentation.displayed_keys)
+    uses = [(item.record_id, item.key, item.key in selected)
+            for item in built.semantic.occurrences if item.record_id is not None]
+    uses.extend((source_id, item.key, item.key in selected)
+                for item in built.semantic.occurrences for source_id in item.identity_source_ids)
+    return json.dumps(uses, ensure_ascii=False)  # pm-lint: allow PM007 -- SQL rows for json_each, bound as one parameter
+
+
 def encode_built(built: BuiltPrompt) -> PreparedChat:
     """Pure transport preparation using only the captured profile and sampler."""
     binding = built.binding
@@ -204,58 +236,64 @@ class TraceStore:
         return digest
 
     def save(self, build: SavedBuild) -> None:
+        """Capture a complete render before one short, atomic write alongside live memory."""
         sources = source_revisions(self.source_files)
+        blobs = TraceBlobs()
+        continuation_digest = None
+        if build.continuation is not None:
+            continuation_digest = blobs.add(build.continuation.model_dump_json())  # pm-lint: allow PM007 -- frozen step artifact
+        index = BuildArtifacts(
+            plan=blobs.add(build.plan.model_dump_json()),  # pm-lint: allow PM007 -- content-addressed plan
+            snapshot=blobs.add(build.snapshot.model_dump_json()),  # pm-lint: allow PM007 -- content-addressed source snapshot
+            prepared=blobs.add(build.prepared.model_dump_json()),  # pm-lint: allow PM007 -- captured selection features
+            built=blobs.add(build.built.model_dump_json()),  # pm-lint: allow PM007 -- framed output and decisions
+            wire=blobs.add(build.wire.model_dump_json()),  # pm-lint: allow PM007 -- prepared transport bytes
+            continuation=continuation_digest, parent_build_id=build.built.parent_build_id, request_hash=build.request_hash)
+        digest = blobs.add(index.model_dump_json())  # pm-lint: allow PM007 -- atomic build artifact index
+        observation = RenderObservation(build_artifacts=digest, compiler_version=build.plan.compiler_version,
+            plan_hash=build.plan.plan_hash, sources=[], returns=[], tracing_warning=self.tracing_warning)
+        for source in sources:
+            observation.sources.append(SourceFileReceipt(path=source.path, local_path=source.local_path,
+                digest=blobs.add(source.body), commit_hash=source.commit, state=source.state))
+        for witness in self.observed_rules:
+            observation.returns.append(blobs.add(witness.model_dump_json()))  # pm-lint: allow PM007 -- archive each renderer return
+        observation_json = observation.model_dump_json()  # pm-lint: allow PM007 -- immutable render observation
+        receipt = blobs.add(observation_json)
+        uses = record_uses_json(build.built)
+        build_id = build.built.build_id
         with closing(self.connect()) as db, db:
-            continuation_digest = None
-            if build.continuation is not None:
-                continuation_digest = self.write_blob(db, build.continuation.model_dump_json())  # pm-lint: allow PM007 -- frozen step artifact
-            index = BuildArtifacts(
-                plan=self.write_blob(db, build.plan.model_dump_json()),  # pm-lint: allow PM007 -- content-addressed plan
-                snapshot=self.write_blob(db, build.snapshot.model_dump_json()),  # pm-lint: allow PM007 -- content-addressed source snapshot
-                prepared=self.write_blob(db, build.prepared.model_dump_json()),  # pm-lint: allow PM007 -- captured selection features
-                built=self.write_blob(db, build.built.model_dump_json()),  # pm-lint: allow PM007 -- framed output and decisions
-                wire=self.write_blob(db, build.wire.model_dump_json()),  # pm-lint: allow PM007 -- prepared transport bytes
-                continuation=continuation_digest, parent_build_id=build.built.parent_build_id, request_hash=build.request_hash)
-            digest = self.write_blob(db, index.model_dump_json())  # pm-lint: allow PM007 -- atomic build artifact index
+            blobs.insert(db)
             db.execute("INSERT OR IGNORE INTO compiler_builds VALUES(?,?,?,?)",
-                       (build.built.build_id, build.plan.contract.prompt_id, datetime.now(timezone.utc).isoformat(), digest))
-            actual = db.execute("SELECT digest FROM compiler_builds WHERE build_id=?", (build.built.build_id,)).fetchone()
+                       (build_id, build.plan.contract.prompt_id, datetime.now(timezone.utc).isoformat(), digest))
+            actual = db.execute("SELECT digest FROM compiler_builds WHERE build_id=?", (build_id,)).fetchone()
             if actual[0] != digest:
                 previous = self.restore_build(db, actual[0])
                 previous = previous.model_copy(update={"built": previous.built.model_copy(update={"spans": build.built.spans})})  # pm-lint: allow PM005 -- compare a prior immutable build using the newly observed debug coordinates
                 if previous != build:
-                    raise ValueError(f"Different artifacts share build ID {build.built.build_id}.")
-                db.execute("UPDATE compiler_builds SET digest=? WHERE build_id=?", (digest, build.built.build_id))
-            observation = RenderObservation(build_artifacts=digest, compiler_version=build.plan.compiler_version,
-                plan_hash=build.plan.plan_hash, sources=[], returns=[], tracing_warning=self.tracing_warning)
-            for source in sources:
-                source_digest = self.write_blob(db, source.body)
-                observation.sources.append(SourceFileReceipt(path=source.path, local_path=source.local_path, digest=source_digest,
-                                                            commit_hash=source.commit, state=source.state))
-                db.execute("INSERT OR IGNORE INTO compiler_build_sources VALUES(?,?,?)",
-                           (build.built.build_id, source.path, source_digest))
-                db.execute("INSERT OR IGNORE INTO compiler_source_versions VALUES(?,?,?,?,?,?)",
-                    (build.built.build_id, source.path, source_digest, source.local_path, source.commit, source.state))
-            selected = set(build.built.presentation.displayed_keys)
+                    raise ValueError(f"Different artifacts share build ID {build_id}.")
+                db.execute("UPDATE compiler_builds SET digest=? WHERE build_id=?", (digest, build_id))
+
+            # Use the exact source and rule receipts saved in the observation.
+            db.execute("""INSERT OR IGNORE INTO compiler_build_sources
+                SELECT ?, json_extract(value,'$.path'), json_extract(value,'$.digest')
+                FROM json_each(?, '$.sources')""", (build_id, observation_json))
+            db.execute("""INSERT OR IGNORE INTO compiler_source_versions
+                SELECT ?, json_extract(value,'$.path'), json_extract(value,'$.digest'),
+                       json_extract(value,'$.local_path'), json_extract(value,'$.commit_hash'), json_extract(value,'$.state')
+                FROM json_each(?, '$.sources')""", (build_id, observation_json))
             db.execute("INSERT OR IGNORE INTO compiler_build_overviews VALUES(?,?,?,?,?,?,?)", (
-                build.built.build_id, build.built.parent_build_id, build.snapshot.invocation_id,
+                build_id, build.built.parent_build_id, build.snapshot.invocation_id,
                 build.plan.spec.projection, build.snapshot.query[:180], build.built.binding.model_id,
                 build.built.budget.estimated_tokens))
-            for witness in self.observed_rules:
-                witness_digest = self.write_blob(db, witness.model_dump_json())  # pm-lint: allow PM007 -- archive the returned renderer text and its source coordinates
-                observation.returns.append(witness_digest)
-                db.execute("INSERT OR IGNORE INTO compiler_rule_returns VALUES(?,?)", (build.built.build_id, witness_digest))
-            if self.tracing_warning:
-                db.execute("INSERT OR IGNORE INTO compiler_trace_warnings VALUES(?,?)", (build.built.build_id, self.tracing_warning))
-            receipt = self.write_blob(db, observation.model_dump_json())  # pm-lint: allow PM007 -- archive one render observation alongside the build
+            db.execute("""INSERT OR IGNORE INTO compiler_rule_returns
+                SELECT ?, value FROM json_each(?, '$.returns')""", (build_id, observation_json))
+            if observation.tracing_warning:
+                db.execute("INSERT OR IGNORE INTO compiler_trace_warnings VALUES(?,?)", (build_id, observation.tracing_warning))
             db.execute("INSERT INTO compiler_render_observations(build_id,created_utc,digest) VALUES(?,?,?)",
-                       (build.built.build_id, datetime.now(timezone.utc).isoformat(), receipt))
-            db.executemany("INSERT OR IGNORE INTO compiler_record_uses VALUES(?,?,?,?)", (
-                (item.record_id, build.built.build_id, item.key, item.key in selected)
-                for item in build.built.semantic.occurrences if item.record_id is not None))
-            db.executemany("INSERT OR IGNORE INTO compiler_record_uses VALUES(?,?,?,?)", (
-                (source_id, build.built.build_id, item.key, item.key in selected)
-                for item in build.built.semantic.occurrences for source_id in item.identity_source_ids))
+                       (build_id, datetime.now(timezone.utc).isoformat(), receipt))
+            db.execute("""INSERT OR IGNORE INTO compiler_record_uses
+                SELECT json_extract(value,'$[0]'), ?, json_extract(value,'$[1]'), json_extract(value,'$[2]')
+                FROM json_each(?)""", (build_id, uses))
 
     def record_discovery(self, model_profile: str, catalog_json: str) -> None:
         with closing(self.connect()) as db, db:

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from pm.memory.database import open_ghost_database
 from pm.llm.call_receipt import PromptWriteWait
 from pm.records.media import MEDIA_KEY, RecordImage, metadata_media
 
@@ -59,7 +60,7 @@ class VisualIndex:
         self._pending.clear()
         self.available.clear()
         self._owners.clear()
-        with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
+        with closing(open_ghost_database(self.uri, uri=True)) as db, db:
             self.ensure_schema(db)
             self._ready = {key for key, in db.execute(
                 "select media_id from media_embeddings where profile=? and length(embedding)=?",
@@ -155,7 +156,7 @@ class VisualIndex:
         found = ImageVectors()
         if not image_ids or self.profile is None:
             return found
-        with closing(sqlite3.connect(self.uri, uri=True)) as db:
+        with closing(open_ghost_database(self.uri, uri=True)) as db:
             for start in range(0, len(image_ids), 400):
                 group = image_ids[start:start + 400]
                 slots = ",".join("?" * len(group))

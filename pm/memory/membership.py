@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, overload
 
 from pydantic import JsonValue
 
+from pm.memory.database import open_ghost_database
 from pm.memory.yaml_codec import RecordPayload
 from pm.records.base import RecordBase
 from pm.records.immutable import freeze_record
@@ -54,7 +55,7 @@ class StoredRecord:
 class RecordMembership(Mapping[int, RecordBase]):
     """One view over shared stored records, with lazily loaded bodies."""
 
-    def __init__(self, owner: MemoryStore, path: Path | None, members: dict[int, StoredRecord]) -> None:
+    def __init__(self, owner: MemoryStore, path: Path, members: dict[int, StoredRecord]) -> None:
         self.owner = owner
         self.path = path
         self.members = members
@@ -109,10 +110,16 @@ class RecordMembership(Mapping[int, RecordBase]):
         # SQLite just to answer a membership question.
         return key in self.members
 
-    def _open_reader(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True)
-        connection.execute("pragma busy_timeout=30000")
-        return connection
+    def open_reader(self) -> sqlite3.Connection:
+        # A SELECT can require SQLite to roll back an interrupted writer. Give
+        # SQLite recovery access to the existing file while blocking SQL writes.
+        db = open_ghost_database(f"{self.path.resolve().as_uri()}?mode=rw", uri=True)
+        try:
+            db.execute("PRAGMA query_only=ON")
+        except sqlite3.Error:
+            db.close()
+            raise
+        return db
 
     def _load(self, member: StoredRecord, reader: sqlite3.Connection | None) -> RecordBase:
         """Read, validate, and freeze one body outside the store lock, with its overlay.
@@ -123,13 +130,11 @@ class RecordMembership(Mapping[int, RecordBase]):
         """
 
         key = member.key
-        if self.path is None:
-            raise KeyError(key)
         started = time.perf_counter()
         if reader is not None:
             record = self._read(reader, key)
         else:
-            with closing(self._open_reader()) as db:
+            with closing(self.open_reader()) as db:
                 record = self._read(db, key)
         record.metadata = {**record.metadata, **member.lifecycle}
         freeze_record(record)
@@ -173,7 +178,7 @@ class RecordMembership(Mapping[int, RecordBase]):
                     yield cached
                     continue
                 if reader is None:
-                    reader = self._open_reader()
+                    reader = self.open_reader()
                 yield self._body(member, reader)
         finally:
             if reader is not None:

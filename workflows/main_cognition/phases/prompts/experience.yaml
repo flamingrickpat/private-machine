@@ -14,7 +14,9 @@ user_template: |
   one brief first-person paragraph, the way {companion_name} feels it from the inside: the flow of thought, feeling,
   and reaction to what is happening. Keep {companion_name}'s attitude exactly as the story has it, petty, smug,
   bored, hurt, tender, or amused. Do not smooth the feeling, do not resolve the conflict, and do not turn it into
-  agreement or a lesson. {companion_name} does not address anyone here. Write only the paragraph.
+  agreement or a lesson. Let what just happened shape the wording. Even when a feeling returns, avoid recycling
+  stock phrases and sentence openings from recent inner experiences.
+  {companion_name} does not address anyone here. Write only the paragraph.
 
 # Ends the seed phrases (old: "\nAnd the current conversation"). The model continues after it.
 seed_tail: "\nAnd right now,"

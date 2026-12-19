@@ -31,6 +31,7 @@ from uuid import uuid4
 
 from pydantic import JsonValue
 
+from pm.memory.database import open_ghost_database
 from pm.memory.membership import RecordMembership, RecordSequence, StoredRecord
 from pm.memory.snapshot import GhostCancelled, GhostConflict, Snapshot
 from pm.memory.dependencies import SourceDependency, source_fingerprint
@@ -359,9 +360,10 @@ class MemoryStore(RecordIndex):
         ghost = cls.from_state(data.state, checkpoint=None)
         lazy = path is not None and not data.state.knoxels and bool(data.revisions)
         if lazy:
+            assert path is not None
             ghost._all_knoxels = RecordMembership(ghost, path, {key: StoredRecord(key, {}) for key in data.revisions})
             ghost.current_knoxel_id = max(data.revisions)
-            with closing(sqlite3.connect(path)) as db:
+            with closing(open_ghost_database(path)) as db:
                 latest_tick, = db.execute("select coalesce(max(json_extract(payload,'$.data.tick_id')),0) from knoxels").fetchone()
             ghost.current_tick_id = max(ghost.current_tick_id, latest_tick)
             ghost.embedding_index = VectorIndex(path)
@@ -494,7 +496,7 @@ class MemoryStore(RecordIndex):
             write_checkpoint(destination, cleaned.checkpoint_data())
             self.embedding_index.export_similarity(destination)
             if self.checkpoint is not None and self.checkpoint.is_file():
-                with closing(sqlite3.connect(destination)) as db, db:
+                with closing(open_ghost_database(destination)) as db, db:
                     db.execute("attach database ? as original", (str(self.checkpoint),))
                     db.execute("insert into prompts select * from original.prompts")
                     db.execute("insert or ignore into media select * from original.media")
@@ -560,7 +562,7 @@ class MemoryStore(RecordIndex):
                     update={"commit_id": logical_id})  # pm-lint: allow PM005 -- restore the original receipt identity
         if isinstance(self._all_knoxels, RecordMembership):
             from pm.memory.yaml_codec import KNOXEL_TYPE_REGISTRY
-            with closing(sqlite3.connect(self._all_knoxels.path)) as db:
+            with closing(open_ghost_database(self._all_knoxels.path)) as db:
                 rows = db.execute("select id,json_extract(payload,'$.__type__'),subtype,feature_subtype from knoxels order by id")
                 for key, type_name, subtype, feature_subtype in rows:
                     if key not in self._all_knoxels:
@@ -717,7 +719,7 @@ class MemoryStore(RecordIndex):
 
     def record_access_time(self, record: RecordBase) -> None:
         if isinstance(self._history, RecordMembership) and record.id in self._history:
-            with closing(sqlite3.connect(self._history.path)) as db, db:
+            with closing(open_ghost_database(self._history.path)) as db, db:
                 db.execute("update knoxels set payload=json_set(payload,'$.data.last_accessed',?) where id=?",
                            (record.last_accessed.isoformat(), record.id))
 
@@ -893,7 +895,7 @@ class MemoryStore(RecordIndex):
                         self._restart_commit_id = None
                     persona = self.ghost_config.model_dump(mode="json")
                     persona["previous_emb_model"] = self.previous_emb_model
-                    with closing(sqlite3.connect(self.checkpoint)) as db, db:
+                    with closing(open_ghost_database(self.checkpoint)) as db, db:
                         if accept_pending_inputs:
                             promote_input_roots(db, self._pending_input_roots)
                         store_position(db, self.current_knoxel_id, self.current_tick_id, self._reserved_tick_id)
@@ -949,7 +951,7 @@ class MemoryStore(RecordIndex):
         """
         view = self.snapshot(visible_ids)
         if isinstance(view.all_knoxels, RecordMembership):
-            with closing(sqlite3.connect(view.all_knoxels.path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            with closing(view.all_knoxels.open_reader()) as db:
                 return read_dialogue_turns(db, view.all_knoxels, self.ghost_config.companion_name, user)
         records = view.serialize_knoxels()
         names = {key: raw["data"]["content"] for key, raw in records.items() if raw["__type__"] == "Entity"}
@@ -1383,7 +1385,7 @@ class MemoryStore(RecordIndex):
                     object.__setattr__(record, "metadata", {**record.metadata, MEDIA_KEY: media.model_dump(mode="json")})
                     freeze_record(record)
                     if isinstance(self._history, RecordMembership):
-                        with closing(sqlite3.connect(self._history.path)) as db, db:
+                        with closing(open_ghost_database(self._history.path)) as db, db:
                             payload, = db.execute("select payload from knoxels where id=?", (record_id,)).fetchone()
                             data = json.loads(payload)
                             for image_row in data["data"]["metadata"][MEDIA_KEY]["images"]:

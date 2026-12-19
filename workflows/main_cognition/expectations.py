@@ -77,7 +77,7 @@ from pm.records.cognitive_records import ExpectationRecord
 from pm.records.situational_model import cosine
 from pydantic import BaseModel, ValidationInfo, model_validator
 
-from workflows.inner_thought.expectations import PRIVATE_SOURCE_REF, eligible_observations, pending_expectations
+from workflows.inner_thought.expectations import PRIVATE_SOURCE_REF, eligible_observations, pending_expectations, prediction_tick
 from workflows.main_cognition.csm_view import EXPECTATION, Embedder
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.prompt_config import PhasePrompts
@@ -123,7 +123,7 @@ def offered_expectations(view: Snapshot, observed_ids: tuple[int, ...] = ()) -> 
             raise ValueError(f"Expectation {record.id} has no known producer: {producer!r}.")
         offered.append(OpenExpectation(record_id=record.id, content=record.content,
             expected_valence=record.expected_valence, urgency=record.urgency, fulfillment=record.fulfillment,
-            tick_id=record.tick_id, revision=view.revisions[record.id],
+            tick_id=prediction_tick(record), revision=view.revisions[record.id],
             about_entity_ids=list(record.about_entity_ids), origin=origin,
             eligible_observation_ids=eligible_observations(view, record, observed_ids),
             counted_observation_ids=list(record.counted_observation_ids)))

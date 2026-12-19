@@ -4,13 +4,15 @@ Every call returns one JSON object that a pydantic schema validates. An
 invalid answer gets a repair turn with the validation error, and every
 rejection is logged with its attempt number. A provider failure
 (``ModelError``: a filtered, cut-off, or empty completion) repeats the same
-call. Rejected answers retry within the session's configured validation budget. Transport errors and HTTP 429/5xx already retry inside
+call. CSV import renews the validation budget for the current request until
+success or cancellation. Transport errors and HTTP 429/5xx already retry inside
 ``pm.llm.http_client.JsonClient``. Other errors and cancellation propagate.
 
 Each episode finishes its own requests before the next episode starts.
 """
 from __future__ import annotations
 
+import logging
 from threading import Event
 from dataclasses import dataclass, replace
 from pm.utils.llm_validation import format_error
@@ -18,7 +20,7 @@ from pm.context_render.budget import TokenEstimator
 from pm.llm.generation import GenerationSettings
 from typing import TypeVar
 from pydantic import BaseModel, ValidationError
-from pm.constants import RECONSOLIDATION_TEMPERATURE
+from pm.constants import CYCLE_RETRY_DELAY_SECONDS, CYCLE_RETRY_MAX_DELAY_SECONDS, RECONSOLIDATION_TEMPERATURE
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.session import ModelSession
 from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
@@ -48,10 +50,11 @@ class ModelCalls:
     """
 
     def __init__(self, complete: LazyStageModel, *, cancel: Event | None = None,
-                 temperature: float = RECONSOLIDATION_TEMPERATURE) -> None:
+                 temperature: float = RECONSOLIDATION_TEMPERATURE, retry_exhausted_answers: bool = False) -> None:
         self.model = complete
         self.cancel = cancel if cancel is not None else Event()
         self.session = ModelSession(complete, self.cancel)
+        self.retry_exhausted_answers = retry_exhausted_answers
         self.temperature = temperature
         self.generation = GenerationSettings(temperature=temperature, enable_thinking=False)
         self.calls = 0
@@ -62,18 +65,41 @@ class ModelCalls:
         corrections = CorrectionHistory()
         budget = SampleBudget(self.session.validation_attempts)
         settings = self.session.renderer_settings_for(self.generation)
+        delay_seconds = CYCLE_RETRY_DELAY_SECONDS
+        attempt = 0
         while True:
+            self.session.check_cancelled()
+            attempt += 1
             self.calls += 1
-            generation = self.generation.for_request(fresh_sample=corrections.rejected_answers > 0)
-            raw = self.session.complete(rendered.turns, settings=generation, budget=budget)
+            generation = self.generation.for_request(fresh_sample=attempt > 1)
             try:
-                return parse_response(raw, schema, validation_context=context)
-            except (JsonOutputError, ValidationError) as error:
-                diagnostic = corrections.record_rejection(operation, format_error(error))
-                if budget.exhausted:
-                    raise AnswerAttemptsExhausted(raw, diagnostic) from error
-                input = JsonCorrectionInput(operation, original, raw, diagnostic)
-                rendered = render_json_correction(input, settings)
+                raw = self.session.complete(rendered.turns, settings=generation, budget=budget)
+            except AnswerAttemptsExhausted as error:
+                if not self.retry_exhausted_answers:
+                    raise
+                failure: AnswerAttemptsExhausted | JsonOutputError | ValidationError = error
+            else:
+                try:
+                    return parse_response(raw, schema, validation_context=context)
+                except (JsonOutputError, ValidationError) as error:
+                    diagnostic = corrections.record_rejection(operation, format_error(error))
+                    if budget.exhausted and not self.retry_exhausted_answers:
+                        raise AnswerAttemptsExhausted(raw, diagnostic) from error
+                    feedback = JsonCorrectionInput(operation, original, raw, diagnostic)
+                    rendered = render_json_correction(feedback, settings)
+                    if not budget.exhausted:
+                        continue
+                    failure = error
+
+            # Keep the current fact batch and latest repair turn. Restarting the
+            # generator would discard unfinished work and revisit published units.
+            message = (f"CSV import: {operation} exhausted its sample budget at request {attempt}. "
+                       f"Retrying this request in {delay_seconds:g} seconds.")
+            logging.getLogger(__name__).error(message, exc_info=failure)
+            print(message, flush=True)
+            self.cancel.wait(delay_seconds)
+            budget = SampleBudget(self.session.validation_attempts)
+            delay_seconds = min(delay_seconds * 2, CYCLE_RETRY_MAX_DELAY_SECONDS)
 
     def bounded_scene(self, scene: SceneSummaryInput, field_tokens: int) -> SceneSummaryInput:
         intro = self.session.summarize_long_source(scene.intro, "character introduction", field_tokens)

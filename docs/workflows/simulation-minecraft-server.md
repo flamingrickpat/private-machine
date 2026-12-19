@@ -83,7 +83,13 @@ and a service check before it starts the simulation.
 
 ## Check healing and difficulty
 
-The simulation uses vanilla hunger and natural health regeneration. An injured
+New simulation instances start in Survival mode on **Peaceful** difficulty.
+Preflight copies `simulation/setup/server.properties.example` only when the
+instance has no `server.properties`. Existing instances keep their settings.
+For a run with hostile mobs, set `difficulty=normal` in the instance's
+`server.properties` before launch.
+
+On Normal difficulty the simulation uses vanilla hunger and natural health regeneration. An injured
 player needs at least 18 food points out of 20 to heal. Healing consumes
 saturation and food, so a badly hurt player may need to eat again. Babymode
 sleepiness and nutrition are disabled. The simulation sets mining speed to

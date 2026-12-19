@@ -1,6 +1,24 @@
 {
-  "next_id": 37,
+  "next_id": 40,
   "cards": [
+    {
+      "id": 39,
+      "title": "Delta · Investigate interrupted private inquiries",
+      "description": "See dev/work_items/delta/displaced-inquiries.md. Compare changed governing sources with the evidence each inquiry actually used.",
+      "status": "backlog"
+    },
+    {
+      "id": 38,
+      "title": "Delta · Trace social interpretation and independent goals",
+      "description": "See dev/work_items/delta/social-interpretation.md. Compare practical choices during conversation and silence before deciding whether codelets need changes.",
+      "status": "backlog"
+    },
+    {
+      "id": 37,
+      "title": "Delta · Study self-preservation under time pressure",
+      "description": "See dev/work_items/delta/self-preservation.md. Compare how bodily danger affects goal choice and how long protective action takes. Start with Minecraft attempt 4, cycle 1156.",
+      "status": "backlog"
+    },
     {
       "id": 36,
       "title": "Organize development records by milestone and keep the review tools runnable",
