@@ -22,7 +22,7 @@ from pm.context_render.compiler.contracts import (
 from pm.context_render.identity import IdentityPolicy
 from pm.context_render.turns import Role
 from pm.context_render.compiler.display_fields import FieldLayout
-from pm.context_render.compiler.step_contracts import ChainRetryPolicy, StepDeclaration
+from pm.context_render.compiler.step_contracts import ChainRetryPolicy, ContractOutput, StepAppend, StepDeclaration, StepMessage, StepSegment
 from pm.utils.yaml_util import safe_load
 
 
@@ -49,6 +49,7 @@ class ParameterRef(CompilerRecord):
 
 
 type ParamInput = ParamValue | ParameterRef
+type SelectionField = Literal["candidate_cap", "minimum_score", "lexical_weight", "salience_weight"]
 
 
 class ParameterDomain(CompilerRecord):
@@ -336,6 +337,20 @@ class ServiceProfile(CompilerRecord):
     admission: str
 
 
+class SharedInstruction(CompilerRecord):
+    """Reusable follow-up text, resolved relative to its recipe at load time."""
+
+    instruction: str = Field(pattern=r"\S")
+
+
+class AuthoredStep(StepDeclaration):
+    """Short form for one instruction following the accepted assistant answer."""
+
+    output: ContractOutput = ContractOutput(source="task_contract")
+    include: str | None = Field(default=None, pattern=r"\S")
+    instruction: str | None = Field(default=None, pattern=r"\S")
+
+
 class SpecificationLoader:
     def __init__(self, profiles: tuple[ServiceProfile, ...] = (), overrides: tuple[ParameterOverride, ...] = ()) -> None:
         self.profiles = profiles
@@ -348,6 +363,35 @@ class SpecificationLoader:
         body = node.root
         if not isinstance(body, dict):
             raise ValueError(f"{path}: expected a prompt specification mapping.")
+        # Resolve follow-up files here so saved recipes never consult a changing checkout.
+        steps = body.get("steps", [])
+        if not isinstance(steps, list):
+            raise ValueError(f"{path}: steps must be an ordered list.")
+        for index, step in enumerate(steps):
+            authored = AuthoredStep.model_validate(step)
+            if authored.include is None and authored.instruction is None:
+                steps[index] = authored.model_dump(mode="json", exclude={"include", "instruction"})  # pm-lint: allow PM007 -- expand the implicit output at YAML load
+                continue
+            if authored.append:
+                raise ValueError(f"{path}: use either instruction or explicit append for {authored.name}.")
+            fragments: list[str] = []
+            if authored.include is not None:
+                resource = path.parent / authored.include
+                source = resource.read_bytes()
+                shared = SharedInstruction.model_validate(safe_load(source))
+                fragments.append(shared.instruction.strip())
+                layers.append(f"{resource.name}:{sha256(source).hexdigest()}")
+            if authored.instruction is not None:
+                fragments.append(authored.instruction.strip())
+            messages: list[StepAppend] = []
+            if index:
+                previous = StepSegment(text="{{ previous.output }}")
+                messages.append(StepAppend(message=StepMessage(role=Role.Assistant, segments=(previous,))))
+            instruction = StepSegment(text="\n\n".join(fragments))
+            messages.append(StepAppend(message=StepMessage(role=Role.User, segments=(instruction,))))
+            resolved_step = StepDeclaration(name=authored.name, output=authored.output,
+                                            generation=authored.generation, append=tuple(messages))
+            steps[index] = resolved_step.model_dump(mode="json")  # pm-lint: allow PM007 -- normalize the authored YAML before validating its complete schema
         if "blocks" not in body and "budget" not in body:
             if "extends" in body:
                 raise ValueError("A layered authoring specification requires an explicit budget and layout.")
@@ -420,9 +464,14 @@ class SpecificationLoader:
         params = SelectionParameters(candidate_cap=values.integer(selection.candidate_cap),
             minimum_score=values.number(selection.minimum_score) if selection.minimum_score is not None else None,
             lexical_weight=values.number(selection.lexical_weight), salience_weight=values.number(selection.salience_weight))
-        tunables = []
-        for field, expression in (("candidate_cap", selection.candidate_cap), ("minimum_score", selection.minimum_score),
-                                  ("lexical_weight", selection.lexical_weight), ("salience_weight", selection.salience_weight)):
+        tunables: list[SelectionField] = []
+        parameters: dict[SelectionField, ParamInput | None] = {  # pm-lint: allow PM004 -- tunable selection parameters by declared field
+            "candidate_cap": selection.candidate_cap,
+            "minimum_score": selection.minimum_score,
+            "lexical_weight": selection.lexical_weight,
+            "salience_weight": selection.salience_weight,
+        }
+        for field, expression in parameters.items():
             if isinstance(expression, ParameterRef) and file.params[expression.param].tune:
                 if expression.param != field:
                     raise ValueError(f"Tunable selection field {field} requires a parameter of the same name.")

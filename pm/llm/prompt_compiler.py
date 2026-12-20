@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+from enum import Enum
 from hashlib import sha256
 from importlib.metadata import version
 import json
@@ -19,7 +20,7 @@ from time import monotonic
 from typing import TypeVar, cast
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, RootModel, ValidationError, create_model
 from pm.utils.llm_validation import format_error
 from pm.context_render.compiler import (BuildSnapshot, BuiltPrompt, ContinuationState, ExecutionBinding, Plan, PreparedInputs,
                                         PromptCompiler, PromptInputs, RequestControl, ResolvedSpec, TaskContract)
@@ -42,7 +43,7 @@ from pm.llm.workflow_sessions import serving_context
 from pm.llm.session import ModelSession
 from pm.llm.structured import JsonOutputError
 from pm.llm.compiler_citations import validate_wire_output
-from pm.context_render.compiler.step_contracts import TextStepOutput
+from pm.context_render.compiler.step_contracts import OutputMode, StepIdentity, TextStepOutput
 from pm.context_render.turns import Role, Turn
 
 Response = TypeVar("Response", bound=BaseModel)
@@ -87,6 +88,45 @@ class ProfileIdentity(BaseModel):
 def schema_digest(response_model: type[BaseModel]) -> str:
     schema_json = json.dumps(response_model.model_json_schema(), sort_keys=True, ensure_ascii=False)  # pm-lint: allow PM007 -- schema identity at model boundary
     return sha256(schema_json.encode("utf-8")).hexdigest()
+
+
+class PassOutputs(BaseModel):
+    """One required field per YAML step in declaration order. Python owns the response types."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    @classmethod
+    def step_models(cls) -> tuple[type[BaseModel], ...]:
+        """Translate Pydantic field metadata at the schema boundary, before any inference."""
+        models: list[type[BaseModel]] = []
+        for name, field in cls.model_fields.items():
+            output = field.annotation
+            if not field.is_required() or field.alias or field.metadata:
+                raise TypeError(f"{cls.__name__}.{name} requires a plain required field. Validate inside its model.")
+            if output is str:
+                models.append(TextStepOutput)
+            elif output is bool:
+                models.append(RootModel[bool])
+            elif output is int:
+                models.append(RootModel[int])
+            elif output is float:
+                models.append(RootModel[float])
+            elif isinstance(output, type) and issubclass(output, Enum):
+                models.append(create_model(f"{output.__name__}Answer", __base__=RootModel[Enum], root=(output, ...)))
+            elif isinstance(output, type) and issubclass(output, BaseModel) and not issubclass(output, (PassOutputs, RootModel)):
+                models.append(output)
+            else:
+                raise TypeError(f"Unsupported pass output {cls.__name__}.{name}: {output}")
+        if not models:
+            raise ValueError(f"{cls.__name__} must declare at least one pass.")
+        return tuple(models)
+
+    @classmethod
+    def identities(cls) -> tuple[StepIdentity, ...]:
+        """Pin the ordered field names and parsers alongside the optimizer contract."""
+        return tuple(StepIdentity(name=name, schema_hash=schema_digest(model), grant_hashes=(), generation=None,
+            mode=OutputMode.Text if model is TextStepOutput else OutputMode.ValidatedJson)
+            for name, model in zip(cls.model_fields, cls.step_models(), strict=True))
 
 
 class CompilerRuntime:
@@ -253,7 +293,7 @@ class CompilerRuntime:
         limits = built.binding.render_settings
         suffix: tuple[Turn, ...] = ()
         try:
-            if attempt.response is not None:
+            if attempt.response is not None and attempt.response.strip():
                 if attempt.diagnostic is None:
                     raise ValueError(f"Rejected response {attempt.attempt_id} requires a validation diagnostic.")
                 correction = JsonCorrectionInput(response_name, built.rendered.turns, attempt.response, attempt.diagnostic)
@@ -284,6 +324,39 @@ class CompilerRuntime:
                  max_attempts: int | None = None, include_failed_output: bool = False,
                  max_attempts_before_disable_thinking: int | None = None) -> Response:
         """Execute the frozen wire body. Retry invalid samples within the decision's shared budget."""
+        if issubclass(response_model, PassOutputs):
+            if schema_digest(response_model) != built.binding.response_schema_hash:
+                raise ValueError(f"{response_model.__name__} differs from the schema bound to {built.build_id}.")
+            from pm.llm.compiler_chain import CompilerChain, StepContract
+
+            contracts = tuple(
+                StepContract(name, OutputMode.Text if model is TextStepOutput else OutputMode.ValidatedJson,
+                             model, validation_context)
+                for name, model in zip(response_model.model_fields, response_model.step_models(), strict=True)
+            )
+            chain = CompilerChain(self, max_attempts=max_attempts, include_failed_output=include_failed_output,
+                                  max_attempts_before_disable_thinking=max_attempts_before_disable_thinking)
+            result = chain.execute(built, contracts)
+            self.last_accepted_samples = result.attempts
+            # Reassemble the ordered Pydantic fields without re-serializing nested model instances.
+            fields: dict[str, BaseModel | str | bool | int | float | Enum] = {}  # pm-lint: allow PM004 -- Pydantic field names at the response boundary
+            for step in result.steps:
+                parsed = step.parsed
+                if isinstance(parsed, RootModel):
+                    # Only the scalar and enum parsers in step_models() can supply a root model.
+                    scalar = cast(RootModel[str | bool | int | float | Enum], parsed)
+                    fields[step.name] = scalar.root
+                else:
+                    fields[step.name] = parsed
+            return response_model.model_validate(fields, strict=True, context=validation_context)  # pm-lint: allow PM005 -- Pydantic response parsing boundary
+        return self.sample(built, response_model, validation_context, max_attempts=max_attempts,
+                           include_failed_output=include_failed_output,
+                           max_attempts_before_disable_thinking=max_attempts_before_disable_thinking)
+
+    def sample(self, built: BuiltPrompt, response_model: type[Response], validation_context: BaseModel, *,
+               max_attempts: int | None, include_failed_output: bool,
+               max_attempts_before_disable_thinking: int | None) -> Response:
+        """Send one frozen request, retaining its accepted answer and all validation attempts."""
         binding = built.binding
         if schema_digest(response_model) != binding.response_schema_hash:
             raise ValueError(f"{response_model.__name__} differs from the schema bound to {built.build_id}.")

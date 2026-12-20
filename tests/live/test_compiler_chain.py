@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from enum import StrEnum
 from pathlib import Path
 from threading import Event
 from time import monotonic
@@ -23,7 +24,7 @@ from pm.llm.compiler_citations import CitationPath, CitationSegment, PathKind
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.config import load_config, resolve_connection
 from pm.llm.generation import GenerationSettings
-from pm.llm.prompt_compiler import CompilerRuntime
+from pm.llm.prompt_compiler import CompilerRuntime, PassOutputs
 from pm.llm.session import ModelSession
 from pm.llm.stage_model import LazyStageModel
 from tests.live.configuration import live_model_config
@@ -47,6 +48,22 @@ class EvidenceAnswer(BaseModel):
         if value != validation.verification_code:
             raise ValueError(f"Set verification_code to exactly {validation.verification_code}.")
         return value
+
+
+class Observation(BaseModel):
+    color: str
+
+
+class Animal(StrEnum):
+    Bird = "bird"
+    Cat = "cat"
+
+
+class ObservationPasses(PassOutputs):
+    observation: Observation
+    description: str
+    blue: bool
+    animal: Animal
 
 
 class LiveCompilerChainTest(unittest.TestCase):
@@ -152,3 +169,64 @@ class LiveCompilerChainTest(unittest.TestCase):
         repeated = reference.model_copy(update={"session_id": "copied", "split": "validation"})  # pm-lint: allow PM005 -- test duplicate trace under another session label
         with self.assertRaisesRegex(ValueError, "share"):
             report(CalibrationManifest(sessions=(reference, repeated)), evidence, None)
+
+    def test_named_outputs_follow_the_accepted_conversation(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        evidence = root / ".runtime" / "compiler-chain" / uuid4().hex
+        evidence.mkdir(parents=True)
+        print(f"Named chain evidence at {evidence}", flush=True)
+        config = load_config(live_model_config(root / "config.yaml", evidence))
+        model = LazyStageModel(resolve_connection(config), ModelActivation(), live_test=True)
+        runtime = CompilerRuntime(ModelSession(model, Event()), evidence / "chain.sqlite")
+        task = TaskContract(prompt_id="named-observation", contract_version="1",
+            required_sources=("scene",), optional_sources=(), citation_fields=(),
+            step_outputs=ObservationPasses.identities())
+        shared = evidence / "shared.yaml"
+        shared.write_text("instruction: Answer in English.", encoding="utf-8")
+        recipe = evidence / "recipe.yaml"
+        recipe.write_text("""prompt_id: named-observation
+contract_version: "1"
+layout: [scene]
+steps:
+  - name: observation
+  - name: description
+    include: shared.yaml
+    instruction: Describe the bird in one short sentence.
+    generation: {temperature: 0.1}
+  - name: blue
+    instruction: Is the described bird blue? Return the JSON boolean true or false.
+  - name: animal
+    instruction: What kind of animal was observed? Return the lowercase JSON string alone.
+""", encoding="utf-8")
+        spec = ResolvedSpec.load(recipe)
+        shared.write_text("instruction: This must never enter the pinned build.", encoding="utf-8")
+        item = Candidate(key="bird", source="scene", required=True,
+                         turn=Turn(Role.User, "A blue bird landed. Report its color in lowercase English."))
+        snapshot = BuildSnapshot(invocation_id=uuid4().hex, phase="observation", scope="test",
+                                 state_revision=1, candidates=(item,))
+        generation = GenerationSettings(max_tokens=512, enable_thinking=False)
+        binding = runtime.bind(task.prompt_id, ObservationPasses, generation)
+        reversed_spec = spec.model_copy(update={"steps": tuple(reversed(spec.steps))})  # pm-lint: allow PM005 -- malformed candidate for order check
+        wrong = runtime.build(runtime.candidate_plan(task, reversed_spec, binding), snapshot)
+        with self.assertRaisesRegex(ValueError, "ordered output contract"):
+            runtime.complete(wrong, ObservationPasses, snapshot)
+        self.assertFalse(runtime.store.chain_attempts(wrong.build_id))
+        plan = runtime.pin(task, spec, binding, "test")
+        prompt = runtime.build(plan, snapshot)
+        runtime.record_input(prompt, snapshot)
+        answers = runtime.complete(prompt, ObservationPasses, snapshot)
+        self.assertEqual(answers.observation.color, "blue")
+        self.assertTrue(answers.description.strip())
+        self.assertIs(answers.blue, True)
+        self.assertIs(answers.animal, Animal.Bird)
+        accepted = [a for a in runtime.store.chain_attempts(prompt.build_id) if a.status == "accepted"]
+        first, second, third, fourth = accepted
+        self.assertIsNotNone(fourth.response)
+        built = runtime.store.load(second.build_id).built
+        self.assertEqual(built.generation.temperature, 0.1)
+        self.assertEqual(built.generation.enable_thinking, False)
+        self.assertEqual(built.generation.max_tokens, 512)
+        self.assertIn("Answer in English.", built.rendered.turns[-1].content.text)
+        self.assertEqual(built.rendered.turns[-2].content.text, first.response)
+        last = runtime.store.load(third.build_id).built
+        self.assertIn(Turn(Role.Assistant, answers.description), last.rendered.turns)

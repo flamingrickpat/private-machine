@@ -9,10 +9,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
+import json
 import re
 from time import monotonic
 
-from pydantic import BaseModel
+from pydantic import BaseModel, RootModel
 
 from pm.utils.llm_validation import format_error
 from pm.context_render.compiler import BuiltPrompt, ContinuationState, RequestControl
@@ -78,6 +79,7 @@ class PreparedStep:
     contract: StepContract
     frames: tuple[StepFrame, ...]
     wire_format: ResponseFormat | None
+    sampler: GenerationSettings
 
 
 def prepare_frames(declaration: StepDeclaration, saved: SavedBuild, *, first: bool) -> tuple[StepFrame, ...]:
@@ -113,6 +115,9 @@ def prepare_frames(declaration: StepDeclaration, saved: SavedBuild, *, first: bo
 @dataclass(slots=True)
 class CompilerChain:
     runtime: CompilerRuntime
+    max_attempts: int | None = None
+    include_failed_output: bool = False
+    max_attempts_before_disable_thinking: int | None = None
 
     def execute(self, root: BuiltPrompt, contracts: tuple[StepContract, ...]) -> ChainResult:
         saved = self.runtime.store.load(root.build_id)
@@ -144,8 +149,23 @@ class CompilerChain:
         for index, (declaration, contract) in enumerate(zip(spec.steps, contracts, strict=True)):
             self.runtime.control.check()
             sampler = contract.generation or saved.built.generation
-            if declaration.generation is not None and declaration.generation != sampler:
+            override = declaration.generation
+            if override is not None and contract.generation is not None and override != sampler:
                 raise ValueError(f"{contract.name}: sampler differs from the request approved by the workflow.")
+            if override is not None and contract.generation is None:
+                # GenerationSettings also has nested transport settings. Only sampler fields may be inherited.
+                settings = override.model_dump(exclude_defaults=True)  # pm-lint: allow PM007 -- scalar sampler overrides from the resolved recipe
+                unsupported = settings.keys() - {"temperature", "top_p", "top_k", "min_p", "max_tokens",
+                                                 "enable_thinking", "frequency_penalty", "presence_penalty",
+                                                 "repetition_penalty"}
+                if unsupported:
+                    raise ValueError(f"{contract.name}: unsupported recipe sampler overrides: {sorted(unsupported)}")
+                if override.max_tokens is not None:
+                    sampler = sampler.for_request(output_tokens=override.max_tokens)
+                if override.enable_thinking is not None:
+                    settings.update(reasoning=None, reasoning_effort=None, reasoning_budget=None,
+                                    reasoning_tokens=None, reasoning_budget_tokens=None, chat_template_kwargs=None)
+                sampler = sampler.model_copy(update=settings)
             if sampler.tools or sampler.response_format is not None:
                 raise ValueError(f"{contract.name}: a text or structured step requires control of its output format.")
             frames = prepare_frames(declaration, saved, first=index == 0)
@@ -165,12 +185,14 @@ class CompilerChain:
                 for path in contract.citations:
                     wire_schema.restrict(path, path.authorized(saved.built))
                 wire_format = wire_schema.response_format(contract.model.__name__)
-            prepared_steps.append(PreparedStep(contract, frames, wire_format))
+            prepared_steps.append(PreparedStep(contract, frames, wire_format, sampler))
 
         for step in prepared_steps:
             self.runtime.control.check()
             contract = step.contract
             maximum = retry.max_attempts or self.runtime.session.validation_attempts
+            if self.max_attempts is not None:
+                maximum = min(maximum, self.max_attempts)
             if retry.max_total_attempts is not None:
                 maximum = min(maximum, retry.max_total_attempts - spent)
             if maximum < 1:
@@ -181,8 +203,11 @@ class CompilerChain:
             except ValueError as error:
                 self.runtime.store.record_failure(saved.plan, saved.snapshot, saved.prepared, f"{contract.name}: {format_error(error)}")
                 raise
-            parsed = self.runtime.complete(child, contract.model, contract.validation, max_attempts=maximum,
-                                           include_failed_output=retry.include_failed_output)
+            parsed = self.runtime.sample(
+                child, contract.model, contract.validation, max_attempts=maximum,
+                include_failed_output=retry.include_failed_output or self.include_failed_output,
+                max_attempts_before_disable_thinking=self.max_attempts_before_disable_thinking,
+            )
             receipt = self.runtime.last_accepted_attempt
             if receipt is None or receipt.response is None:
                 raise RuntimeError(f"No accepted raw response for {contract.name}.")
@@ -195,6 +220,7 @@ class CompilerChain:
     def build_step(self, saved: SavedBuild, previous: StepResult | None, step: PreparedStep) -> BuiltPrompt:
         root = saved.built
         contract = step.contract
+        schema_hash = schema_digest(contract.model)
         wire_format = step.wire_format
         turns: list[Turn] = []
         if previous is not None:
@@ -209,20 +235,25 @@ class CompilerChain:
                 turns.extend(contract.protocol_turns)
             else:
                 turns.append(Turn(frame.role, frame.literal))
-        sampler = contract.generation or root.generation
+        sampler = step.sampler
         if contract.mode is OutputMode.ProviderSchema:
             sampler = sampler.model_copy(update={"response_format": wire_format})  # pm-lint: allow PM005 -- compiled provider schema on the immutable sampler
         elif contract.mode is OutputMode.ValidatedJson:
             if wire_format is None or wire_format.json_schema is None:
                 raise ValueError(f"No compiled output schema for {contract.name}.")
-            schema_json = wire_format.json_schema.model_dump_json(by_alias=True)  # pm-lint: allow PM007 -- exact bounded output-schema protocol supplied as text
-            turns.append(Turn(Role.User, "Return only JSON that satisfies this schema.\n" + schema_json))
+            if issubclass(contract.model, RootModel):
+                schema_json = json.dumps(wire_format.json_schema.schema_body, ensure_ascii=False)  # pm-lint: allow PM007 -- scalar JSON Schema on the model wire
+                instruction = "Return the single JSON value alone. No object, field name or code fence. Schema:\n"
+            else:
+                schema_json = wire_format.json_schema.model_dump_json(by_alias=True)  # pm-lint: allow PM007 -- exact bounded output-schema protocol supplied as text
+                instruction = "Return only JSON that satisfies this schema.\n"
+            turns.append(Turn(Role.User, instruction + schema_json))
         bound = root.binding.render_settings
         output_limit = sampler.output_allowance(bound.reserved_output_tokens)
         limits = reserve_protocol(RenderSettings(context_window=bound.context_window, input_fraction=bound.input_fraction,
             reserved_output_tokens=output_limit, correction_tokens=bound.correction_tokens, estimate_factor=bound.estimate_factor), sampler)
         continuation = ContinuationState(parent_build_id=root.build_id, appended=tuple(turns), step_name=contract.name,
-            step_generation=sampler, step_schema_hash=schema_digest(contract.model), step_limits=limits,
+            step_generation=sampler, step_schema_hash=schema_hash, step_limits=limits,
             validation_format=wire_format, preceding_attempt=previous.attempt_id if previous is not None else None)
         child = saved.plan.build(saved.snapshot, saved.prepared, continuation, frozen_prefix=root.semantic.frozen_prefix)
         wire = encode_built(child)

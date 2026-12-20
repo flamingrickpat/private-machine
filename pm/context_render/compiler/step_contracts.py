@@ -67,4 +67,4 @@ class ChainRetryPolicy(StepRecord):
 class TextStepOutput(RootModel[str]):
     """Unmodified provider text from a declared plain-text step."""
 
-    root: str = Field(min_length=1)
+    root: str = Field(min_length=1, pattern=r"\S")
