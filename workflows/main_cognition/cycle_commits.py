@@ -92,7 +92,7 @@ def active_intentions(record_source: RecordSource) -> list[Intention]:
     ``record_source`` may be a batch view or a MemoryStore. Only intentions with an
     ``active`` flag and an ``active`` status steer current work.
     """
-    result = []
+    result: list[Intention] = []
     for knoxel in record_source.all_knoxels.values():
         if not isinstance(knoxel, Intention):
             continue
@@ -110,10 +110,14 @@ def active_goal_texts(record_source: RecordSource) -> list[str]:
 
 def find_intention(record_source: RecordSource, key: str) -> Intention | None:
     """Return the active intention with this identity, or None."""
+    displayed: list[Intention] = []
     for intention in active_intentions(record_source):
         if intention_key(intention) == key:
             return intention
-    return None
+        if normalize_goal_key(intention.content) == key:
+            displayed.append(intention)
+    # A model repeating a displayed goal cannot distinguish two identical compact notes.
+    return displayed[0] if len(displayed) == 1 else None
 
 
 def apply_appraisal(
@@ -154,6 +158,7 @@ def apply_appraisal(
             "memory_kind": "internal_state",
             "memory_trace": memory_trace.model_dump(mode="json") if memory_trace is not None else {},
             "origin": "appraisal",
+            "original_text": appraisal.original_text or content,
             "evidence_ids": [int(item) for item in (evidence_ids or [])],
             "appraisal": dict(appraisal.appraisal),
             "emotion_delta": dict(appraisal.emotion_delta),
@@ -174,12 +179,13 @@ def apply_appraisal(
     return batch.create(feature)
 
 
-def _stage_intention(batch: WriteBatch, *, goal: str, key: str, status: str, active: bool,
+def _stage_intention(batch: WriteBatch, *, goal: str, original_text: str, key: str, status: str, active: bool,
                      change: GoalChange, evidence_ids: Iterable[int] | None,
                      appraisal_id: int | None = None, origin: str = "main_appraisal") -> Intention:
     """Stage one intention with its identity and lifecycle metadata."""
     metadata = {
         "goal_key": key,
+        "original_text": original_text,
         "origin": origin,
         "reason": change.reason,
         "evidence_ids": [int(item) for item in (evidence_ids or [])],
@@ -203,7 +209,8 @@ def _stage_intention(batch: WriteBatch, *, goal: str, key: str, status: str, act
 
 def apply_goal_changes(batch: WriteBatch, view: Snapshot, changes: list[GoalChange], *,
                        evidence_ids: Iterable[int] | None = None, appraisal_id: int | None = None,
-                       origin: str = "main_appraisal") -> list[GoalChangeReceipt]:
+                       origin: str = "main_appraisal",
+                       drafts: dict[str, str] | None = None) -> list[GoalChangeReceipt]:  # pm-lint: allow PM004 -- goal identities
     """Stage goal lifecycle changes and return one record per change.
 
     Each record has ``change``, ``goal``, ``key``, and ``result``. Results are
@@ -220,14 +227,17 @@ def apply_goal_changes(batch: WriteBatch, view: Snapshot, changes: list[GoalChan
         kind = change.change.strip().lower()
         goal = change.goal.strip()
         key = goal_identity(change)
+        original = drafts[key] if drafts is not None and key in drafts else change.goal
         # Refresh the view so an intention added earlier in this batch is visible.
         existing = find_intention(batch.view(), key) if key else None
+        if existing is not None:
+            key = intention_key(existing)
         result = "missing"
         created_id: int | None = None
         if kind == "add":
             if existing is None and goal:
                 created = _stage_intention(
-                    batch, goal=goal, key=key, status="active",
+                    batch, goal=goal, original_text=original, key=key, status="active",
                     active=True, change=change, evidence_ids=evidence_ids, appraisal_id=appraisal_id,
                     origin=origin,
                 )
@@ -261,7 +271,7 @@ def apply_goal_changes(batch: WriteBatch, view: Snapshot, changes: list[GoalChan
                 result = "deferred"
             elif goal:
                 created = _stage_intention(
-                    batch, goal=goal, key=key, status="deferred",
+                    batch, goal=goal, original_text=original, key=key, status="deferred",
                     active=False, change=change, evidence_ids=evidence_ids, appraisal_id=appraisal_id,
                     origin=origin,
                 )
@@ -277,7 +287,7 @@ def apply_goal_changes(batch: WriteBatch, view: Snapshot, changes: list[GoalChan
                 result = "refused"
             elif goal:
                 created = _stage_intention(
-                    batch, goal=goal, key=key, status="refused",
+                    batch, goal=goal, original_text=original, key=key, status="refused",
                     active=False, change=change, evidence_ids=evidence_ids, appraisal_id=appraisal_id,
                     origin=origin,
                 )
@@ -287,7 +297,7 @@ def apply_goal_changes(batch: WriteBatch, view: Snapshot, changes: list[GoalChan
             result = "retained" if existing is not None else "missing"
         intention_id = created_id if created_id is not None else (int(existing.id) if existing is not None else None)
         if created_id is None and intention_id is not None and kind != "retain" and result != "missing":
-            intention = batch.view().get_knoxel_by_id(intention_id).copy_for_edit()
+            intention = batch.view().get(intention_id).copy_for_edit()
             # Only intentions with earlier changes carry a choice history.
             history = list(intention.metadata["choice_history"]) if "choice_history" in intention.metadata else []
             history.append({"change": kind, "reason": change.reason,

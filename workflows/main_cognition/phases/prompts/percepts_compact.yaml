@@ -1,0 +1,12 @@
+spec_version: 2
+prompt_id: percepts_compact
+contract_version: "1"
+layout: [story]
+steps:
+  - name: compact
+    include: ../../../../pm/llm/prompts/telegraphic_english.yaml
+    instruction: |
+      Rewrite each numbered item independently. Preserve the actor's exact name, uncertainty,
+      attribution and concrete concern. A proposed utterance becomes a speech intention.
+      Use one short literal clause per distinct idea, usually 8–20 words per item.
+      Return exactly one note per input, in order, copying each id even when meanings overlap.

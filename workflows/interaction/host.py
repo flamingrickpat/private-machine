@@ -526,11 +526,12 @@ class Interaction(CognitiveWorkflow):
                     conversation_frontier=receipt.dependencies.conversation_frontier,
                     answer_ids=dispatch.answer_ids,
                     workflow_deferred=receipt.reconsider_after_reply,
-                    deferred_action=receipt.decision.variants[0] if receipt.reconsider_after_reply else "",
+                    deferred_action=(receipt.intent or receipt.decision.variants[0]) if receipt.reconsider_after_reply else "",
                     interaction_dependencies=receipt.dependencies, entity_contexts=list(receipt.dependencies.entity_contexts))
                 action = batch.create(ActionSchemaRecord(content=dispatch.content, action_type=ActionType(dispatch.action_type),
                     scope=scope, intention_ids=list(self._request.intention_ids),
                     lineage=lineage, metadata={"action_id": dispatch.action_id, "workflow_name": dispatch.workflow_name,
+                        "original_text": receipt.decision.variants[0] if receipt.intent else dispatch.content,
                         "dispatch_status": "pending", "dispatch_target": dispatch.workflow_name,
                         "dispatch_correlation": request.correlation_id,
                         "presentation": dispatch.presentation.model_dump(mode="json"),
@@ -552,13 +553,14 @@ class Interaction(CognitiveWorkflow):
             if receipt.inhibition is not None:
                 route_summary += (f"\nAction inhibition: {receipt.inhibition.verdict.value}. "
                                   f"{receipt.inhibition.reason}")
-            batch.create(Feature(content=f"Ordinary character choice: {decision}\nEvidence:\n{original}\n"
-                                 f"Guidance use: {receipt.decision.guidance_disposition.value}. "
-                                 f"{receipt.decision.guidance_reason}{route_summary}",
+            original_text = (f"Ordinary character choice: {decision}\nEvidence:\n{original}\n"
+                             f"Guidance use: {receipt.decision.guidance_disposition.value}. "
+                             f"{receipt.decision.guidance_reason}{route_summary}")
+            batch.create(Feature(content=receipt.intent or "No local move.",
                 feature_type=FeatureType.StateUpdate, interlocus=InterlocusType.PrivateInternal,
                 provenance=Provenance(source_kind=SourceKind.Self, source_ref="interaction"),
                 scope=scope,
-                lineage=lineage, metadata={"interaction_receipt": receipt.model_dump(mode="json"),
+                lineage=lineage, metadata={"original_text": original_text, "interaction_receipt": receipt.model_dump(mode="json"),
                                            "exchange_correlation": request.correlation_id}))
             accepted = self.ghost.commit(batch)
             self.retire_replaced_replies(accepted)

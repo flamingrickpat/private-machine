@@ -37,6 +37,11 @@ memory.
 """
 from __future__ import annotations
 
+from pm.context_render.compiler import ResolvedSpec
+from pm.llm.prompt_compiler import RenderedInput
+from workflows.main_cognition.phases.compact import compact_notes
+from workflows.main_cognition.phases.selection_input import cycle_compiler
+
 import logging
 from datetime import datetime
 
@@ -80,7 +85,7 @@ from workflows.main_cognition.needs_contract import (
 from workflows.main_cognition.needs_evidence import build_packet
 from workflows.main_cognition.needs_math import limit_needs
 from workflows.main_cognition.phases.appraisal_repair import appraise
-from workflows.main_cognition.phases.model import phase_prompts
+from workflows.main_cognition.phases.model import PROMPTS_DIR, phase_prompts
 from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.prompt_values import AppraisalTemplateValues
 from workflows.main_cognition.schemas import (
@@ -319,7 +324,21 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
             capture_settings=role_model(context.runtime).capture_settings("main-cognition"))
     relevant = expectations.relevant_expectations(work, Embedder(context, work.records))
     work.expectations = expectations.check(context, work, prefix, prompts, relevant)
-    result = appraise(role_model(context.runtime), build_messages(work, prompts, prefix))
+    messages = build_messages(work, prompts, prefix)
+    result = appraise(role_model(context.runtime), messages)
+    if result.feeling.strip() or result.reasoning.strip():
+        result.original_text = result.feeling or "appraisal"
+        if result.reasoning:
+            result.original_text += f": {result.reasoning}"
+        recipe = ResolvedSpec.load(PROMPTS_DIR / "appraisal_compact.yaml")
+        runtime = cycle_compiler(context, recipe.prompt_id)
+        request = RenderedInput(invocation_id=context.run_id, phase="appraise", scope="self", turns=tuple(messages))
+        drafts = [text for text in (result.feeling, result.reasoning) if text.strip()]
+        notes = compact_notes(runtime, request, recipe, drafts, work.request.ghost_id)
+        if result.feeling.strip():
+            result.feeling = notes[0]
+        if result.reasoning.strip():
+            result.reasoning = notes[-1]
     result = merge_expectations(result, work.expectations)
     current = before_appraisal(work)
     packet = build_packet(work, current.state_needs)

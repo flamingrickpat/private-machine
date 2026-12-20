@@ -46,6 +46,7 @@ class ExperienceTests(unittest.TestCase):
             accepted = result.experience
             if request.group != SELF_SHARD:
                 accepted = next(item for item in result.experience.groups if item.key == request.group)
+            self.assertEqual(accepted.original_text, original.response)
             self.assertEqual(accepted.text, compact.response.strip())
             self.assertEqual(result.records[accepted.record_id].content, accepted.text)
             self.assertIn(accepted.record_id, result.state.workspace.self_shard.tail_ids)

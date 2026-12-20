@@ -1277,7 +1277,7 @@ class MainCogLoop(CognitiveWorkflow):
             memory_trace=memory_trace,
         )
         goal_records = apply_goal_changes(
-            changes, view, work.goals.changes,
+            changes, view, work.goals.changes, drafts=work.intention_drafts,
             evidence_ids=list(self._stimulus_ids),
             appraisal_id=appraisal_feature.id,
         )
@@ -1313,13 +1313,13 @@ class MainCogLoop(CognitiveWorkflow):
         experience_feature = new_feature(self.ghost, work.experience.text, FeatureType.SubjectiveExperience,
             source=self.ghost.get_companion_name(), source_kind=SourceKind.Self, changes=changes,
             metadata={"memory_kind": "interpretation", "operation": "subjective_experience",
-                      "seed": work.experience.seed})
+                      "original_text": work.experience.original_text, "seed": work.experience.seed})
         # A cycle with several significant groups also has one experience for each group.
         group_experiences = {item.record_id: new_feature(
             self.ghost, item.text, FeatureType.SubjectiveExperience, source=self.ghost.get_companion_name(),
             source_kind=SourceKind.Self, changes=changes,
             metadata={"memory_kind": "interpretation", "operation": "subjective_experience", "seed": item.seed,
-                      "group": item.key.model_dump(mode="json")}).id
+                      "original_text": item.original_text, "group": item.key.model_dump(mode="json")}).id
             for item in work.experience.groups}
         mapping = {**pending, **structure_ids, work.experience.record_id: experience_feature.id, **group_experiences}
         remap_pending(work, mapping)
@@ -1350,10 +1350,12 @@ class MainCogLoop(CognitiveWorkflow):
         # The decision record keeps the operation name "action_selection",
         # because reflection finds its experiments' effects by it. The turn
         # record names it as ``decision_id``.
-        decision_text = "\n".join(item.text for item in work.state.decisions)
+        original_text = "\n".join(item.text for item in work.state.decisions)
+        decision_text = "\n".join(item.intent or item.text for item in work.state.decisions)
         selection = new_feature(self.ghost, decision_text or work.summary,
             FeatureType.StateUpdate, source=self.ghost.get_companion_name(), source_kind=SourceKind.Self,
             changes=changes, metadata={"operation": "action_selection",
+                                       "original_text": original_text or work.summary,
                                        "interaction_source_ids": list(request.interaction_source_ids),
                                        "workflow_request_source_ids": list(request.workflow_request_source_ids),
                                        "decisions": [item.model_dump(mode="json") for item in work.state.decisions],
@@ -1462,6 +1464,12 @@ class MainCogLoop(CognitiveWorkflow):
                 action_request.conversation_frontier = capture_conversation_frontier(
                     self._memory_view, partner_entity_id=action_request.partner_entity_id or request.user_entity_id,
                     partner_name=action_request.partner_name, scopes=scopes or [RecordScope()])
+            original_action = dispatch.content
+            if dispatch.action_type == "Reply":
+                for choice in work.state.decisions:
+                    if choice.group == dispatch.group and choice.intent == dispatch.content:
+                        original_action = choice.text
+                        break
             action = changes.create(ActionSchemaRecord(
                 content=dispatch.content,
                 action_type=ACTION_BY_NAME[dispatch.action_type],
@@ -1480,6 +1488,7 @@ class MainCogLoop(CognitiveWorkflow):
                     "evidence_ids": list(dispatch.stimulus_ids),
                     "group": dispatch.group.model_dump(mode="json"),
                     "decision": dispatch.content,
+                    "original_text": original_action,
                     "self_origin": not user_stimuli.intersection(dispatch.stimulus_ids),
                     "regulation": work.affect.regulation,
                     "memory_evidence": memory_evidence,
@@ -2023,7 +2032,7 @@ def stage_percepts(changes: WriteBatch, work: CycleWork) -> dict[int, int]:
                 mental_state_delta_vec=list(variant.recommendation_delta_vec),
                 causal=variant.recommendation_id in conscious,
                 provenance=Provenance(source_kind=SourceKind.Self, source_ref=f"codelet:{output.codelet}"),
-                metadata={**shared, "percept_type": RECOMMENDATION,
+                metadata={**shared, "percept_type": RECOMMENDATION, "original_text": variant.original_text,
                           "about_ids": [mapping.get(key, key) for key in variant.about_ids]}))
             mapping[variant.recommendation_id] = recommendation.id
             for percept in variant.percepts:
@@ -2035,7 +2044,8 @@ def stage_percepts(changes: WriteBatch, work: CycleWork) -> dict[int, int]:
                     mental_state_delta_vec=list(percept.delta_vec),
                     causal=percept.record_id in conscious,
                     provenance=Provenance(source_kind=SourceKind.Self, source_ref=f"codelet:{output.codelet}"),
-                    metadata={**shared, "percept_type": percept.percept_type, "details": dict(percept.details),
+                    metadata={**shared, "original_text": percept.original_text,
+                              "percept_type": percept.percept_type, "details": dict(percept.details),
                               "recommendation_id": recommendation.id,
                               "appraisal_general": percept.appraisal_general.model_dump(mode="json"),
                               "appraisal_social": percept.appraisal_social.model_dump(mode="json"),

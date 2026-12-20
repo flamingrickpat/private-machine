@@ -10,10 +10,12 @@ steps:
       Include any opening seed in the preceding assistant turn, without importing earlier state summaries.
       Preserve mixed emotions, their intensity and targets, and unresolved conflicts.
       Separate the companion's interpretations from other people's actual statements.
-      Give 2 to 5 short fragments, about 60 words total. Group related details under one actor.
+      Give 1 to 5 short fragments, at most 60 words. Use fewer words for a short draft.
+      Group related details under one actor. Never add conclusions from omitted material.
+      If only feelings appear, list just those feelings. Do not infer inaction or unfinished business.
       Identify what the companion feels, wants, avoids or has done. No account of how it was phrased.
-      Leave out figurative objects unless physically present. Translate images of dressing up words,
-      cost or architecture into their literal social meaning. Do not copy catchphrases.
+      Retain physical objects only when the experience describes them literally. Translate figurative
+      language to the underlying concern or emotion. Do not copy catchphrases.
     generation:
       temperature: 0.2
       enable_thinking: false

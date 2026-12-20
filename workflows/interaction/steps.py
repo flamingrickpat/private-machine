@@ -168,7 +168,9 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
     if not answer.variants or (inhibition is not None and inhibition.verdict is InhibitionVerdict.SILENCE):
         return quiet_receipt(request, original, selection)
     source_ids = [item.knoxel_id for item in request.cycle.stimuli]
-    work.state.decisions = [answer.action_decision(group)]
+    decision = answer.action_decision(group)
+    decision.intent = selection.intent
+    work.state.decisions = [decision]
     work = route.select_routes(context, work)
     choice = work.routes[0].route
     classified_start = classified_minecraft_start(request.cycle, choice)
@@ -204,7 +206,7 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
     else:
         outcome = InteractionOutcome.Reconsider
     return InteractionReceipt(selection_id=request.selection_id, source_ids=source_ids,
-        outcome=outcome, decision=answer, inhibition=inhibition, route=choice, dispatch=dispatch,
+        outcome=outcome, decision=answer, intent=selection.intent, inhibition=inhibition, route=choice, dispatch=dispatch,
         dependencies=request.dependencies, classified_minecraft_source_id=classified_source_id)
 
 

@@ -12,13 +12,19 @@ applies the changes. This phase never writes memory.
 """
 from __future__ import annotations
 
+from pm.context_render.compiler import ResolvedSpec
+from pm.llm.prompt_compiler import RenderedInput
+from workflows.main_cognition.phases.compact import compact_notes
+from workflows.main_cognition.phases.selection_input import cycle_compiler
+
 from pm_workflows.python_role import RoleContext
 
 from pm.context_render.turns import Turn, format_content
 from pm.llm.role_model import role_model
+from workflows.main_cognition.cycle_commits import goal_identity, normalize_goal_key
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.interval_review import render_interval_review
-from workflows.main_cognition.phases.model import optional_answer, phase_prompts
+from workflows.main_cognition.phases.model import PROMPTS_DIR, optional_answer, phase_prompts
 from workflows.main_cognition.phases.selection_input import additional_memories
 from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.prompt_values import GoalsTemplateValues
@@ -98,7 +104,22 @@ def validate_changes(result: GoalsResult) -> GoalsResult:
 def run(context: RoleContext, work: CycleWork) -> CycleWork:
     prefix = StoryPrefix(work, settings=role_model(context.runtime).render_settings(),
             capture_settings=role_model(context.runtime).capture_settings("main-cognition"))
-    answer = optional_answer(context, build_messages(work, phase_prompts("goals"), prefix), CheckedGoals) or GoalsResult()
+    messages = build_messages(work, phase_prompts("goals"), prefix)
+    answer = optional_answer(context, messages, CheckedGoals) or GoalsResult()
+    active = {normalize_goal_key(text) for text in work.request.active_goals}
+    proposals = [change for change in answer.changes if change.change in {"add", "defer", "refuse"}
+                 and change.goal.strip() and normalize_goal_key(change.goal) not in active]
+    work.intention_drafts.clear()
+    if proposals:
+        recipe = ResolvedSpec.load(PROMPTS_DIR / "intentions_compact.yaml")
+        runtime = cycle_compiler(context, recipe.prompt_id)
+        request = RenderedInput(invocation_id=context.run_id, phase="goals", scope="self", turns=tuple(messages))
+        drafts = [change.goal for change in proposals]
+        notes = compact_notes(runtime, request, recipe, drafts, work.request.ghost_id)
+        for change, note in zip(proposals, notes, strict=True):
+            change.goal_key = goal_identity(change)
+            work.intention_drafts[change.goal_key] = change.goal
+            change.goal = note
     result = GoalsResult(changes=list(answer.changes))
     work.goals = result
     work.receipt("goals", f"proposed {len(result.changes)} goal changes")

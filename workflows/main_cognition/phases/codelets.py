@@ -20,10 +20,11 @@ Port of the codelet part of ``GhostCodelets.cognitive_cycle`` in
    the best ones in parallel. Triage sets the total budget. A later wave sees
    the CSM after the earlier waves.
 5. Each codelet sees its own view of the CSM (``SituationalModel.snapshot_for``).
-   A ``chain`` codelet makes two calls: prose, then typed percepts. An
+   A ``chain`` codelet generates prose and then typed percepts. An
    ``agent`` codelet runs one pm-coder session through the ``codelet_agent``
    tool, then the same percept call. A ``vignette`` reads new partner speech
    and offers a private possibility to the converter only when it has a cue.
+   Active variants get one follow-up to compact the recommendation and its checked excerpts.
 6. Mini-appraisal: each percept copies the current mental state, sets its
    appraisal axes, and runs ``compute_state_delta``. The percept stores both
    vectors. It does not change the mental state until attention puts it into
@@ -41,6 +42,9 @@ repeatable. An exhausted codelet is recorded as rejected. A deliberate quiet con
 counts as a use without creating a percept or boosting a pathway.
 """
 from __future__ import annotations
+
+from pm.context_render.compiler import ResolvedSpec
+from workflows.main_cognition.phases.compact import compact_notes
 
 from pm.utils.llm_validation import format_error
 from workflows.main_cognition.prompt_values import CodeletViewTemplateValues, CodeletJobTemplateValues, CodeletSelectionTemplateValues
@@ -85,7 +89,7 @@ from workflows.main_cognition.affect import percept_affect
 from workflows.main_cognition.codelet_percepts import CodeletPerceptType, sample_percept_types
 from workflows.main_cognition.percept_conversion import PerceptEvidence, PerceptRequest, convert_recommendation
 from workflows.main_cognition.vignette import VignetteRequest, consider_partner, new_partner_speech_ids
-from pm.llm.prompt_compiler import CompilerRuntime
+from pm.llm.prompt_compiler import CompilerRuntime, RenderedInput
 from workflows.main_cognition.codelet_registry import (
     CodeletCompetition, CodeletDefinition, add_rating, apply_pathway_boost, fill,
     load_definitions, mark_fired, pathway_boosts, wave_sizes,
@@ -94,7 +98,7 @@ from workflows.main_cognition.csm_view import Embedder, StoredVectors, render_st
 from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.appraise import partner_entity
-from workflows.main_cognition.phases.model import optional_answer, complete_prose, phase_prompts
+from workflows.main_cognition.phases.model import PROMPTS_DIR, optional_answer, complete_prose, phase_prompts
 from workflows.main_cognition.schemas import (
     AgentCodeletJob, CodeletOutput, CodeletRatings, CodeletRun, CodeletsResult, CodeletVariant,
     RecordView,
@@ -263,7 +267,7 @@ def evaluate_job(context: RoleContext, work: CycleWork, frame: CodeletFrame, def
                 record = retrieved[key] if key in retrieved else work.records[key]
                 evidence.append(PerceptEvidence.from_record(record))
                 shown_ids.add(key)
-        ghost_id = str(work.request.self_entity_id) if work.request.self_entity_id is not None else "unidentified"
+        ghost_id = work.request.ghost_id
         request = PerceptRequest(invocation_id=work.request.run_id,
             identity=work.request.identity,
             ghost_id=ghost_id, tick=provisional_tick(work), companion=frame.companion, mechanism=job.codelet,
@@ -274,7 +278,29 @@ def evaluate_job(context: RoleContext, work: CycleWork, frame: CodeletFrame, def
         if conversion.variant is None:
             result.quiet_variants += 1
         else:
-            result.variants.append(conversion.variant)
+            variant = conversion.variant
+            recipe = ResolvedSpec.load(PROMPTS_DIR / "percepts_compact.yaml")
+            selected = RenderedInput(invocation_id=work.request.run_id, phase="codelets", scope=job.codelet,
+                                     state_revision=request.tick, turns=conversion.prompt.rendered.turns)
+            drafts = [variant.recommendation]
+            drafts.extend(item.text for item in variant.percepts)
+            notes = compact_notes(compiler, selected, recipe, drafts, ghost_id)
+            variant.original_text = variant.recommendation
+            variant.recommendation = notes[0]
+            for percept, note in zip(variant.percepts, notes[1:], strict=True):
+                percept.original_text = percept.text
+                percept.text = note
+                percept.details["content"] = note
+            result.calls += compiler.last_accepted_samples
+            receipt = compiler.last_accepted_attempt
+            if receipt is None or receipt.response is None:
+                raise RuntimeError(f"No compact percept receipt for {job.codelet}.")
+            if receipt.usage is not None and receipt.usage.prompt_tokens is not None:
+                result.input_tokens += receipt.usage.prompt_tokens
+            else:
+                result.input_tokens += compiler.store.load(receipt.build_id).built.budget.estimated_tokens
+            result.output_tokens += tokens([Turn(Role.Assistant, receipt.response)])
+            result.variants.append(variant)
         result.calls += conversion.samples
         result.input_tokens += conversion.prompt.budget.estimated_tokens
         result.output_tokens += tokens([Turn(Role.Assistant, conversion.answer.model_dump_json(exclude_unset=True))])  # pm-lint: allow PM007 -- estimate serialized answer tokens

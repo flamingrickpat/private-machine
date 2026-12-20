@@ -131,6 +131,7 @@ class CycleRequest(BaseModel):
         affiliation_need=0.5, self_control=0.5, propriety_baseline=0.5, humor_playfulness=0.5,
         warmth_expressive=0.5, bluntness_assertive=0.5))
     active_goals: list[str] = Field(default_factory=list[str])
+
     stimuli: list[Stimulus] = Field(default_factory=list[Stimulus])
     memory_candidates: list[MemoryCandidate] = Field(default_factory=list[MemoryCandidate])
     memory_trace: RetrievalTrace | None = None
@@ -188,6 +189,11 @@ class CycleRequest(BaseModel):
     interaction_source_ids: list[int] = Field(default_factory=list[int])
     #: Explicit partner requests whose task dispatch was committed by early triage.
     workflow_request_source_ids: list[int] = Field(default_factory=list[int])
+
+    @property
+    def ghost_id(self) -> str:
+        """Stable deployment scope for the cycle's own model judgments."""
+        return str(self.self_entity_id) if self.self_entity_id is not None else "unidentified"
 
     def camera_views(self) -> tuple[ChoiceView, ...]:
         return tuple(frame for frame in (self.choice_view, self.shard_view) if frame is not None)
@@ -257,6 +263,7 @@ class CycleWork(BaseModel):
     attention: AttentionResult = Field(default_factory=AttentionResult)
     expectations: list[ExpectationOutcome] = Field(default_factory=list[ExpectationOutcome])
     goals: GoalsResult = Field(default_factory=GoalsResult)
+    intention_drafts: dict[str, str] = Field(default_factory=dict[str, str])  # pm-lint: allow PM004 -- keyed by goal identity
     experience: ExperienceResult = Field(default_factory=ExperienceResult)
     routes: list[RoutedDecision] = Field(default_factory=list[RoutedDecision])
     dispatches: list[ActionDispatch] = Field(default_factory=list[ActionDispatch])

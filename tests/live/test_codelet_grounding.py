@@ -84,10 +84,14 @@ class CodeletGroundingTests(unittest.TestCase):
         desired = self.examine("desired", CARD + " Mara privately desires Jules and just told Jules so.",
                                "Your voice turns me on too. I want you and I like knowing you want me.")
         self.assertLess(friendly.ratings["EroticDesire"], desired.ratings["EroticDesire"])
-        quiet = friendly.outputs[0].variants[0]
-        self.assertEqual(len(quiet.percepts), 1, quiet.recommendation)
-        self.assertEqual(quiet.percepts[0].salience, 0, quiet.percepts[0].text)
-        self.assertEqual(quiet.percepts[0].valence, 0, quiet.percepts[0].text)
+        self.assertEqual(friendly.runs[0].status, "quiet")
+        self.assertEqual(friendly.outputs, [])
         active = desired.outputs[0].variants[0]
+        self.assertTrue(active.original_text.strip())
+        self.assertTrue(active.percepts)
+        for percept in active.percepts:
+            self.assertIn(" ".join(percept.original_text.split()), " ".join(active.original_text.split()))
+            self.assertEqual(percept.details["content"], percept.text)
+            self.assertTrue(percept.text.strip())
         self.assertGreater(active.salience, 0, active.recommendation)
         self.assertGreater(active.valence, 0, active.recommendation)

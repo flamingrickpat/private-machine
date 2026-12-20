@@ -58,6 +58,30 @@ class GameChoiceTests(unittest.TestCase):
         self.assertEqual([emotions.resentment, emotions.jealousy, emotions.boredom], expected)
         self.assertEqual(accepted.to_list()[406:409], expected)
 
+    def test_compact_intention_keeps_its_draft_and_can_be_closed_by_displayed_text(self) -> None:
+        ghost = small_ghost()
+        draft = "I want to build a house for Jesse by the water."
+        text = "Spamuel plans a waterfront house for Jesse."
+        key = draft.lower()
+        first = ghost.begin_batch("new-intention")
+        change = GoalChange(change="add", goal=text, goal_key=key)
+        added, = apply_goal_changes(first, first.view(), [change], drafts={key: draft})  # pm-lint: allow PM005 -- goal identities
+        first.preserve_on_recovery()
+        ghost.commit(first)
+        record, = (item for item in ghost.all_knoxels.values() if isinstance(item, Intention))
+        self.assertEqual(record.content, text)
+        self.assertEqual(record.metadata["original_text"], draft)
+        second = ghost.begin_batch("close-intention")
+        closed, = apply_goal_changes(second, second.view(), [GoalChange(change="complete", goal=text)])
+        self.assertEqual(closed["result"], "completed")
+        self.assertEqual(record.id, added["intention_id"])
+        self.assertEqual(closed["key"], key)
+        closed_id = closed["intention_id"]
+        assert closed_id is not None
+        completed = second.view().get(closed_id)
+        self.assertEqual(completed.metadata["original_text"], draft)
+        self.assertEqual(completed.content, text)
+
     def test_refusal_replaces_current_reason_and_retains_the_original_choice(self):
         ghost = small_ghost()
         directory = TemporaryDirectory()

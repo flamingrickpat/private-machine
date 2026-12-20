@@ -30,6 +30,9 @@ returns an empty list gets no decision: the character does nothing about it.
 """
 from __future__ import annotations
 
+from pm.context_render.compiler import ResolvedSpec
+from pm.llm.prompt_compiler import RenderedInput
+
 from pm.utils.llm_validation import format_error
 from workflows.main_cognition.prompt_values import DecisionTemplateValues
 
@@ -63,7 +66,7 @@ from workflows.main_cognition.rendering import render_managed_runs
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.appraise import new_event_references
-from workflows.main_cognition.phases.model import complete, phase_prompts
+from workflows.main_cognition.phases.model import PROMPTS_DIR, complete, phase_prompts
 from workflows.main_cognition.phases.move_review import MOVE_TASK, MoveCase, ReviewedMove, assess_move
 from workflows.main_cognition.phases.selection_input import cycle_compiler
 from workflows.main_cognition.schemas import (
@@ -103,6 +106,7 @@ class DecisionSelection[D: DecisionAnswer]:
 
     proposal: D
     inhibition: DecisionInhibition | None
+    intent: str = ""
 
     @property
     def accepted(self) -> DecisionAnswer:
@@ -307,6 +311,7 @@ def review_selection[D: DecisionAnswer](context: RoleContext, work: CycleWork, g
     reviews = [first]
     decision = first.judgment
     selected = proposal
+    selected_messages = messages
     rewrite_diagnostic = ""
     if decision.verdict is InhibitionVerdict.REVISE:
         retry = [*messages, Turn(Role.User, "Director's note: " + decision.director_note)]
@@ -318,6 +323,7 @@ def review_selection[D: DecisionAnswer](context: RoleContext, work: CycleWork, g
                 reason="No usable replacement for the materially blocked proposal.")
         else:
             selected = revised
+            selected_messages = retry
             if revised.variants:
                 second = assess_move(runtime, MoveCase.from_group(work, group, revised))
                 reviews.append(second)
@@ -338,7 +344,13 @@ def review_selection[D: DecisionAnswer](context: RoleContext, work: CycleWork, g
     receipt_path = context.kernel_data / receipt_name
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     receipt_path.write_text(receipt_text, encoding="utf-8")
-    return DecisionSelection(selected, decision)
+    if decision.verdict is InhibitionVerdict.SILENCE:
+        return DecisionSelection(selected, decision)
+    recipe = ResolvedSpec.load(PROMPTS_DIR / "action_selection_compact.yaml")
+    request = RenderedInput(invocation_id=context.run_id, phase=context.phase,
+                            scope=f"{group.key.kind}:{group.key.ref}", turns=tuple(selected_messages))
+    intent = runtime.compact(request, recipe, selected.variants[0], ghost_id=work.request.ghost_id)
+    return DecisionSelection(selected, decision, intent)
 
 
 def retained_decision[D: DecisionAnswer](schema: type[D], error: AnswerAttemptsExhausted, check: DecisionCheck) -> D:
@@ -393,11 +405,13 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
         with ThreadPoolExecutor(max_workers=DECISION_WORKERS) as executor:
             futures = [executor.submit(copy_context().run, decide, context, work, prompts, prefixes[group.key], group) for group in groups]
             selections = wait_model_futures(futures, session.cancel)
-    answers = [selection.accepted for selection in selections]
-    work.state.decisions = [
-        answer.action_decision(group)
-        for group, answer in zip(groups, answers, strict=True) if answer.variants]
+    work.state.decisions = []
     for group, selection in zip(groups, selections, strict=True):
+        answer = selection.accepted
+        if answer.variants:
+            decision = answer.action_decision(group)
+            decision.intent = selection.intent
+            work.state.decisions.append(decision)
         if selection.inhibition is not None:
             result = selection.inhibition
             work.receipt("action_inhibition", f"{group.key.kind}:{group.key.ref}: "

@@ -61,6 +61,7 @@ class InteractionReceipt(BaseModel):
     source_ids: list[int] = Field(min_length=1)
     outcome: InteractionOutcome
     decision: InteractionDecision
+    intent: str = Field(default="", description="Compact accepted move, absent when silent or replaying older receipts.")
     inhibition: DecisionInhibition | None = Field(default=None,
         description="Gate judgment on the original proposal; an inhibited move remains recorded but is not dispatched.")
     route: RouteChoice | None = None

@@ -79,6 +79,7 @@ class ActionDecision(BaseModel):
 
     group: ShardKey = Field(default_factory=ShardKey)
     text: str = ""
+    intent: str = Field(default="", description="Compact private intent. Earlier cycles only stored the chosen text.")
     variants: list[str] = Field(default_factory=list)
     plans: tuple[ActionPlan, ...] = ()
     answer_ids: list[int] | None = None

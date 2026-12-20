@@ -351,14 +351,14 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
     # Leave space for the first answer and follow-up when the story fills the window.
     settings = limits.model_copy(update={"correction_tokens": limits.correction_tokens + 2048})  # pm-lint: allow PM005 -- immutable render settings
     prefix = StoryPrefix(work, settings=settings)
-    ghost_id = str(work.request.self_entity_id) if work.request.self_entity_id is not None else "unidentified"
+    ghost_id = work.request.ghost_id
     request = ExperienceInput(invocation_id=context.run_id, ghost_id=ghost_id, tick=provisional_tick(work),
                               group=SELF_SHARD, turns=tuple(build_messages(work, prompts, prefix, seed)))
     answers = experience_continuation(context, request)
     text = answers.compact.strip()
     record_id = record_experience(work, text)
     enter_self_tail(work, record_id)
-    work.experience = ExperienceResult(text=text, seed=seed, record_id=record_id)
+    work.experience = ExperienceResult(text=text, original_text=answers.experience, seed=seed, record_id=record_id)
 
     keys = experience_groups(work)
     # The group entries exist before the calls, so the prefix of each group
@@ -384,6 +384,7 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
                        for group_request in requests]
             results = wait_model_futures(futures, session.cancel)
     for item, result in zip(work.experience.groups, results, strict=True):
+        item.original_text = result.experience
         item.text = result.compact.strip()
         item.record_id = record_experience(work, item.text)
         enter_self_tail(work, item.record_id)

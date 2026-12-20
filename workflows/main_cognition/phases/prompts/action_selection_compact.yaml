@@ -1,0 +1,23 @@
+spec_version: 2
+prompt_id: action_selection_compact
+contract_version: "1"
+layout: [story]
+steps:
+  - name: compact
+    include: ../../../../pm/llm/prompts/telegraphic_english.yaml
+    instruction: |
+      Write the essential intent from scratch. Target 12 to 20 words total, longer only for necessary details.
+      Begin with the actor's exact name followed by "plans to". Use plain verbs and concrete objects.
+      Keep the actual move, the question or fact to communicate, order, conditions and practical constraints.
+      Keep quantities, locations, coordinates, safety limits, privacy and explicit decisions to stay silent.
+      Delete stage directions, tone, stylistic prohibitions and symbolic interpretation, even if repeated.
+      Concrete details outrank brevity. Keep every distinct fact to convey, spatial direction, orientation,
+      number, prerequisite and explicit boundary. State the actual facts rather than counting or labelling them.
+      Keep conditions as conditions. Strip symbolic meanings and descriptions of how the words should sound.
+      Example: "I should tell him yes with a grin, no speeches, before I bury that offer under a mountain of words."
+      Output: Jo plans to accept the offer.
+      Example: "Wait for the cart to stop, then leave two bags by gate 4 and don't touch the others."
+      Output: Jo plans to wait for the cart to stop, then place only two bags by gate 4.
+      For a draft reply, include each distinct purpose: what to acknowledge, promise, report and ask.
+      Retain the report's concrete facts and numbers. Attribute them to the intended speaker.
+      Express all purposes as one intent note. No commentary.

@@ -206,6 +206,25 @@ class ActionPlanTests(unittest.TestCase):
             RouteAnswer.model_validate_json(attempt, context=check)
         self.assertEqual(retained_route((attempt,), check, partner_reply=True).presentation.mode, "candid")
 
+    def test_speech_gets_the_intent_and_the_workflow_keeps_the_reviewed_plan(self) -> None:
+        work = CycleWork(request=CycleRequest())
+        work.state.stimulus_groups = [self.group]
+        decision = DecisionAnswer(plans=(self.candid,)).action_decision(self.group)
+        decision.intent = "Spamuel intends to reveal the codeword to Jesse."
+        work.state.decisions = [decision]
+        check = RouteCheck(workflow_names=["dialogue_story", "assistant"], plan=self.candid)
+        reply = RouteAnswer.model_validate_json('{"action_type":"Reply","workflow_name":"dialogue_story"}', context=check)
+        speech, = action_dispatches(routed_decisions(work, [reply]), decision_tick=2)
+        self.assertEqual(speech.content, decision.intent)
+        assert speech.plan is not None
+        self.assertEqual(speech.plan.action, decision.intent)
+        self.assertEqual(speech.plan.evidence_ids, self.candid.evidence_ids)
+        self.assertEqual(decision.plan, self.candid)
+        task = RouteAnswer.model_validate_json('{"action_type":"ToolCall","workflow_name":"assistant"}', context=check)
+        dispatch, = action_dispatches(routed_decisions(work, [task]), decision_tick=2)
+        self.assertEqual(dispatch.content, self.candid.action)
+        self.assertEqual(dispatch.plan, self.candid)
+
     def test_parallel_observation_has_a_separate_private_effect(self) -> None:
         work = CycleWork(request=CycleRequest())
         work.state.stimulus_groups = [self.group]

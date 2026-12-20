@@ -418,6 +418,7 @@ class AppraisalDraft(BaseModel):
 class AppraisalResult(AppraisalDraft):
     """Validated judgment accepted by the affect calculation and memory commit."""
 
+    original_text: str = ""
     need_delta: dict[str, float] = Field(default_factory=dict[str, float],
         description="Signed amounts supplied by the separate needs specialist before the shared gain.")
 
@@ -536,6 +537,7 @@ class VariantPercept(BaseModel):
 
     record_id: int = 0
     percept_type: str = ""
+    original_text: str = ""
     text: str = ""
     details: dict[str, str | list[str]] = Field(default_factory=dict[str, str | list[str]])
     salience: float = 0.0
@@ -559,6 +561,7 @@ class CodeletVariant(BaseModel):
     """
 
     recommendation: str = ""
+    original_text: str = ""
     recommendation_id: int = 0
     recommendation_vec: list[float] = Field(default_factory=list[float])
     recommendation_delta_vec: list[float] = Field(default_factory=list[float])
@@ -879,6 +882,7 @@ class GroupExperience(BaseModel):
 
     key: ShardKey = Field(default_factory=ShardKey)
     text: str = ""
+    original_text: str = ""
     seed: str = ""
     record_id: int = 0
 
@@ -887,7 +891,7 @@ class ExperienceResult(BaseModel):
     """Result of the experience phase: the subjective experience of this moment.
 
     ``text`` holds the compact second pass. The original inner voice stays
-    in the compiler trace. ``seed`` holds the initial feeling phrases.
+    in the compiler trace and the knoxel metadata. ``seed`` holds the initial feeling phrases.
     ``record_id`` is the pending id of the ``SubjectiveExperience``
     feature until the commit stores it. The record is in the tail of the
     self shard, so the goals, decide, and route calls read it.
@@ -900,6 +904,7 @@ class ExperienceResult(BaseModel):
     """
 
     text: str = ""
+    original_text: str = ""
     seed: str = ""
     record_id: int = 0
     groups: list[GroupExperience] = Field(default_factory=list[GroupExperience])
@@ -1264,7 +1269,7 @@ class RouteAnswer(RouteChoice):
 class RoutedDecision(BaseModel):
     """One decision of the cycle with its route.
 
-    ``decision`` is the decision text, unchanged. ``group``,
+    ``decision`` is the compact intent for speech and the reviewed text for other routes. ``group``,
     ``stimulus_ids``, and ``correlation_id`` come from the stimulus group.
     ``route`` is the routing answer. A quiet route makes no dispatch. A
     Sleep route sets the wait of the cycle.

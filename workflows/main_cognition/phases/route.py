@@ -258,8 +258,14 @@ def routed_decisions(work: CycleWork, answers: list[RouteAnswer]) -> list[Routed
     for decision, answer in zip(work.state.decisions, answers, strict=True):
         group = group_of(work, decision)
         plan = decision.plan
+        text = decision.text
+        # The router already inspected the complete plan. Only speech consumes the rewritten direction.
+        if answer.action_type == "Reply" and decision.intent:
+            text = decision.intent
+            if plan is not None:
+                plan = plan.model_copy(update={"action": text})  # pm-lint: allow PM005 -- preserve evidence and chosen effect
         routed.append(RoutedDecision(group=group.key, stimulus_ids=list(decision.stimulus_ids), answer_ids=decision.answer_ids,
-                                     correlation_id=group.correlation_id, decision=decision.text, plan=plan,
+                                     correlation_id=group.correlation_id, decision=text, plan=plan,
                                      route=RouteChoice(action_type=answer.action_type, workflow_name=answer.workflow_name,
                                          arguments=answer.arguments, presentation=answer.presentation, reasoning=answer.reasoning)))
         if answer.parallel_inquiry:
