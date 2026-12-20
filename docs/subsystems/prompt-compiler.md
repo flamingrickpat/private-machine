@@ -8,6 +8,34 @@ When it exceeds 4,096 characters, triage sees the first and last 2,048 character
 The accepted cycle still holds the full text. Incoming messages retain their complete wording.
 The compiler checks the whole prompt against the configured token budget after this projection.
 
+## Multiple passes
+
+A workflow can use one evidence selection for several successive judgments.
+The fields of a [named result][pm.llm.prompt_compiler.PassOutputs] specify each answer's
+name, order and type. The recipe supplies the follow-up wording. The compiler checks the
+ordered contracts before sampling. The workflow retains ownership of which results it publishes.
+
+For example, the [experience phase](cognition.md#what-reaches-the-workspace-from-a-private-experience)
+uses two text fields. Its recipe has a step for each field.
+
+```yaml
+steps:
+  - name: experience
+  - name: compact
+    include: ../../../shared_prompts/telegraphic_english.yaml
+    instruction: Preserve mixed emotions and unresolved conflicts.
+    generation:
+      temperature: 0.2
+```
+
+The loader reads the shared instruction relative to the recipe and freezes its text before
+the local instruction. The [chain][pm.llm.compiler_chain.CompilerChain] appends the previous
+accepted answer as an assistant turn and the combined instruction as a user turn.
+Each pass checks the growing conversation against the model window. A rejected sample
+consumes the current pass's retry budget. Earlier accepted answers remain in the conversation.
+Each attempt links to its build and the preceding attempt so an inspection can recover
+the exact model input, including any correction turns.
+
 ## Who is in the decision?
 
 A name alone can invite a wrong guess about a speaker. Two people can also have
