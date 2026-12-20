@@ -22,7 +22,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, RootModel, ValidationError, create_model
 from pm.utils.llm_validation import format_error
-from pm.context_render.compiler import (BuildSnapshot, BuiltPrompt, ContinuationState, ExecutionBinding, Plan, PreparedInputs,
+from pm.context_render.compiler.contracts import CompilerRecord
+from pm.context_render.compiler import (Candidate, BuildSnapshot, BuiltPrompt, ContinuationState, ExecutionBinding, Plan, PreparedInputs,
                                         PromptCompiler, PromptInputs, RequestControl, ResolvedSpec, TaskContract)
 from pm.context_render.compiler_deployment import BundleService
 from pm.context_render.compiler_briefs import BriefStore
@@ -127,6 +128,28 @@ class PassOutputs(BaseModel):
         return tuple(StepIdentity(name=name, schema_hash=schema_digest(model), grant_hashes=(), generation=None,
             mode=OutputMode.Text if model is TextStepOutput else OutputMode.ValidatedJson)
             for name, model in zip(cls.model_fields, cls.step_models(), strict=True))
+
+
+class RenderedInput(CompilerRecord):
+    """A workflow's already selected, ordered evidence, including any accepted assistant draft."""
+
+    invocation_id: str
+    phase: str
+    scope: str
+    turns: tuple[Turn, ...]
+    state_revision: int = 0
+
+    def snapshot(self) -> BuildSnapshot:
+        rows = tuple(Candidate(key=f"turn-{index}", source="story", turn=turn, required=True)
+                     for index, turn in enumerate(self.turns))
+        return BuildSnapshot(invocation_id=self.invocation_id, phase=self.phase, scope=self.scope,
+                             state_revision=self.state_revision, candidates=rows)
+
+
+class CompactPass(PassOutputs):
+    """A follow-up for a draft already accepted by the workflow's own review."""
+
+    compact: str
 
 
 class CompilerRuntime:
@@ -319,6 +342,32 @@ class CompilerRuntime:
             continuation=continuation, wire=wire, request_hash=request_identity(child.binding.model_profile, wire))
         self.store.save(repaired_build)
         return repaired_build
+
+    def complete_rendered(self, request: RenderedInput, recipe: ResolvedSpec, response_model: type[Response],
+                          validation_context: BaseModel, generation: GenerationSettings, *, ghost_id: str,
+                          max_attempts: int | None = None) -> Response:
+        """Pin the ordered story as mandatory evidence for a typed recipe."""
+        if not issubclass(response_model, PassOutputs):
+            raise TypeError("Rendered passes require named PassOutputs.")
+        contract = TaskContract(prompt_id=recipe.prompt_id, contract_version=recipe.contract_version,
+                                required_sources=("story",), optional_sources=(), citation_fields=(),
+                                step_outputs=response_model.identities())
+        binding = self.bind(contract.prompt_id, response_model, generation)
+        plan = self.pin(contract, recipe, binding, ghost_id)
+        prompt = self.build(plan, request.snapshot())
+        self.record_input(prompt, request)
+        return self.complete(prompt, response_model, validation_context, include_failed_output=True,
+                             max_attempts=max_attempts)
+
+    def compact(self, request: RenderedInput, recipe: ResolvedSpec, original_text: str, *, ghost_id: str) -> str:
+        """Continue an accepted draft without repeating its selection, repair or external actions."""
+        if not original_text.strip():
+            raise ValueError(f"{recipe.prompt_id} requires a nonempty draft.")
+        turns = (*request.turns, Turn(Role.Assistant, original_text))
+        accepted = request.model_copy(update={"turns": turns})  # pm-lint: allow PM005 -- frozen rendered input
+        settings = GenerationSettings(temperature=0.2, enable_thinking=False, max_tokens=768)
+        answer = self.complete_rendered(accepted, recipe, CompactPass, accepted, settings, ghost_id=ghost_id)
+        return answer.compact.strip()
 
     def complete(self, built: BuiltPrompt, response_model: type[Response], validation_context: BaseModel, *,
                  max_attempts: int | None = None, include_failed_output: bool = False,

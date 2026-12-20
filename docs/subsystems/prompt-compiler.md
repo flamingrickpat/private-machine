@@ -22,7 +22,7 @@ uses two text fields. Its recipe has a step for each field.
 steps:
   - name: experience
   - name: compact
-    include: ../../../shared_prompts/telegraphic_english.yaml
+    include: ../../../../pm/llm/prompts/telegraphic_english.yaml
     instruction: Preserve mixed emotions and unresolved conflicts.
     generation:
       temperature: 0.2
