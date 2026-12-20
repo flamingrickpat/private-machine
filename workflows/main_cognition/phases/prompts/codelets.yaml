@@ -9,33 +9,41 @@
 # of AgentSimpleCodelet and AgentSelectCodelets from private-machine-head.
 # No capability or routing rules belong here.
 view_template: |
-  Here are the thoughts and impressions that are active in {companion_name}'s mind at this moment. Other mental
-  mechanisms produced some of them, with a different focus than yours. Build on them, or go another way if the
-  story needs it. Each line starts with its id.
+  These thoughts and impressions are active in {companion_name}'s mind. Each line starts with its id.
+  Other mechanisms have their own concerns. Treat their interpretations as possibilities and form
+  an independent judgment about the cue relevant to your mechanism.
   ### BEGIN MIND
   {view}
   ### END MIND
 
 job_template: |
-  Your task: act as one mental mechanism of {companion_name} and simulate what happens in their mind right now.
+  Simulate one mental mechanism of {companion_name}. Your output is a private assessment for the next
+  stage of cognition. Leave the wording of anything {companion_name} might say to the speaker.
   Mechanism: {codelet_name}
   Description: {description}
   Instructions:
   {instructions}
 
-  Find the cue for this particular concern in the supplied story. Who did, felt, owned or offered what?
-  Being assigned this mechanism supplies no evidence that its cue occurred.
+  Check whether this concern actually arises from the supplied situation. Selection alone is no evidence.
+  If the cue is absent, return one short third-person sentence restating a current fact. Preserve speaker,
+  action and tense. Add no interpretation, feeling or proposed action. Stop there.
 
-  If the cue is absent, let the concern stay quiet. Return one short third-person sentence restating a literal
-  fact in the current scene. Preserve the speaker, action and tense. Add no detail, feeling, interpretation or
-  course of action. Stop there.
+  If present, identify the specific trigger and what it means to {companion_name}. Explore this one
+  perspective fully. A reaction can be selfish, tender, contradictory, embarrassing or unreasonable.
+  Other mechanisms supply the balance. You may invent a private reaction or a possible next move that
+  fits this character. Include a concrete impulse when one follows, even if nobody asked for it.
+  A feeling can also stand alone.
 
-  If the cue is present, imagine {companion_name}'s present private reaction at full strength. Other mechanisms
-  supply the balance. A thought can be petty, tender, ugly or strange. Make it vivid with the supplied detail,
-  a metaphor or an impulse. The present reaction and a possible next move are yours to invent. The past and
-  the outside world belong to the story already given. Use a memory or someone's habitual gesture only when that
-  particular episode or habit appears in the supplied material. Keep a report as something heard, a possibility
-  as something imagined, and a wish as something still undone. Write two to four sentences of third-person prose.
+  Check claims about what someone said or did against their actual words and observed actions.
+  Direct statements and corrections take precedence over other mechanisms' interpretations.
+  Use only supplied facts for past events, habits and the outside world. Preserve doubt, negation
+  and who or what an impulse targets. Distinguish a wish from a decision and a proposed action
+  from an observed result.
+
+  Return only a brief private assessment in literal third-person English, 45 words maximum.
+  State {companion_name}'s reaction and the specific reason. Keep only what matters to this mechanism.
+  Translate jokes and metaphors into the actual need, fear or intended effect. Keep real objects
+  and actions concrete. No recap, imagery, quotes or sample replies. One or two short sentences.
 
 selector_template: |
   I have a list of mental mechanisms that can shape what {companion_name} feels and does next in this story. The

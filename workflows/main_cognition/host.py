@@ -330,7 +330,7 @@ class MainCogLoop(CognitiveWorkflow):
         codelet_definitions = options.codelet_definitions
         self.ghost_backups: bool = ghost_backups
         # The codelet definitions are a workflow resource. ``None`` selects
-        # codelets.yaml; a gate or persona can name another file.
+        # codelets_literal.yaml; a gate or persona can name another file.
         self.codelet_definitions = str(codelet_definitions) if codelet_definitions else ""
         # Configuration supplies the action space. The decide phase uses its
         # default action space when this list is empty.

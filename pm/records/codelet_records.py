@@ -204,7 +204,7 @@ class CodeletRegistryState(BaseModel):
 
     Port of ``CodeletState``. The cycle state owns it and saves it with each
     cycle. The codelet definitions are data in
-    ``workflows/main_cognition/codelets.yaml`` and are not saved here. A
+    ``workflows/main_cognition/codelets_literal.yaml`` and are not saved here. A
     codelet without an entry has the default runtime state.
     """
 

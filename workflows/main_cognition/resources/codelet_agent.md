@@ -23,13 +23,14 @@ Work in this order:
 - Distinguish an observed event from a prior thought, fear, or prediction
   about it. Recalling the same interpretation gives it no extra support.
 - Write the recommendation that your mechanism's instructions ask for. Use
-  what you found. Express a strong concern vividly when it is present.
+  what you found. State the specific trigger and the strength of the reaction directly.
   A weak or absent cue can leave the mechanism quiet. Other mechanisms
   supply the balance.
 
 Return only one JSON object with these fields:
-- `recommendation`: the prose that the instructions ask for, in the third
-  person. Use one literal sentence if there is no cue for this mechanism.
+- `recommendation`: a short, literal third-person assessment. Describe the motive
+  behind possible speech without drafting a reply. Use one factual sentence if
+  there is no cue for this mechanism.
 - `evidence_ids`: an array of integer record IDs from the mind view or
   records you read with the memory tools. Copy only the numbers, without
   labels or quotation marks. An empty list is valid.

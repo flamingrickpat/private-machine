@@ -3,7 +3,7 @@
 Port of ``CodeletSignature``, ``CodeletRuntime``, ``ActivationFactors``, and
 ``CodeletRegistry`` from ``private-machine-head/pm/codelets/codelet.py``.
 
-- The definitions are data in ``codelets.yaml``. A definition holds the name,
+- The definitions are data in ``codelets_literal.yaml``. A definition holds the name,
   description, families, ``data_aquisation`` list, and prompt of one old
   codelet. Any other old definition can join without a code change.
 - The runtime state of each codelet lives in ``CycleState.codelets``
@@ -52,7 +52,7 @@ from workflows.main_cognition.needs_contract import SUPPLIES
 from workflows.main_cognition.schemas import ActivationScore, PathwayBoost
 
 #: The shipped definitions of the companion codelets.
-DEFAULT_DEFINITIONS = Path(__file__).resolve().parent / "codelets.yaml"
+DEFAULT_DEFINITIONS = Path(__file__).resolve().parent / "codelets_literal.yaml"
 
 
 class CodeletDefinition(BaseModel):

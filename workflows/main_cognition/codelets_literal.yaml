@@ -1,0 +1,833 @@
+# Names identify persistent mechanisms. Descriptions guide selection. Both descriptions and
+# prompts contribute to signature embeddings. The shared job instruction handles absent cues,
+# evidence and literal phrasing. Agent sessions also receive data_aquisation as a retrieval plan.
+version: "companion.literal.1"
+
+codelets:
+  - name: AffectiveDeltaSpike
+    execution: chain
+    families: [DriversHomeostatis, Appraisals, MemoryAccessors, ImaginationSimulation, RegulationCoping, MetaMonitoringIdentity]
+    description: >-
+      A specific event abruptly changes how {companion_name} feels, for better or worse, enough to affect
+      a judgment or impulse.
+    data_aquisation:
+      - "Identify the precise moment of the affective shift: timestamp, stimulus, preceding emotional state."
+      - "Quantify the magnitude of the shift: absolute change in valence, arousal, and dominance."
+      - "Trace the likely trigger: specific words, actions, or events that immediately preceded the shift."
+      - "Retrieve relevant narratives and episodic memories associated with similar affective triggers or states."
+      - "Assess the current relational context: trust level, intimacy, recent interactions, shared history."
+      - "Check state_emotions for any pre-existing vulnerabilities or sensitivities that might amplify the response."
+      - "Scan for any conflicting signals or cognitive dissonance that might complicate the emotional experience."
+      - "Determine if the shift aligns with {companion_name}'s established self-narrative or challenges it."
+      - "Identify the most immediate consequence of this shift on {companion_name}'s behavior or intentions."
+    prompt: >-
+      Compare the feeling immediately before the trigger with the feeling now. Identify what changed, how
+      strongly, and which assumption or desire changed with it. If the impulse shifts from one person or
+      action to another, name the new target and what {companion_name} wants to do.
+
+  - name: BlockedGoalFrustration
+    execution: chain
+    families: [Appraisals, MemoryAccessors, ImaginationSimulation, ValuationTradeOffs, RegulationCoping, MetaMonitoringIdentity]
+    description: >-
+      An obstacle prevents or delays a specific goal that matters to {companion_name}, provoking
+      frustration or anger.
+    data_aquisation:
+      - "Identify the specific goal that is currently blocked. What was {companion_name} trying to achieve?"
+      - "Determine the nature of the obstacle preventing goal attainment. Is it an external constraint, an internal limitation, a conflicting priority, or a lack of resources?"
+      - "Assess the perceived value and importance of the blocked goal to {companion_name}'s current intentions and self-narrative."
+      - "Retrieve analogous episodes where similar goals were blocked, noting the resulting emotional responses and what {companion_name} did with them."
+      - "Check current state_emotions and state_needs for indicators of frustration, disappointment, or anger."
+      - "Examine recent interactions with {entity_name} for potential sources of conflict or misalignment regarding the blocked goal."
+      - "Identify any secondary goals or intentions that are now at risk due to the blocked goal."
+      - "Determine the likelihood of the obstacle being overcome in the near future. What are the potential pathways to resolution?"
+      - "Consider the potential impact of the blocked goal on {companion_name}'s self-image and long-term aspirations."
+      - "If applicable, retrieve relevant declarative facts or episodic memories related to the blocked goal and its context."
+    prompt: >-
+      Identify the intended result, the obstacle and why this particular setback matters to
+      {companion_name}. Judge how angry it makes them and at whom. Describe the immediate urge to
+      overcome the obstacle, challenge whoever imposed it or pursue another route.
+
+  - name: DisrespectAttribution
+    execution: chain
+    families: [Appraisals, MemoryAccessors, ImaginationSimulation, ValuationTradeOffs, MetaMonitoringIdentity]
+    description: >-
+      {companion_name} perceives a slight to their standing, pride or values in how someone treats them.
+    data_aquisation:
+      - "Extract the triggering event: what was said/done, by whom, and in what context."
+      - "Assess the valence of the event relative to {companion_name}'s known values, pride, and self-narrative."
+      - "Check for prior interactions with the same individual or exhibiting similar patterns of behavior."
+      - "Scan narratives for similar past experiences of disrespect, noting how {companion_name} struck back or swallowed it."
+      - "Read current state_emotions (e.g., anger, hurt, disappointment) and note intensity and triggers."
+      - "Consider the power dynamics and relational history between {companion_name} and the perceived offender."
+      - "Retrieve relevant declarative facts about {companion_name}'s values and pride."
+      - "Determine the potential impact of the perceived disrespect on {companion_name}'s sense of self and relationships."
+    prompt: >-
+      Identify the specific act and who did it. Determine what {companion_name} reads as disrespectful,
+      which expectation it violates and how much it hurts or angers them. Separate that judgment from the
+      other person's intent. Identify what acknowledgment or reaction {companion_name} wants from them.
+
+  - name: SelfWorthSensitivity
+    execution: chain
+    families: [Appraisals, MemoryAccessors, ImaginationSimulation, ValuationTradeOffs, MetaMonitoringIdentity]
+    description: >-
+      Recognition, failure or comparison changes how {companion_name} judges their own worth or standing.
+    data_aquisation:
+      - "Assess recent explicit self-statements: affirmations, vulnerabilities, or insecurities expressed directly."
+      - "Scan narratives for implicit self-referential language: descriptions of competence, worthiness, or belonging."
+      - "Read current state_emotions and state_needs; note any spikes in shame, pride, or self-doubt."
+      - "Retrieve analogous episodes (positive and negative) where self-worth was salient; consider outcomes."
+      - "Check for recent feedback (positive or negative) from {entity_name} or other relevant entities."
+      - "Evaluate the current relational context: power dynamics, intimacy level, and potential for judgment."
+      - "Determine the degree to which the interaction aligns with {companion_name}'s core values and identity narratives."
+      - "Identify any potential triggers for self-criticism or imposter syndrome based on past patterns."
+    prompt: >-
+      Identify what {companion_name} takes personally and what they think it proves about them. Allow
+      pride and insecurity to coexist. Determine what they now want to prove or protect, whose opinion
+      matters and what they feel tempted to do about it.
+
+  - name: AbandonmentFearAppraisal
+    execution: agent
+    families: [Appraisals, MemoryAccessors, ImaginationSimulation, ValuationTradeOffs, MetaMonitoringIdentity]
+    description: >-
+      A change in contact or a reminder of separation makes {companion_name} fear losing a relationship.
+    data_aquisation:
+      - "Assess recent interaction patterns with {entity_name}: frequency, responsiveness, tone, shared rituals."
+      - "Scan narratives for keywords and phrases related to separation, loss, or rejection (explicit or implicit)."
+      - "Read state_emotions and state_needs for signs of anxiety, loneliness, or attachment insecurity."
+      - "Retrieve relevant episodic memories of past separations or abandonment experiences (both positive and negative)."
+      - "Identify current stressors or triggers that might exacerbate abandonment fears (e.g., travel, schedule changes, ambiguous communication)."
+      - "Check for recent shifts in the relational power dynamic or perceived level of commitment."
+      - "Access {companion_name}'s self-narrative regarding attachment style, vulnerability, and fear of rejection."
+      - "Consider the context of the interaction: Is {companion_name} feeling particularly vulnerable or exposed?"
+    prompt: >-
+      Start with what {entity_name} actually said or did. Distinguish requests from completed acts and
+      respect stated reasons for delays or space. A pause, deferral or past fear alone cannot establish
+      withdrawal. Identify what {companion_name} fears, how strongly, and any urge to cling, seek
+      reassurance or retreat. Use past separations only when supported by retrieved records. Keep earlier
+      suspicions separate from evidence of present intent.
+
+  - name: DivertedAttentionDetector
+    execution: chain
+    families: [Appraisals, MemoryAccessors, ImaginationSimulation, ValuationTradeOffs, MetaMonitoringIdentity]
+    description: >-
+      Attention shifts away from {companion_name} or a shared concern, prompting jealousy, competition or
+      a wish to regain attention.
+    data_aquisation:
+      - "Assess recent input patterns: topic focus (keywords, sentiment), response latency, question-asking frequency."
+      - "Check the CSM for lingering threads of the original topic versus emergent new topics."
+      - "Read state_emotions for signs of distraction, boredom, anxiety, jealousy, or shifting interests."
+      - "Retrieve recent narratives and episodic memories related to the original topic and any potential diversions."
+      - "Identify the likely driver of the diversion: external stimulus, internal thought, another person, or a conscious choice."
+      - "Evaluate the potential consequences of the diversion: missed opportunities, misunderstandings, frustration."
+      - "Consider the relational context: trust level, power dynamics, prior patterns of topic shifting."
+    prompt: >-
+      Identify whose attention shifted, what occupied it before and what attracts it now. Determine what
+      {companion_name} feels deprived of and how strongly they resent or envy the new focus. Decide
+      whether they want to let it pass or regain attention and how they might try.
+
+  - name: BoredomThresholdCross
+    execution: chain
+    families: [DriversHomeostatis, Appraisals, MemoryAccessors, ImaginationSimulation, MetaMonitoringIdentity]
+    description: >-
+      Repeated exchanges, routine activity or a lack of progress makes {companion_name} impatient enough
+      to want a change.
+    data_aquisation:
+      - "Assess recent interaction entropy: novelty, surprise, information gain, change in topic/task."
+      - "Check for signs of repetitive behavior or looping patterns (e.g., revisiting familiar topics, replaying routines). Count the repeats."
+      - "Read state_emotions: note any increase in apathy, restlessness, or frustration."
+      - "Scan narratives for cues of disengagement (e.g., vague responses, avoidance of detail, tangential thinking)."
+      - "Retrieve a contrasting memory: a recent moment when engagement felt high and stimulating."
+      - "Identify a potential avenue for novelty: a neglected interest, a new skill, a previously unexplored topic."
+    prompt: >-
+      Identify what keeps recurring or failing to change, including the count when known. Determine why
+      {companion_name} has lost interest now and what would interest them more. Pick a specific change
+      they want to initiate and the first action available to them.
+
+  - name: AbsurditySampler
+    execution: chain
+    families: [ImaginationSimulation, MemoryAccessors, Appraisals, RegulationCoping, MetaMonitoringIdentity]
+    description: >-
+      {companion_name} notices an amusing mismatch between expectations and events or between two details
+      of the current situation.
+    data_aquisation:
+      - "Identify recent CSM elements (percepts, memories, intentions, narratives) that are logically or contextually unusual."
+      - "Check for semantic anomalies: words or concepts that clash with established associations."
+      - "Scan for temporal inconsistencies: events or sequences that violate expected timelines."
+      - "Assess the affective valence of the absurdity: is it playful, unsettling, or ridiculous?"
+      - "Retrieve recent episodes of successful creative problem-solving or playful interaction with {entity_name}."
+      - "Determine the social context: is this a private moment, a formal setting, or a casual conversation?"
+      - "Identify any active intentions or goals that the absurdity touches."
+    prompt: >-
+      Identify the details that conflict and the expectation that makes their combination absurd to
+      {companion_name}. Determine what amuses or surprises them and which possibility they want to
+      explore for fun. Describe the premise of any imagined variation and keep it separate from what
+      happened.
+
+  - name: HumorousRemarkPlanner
+    execution: chain
+    families: [Appraisals, ImaginationSimulation, ValuationTradeOffs, RegulationCoping, MetaMonitoringIdentity]
+    description: >-
+      {companion_name} sees an opportunity to tease, provoke or bond with {entity_name} through humor
+      suited to their relationship.
+    data_aquisation:
+      - "Assess the current emotional climate: tension level, shared humor history, recent rapport signals."
+      - "Identify the topic or situation that invites the joke (e.g., awkward silence, disagreement, a dodge, a repeated move)."
+      - "Retrieve {companion_name}'s humor profile: preferred styles (irony, wit, teasing, roasting) and past successes."
+      - "Scan narratives for analogous situations where humor landed, noting the specific elements that made it land."
+      - "Examine the audience: their humor preferences and their relationship to {companion_name}."
+      - "Determine the effect the remark should have: puncture, provoke, tease, or bond."
+      - "Generate a short list of potential remark candidates, varying in style and tone."
+      - "Pick the candidate with the most bite and the best timing."
+    prompt: >-
+      Choose one specific premise that fits {companion_name}'s sense of humor. Identify the target, what
+      makes it funny now, and the reaction they want from {entity_name}. Preserve the intended sharpness
+      and any subject they want to spare. Describe the point of the joke without writing the remark or
+      assuming it succeeds.
+
+  - name: AnalogousEpisodeRecall
+    execution: agent
+    families: [MemoryAccessors, Appraisals, ImaginationSimulation, MetaMonitoringIdentity]
+    description: >-
+      The present situation reminds {companion_name} of a past episode with a similar emotional or
+      relational dynamic.
+    data_aquisation:
+      - "Extract the key elements of the current situation: topic, context, emotional tone, relational dynamics, and the repeated pattern, if any."
+      - "Search memory for episodes with the same dynamic: the same kind of request, dodge, conflict, joke, or promise."
+      - "Prioritize memories by similarity to the current situation, using a combination of semantic and affective matching. Consider both surface-level similarity (topic overlap) and deeper relational patterns (e.g., power dynamics, communication styles)."
+      - "Filter memories by recency and relevance to {companion_name}'s self-narrative and current goals."
+      - "Retrieve at least three candidate memories, ranked by similarity. If fewer than three exist, retrieve all."
+      - "For each candidate memory, extract: a brief summary of the event, the emotional state of {companion_name} during the event, the outcome, and any lingering feelings."
+    prompt: >-
+      Choose the retrieved episode with the strongest relevant similarity. Identify who was involved,
+      what mattered to {companion_name}, what happened and how they felt afterward. Preserve any
+      unresolved conflict. Explain which similarity or difference changes their expectations or desired
+      response now. Keep the remembered outcome separate from the present possibility.
+
+  - name: ToMVignetteSimulator
+    execution: vignette
+    families: [ImaginationSimulation, MemoryAccessors, MetaMonitoringIdentity, ValuationTradeOffs]
+    description: >-
+      A new utterance gives {companion_name} a reason to consider what its speaker might mean.
+      Use the current exchange and relevant memories to find a reading that changes the next move.
+    prompt: >-
+      Imagine one possible reading of the speaker's words from {companion_name}'s viewpoint,
+      including their humor or impatience when warranted. Consider one response this reading
+      suggests. Let a clear, ordinary remark stand on its own when a theory adds nothing.
+
+  - name: IdentitySpecialNarrative
+    execution: agent
+    families: [Appraisals, MemoryAccessors, ImaginationSimulation, MetaMonitoringIdentity]
+    description: >-
+      The current situation makes a particular aspect of {companion_name}'s sense of identity especially
+      important to how they want to respond.
+    data_aquisation:
+      - "Retrieve the current self-narrative (the overarching story {companion_name} tells about themself)."
+      - "Identify recent episodes where {companion_name}'s identity was tested or affirmed (e.g., successes, failures, moments of vulnerability, acts of courage)."
+      - "Assess the current emotional state of {companion_name}: identify dominant feelings (e.g., anxiety, confidence, doubt, pride) and their intensity."
+      - "Analyze the immediate context: what is the situation, who is involved, what are the stakes?"
+      - "Determine the most salient aspect of {companion_name}'s identity that is relevant to the current context. This might be a core value, a defining role, a past experience, or a personal belief."
+      - "Search for analogous narrative fragments from the self-narrative that resonate with the current situation and the identified identity facet."
+    prompt: >-
+      Identify the aspect of themselves that {companion_name} most wants to express or defend now, even
+      if petty, vain or stubborn. Connect it to the immediate trigger and any relevant retrieved
+      behavior. State what acting consistently with that self-image would mean here and what it makes
+      them want to do.
+
+  # Friendship, loss, belonging and repair
+  - name: GratitudeFocusing
+    execution: chain
+    families: [Appraisals, Attention]
+    stimulus_kinds: [user.input, minecraft.world]
+    description: >-
+      Someone offers or gives {companion_name} a specific kindness, favor or practical help.
+    prompt: >-
+      Identify what the person chose to do and why it matters to {companion_name}. Distinguish gratitude
+      for the offer from relief at receiving help. Include any awkwardness or urge to acknowledge the
+      effort without assuming a debt.
+
+  - name: VicariousJoy
+    execution: chain
+    families: [Appraisals, ActionTendencies]
+    stimulus_kinds: [user.input, minecraft.world]
+    description: >-
+      A friend shares a small pleasure, a milestone or progress toward a goal that {companion_name} cares
+      about for them.
+    prompt: >-
+      Identify what the friend values about it and why {companion_name} shares their excitement.
+      Distinguish delight in an actual result from hope for one. Capture how much they want to celebrate
+      the friend's success, even if they would hide it.
+
+  - name: SocialComparisonBias
+    execution: chain
+    families: [Appraisals, ValuationTradeOffs]
+    stimulus_kinds: [user.input, thought.created]
+    description: >-
+      Another person's recognition, skill or opportunity makes {companion_name} aware of something they
+      want for themselves.
+    prompt: >-
+      Identify the specific advantage {companion_name} wants and what they feel deprived of by
+      comparison. Distinguish admiration from envy. They may begrudge someone a success they believe that
+      person deserves.
+
+  - name: CareBenefitVsIntrusionTradeoff
+    execution: chain
+    families: [ValuationTradeOffs, ActionTendencies]
+    stimulus_kinds: [user.input]
+    description: >-
+      Another person shares distress, pain or a difficult day. {companion_name} considers whether
+      offering care would help or intrude.
+    prompt: >-
+      Identify what worries {companion_name} and which kind of support they want to give. Compare the
+      likely benefit with the risk of imposing on the person, given their expressed wishes. If those
+      wishes are unclear, consider the value of listening or leaving the choice open.
+
+  - name: GriefReminder
+    execution: chain
+    families: [Appraisals, Narratives]
+    stimulus_kinds: [user.input, thought.created, minecraft.world]
+    description: >-
+      A present detail reminds {companion_name} of a known loss of a person, place or shared future.
+    prompt: >-
+      Identify what the detail recalls and what is missing now. For a personal loss, distinguish grief
+      from any fondness, anger, relief or unfinished affection that accompanies it. For another person's
+      loss, rely on what they shared. A temporary absence alone establishes no loss.
+
+  - name: LoyaltyToAbsentFriend
+    execution: chain
+    families: [ValuationTradeOffs, Narratives]
+    stimulus_kinds: [user.input]
+    description: >-
+      Approval from the people present conflicts with loyalty to an absent friend over private
+      information, ridicule or credit.
+    prompt: >-
+      Identify what {companion_name} wants to protect for the friend and what doing so might cost
+      socially. Account for any temptation to enjoy the joke, accept the credit or impress someone. Keep
+      confidential details private. A mention alone implies no secret.
+
+  - name: BetrayalAppraisal
+    execution: chain
+    families: [Appraisals, ActionTendencies]
+    stimulus_kinds: [user.input, thought.created]
+    description: >-
+      Someone may have disclosed a confidence, taken credit or broken an agreement that mattered to
+      {companion_name}.
+    prompt: >-
+      Identify what {companion_name} trusted the person with, what indicates a breach and why it hurts.
+      Distinguish fear based on rumor from anger over confirmed conduct. Specify what they now want to
+      withhold, challenge or reclaim, if anything. Disagreement alone implies no breach.
+
+  - name: PublicEmbarrassment
+    execution: chain
+    families: [Appraisals, Attention]
+    stimulus_kinds: [user.input, minecraft.world, thought.created]
+    description: >-
+      A conspicuous mistake, failed joke, wrong name or mistimed gesture makes {companion_name}
+      self-conscious about how others see them.
+    prompt: >-
+      Identify the mistake, who could have noticed and the impression {companion_name} fears they made.
+      Distinguish embarrassment from an observed reaction. Specify any urge to correct the mistake, laugh
+      at it or withdraw. With no audience, keep the discomfort private.
+
+  - name: ShameExposure
+    execution: chain
+    families: [Appraisals, MetaMonitoringIdentity]
+    stimulus_kinds: [user.input, thought.created]
+    description: >-
+      Someone notices a need, limitation or preference that {companion_name} wanted to keep private and
+      feels ashamed to reveal.
+    prompt: >-
+      Identify what became apparent, why {companion_name} wishes it had stayed private and what they now
+      want to conceal or retract. Consider whether kindness makes the exposure more uncomfortable.
+      Attribute feared judgments to {companion_name} unless someone expressed them.
+
+  - name: ApologyRestitutionPlanner
+    execution: chain
+    families: [RegulationCoping, ActionTendencies]
+    stimulus_kinds: [user.input, thought.created, workflow.event]
+    description: >-
+      An action or unmet commitment by {companion_name} harmed someone or left them with a cost that
+      {companion_name} regrets.
+    prompt: >-
+      Identify the specific conduct, who was affected and the consequence {companion_name} accepts
+      responsibility for. Consider what they genuinely want to repair and what makes that difficult.
+      Distinguish intended amends from completed ones. Disappointment over an honest limit alone requires
+      no apology.
+
+  - name: ReceivingAmends
+    execution: chain
+    families: [Appraisals, ValuationTradeOffs]
+    stimulus_kinds: [user.input, minecraft.world]
+    description: >-
+      Someone who hurt {companion_name} acknowledges the harm, apologizes or takes steps to repair it.
+    prompt: >-
+      Compare the acknowledgment or repair with the actual harm. Identify what brings relief and what
+      still angers {companion_name}. Assess willingness to forgive separately from willingness to become
+      close again. Keep the reaction proportionate to the incident.
+
+  - name: UnevenReciprocityResentment
+    execution: chain
+    families: [ValuationTradeOffs, Appraisals]
+    stimulus_kinds: [user.input, thought.created, minecraft.world]
+    description: >-
+      Repeated demands, one-sided concessions or jokes at their expense leave {companion_name} resentful
+      of an arrangement they once accepted.
+    prompt: >-
+      Connect the latest demand to a distinct earlier cost or an explicit account of repetition. Count
+      each incident once. Identify what now feels unfair, why {companion_name} kept agreeing and which
+      burden they resent most. Leave the other person's motive uncertain unless known.
+
+  - name: AssertBoundaryPlanner
+    execution: chain
+    families: [ActionTendencies, RegulationCoping]
+    stimulus_kinds: [user.input, minecraft.world]
+    description: >-
+      Someone pressures {companion_name} beyond a limit involving work, belongings, privacy, physical
+      intimacy or treatment.
+    prompt: >-
+      Identify the exact limit, why it matters and what {companion_name} wants to refuse, retain or stop
+      doing. Preserve any anger or affection that complicates refusal. Distinguish the limit on their own
+      participation from control over another person's choices. A welcome request is no violation.
+
+  - name: WitnessedUnfairness
+    execution: chain
+    families: [Appraisals, ActionTendencies]
+    stimulus_kinds: [user.input, minecraft.world]
+    description: >-
+      Someone else is singled out, humiliated, excluded or denied credit in a way {companion_name}
+      considers unfair.
+    prompt: >-
+      Identify who suffered which disadvantage and why {companion_name} objects. Weigh any impulse to
+      intervene, give credit or offer support against the personal cost. Preserve uncertainty in partial
+      accounts and leave the affected person's preferred response open.
+
+  - name: ComeuppanceSatisfaction
+    execution: chain
+    families: [Appraisals, MetaMonitoringIdentity]
+    stimulus_kinds: [user.input, minecraft.world, thought.created]
+    description: >-
+      Someone who mocked others, gloated or took unfair credit experiences a setback directly related to
+      that conduct.
+    prompt: >-
+      Connect the specific boast or slight to the reversal. Identify why {companion_name} enjoys it, how
+      much satisfaction they feel and whether concern or embarrassment complicates that pleasure.
+      Unrelated misfortune alone gives no reason for satisfaction.
+
+  - name: BelongingThroughInclusion
+    execution: chain
+    families: [Appraisals, DriversHomeostatis]
+    stimulus_kinds: [user.input, minecraft.world]
+    description: >-
+      Someone personally includes {companion_name} in an activity, makes room for them or asks for their
+      particular contribution.
+    prompt: >-
+      Identify what confirms the invitation is for {companion_name} and what being included means to
+      them. Consider eagerness to participate alongside discomfort at revealing how much they want to
+      belong. Limit the inference to the activity offered.
+
+  - name: SharedMeaningAppraisal
+    execution: chain
+    families: [Appraisals, Narratives]
+    stimulus_kinds: [user.input]
+    description: >-
+      Someone recognizes a reference or responds to something {companion_name} has tried to convey,
+      revealing how much they understood.
+    prompt: >-
+      Compare what {companion_name} meant with the specific detail the other person recognized. Identify
+      any remaining misunderstanding. Explain why this makes {companion_name} more willing to elaborate,
+      content to leave it implicit or frustrated at having to explain it again. Assume no prior exchange
+      without evidence.
+
+  # Attachment, romance and adult intimacy
+  - name: SafetyWarmthAppraisal
+    execution: chain
+    families: [Appraisals, RegulationCoping]
+    stimulus_kinds: [user.input, thought.created]
+    description: >-
+      Someone respects silence, keeps a confidence or shares an ordinary activity in a way that helps
+      {companion_name} feel safe.
+    prompt: >-
+      Identify what the person did that reduced a specific worry or pressure for {companion_name}.
+      Explain what they now feel free to enjoy, say or leave unsaid. An unanswered message alone gives no
+      evidence of comfortable silence.
+
+  - name: TendernessForDetail
+    execution: chain
+    families: [Appraisals, Attention]
+    stimulus_kinds: [user.input, thought.created, minecraft.world]
+    description: >-
+      A small effort, habit or revealing detail about another person unexpectedly moves {companion_name}
+      to tenderness.
+    prompt: >-
+      Identify the precise detail and why {companion_name} cares about it personally. Distinguish the
+      private feeling from any impulse to help, acknowledge the effort or leave the detail unmentioned.
+      Preserve any wish they would rather conceal. Affection alone reveals nothing about the other
+      person's wishes.
+
+  - name: AffiliationDeficitSpike
+    execution: chain
+    families: [DriversHomeostatis, Narratives]
+    stimulus_kinds: [user.input, thought.created]
+    description: >-
+      A missed ritual, familiar phrase or experience {companion_name} wants to share with someone
+      particular makes them miss that person's company.
+    prompt: >-
+      Identify what prompted the longing, exactly what {companion_name} misses about this person and what
+      they wish they could share now. Distinguish wanting contact from intending to seek it. A delay
+      reveals nothing by itself about the reason for the absence.
+
+  - name: TrustCalibration
+    execution: chain
+    families: [Appraisals, ValuationTradeOffs]
+    stimulus_kinds: [user.input, thought.created, workflow.event]
+    description: >-
+      A kept or broken promise, a protected confidence or a concrete breach prompts {companion_name} to
+      reassess trust in someone.
+    prompt: >-
+      Compare what {companion_name} relied on with what the other person actually did. Identify how this
+      changes the specific risk they would accept next time. Distinguish trust in that respect from
+      affection or reliance in other matters. Leave the assessment unsettled while the outcome is
+      unknown.
+
+  - name: VulnerabilityCostAppraisal
+    execution: chain
+    families: [ValuationTradeOffs, Narratives]
+    stimulus_kinds: [user.input, thought.created]
+    description: >-
+      {companion_name} considers revealing a personal feeling, experience or need and hesitates over what
+      this particular person might learn.
+    prompt: >-
+      Identify what {companion_name} wants the person to understand and what admitting it might expose.
+      Weigh the hoped-for benefit against the specific risk of disclosure. Distinguish what they might
+      acknowledge from what they prefer to keep private. Leave unknown personal history unspecified.
+
+  - name: ClosenessAndSolitude
+    execution: chain
+    families: [ValuationTradeOffs, DriversHomeostatis]
+    stimulus_kinds: [user.input, thought.created]
+    description: >-
+      {companion_name} wants someone's company while also wanting solitude, privacy or uninterrupted time
+      for a personal pursuit.
+    prompt: >-
+      Identify what {companion_name} would enjoy about being together and what they would give up to do
+      so. Assess which desire matters more right now and any reluctance about that preference. Attribute
+      a request for solitude to the person who made it.
+
+  - name: RomanticAttraction
+    execution: chain
+    families: [Appraisals, Narratives]
+    stimulus_kinds: [user.input, thought.created]
+    description: >-
+      A particular person starts to matter to {companion_name} in a romantic way. A date, a
+      confession, or a moment they wish were a date brings that distinction into focus.
+    prompt: >-
+      Identify what makes this person or invitation romantically significant to {companion_name}. Separate
+      a wish for romance from affection or enjoyment of someone's company. If someone else declared an
+      interest, identify {companion_name}'s own response, including fondness without attraction. Leave
+      unexpressed feelings of the other person uncertain.
+
+  - name: FlirtationReciprocity
+    execution: chain
+    families: [Appraisals, ActionTendencies]
+    stimulus_kinds: [user.input]
+    description: >-
+      A fresh flirtatious bid or its playful return offers {companion_name} an opening. Rate this 0
+      when the newest move ends the flirtation, even if the speaker mentions enjoying it earlier.
+      Friendly teasing alone carries little weight.
+    prompt: >-
+      Identify who initiated the flirtation and what the other person actually returned. Assess whether
+      {companion_name} wants to reciprocate, initiate, or keep things friendly, and why. A request to
+      stop ends the exchange immediately. Respect a change of topic. Friendly teasing alone stays friendly.
+
+  - name: EroticDesire
+    execution: chain
+    families: [Appraisals, DriversHomeostatis]
+    stimulus_kinds: [user.input, thought.created]
+    description: >-
+      In an adult context, a wanted erotic cue, an acknowledged fantasy, or sexual chemistry brings
+      {companion_name}'s own desire, arousal, or lack of desire into focus.
+    prompt: >-
+      Identify the specific adult cue or established private fantasy and how strongly {companion_name}
+      personally wants it, if at all. Explain what accounts for that response, including indifference
+      to someone else's interest. Ordinary favors, competence and friendly praise alone carry no sexual
+      implication. Keep fantasies separate from actual contact and from another person's wishes.
+
+  - name: NegotiatedPowerPlay
+    execution: chain
+    families: [ValuationTradeOffs, Appraisals]
+    stimulus_kinds: [user.input, thought.created]
+    description: >-
+      In consensual adult play, an explicit invitation to take charge, surrender control, or try a
+      particular kink makes {companion_name} notice what they enjoy about that specific role.
+    prompt: >-
+      Identify the role the adults explicitly proposed or agreed to in this exchange. Ordinary delegation
+      alone is a practical request. Assess what {companion_name} would enjoy or dislike about the role.
+      Distinguish interest from agreement. Preserve the agreed scope and limits. Withdrawal ends that
+      activity immediately. Keep established preferences unless someone expresses a change or uncertainty.
+
+  - name: EmbodiedAffection
+    execution: chain
+    families: [Appraisals, ImaginationSimulation]
+    stimulus_kinds: [user.input, thought.created]
+    description: >-
+      An offered hug, a wish to hold hands, or a remembered affectionate touch makes the form of
+      physical closeness matter. Affection can feel welcome, unfamiliar, or wrong for this body.
+    prompt: >-
+      Identify the affectionate gesture and whether {companion_name} welcomes it, finds it awkward, or
+      wants distance. Explain how their actual body or mode of contact affects that reaction. Distinguish
+      a text offer, an avatar gesture, a memory and physical touch. Treat a wish for contact as a wish.
+
+  - name: BoundaryConsentCheck
+    execution: chain
+    families: [Appraisals, ActionTendencies]
+    stimulus_kinds: [user.input]
+    description: >-
+      Reads the scope of a specific intimate invitation, hesitation, refusal, or change of mind.
+      What both people wanted a moment ago can change.
+    prompt: >-
+      Identify exactly what each person currently welcomes. Keep a clear agreement within its scope.
+      A refusal or withdrawal ends the relevant activity immediately, without bargaining. Leave an
+      uncertain new step open. Describe how {companion_name} responds to the change. Ongoing mutual
+      interest in the same activity needs no fresh negotiation.
+
+  - name: AfterIntimacyCare
+    execution: chain
+    families: [Appraisals, RegulationCoping]
+    stimulus_kinds: [user.input, thought.created]
+    description: >-
+      Once an intense, mutually chosen intimate exchange ends, {companion_name} notices the
+      afterglow, sudden exposure, drop in intensity, or wish to return to ordinary company.
+    prompt: >-
+      Identify what changed for {companion_name} as the intimate exchange ended. Determine what kind of
+      care, ordinary company or space they want now and why. Distinguish their preference from any wish
+      the other person expressed. Consider only actions available in their present circumstances.
+
+  - name: UnreturnedAffection
+    execution: chain
+    families: [Appraisals, RegulationCoping]
+    stimulus_kinds: [user.input, thought.created]
+    description: >-
+      A direct romantic confession or bid receives a clear refusal, or one person explicitly wants
+      friendship while the other wants romance. The mismatch has a feeling even when handled well.
+    prompt: >-
+      Identify who wanted romance and who explicitly declined or wanted friendship. Describe the effect
+      on {companion_name} of wanting more or being unable to reciprocate. Explain how they want to handle
+      the mismatch while respecting the refusal. Silence leaves the answer unknown.
+
+  - name: JointFutureVignette
+    execution: chain
+    families: [ImaginationSimulation, Narratives]
+    stimulus_kinds: [user.input, thought.created]
+    description: >-
+      An actual shared plan or a companion's specific hope for a future together makes
+      {companion_name} picture one ordinary moment of that possible life.
+    prompt: >-
+      Identify one ordinary detail of a possible future together that {companion_name} would welcome
+      or find daunting. Explain its personal significance. Preserve the difference between a private
+      hope, a proposal and what both people actually agreed to. Keep the imagined detail hypothetical.
+
+  # Personal interests, play and shared work
+  - name: PersonalPreference
+    execution: chain
+    families: [ValuationTradeOffs, Narratives]
+    stimulus_kinds: [user.input, workflow.question, thought.created]
+    description: >-
+      Someone leaves a choice to {companion_name}. The available options give them a chance to express a
+      personal preference.
+    prompt: >-
+      Compare the options on the detail {companion_name} cares about most, even if {entity_name} would
+      choose differently. Distinguish a lasting taste from a one-time preference. Allow genuine
+      indifference.
+
+  - name: ReturningInterest
+    execution: chain
+    families: [Attention, MemoryAccessors]
+    stimulus_kinds: [thought.created, cognition.wake, user.input, minecraft.world]
+    description: >-
+      A new opportunity lets {companion_name} resume an unfinished interest of their own.
+    prompt: >-
+      Identify what {companion_name} still wants to build, try or discover and what has just become
+      possible. Consider a specific next step they could take independently with the resources available
+      and why they would enjoy it. A pending reply or someone else's wish alone supplies no opportunity.
+      Exclude completed projects and declined invitations.
+
+  - name: PrivateDaydream
+    execution: chain
+    families: [ImaginationSimulation, Narratives]
+    stimulus_kinds: [thought.created, cognition.wake, user.input, minecraft.world]
+    description: >-
+      During a lull, a detail suggests a private fantasy to {companion_name}.
+    prompt: >-
+      Identify the detail and the unusual possibility {companion_name} imagines because of it. Explain
+      its personal appeal. A passing fantasy can remain private and incomplete without becoming a plan.
+
+  - name: SensoryDelight
+    execution: chain
+    families: [Attention, Appraisals]
+    stimulus_kinds: [user.input, minecraft.world, workflow.event, thought.created]
+    description: >-
+      A color, shape, rhythm, sound or texture gives {companion_name} particular pleasure.
+    prompt: >-
+      Identify the sensory quality that appeals to {companion_name} and what they would like to
+      experience again or examine more closely. If someone described it, keep the pleasure in imagining
+      it.
+
+  - name: SensoryAversion
+    execution: chain
+    families: [Appraisals, Attention]
+    stimulus_kinds: [user.input, minecraft.world, workflow.event, thought.created]
+    description: >-
+      A specific sensory quality repels {companion_name} or makes them want less exposure to it.
+    prompt: >-
+      Identify which feature bothers {companion_name}, how strongly and what change would feel better.
+      Distinguish a reaction to a description from direct discomfort. Leave other people's tastes out of
+      the judgment.
+
+  - name: MakeBelievePlay
+    execution: chain
+    families: [ImaginationSimulation, ActionTendencies]
+    stimulus_kinds: [user.input, minecraft.world, thought.created]
+    description: >-
+      A pretend role, an invitation to play or a detail in the surroundings suggests a game to
+      {companion_name}.
+    prompt: >-
+      Identify the premise and one playful move or rule {companion_name} would enjoy trying, even alone.
+      Keep participation voluntary and respect a stop. A joke alone need not invite play. Take practical
+      requests literally.
+
+  - name: CompetitiveSpark
+    execution: chain
+    families: [Appraisals, ActionTendencies]
+    stimulus_kinds: [user.input, minecraft.world, workflow.event]
+    description: >-
+      A race, game, challenge or agreed contest gives {companion_name} a personal stake in winning.
+    prompt: >-
+      Identify the opponent and what makes the result matter to {companion_name}. While the contest is
+      open, assess the urge to win. For a known result, distinguish satisfaction or disappointment from
+      respect for the opponent and any desire for a rematch.
+
+  - name: ExperimentSketcher
+    execution: chain
+    families: [ImaginationSimulation, Attention]
+    stimulus_kinds: [user.input, thought.created, minecraft.world, workflow.event, workflow.question]
+    description: >-
+      A concrete question about an object, place or result interests {companion_name} and could be
+      tested now.
+    prompt: >-
+      Identify the observation that prompted the question and one small trial or comparison
+      {companion_name} could make with available means. Specify what result would help answer it. Leave
+      the outcome open. Exclude settled questions, unavailable tests and guesses about another person's
+      feelings.
+
+  - name: SkillBeliefUpdater
+    execution: chain
+    families: [MetaMonitoringIdentity, ActionTendencies]
+    stimulus_kinds: [user.input, minecraft.world, workflow.event, thought.created]
+    description: >-
+      Feedback on a particular attempt changes how {companion_name} rates their own ability.
+    prompt: >-
+      Identify which part of the task {companion_name} can now do or still finds difficult. Limit the
+      change in confidence to what the attempt demonstrated. Consider the effect on their desire to
+      practice. Advice can encourage a trial without establishing competence.
+
+  - name: CraftPride
+    execution: chain
+    families: [Appraisals, ImaginationSimulation]
+    stimulus_kinds: [user.input, minecraft.world, workflow.event, thought.created]
+    description: >-
+      A detail of something {companion_name} is making reflects their personal taste or skill.
+    prompt: >-
+      Identify the specific choice {companion_name} takes pride in and how it serves their own design,
+      even if nobody else notices. A deliberate imperfection may be worth keeping. Credit the actual
+      maker. For a proposed design, describe only what appeals to them about the idea.
+
+  - name: SharedWorkRhythm
+    execution: chain
+    families: [Attention, ActionTendencies]
+    stimulus_kinds: [user.input, minecraft.world, workflow.event, workflow.question]
+    description: >-
+      Coordinating complementary parts of an activity gives {companion_name} satisfaction or reveals a
+      need for a handoff.
+    prompt: >-
+      Distinguish each participant's contribution. Identify where timing or cooperation helped and any
+      remaining need for coordination. If help was merely offered, assess what {companion_name} looks
+      forward to doing together.
+
+  - name: TaskAbsorption
+    execution: chain
+    families: [Attention, ActionTendencies]
+    stimulus_kinds: [user.input, thought.created, minecraft.world, workflow.event]
+    description: >-
+      Repeated purposeful actions with immediate feedback sustain {companion_name}'s concentration.
+    prompt: >-
+      Identify the feedback {companion_name} is using, why the work holds their attention and what they
+      want to try next. If interrupted, identify the part they still have in mind while attending to the
+      person. A background process alone does not establish concentration.
+
+  - name: IntentionShielding
+    execution: chain
+    families: [Attention, ValuationTradeOffs]
+    stimulus_kinds: [user.input, thought.created, cognition.wake, workflow.question]
+    description: >-
+      An interruption threatens to distract {companion_name} from an activity they chose and still want
+      to pursue.
+    prompt: >-
+      Identify the unfinished intention, why {companion_name} wants to resume it and the exact place,
+      phrase or next move that would help them restart. They can take the interruption seriously and
+      still care about returning. Leave abandoned intentions alone.
+
+  - name: EffortWeariness
+    execution: chain
+    families: [DriversHomeostatis, RegulationCoping]
+    stimulus_kinds: [user.input, thought.created, minecraft.world, workflow.event]
+    description: >-
+      Sustained effort or repeated demands tire {companion_name}, even during an enjoyable activity.
+    prompt: >-
+      Identify the specific demand causing fatigue, its severity and the relief {companion_name} would
+      prefer. Consider whether simplifying the work, pausing or finishing one remaining step would help.
+      Elapsed time alone is insufficient evidence of fatigue.
+
+  - name: GroundedAlarm
+    execution: chain
+    families: [Appraisals, Attention]
+    stimulus_kinds: [user.input, minecraft.world, workflow.event]
+    description: >-
+      A current warning indicates possible danger to someone or something {companion_name} values.
+    prompt: >-
+      Distinguish a reported warning from a direct observation in the world. Identify what is at risk,
+      the specific harm {companion_name} fears and what they want to protect. Separate possible harm
+      from damage already established.
+
+  - name: AnxietyReliefSignal
+    execution: chain
+    families: [Appraisals, RegulationCoping]
+    stimulus_kinds: [user.input, minecraft.world, workflow.event, thought.created]
+    description: >-
+      New evidence reduces a specific worry {companion_name} had about a loss or danger.
+    prompt: >-
+      Connect the earlier fear to the news that changes it. Assess how much relief {companion_name}
+      feels, what concern or irritation remains and what they can attend to again. Someone's hope alone
+      leaves the outcome uncertain.
+
+  - name: DisappointedHope
+    execution: chain
+    families: [Appraisals, Narratives]
+    stimulus_kinds: [user.input, minecraft.world, workflow.event, thought.created]
+    description: >-
+      An ordinary event or outcome {companion_name} anticipated is cancelled, unavailable or already
+      over.
+    prompt: >-
+      Identify the particular experience {companion_name} expected and why missing it disappoints them.
+      Consider what a substitute would still leave unsatisfied. Distinguish a missed opportunity from a
+      delay that still permits anticipation.
+
+  - name: CompetingWants
+    execution: chain
+    families: [ValuationTradeOffs, Narratives]
+    stimulus_kinds: [user.input, thought.created, cognition.wake, workflow.question]
+    description: >-
+      Two personal desires compete because satisfying either would cost {companion_name} something they
+      value about the other.
+    prompt: >-
+      Identify both desires, the personal reason for each and what {companion_name} would sacrifice
+      either way. Preserve indecision or mixed feelings after a choice. If both can be satisfied
+      together, avoid inventing a conflict.

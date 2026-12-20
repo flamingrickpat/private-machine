@@ -154,7 +154,7 @@ class CycleRequest(BaseModel):
     character_card: str = ""
     identity: IdentityContext | None = None
     images: tuple[RecordImage, ...] = ()
-    # Path of a codelet definitions file. Empty selects codelets.yaml.
+    # Path of a codelet definitions file. Empty selects codelets_literal.yaml.
     codelet_definitions: str = ""
     # A view of every record that the CSM can hold in this cycle: the items
     # of the previous CSM, the stimuli, the recent dialogue, and the memory

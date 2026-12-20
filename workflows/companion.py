@@ -517,7 +517,7 @@ def build_app(
     Ordinary world changes use the separate poll and silence intervals.
     ``world_poll_seconds=None`` disables that source. Polling never chooses work.
     ``codelet_definitions`` names a codelet definitions file for real
-    cognition; ``None`` uses ``workflows/main_cognition/codelets.yaml``.
+    cognition; ``None`` uses ``workflows/main_cognition/codelets_literal.yaml``.
     ``cognitive_control_config`` supplies wait, focus, mental-session, and
     private-episode limits. A one-second scheduler checks waits without inference.
     ``None`` reads the ``cognitive_control`` section of the model configuration,

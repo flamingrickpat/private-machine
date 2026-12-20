@@ -52,7 +52,9 @@ So an emotion that the current event caused can already activate a codelet.
 
 ## Definitions
 
-The definitions are data in `workflows/main_cognition/codelets.yaml`.
+The default definitions live in `workflows/main_cognition/codelets_literal.yaml`.
+An explicit `codelet_definitions` path selects another catalog, including the narrative definitions
+in `workflows/main_cognition/codelets.yaml`. The shared instruction applies to either catalog.
 [`load_definitions`][workflows.main_cognition.codelet_registry.load_definitions] validates the file into [`CodeletDefinition`][workflows.main_cognition.codelet_registry.CodeletDefinition] models.
 An unknown field or a duplicate name stops the cycle.
 
@@ -63,7 +65,7 @@ An unknown field or a duplicate name stops the cycle.
 | `families` | The old `CodeletFamily` values. They select the percept types and the state match. |
 | `data_aquisation` | The old retrieval list. An agent codelet reads it as its retrieval plan. |
 | `prompt` | The instruction of the codelet. |
-| `execution` | `chain` or `agent`. An omitted value means `agent` when `MemoryAccessors` is the first family. |
+| `execution` | `chain`, `agent` or `vignette`. An omitted value means `agent` when `MemoryAccessors` is the first family. |
 | `stimulus_kinds` | Stimulus kinds that match. An empty list matches every stimulus. |
 
 Texts use the placeholders `{companion_name}` and `{entity_name}`.
@@ -85,9 +87,9 @@ Only an agent uses the separate retrieval plan.
 | `DivertedAttentionDetector` | Jealousy and loss of attention | chain |
 | `BoredomThresholdCross` | Repetition and impatience | chain |
 | `AbsurditySampler` | Funny incongruity | chain |
-| `HumorousRemarkPlanner` | A concrete joke, tease, or jab | chain |
+| `HumorousRemarkPlanner` | Premise, target and social purpose of a joke | chain |
 | `AnalogousEpisodeRecall` | Past episodes of the same dynamic | agent |
-| `ToMVignetteSimulator` | What the other character wants or hides | agent |
+| `ToMVignetteSimulator` | A possible interpretation of the other character's words | vignette |
 | `IdentitySpecialNarrative` | The self narrative facet that fits now | agent |
 
 ### What the other concerns add
@@ -114,7 +116,7 @@ Pleasure at a rival's setback can be petty. Grief can arrive with relief. Attent
 
 A codelet can run on a poor match. For example, a partner might ask the companion to take the lead at a soundcheck.
 A shared closing instruction lets the codelet return a plain observation when the cue is absent.
-The conversion prompt asks for one percept with zero salience and valence in that case.
+The conversion prompt asks for a quiet decision without percepts when the observation only reports the scene.
 The cycle still records the run. Its name alone supplies no evidence that the character felt anything.
 
 ## Registry state and activation
@@ -191,17 +193,19 @@ When the view adds an image at the prompt limit, an older image in the story bec
 The codelets read the shards as the previous cycle left them, with the new tails.
 Memories reach a codelet through its CSM view, not through the prefix.
 The codelet's CSM view and its instruction come last.
-The prefix texts are in `workflows/main_cognition/phases/prompts/story.yaml`. The codelet texts are in `codelets.yaml` beside it.
+The prefix texts are in `workflows/main_cognition/phases/prompts/story.yaml`. The shared view, job and selector templates are in `codelets.yaml` beside it.
 
 ## Execution modes
 
 ### Chain
 
-A `chain` codelet makes two calls, as the old `AgentSimpleCodelet` did:
+A `chain` codelet separates the private reaction from the words the companion might say.
+For example, a humor planner can identify the target of a tease and the sensitive subject to avoid.
+This leaves the speaker free to choose wording that fits the conversation.
 
-1. Call 1 returns the recommendation as prose (2 to 4 sentences, third person).
-2. Call 2 continues the same conversation. It converts the recommendation into typed percepts. It also names the target shard and the view records that the result is about.
-   The target is `self` only for a result about the companion alone. With several characters in the moment, call 2 chooses the one part that the result is most about and writes the percepts about that part only. The attention phase puts a percept only into its target shard, so a percept about two characters would leak one character into the other's decision.
+1. The mechanism describes its assessment in brief, literal third-person language.
+2. A separate conversion prompt selects passages from that assessment, assigns percept kinds and identifies the target shard and relevant evidence. A quiet decision ends the chain here.
+3. For an active result, the compaction pass rewrites the recommendation and each percept separately. The original texts remain available for inspection.
 
 ### Agent
 
@@ -304,7 +308,7 @@ The commit replaces it with the real tick in the CSM, the registry, and the work
 
 ## Inspect a real cycle
 
-1. In the prompt logs , search for “act as a selector” to find the candidate names and ratings. For a chain, the next two kinds of calls produce the prose recommendation and convert it into typed percepts.
+1. In the prompt logs, search for “act as a selector” to find the candidate names and ratings. Follow the selected chain through its assessment, percept conversion and any compaction.
 2. Agent sessions keep their transcripts under `llm-logs/agents/<run>-<codelet>_<attempt>/`.
 3. In the checkpoint, read the last cycle state: `csm.items` with endorsers and `codelets.codelets` with the runtime state.
 4. Read the `CodeletPercept` records of the tick and the `trace` of the turn record.
