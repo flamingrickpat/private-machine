@@ -1,0 +1,20 @@
+spec_version: 2
+prompt_id: subjective_experience
+contract_version: "1"
+layout: [story]
+steps:
+  - name: experience
+  - name: compact
+    include: ../../../shared_prompts/telegraphic_english.yaml
+    instruction: |
+      Include any opening seed in the preceding assistant turn, without importing earlier state summaries.
+      Preserve mixed emotions, their intensity and targets, and unresolved conflicts.
+      Separate the companion's interpretations from other people's actual statements.
+      Give 2 to 5 short fragments, about 60 words total. Group related details under one actor.
+      Identify what the companion feels, wants, avoids or has done. No account of how it was phrased.
+      Leave out figurative objects unless physically present. Translate images of dressing up words,
+      cost or architecture into their literal social meaning. Do not copy catchphrases.
+    generation:
+      temperature: 0.2
+      enable_thinking: false
+      max_tokens: 768

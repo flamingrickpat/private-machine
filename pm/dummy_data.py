@@ -1,4 +1,7 @@
-import os.path
+"""Debug a Python role with real inference, isolated traces and optional read-only inputs."""
+
+from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from random import randint
 from threading import Event
@@ -6,6 +9,7 @@ from uuid import uuid4
 
 from pm_workflows.python_role import RoleContext
 
+from pm.context_render.compiler_trace import TraceStore
 from pm.context_render.story import RecordView
 from pm.llm.activation import ModelActivation
 from pm.llm.config import load_config, resolve_connection
@@ -17,10 +21,11 @@ from pm.runs.role_runtime import PMWorkflowRuntime
 
 
 def context(phase: str = "debug") -> RoleContext:
+    """Use the nearest config.yaml and write new model calls under .runtime/dummy_data."""
     root = Path.cwd()
-    while True:
-        if os.path.exists(root / "config.yaml"):
-            break
+    while not (root / "config.yaml").is_file():
+        if root == root.parent:
+            raise FileNotFoundError(f"No config.yaml found from {Path.cwd()} upwards.")
         root = root.parent
 
     connection = resolve_connection(load_config(root / "config.yaml"))
@@ -46,3 +51,15 @@ def feature(record_id: int, source: str, kind: FeatureType, label: str) -> Recor
         record_id=record_id, kind="Feature", record_class="Feature", feature_type=kind.value,
         source=source, content=f"{label}{randint(1, 999)}",
     )
+
+
+def recorded_inputs(database: Path, prompt_id: str) -> Iterator[str]:
+    """Yield captured root inputs newest first, excluding derived steps and repairs."""
+    store = TraceStore(database, read_only=True)
+    with closing(store.connect()) as db:
+        rows = db.execute("""
+            SELECT i.digest FROM compiler_builds b JOIN compiler_inputs i USING(build_id)
+            WHERE b.prompt_id = ? ORDER BY b.created_utc DESC, b.rowid DESC
+        """, (prompt_id,))
+        for digest, in rows:
+            yield store.artifact_body(db, digest)

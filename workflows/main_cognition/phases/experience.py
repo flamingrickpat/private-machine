@@ -1,46 +1,28 @@
-"""Experience phase: the subjective experience of this moment.
+"""Subjective experience for the whole moment and each significant partner group.
 
-Port of ``_generate_subjective_experience`` from
-``private-machine-head/pm/ghosts/ghost_lida.py`` (commit 7101933), with its
-seed phrases (``_generate_state_seed_phrases``).
-
-1. :func:`seed_phrases` turns the accepted mental state into short
-   first-person phrases: the cognitive style, the dominant feeling, and the
-   most pressing need. The phrase table is data in
-   ``phases/prompts/experience.yaml``.
-2. One story-framed call continues them. The call starts with the shared
-   story prefix, then the instruction, then an assistant turn that opens
-   with the seed phrases. So the model writes on in the companion's felt
-   inner voice. The call is an unconscious story simulation; the experience
-   speaks to no one.
-3. The experience text is the seed phrases, the continuation, and the focus
-   phrase for a message from an entity.
-4. The text becomes a pending ``SubjectiveExperience`` record. It enters
-   the tail of the self shard, so the goals, decide, and route calls read
-   it in the shared prefix. The commit stores the record, links it from the
-   broadcast and the turn record, and makes it the cycle summary.
-5. When more than one stimulus group is significant, one more call runs for
-   each of them. Each reads the prefix of its own group: the self shard and
-   the group's shard only. Its text is the experience that the decision and
-   the reply of that group read. So a reply to one entity does not mention
-   the content of another group. The calls run in parallel.
+The story renderer selects evidence within each group's visibility boundary.
+The first pass continues a felt seed. The second reports that private experience
+in literal third person. Only its text enters the workspace. Both replies and
+the turns that produced them remain in the compiler trace.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 if __name__ == "__main__" and not __package__:
     import sys
-    from pathlib import Path
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from pm.utils.llm_validation import format_error
+from pm.constants import Sampler
+from pm.context_render.compiler.contracts import CompilerRecord
+from pm.context_render.compiler import BuildSnapshot, Candidate, ResolvedSpec, TaskContract
+from pm.llm.generation import GenerationSettings
+from pm.llm.prompt_compiler import CompilerRuntime, PassOutputs
 from workflows.main_cognition.experience_rendering import ExperienceRenderInput, render_experience
 
 from pm.llm.role_model import role_model
-from pm.llm.completion import AnswerAttemptsExhausted
-from pm.llm.prompt_encoding import TurnInput
 from collections.abc import Sequence
-import logging
 
 from pm_workflows.python_role import RoleContext
 from pydantic import BaseModel, ConfigDict, Field
@@ -57,10 +39,10 @@ from pm.llm.concurrency import wait_model_futures
 from pm.records.workspace import SELF_SHARD, ShardKey
 
 from workflows.main_cognition.csm_view import record_tokens, render_story
-from workflows.main_cognition.cycle_work import CycleWork
+from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.needs_contract import OBSERVED, NeedAxis, NeedsReview, Pressure
 from pm.runs.role_io import load_yaml
-from workflows.main_cognition.phases.model import PROMPTS_DIR, complete_prose
+from workflows.main_cognition.phases.model import PROMPTS_DIR
 from workflows.inference_settings import DECISION_WORKERS
 from workflows.main_cognition.schemas import ExperienceResult, GroupExperience, RecordView
 from workflows.main_cognition.story_prefix import StoryPrefix, shard_label
@@ -110,6 +92,39 @@ class SeedTable(BaseModel):
     need_onset: dict[NeedAxis, str] = Field(default_factory=dict[NeedAxis, str])  # pm-lint: allow PM004 -- phrase by axis
     need_tiers: list[Tier] = Field(default_factory=list[Tier])
     need_template: str = ""
+
+
+class ExperiencePasses(PassOutputs):
+    """Private prose followed by the note that the workspace receives."""
+
+    experience: str
+    compact: str
+
+
+EXPERIENCE_SPEC = PROMPTS_DIR / "experience_passes.yaml"
+EXPERIENCE_TASK = TaskContract(
+    prompt_id="subjective_experience", contract_version="1",
+    required_sources=("story",), optional_sources=(), citation_fields=(),
+    step_outputs=ExperiencePasses.identities(),
+)
+
+
+class ExperienceInput(CompilerRecord):
+    """The selected story for one group, sufficient to replay without a memory store."""
+
+    invocation_id: str
+    ghost_id: str
+    tick: int
+    group: ShardKey
+    turns: tuple[Turn, ...]
+
+    def snapshot(self) -> BuildSnapshot:
+        """Keep the original roles, images and order of the already fitted story."""
+        rows = tuple(Candidate(key=f"turn-{index}", source="story", turn=turn, required=True)
+                     for index, turn in enumerate(self.turns))
+        return BuildSnapshot(invocation_id=self.invocation_id, phase="experience",
+                             scope=f"{self.group.kind}:{self.group.ref}", state_revision=self.tick,
+                             candidates=rows)
 
 
 class ExperiencePrompts(BaseModel):
@@ -254,10 +269,12 @@ def build_messages(work: CycleWork, prompts: ExperiencePrompts, prefix: StoryPre
     relevant_ids = set(prefix.render_input.records) | set(entered)
     records = {record_id: work.records[record_id] for record_id in relevant_ids}
     priorities = {record_id: priorities.get(record_id, 0.0) for record_id in relevant_ids}
-    input = ExperienceRenderInput(prefix.render_input, prefix.fill(prompts.user_template), seed,
-                                  entered, records, priorities)
-    if prefix.capture_settings is None:
-        return list(render_experience(input, prefix.settings).turns)
+    instruction = prefix.fill(prompts.user_template)
+    focus = focus_phrase(work, prompts, group)
+    if focus:
+        instruction += "\nCurrent focus (private context): " + focus.strip().replace("{", "{{").replace("}", "}}")
+    input = ExperienceRenderInput(prefix.render_input, instruction, seed,
+                                  entered, records, priorities)  # pm-lint: allow PM005 -- evidence and salience indexed by record ID
     rendered = render_experience(input, prefix.settings)
     return list(rendered.turns)
 
@@ -285,7 +302,7 @@ def enter_self_tail(work: CycleWork, record_id: int) -> None:
     exclude = {item.knoxel_id for item in work.request.stimuli}
     stream_ids = [*shard.tail_ids, record_id]
     token_costs = {key: record_tokens(work.records, key) for key in stream_ids}
-    shard.tail_ids = select_tail(stream_ids, token_costs, shard_constants.WORKSPACE_TAIL_TOKENS, exclude)
+    shard.tail_ids = select_tail(stream_ids, token_costs, shard_constants.WORKSPACE_TAIL_TOKENS, exclude)  # pm-lint: allow PM005 -- token costs by record ID
     change = next(change for change in work.attention.changes if change.key == SELF_SHARD)
     change.tail_ids = list(shard.tail_ids)
 
@@ -307,23 +324,38 @@ def experience_groups(work: CycleWork) -> list[ShardKey]:
     return keys if len(keys) > 1 else []
 
 
-def experience_continuation(context: RoleContext, messages: Sequence[TurnInput]) -> str:
-    """Retain the grounded feeling seed when generation supplies no continuation."""
-    try:
-        return complete_prose(context, messages)
-    except AnswerAttemptsExhausted as error:
-        logging.getLogger(__name__).warning("Using the experience seed without a continuation: %s", format_error(error))
-        return ""
+def experience_continuation(context: RoleContext, request: ExperienceInput,
+                            recipe: ResolvedSpec | None = None) -> ExperiencePasses:
+    """Inspect both answers here. An explicit recipe runs as an isolated optimizer candidate."""
+    session = role_model(context.runtime)
+    trace = session.model.owner.database or context.kernel_data / "experience.sqlite"
+    runtime = CompilerRuntime(session, trace)
+    generation = GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False, max_tokens=1024)
+    binding = runtime.bind(EXPERIENCE_TASK.prompt_id, ExperiencePasses, generation)
+    if recipe is None:
+        plan = runtime.pin(EXPERIENCE_TASK, ResolvedSpec.load(EXPERIENCE_SPEC), binding, request.ghost_id)
+    else:
+        plan = runtime.candidate_plan(EXPERIENCE_TASK, recipe, binding)
+    prompt = runtime.build(plan, request.snapshot())
+    runtime.record_input(prompt, request)
+    answers = runtime.complete(prompt, ExperiencePasses, request, include_failed_output=True)
+    return answers
 
 
 def run(context: RoleContext, work: CycleWork) -> CycleWork:
     prompts = load_experience_prompts()
     seed = seed_text(seed_phrases(work.state.mental_state, prompts.seed_phrases,
                                  delta=work.affect.delta_vec, review=work.needs_review), prompts)
-    prefix = StoryPrefix(work, settings=role_model(context.runtime).render_settings(),
-            capture_settings=role_model(context.runtime).capture_settings("main-cognition"))
-    raw = experience_continuation(context, build_messages(work, prompts, prefix, seed))
-    text = f"{seed}{continuation(raw, seed)}{focus_phrase(work, prompts)}".strip()
+    session = role_model(context.runtime)
+    limits = session.render_settings()
+    # Leave space for the first answer and follow-up when the story fills the window.
+    settings = limits.model_copy(update={"correction_tokens": limits.correction_tokens + 2048})  # pm-lint: allow PM005 -- immutable render settings
+    prefix = StoryPrefix(work, settings=settings)
+    ghost_id = str(work.request.self_entity_id) if work.request.self_entity_id is not None else "unidentified"
+    request = ExperienceInput(invocation_id=context.run_id, ghost_id=ghost_id, tick=provisional_tick(work),
+                              group=SELF_SHARD, turns=tuple(build_messages(work, prompts, prefix, seed)))
+    answers = experience_continuation(context, request)
+    text = answers.compact.strip()
     record_id = record_experience(work, text)
     enter_self_tail(work, record_id)
     work.experience = ExperienceResult(text=text, seed=seed, record_id=record_id)
@@ -338,20 +370,21 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
                                    review=work.needs_review, group_ids=frozenset(group.stimulus_ids),
                                    evidence_ids=work.appraisal.evidence_ids)
             work.experience.groups.append(GroupExperience(key=group.key, seed=seed_text(phrases, prompts)))
-    prefixes = [StoryPrefix(work, group=key, settings=role_model(context.runtime).render_settings(),
-            capture_settings=role_model(context.runtime).capture_settings("main-cognition")) for key in keys]
-    session = role_model(context.runtime)
+    requests: list[ExperienceInput] = []
+    for item in work.experience.groups:
+        prefix = StoryPrefix(work, group=item.key, settings=settings)
+        turns = build_messages(work, prompts, prefix, item.seed, item.key)
+        requests.append(ExperienceInput(invocation_id=context.run_id, ghost_id=ghost_id, tick=request.tick,
+                                        group=item.key, turns=tuple(turns)))
     if session.model.connection.disable_threading:
-        texts = [experience_continuation(context, build_messages(work, prompts, prefix, item.seed, item.key))
-                 for prefix, item in zip(prefixes, work.experience.groups, strict=True)]
+        results = [experience_continuation(context, group_request) for group_request in requests]
     else:
         with ThreadPoolExecutor(max_workers=DECISION_WORKERS) as executor:
-            futures = [executor.submit(copy_context().run, experience_continuation, context,  # pm-lint: allow PM003 -- executor starts the worker with the current inference role
-                                       build_messages(work, prompts, prefix, item.seed, item.key))
-                       for prefix, item in zip(prefixes, work.experience.groups, strict=True)]
-            texts = wait_model_futures(futures, session.cancel)
-    for item, raw_group in zip(work.experience.groups, texts, strict=True):
-        item.text = f"{item.seed}{continuation(raw_group, item.seed)}{focus_phrase(work, prompts, item.key)}".strip()
+            futures = [executor.submit(copy_context().run, experience_continuation, context, group_request)  # pm-lint: allow PM003 -- executor starts the model worker
+                       for group_request in requests]
+            results = wait_model_futures(futures, session.cancel)
+    for item, result in zip(work.experience.groups, results, strict=True):
+        item.text = result.compact.strip()
         item.record_id = record_experience(work, item.text)
         enter_self_tail(work, item.record_id)
     work.receipt("experience", f"experience of {len(text)} characters, {len(seed)} seed characters; "
@@ -361,7 +394,10 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
 
 __all__ = [
     "CognitionSeed",
+    "ExperienceInput",
+    "ExperiencePasses",
     "ExperiencePrompts",
+    "experience_continuation",
     "SeedSide",
     "SeedTable",
     "build_messages",
@@ -383,4 +419,16 @@ if __name__ == "__main__":
     from pm import dummy_data
     from workflows.main_cognition import dummy_data as cognition_data
 
-    print(run(dummy_data.context("experience"), cognition_data.work()))
+    from argparse import ArgumentParser
+
+    parser = ArgumentParser(description="Run subjective experience in an isolated debug session.")
+    parser.add_argument("--ghost", type=Path, help="Unpacked Spamuel home, ghost.db or compiler trace")
+    args = parser.parse_args()
+    debug_context = dummy_data.context("experience")
+    print(f"Debug trace: {debug_context.kernel_data}", flush=True)
+    if args.ghost is None:
+        print(run(debug_context, cognition_data.work()).experience)
+    else:
+        replay = cognition_data.latest_experience(args.ghost)
+        print(f"Replaying tick {replay.tick}, invocation {replay.invocation_id}", flush=True)
+        print(experience_continuation(debug_context, replay))

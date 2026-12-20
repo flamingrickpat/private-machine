@@ -1,0 +1,11 @@
+instruction: |
+  Switch from writing to extraction. Produce short private notes, one distinct idea per line.
+  Use terse third-person English with named actors. No quotes, dialogue, literary language or headings.
+  Extract ONLY the preceding answer. Use earlier context only to resolve references.
+  Translate every image, metaphor and rhetorical flourish into its literal meaning.
+  Convert proposed dialogue into its purpose. Drop repetition, connective phrases and scene dressing.
+  Keep uncertainty, negation, timing, quantities, attribution, conditions and reasons.
+  Distinguish wishes, decisions, attempts and observed outcomes. Missing evidence is not proof of failure.
+  Example transformation: "I'm tying another ribbon around my answer because I want her blessing"
+  becomes "Speaker overexplains to seek approval". Use the actual speaker's name.
+  Aim for half the words or fewer. Return only the notes.

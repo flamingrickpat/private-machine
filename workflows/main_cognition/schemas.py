@@ -886,10 +886,9 @@ class GroupExperience(BaseModel):
 class ExperienceResult(BaseModel):
     """Result of the experience phase: the subjective experience of this moment.
 
-    Port of ``_generate_subjective_experience``. ``text`` is the experience
-    in the companion's felt inner voice: the seed phrases, then the model
-    continuation, then the focus phrase. ``seed`` holds the seed phrases
-    alone. ``record_id`` is the pending id of the ``SubjectiveExperience``
+    ``text`` holds the compact second pass. The original inner voice stays
+    in the compiler trace. ``seed`` holds the initial feeling phrases.
+    ``record_id`` is the pending id of the ``SubjectiveExperience``
     feature until the commit stores it. The record is in the tail of the
     self shard, so the goals, decide, and route calls read it.
 
