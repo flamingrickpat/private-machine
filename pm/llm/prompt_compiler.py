@@ -139,7 +139,7 @@ class RenderedInput(CompilerRecord):
     turns: tuple[Turn, ...]
     state_revision: int = 0
 
-    def snapshot(self) -> BuildSnapshot:
+    def story_snapshot(self) -> BuildSnapshot:
         rows = tuple(Candidate(key=f"turn-{index}", source="story", turn=turn, required=True)
                      for index, turn in enumerate(self.turns))
         return BuildSnapshot(invocation_id=self.invocation_id, phase=self.phase, scope=self.scope,
@@ -354,7 +354,7 @@ class CompilerRuntime:
                                 step_outputs=response_model.identities())
         binding = self.bind(contract.prompt_id, response_model, generation)
         plan = self.pin(contract, recipe, binding, ghost_id)
-        prompt = self.build(plan, request.snapshot())
+        prompt = self.build(plan, request.story_snapshot())
         self.record_input(prompt, request)
         return self.complete(prompt, response_model, validation_context, include_failed_output=True,
                              max_attempts=max_attempts)

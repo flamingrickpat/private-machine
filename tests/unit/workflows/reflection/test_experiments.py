@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+from typing import Literal
 import unittest
 from uuid import uuid4
 
@@ -16,7 +17,7 @@ from pm.records.memory_records import new_feature, Feature
 from tests.unit.test_design_contracts import small_ghost
 from workflows.cognitive_control.attention import active_focus, stage_focus
 from workflows.reflection.experiments import context, effective_inputs, stage_decision
-from workflows.reflection.schemas import ExperimentMetadata, ExperimentPlan, Intervention, ReflectionDecision
+from workflows.reflection.schemas import ExperimentMetadata, ExperimentPlan, ExperimentResult, Intervention, ReflectionDecision
 
 
 def experiment_identity(record: Feature) -> int:
@@ -48,14 +49,21 @@ class ExperimentTests(unittest.TestCase):
             discriminating_observation="Inspect the next selected ending.",
             observation_event="The next story choice.", scope="This shared story.")
 
-    def step(self, action, experiment_id=None, *, cancel=None, **kwargs):
+    def step(self, action: Literal["propose", "apply", "evaluate", "retain", "reverse", "revise", "interrupt"],
+             experiment_id: int | None = None, *, cancel: Event | None = None,
+             plan: ExperimentPlan | None = None, original_text: str | None = None,
+             result: ExperimentResult = "unresolved", observation_ids: list[int] | None = None) -> Feature:
         view = self.store.snapshot()
         batch = self.store.begin_batch(uuid4().hex, new_tick=True, cancel=cancel)
         record = stage_decision(batch, view, ReflectionDecision(action=action,
-            experiment_id=experiment_id, reason="Inspect the recorded consequence.", **kwargs),
+            experiment_id=experiment_id, reason="Inspect the recorded consequence.", plan=plan,
+            original_text=original_text, result=result, observation_ids=observation_ids or []),
             context(view), companion_name="Spamuel")
         self.store.commit(batch)
-        return self.store.get_knoxel_by_id(record.id) if record is not None else None
+        assert record is not None
+        saved = self.store.get_knoxel_by_id(record.id)
+        assert isinstance(saved, Feature)
+        return saved
 
     def proposed(self):
         return self.step("propose", plan=self.plan)
