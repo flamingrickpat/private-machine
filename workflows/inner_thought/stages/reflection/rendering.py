@@ -1,4 +1,4 @@
-"""Three focused inference calls for a versioned private experiment.
+"""Three private judgments and a compact finding for each new prediction.
 
 The monitor identifies evidence. The assessor compares explanations. The guide
 chooses one permitted lifecycle step. Rejected proposals remain in artifacts.
@@ -8,7 +8,8 @@ from pm.utils.llm_validation import format_error
 from pm.llm.generation import GenerationSettings
 import json
 from dataclasses import dataclass
-from typing import TypeVar
+from pathlib import Path
+from typing import Generic, TypeVar
 from pydantic import BaseModel
 from pm_workflows.python_role import RoleContext
 
@@ -17,6 +18,8 @@ from workflows.inner_thought.schemas import InnerRequest
 from workflows.reflection.schemas import ReflectionContext, ReflectionEpisode
 
 from pm.constants import Sampler
+from pm.context_render.compiler import ResolvedSpec
+from pm.llm.prompt_compiler import CompilerRuntime, RenderedInput
 from pm.runs.role_io import read_request, write_report
 from pm.llm.role_model import role_model
 from pm.llm.structured import parse_response, JsonOutputError
@@ -24,7 +27,7 @@ from pydantic import ValidationError
 from pm.context_render.prompt import RenderSettings, RenderedPrompt
 from pm.context_render.records import render_record
 from workflows.inner_thought.prompt_selection import PrivatePromptInput, PrivateEvidenceBlock, select_private_evidence
-from workflows.reflection.schemas import Assessment, MonitorResult, ReflectionDecision
+from workflows.reflection.schemas import Assessment, GuideDecision, MonitorResult, ReflectionDecision
 from workflows.reflection.experiments import validate_decision
 
 RULES = """You are the companion's private reflection process. Preserve its voice, mixed emotions,
@@ -128,14 +131,25 @@ def render_reflection(call: ReflectionCall, task: str, schema: type[BaseModel], 
         "\n\n".join(lines), tuple(blocks), correction), settings)
 
 
-def _call(context: RoleContext, task: str, schema: type[T], call: ReflectionCall) -> T:
+@dataclass(frozen=True, slots=True)
+class AcceptedJudgment(Generic[T]):
+    """Keep the exact accepted conversation, including any correction, for a follow-up."""
+
+    answer: T
+    rendered: RenderedPrompt
+    raw: str
+
+
+def _call(context: RoleContext, task: str, schema: type[T], call: ReflectionCall) -> AcceptedJudgment[T]:
     assert context.runtime is not None
     session = role_model(context.runtime)
     settings = session.render_settings()
+    if schema is GuideDecision:
+        reserve = settings.correction_tokens + settings.reserved_output_tokens + 512
+        settings = settings.model_copy(update={"correction_tokens": reserve})  # pm-lint: allow PM005 -- reserve the guide answer and extraction instruction
     correction = ""
     attempt = 0
     while True:
-        render_input = ReflectionRenderInput(call, task, schema, correction)
         rendered = render_reflection(call, task, schema, settings, correction)
         selected = {entry.record_id for entry in rendered.evidence if entry.included}
         episodes: list[ReflectionEpisode] = []
@@ -169,7 +183,7 @@ def _call(context: RoleContext, task: str, schema: type[T], call: ReflectionCall
                 for hypothesis in answer.hypotheses:
                     cited.update(hypothesis.supporting_ids)
                     cited.update(hypothesis.opposing_ids)
-            elif isinstance(answer, ReflectionDecision):
+            elif isinstance(answer, GuideDecision):
                 validate_decision(answer, visible)
             if cited - selected:
                 raise ValueError("Reflection citations must name evidence selected for this prompt.")
@@ -178,11 +192,11 @@ def _call(context: RoleContext, task: str, schema: type[T], call: ReflectionCall
             correction = format_error(error)
             context.runtime.environment.write_text(f"scratch/{schema.__name__}-rejected-{attempt:03}.txt", raw + "\n" + correction)
             continue
-        return answer
+        return AcceptedJudgment(answer, rendered, raw)
 
 
 def run(context: RoleContext) -> PrivateRoleResult:
-    """Write one validated decision after three real, separately scoped calls.
+    """Write a validated decision, compacting only a newly proposed finding.
 
     Semantic model rejections retain diagnostics and request another proposal.
     Cancellation belongs to the kernel. Internal and measurement errors propagate.
@@ -190,15 +204,16 @@ def run(context: RoleContext) -> PrivateRoleResult:
     assert context.runtime is not None
     request = read_request(context.runtime.environment, InnerRequest)
     evidence = request.reflection
-    call_input = ReflectionCall(context=evidence, salience={item.knoxel_id: item.urgency for item in request.candidates})
+    salience = {item.knoxel_id: item.urgency for item in request.candidates}
+    call_input = ReflectionCall(context=evidence, salience=salience)
     monitor = _call(context, "Monitor the retained episodes and experiments. Identify a concrete mismatch or useful repair. "
         "For an existing experiment, look for a later event that can discriminate its recorded prediction. "
         "No new relevant evidence is a valid finding. Keep an unobserved prediction unresolved.",
-        MonitorResult, call_input)
+        MonitorResult, call_input).answer
     assessment = _call(context, "Assess the monitor's finding against original evidence. Compare at least two plausible "
         "explanations, including counterevidence and limits. For a later outcome, distinguish support, contradiction, "
         "and unresolved evidence. A read version receipt establishes consumption, not improvement.",
-        Assessment, ReflectionCall(context=evidence, salience=call_input.salience, monitor=monitor))
+        Assessment, ReflectionCall(context=evidence, salience=call_input.salience, monitor=monitor)).answer
     task = """Guide one modest experiment step. Prefer finishing an existing relevant experiment over a duplicate.
 Use action none when no useful change or new observation exists. Proposed predictions commit before application.
 For propose, include a complete plan, the triggering episode ID, two distinct hypotheses, original support,
@@ -228,7 +243,21 @@ A timeout or missing reply stays unresolved. Source modification, grants, body c
 are outside this contract. Keep experiment_id null for propose and none. Only propose and revise carry a plan.
 """
     guide_input = ReflectionCall(context=evidence, salience=call_input.salience, monitor=monitor, assessment=assessment)
-    decision = _call(context, task, ReflectionDecision, guide_input)
+    guide = _call(context, task, GuideDecision, guide_input)
+    draft = guide.answer
+    decision = ReflectionDecision(action=draft.action, experiment_id=draft.experiment_id, plan=draft.plan,
+        result=draft.result, observation_ids=draft.observation_ids, reason=draft.reason)
+    if draft.action in {"propose", "revise"}:
+        assert draft.plan is not None
+        session = role_model(context.runtime)
+        runtime = CompilerRuntime(session, session.model.owner.database or context.kernel_data / "reflection.sqlite")
+        recipe = ResolvedSpec.load(Path(__file__).parents[3] / "reflection" / "compact.yaml")
+        prompt = RenderedInput(invocation_id=context.run_id, phase="reflection", scope="finding",
+                               turns=guide.rendered.turns, state_revision=request.tick_id)
+        compact = runtime.compact(prompt, recipe, guide.raw, ghost_id=request.companion_name)
+        decision.original_text = draft.plan.finding
+        decision.plan = draft.plan.model_copy(deep=True)
+        decision.plan.finding = compact
     receipt_lines = [f"Monitor: {monitor.finding}; relevant={monitor.relevant}; episode={monitor.episode_id}.",
         f"Monitor evidence: {monitor.evidence_ids}. Reason: {monitor.reason}",
         f"Assessment: {assessment.result}; observations={assessment.observation_ids}. {assessment.reason}"]
@@ -240,4 +269,4 @@ are outside this contract. Keep experiment_id null for propose and none. Only pr
     (context.kernel_data / "assessment.txt").write_text(assessment_text, encoding="utf-8")
     context.runtime.environment.write_text("outbox/assessment.txt", assessment_text)
     write_report(context.runtime.environment, decision)
-    return {"status": "done", "summary": decision.reason or "No experiment step is needed."}
+    return PrivateRoleResult(status="done", summary=decision.reason or "No experiment step is needed.")

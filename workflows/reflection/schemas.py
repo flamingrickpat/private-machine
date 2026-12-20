@@ -95,7 +95,7 @@ class Assessment(Contract):
     reason: str
 
 
-class ReflectionDecision(Contract):
+class GuideDecision(Contract):
     """One lifecycle step. The host checks evidence and commits it atomically."""
 
     action: Literal["none", "propose", "apply", "await", "evaluate", "retain", "reverse", "revise", "interrupt"] = "none"
@@ -104,6 +104,12 @@ class ReflectionDecision(Contract):
     result: Literal["supported", "contradicted", "unresolved"] = "unresolved"
     observation_ids: list[int] = Field(default_factory=list[int])
     reason: str = ""
+
+
+class ReflectionDecision(GuideDecision):
+    """Validated lifecycle decision carrying the draft separately from the compact plan."""
+
+    original_text: str | None = Field(default=None, description="Exact guide finding before compaction.")
 
 
 ExperimentState = Literal["proposed", "applied", "awaiting_evidence", "evaluated", "retained",
@@ -141,6 +147,7 @@ class ExperimentMetadata(Contract):
 
     schema_version: Literal["pm.reflection-experiment.v1"] = Field(default="pm.reflection-experiment.v1", alias="schema")
     state: ExperimentState
+    original_text: str | None = Field(default=None, description="Original finding on proposals with a compact pass.")
     experiment_id: int | None = Field(default=None, description="The original proposal knoxel ID, stable across ledger successors.")
     plan: ExperimentPlan
     source_revisions: dict[int, int] = Field(description="Exact source IDs and their captured revisions.")

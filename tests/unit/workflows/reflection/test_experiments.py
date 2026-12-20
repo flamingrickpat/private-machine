@@ -72,6 +72,15 @@ class ExperimentTests(unittest.TestCase):
         self.store.commit(batch)
         return record
 
+    def test_compact_finding_and_draft_survive_ledger_updates(self) -> None:
+        original = "I decided to close the story, even though Jesse wanted the ending left open."
+        proposal = self.step("propose", plan=self.plan, original_text=original)
+        applied = self.step("apply", experiment_identity(proposal))
+        for record in (proposal, applied):
+            self.assertEqual(record.content, self.plan.finding)
+            self.assertEqual(record.metadata["original_text"], original)
+            self.assertEqual(record.metadata["plan"]["finding"], self.plan.finding)
+
     def test_prediction_commits_before_application_and_changes_no_advice(self):
         proposal = self.proposed()
         self.assertEqual(proposal.metadata["state"], "proposed")

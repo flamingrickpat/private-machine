@@ -18,7 +18,7 @@ from pm.records.cognitive_records import BeliefRecord
 from pm.records.enums import FeatureType, SourceKind
 from workflows.cognitive_control.attention import focus_versions, stage_focus, FocusStagingSettings
 from workflows.cognitive_control.schemas import FocusState
-from workflows.reflection.schemas import (EffectiveInputs, ExperimentPlan, ReflectionDecision,
+from workflows.reflection.schemas import (EffectiveInputs, ExperimentPlan, GuideDecision, ReflectionDecision,
     ExperimentMetadata, ExperimentEvidence, ExperimentEvent, ExperimentState, ExperimentResult,
     AttentionMetadata, ObservationGrant, PreviousIntervention, RecordArchitecture, ReflectionContext, ReflectionEpisode, ReflectionSource)
 
@@ -248,7 +248,7 @@ def _episode_sources(plan: ExperimentPlan, payload: ReflectionContext) -> set[in
     return set(episode.inputs) | set(episode.outputs) | {key for values in episode.links.values() for key in values}
 
 
-def validate_decision(decision: ReflectionDecision, payload: ReflectionContext) -> None:
+def validate_decision(decision: GuideDecision, payload: ReflectionContext) -> None:
     """Reject invented evidence or a lifecycle step outside the supplied grant."""
     known = {item.knoxel_id for item in payload.records}
     if decision.action == "none":
@@ -318,6 +318,7 @@ def stage_decision(batch: WriteBatch, view: Snapshot, decision: ReflectionDecisi
         previous = _capture_previous(view, plan)
         assert plan is not None
         data = ExperimentMetadata(state="proposed", plan=plan, previous=previous,
+            original_text=decision.original_text,
             revised_from_experiment_id=revised_from_experiment_id,
             source_revisions={key: supplied[key] for key in sorted(ids)},
             head_source_ids=sorted(key for key in ids if key in view.all_knoxels))
@@ -386,6 +387,7 @@ def stage_decision(batch: WriteBatch, view: Snapshot, decision: ReflectionDecisi
         if record.id in _plan_ids(decision.plan):
             raise ValueError("A revised hypothesis must cite original observations. Its failed parent is linked automatically.")
         replacement = stage_decision(batch, view, ReflectionDecision(action="propose", plan=decision.plan,
+            original_text=decision.original_text,
             reason=decision.reason), payload, companion_name=companion_name, maximum_focus_bias=maximum_focus_bias,
             revised_from_experiment_id=data.experiment_id)
         assert replacement is not None
@@ -480,7 +482,7 @@ def _validate_observations(view: Snapshot, experiment_id: int, data: ExperimentM
     return grant.consumer_ids
 
 
-def _validate_outcome(decision: ReflectionDecision, grant: ObservationGrant) -> None:
+def _validate_outcome(decision: GuideDecision, grant: ObservationGrant) -> None:
     """Apply the same observation rules during model repair and host acceptance."""
     if decision.result != "unresolved" and not decision.observation_ids:
         raise ValueError("Missing evidence cannot support or contradict a prediction.")
