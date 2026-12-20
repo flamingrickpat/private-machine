@@ -50,6 +50,32 @@ unpacked Spamuel home, its `ghost.db`, or a debug trace. The model generates fre
 the current configuration. The source stays read-only and the new trace goes under
 `.runtime/dummy_data/`. Replay starts at the saved model input, after story selection.
 
+## How private drafts become knoxels
+
+A private draft can contain a near-complete reply. If it circulates as an example,
+later agents may copy its wording. Each participating producer keeps its draft in
+`metadata["original_text"]` and puts the compact wording in the knoxel's content.
+An inspector can compare both. The workspace reads the content. Recorded dialogue
+and observations retain their original wording.
+
+| Producer | What the follow-up can change |
+| --- | --- |
+| Appraisal | Feeling and reasoning. The accepted axes and evidence stay fixed. |
+| Codelets | Recommendation and percept wording, after checking the source excerpts. |
+| Goals | Proposed intention text. The first decision supplies the stable key and lifecycle change. |
+| Action selection | The selected intent, separately for each group. The router sees the reviewed plan. Speech receives the intent. Executable tool requests keep their original decision. |
+| Inner thought | Private monologue, alternatives and nominations. The workflow retains their references. |
+| Reflection | A proposed or revised finding. Experiment controls stay with the original decision. |
+| Memory reconsolidation | Episode, period and profile summaries. Recorded affect has a separate draft in `original_emotion_description`. |
+
+When several fields belong to the same decision, the [extraction pass][workflows.main_cognition.phases.compact.compact_notes]
+checks the returned IDs against the drafts before pairing them. A quiet decision with
+no text needs no rewrite. The [runtime][pm.llm.prompt_compiler.CompilerRuntime.complete_rendered]
+can continue an accepted answer after a workflow has checked or repaired it.
+The follow-up shares the selected context. It still costs a model call, and a short
+note can lose meaning. Compare the draft with the content when investigating a change
+in attribution, uncertainty or intent.
+
 The runtime commits the cycle before releasing action requests.
 Use [the memory debugger](../workflows/inspect-spamuel.md) to follow a cycle
 from its workspace into its workflow and model receipts.
