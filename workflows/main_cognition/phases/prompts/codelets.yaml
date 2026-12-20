@@ -40,7 +40,7 @@ job_template: |
   and who or what an impulse targets. Distinguish a wish from a decision and a proposed action
   from an observed result.
 
-  Return only a brief private assessment in literal third-person English, 45 words maximum.
+  Return only a brief private assessment in literal third-person English. Aim for about 25 words.
   State {companion_name}'s reaction and the specific reason. Keep only what matters to this mechanism.
   Translate jokes and metaphors into the actual need, fear or intended effect. Keep real objects
   and actions concrete. No recap, imagery, quotes or sample replies. One or two short sentences.
