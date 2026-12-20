@@ -1,16 +1,19 @@
 """Private thought role.
 
 Entry point: ``run(context)``. Performs the chosen operation over the frozen
-private candidates and writes the validated ``ThoughtResult``. The message
+private candidates and writes the compact thought alongside its original draft. The message
 builder is pure and tested without a kernel, model, or MemoryStore.
 """
 from __future__ import annotations
 
 from pm.utils.llm_validation import format_error
 from pm.llm.generation import GenerationSettings
+from pm.context_render.compiler import ResolvedSpec
+from pm.context_render.turns import Role, Turn
+from pm.llm.prompt_compiler import CompilerRuntime, PassOutputs, RenderedInput
 
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 import json
 from dataclasses import dataclass
 from workflows.inner_thought.rendering import inspection as render_inspection
@@ -26,7 +29,7 @@ from workflows.inner_thought.schemas import InnerRequest, ThoughtResult, Trigger
 from pm.runs.role_io import load_yaml, read_request, write_report
 from pm.llm.role_model import role_model
 from pm.llm.structured import parse_response, JsonOutputError
-from pydantic import BaseModel, ConfigDict, RootModel, ValidationError, Field
+from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError, ValidationInfo, model_validator
 from pm.context_render.prompt import RenderSettings, RenderedPrompt
 from workflows.inner_thought.prompt_selection import (
     InquiryCitations, PrivatePromptInput, PrivateEvidenceBlock, private_frame, private_source_blocks,
@@ -126,7 +129,26 @@ def render_graph_thought(request: GraphThoughtRequest, settings: RenderSettings,
 
 
 from workflows.inner_thought.graph_execution import GraphThoughtRequest, validate_graph_step
-from workflows.inner_thought.schemas import InquiryStep
+from workflows.inner_thought.schemas import InquiryStep, InquiryReport, ThoughtReport
+
+
+class CompactInquiry(BaseModel):
+    """Only free text may change. The validated operation still owns the entire graph decision."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    thought: str = Field(min_length=1)
+    alternatives: tuple[Annotated[str, Field(min_length=1)], ...] = Field(max_length=3)
+
+    @model_validator(mode="after")
+    def check_alignment(self, info: ValidationInfo) -> Self:
+        draft = info.context
+        if isinstance(draft, InquiryStep) and len(draft.alternatives) != len(self.alternatives):
+            raise ValueError(f"Return exactly {len(draft.alternatives)} alternatives in their original order.")
+        return self
+
+
+class InquiryPasses(PassOutputs):
+    compact: CompactInquiry
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,7 +175,9 @@ def run(context: RoleContext) -> PrivateRoleResult:
     assert context.runtime is not None
     request = read_request(context.runtime.environment, ThoughtStageRequest).root
     session = role_model(context.runtime)
-    settings = session.render_settings()
+    runtime = CompilerRuntime(session, session.model.owner.database or context.kernel_data / "private.sqlite")
+    limits = session.render_settings()
+    settings = limits.model_copy(update={"correction_tokens": limits.correction_tokens + 2048})  # pm-lint: allow PM005 -- reserve for second pass
     correction = ""
     attempt = 0
     if isinstance(request, GraphThoughtRequest):
@@ -171,7 +195,21 @@ def run(context: RoleContext) -> PrivateRoleResult:
                 correction = inquiry_correction(context.kernel_data, repairs, raw, error)
                 continue
             break
-        write_report(context.runtime.environment, graph_result)
+        accepted = RenderedInput(invocation_id=context.run_id, phase="private_inquiry",
+            scope=parsed_graph.state.episode_id, state_revision=parsed_graph.state.sequence,
+            turns=(*rendered.turns, Turn(Role.Assistant, raw)))
+        recipe = ResolvedSpec.load(WORKFLOW_DIR / "inquiry_passes.yaml")
+        answers = runtime.complete_rendered(accepted, recipe, InquiryPasses, graph_result,
+            GenerationSettings(temperature=0.2, enable_thinking=False, max_tokens=1024),
+            ghost_id=str(parsed_graph.grant.observer_entity_id))
+        alternatives = tuple(
+            branch.model_copy(update={"text": text})  # pm-lint: allow PM005 -- validated text only
+            for branch, text in zip(graph_result.alternatives, answers.compact.alternatives, strict=True))
+        step = graph_result.model_copy(update={  # pm-lint: allow PM005 -- preserve the accepted operation and its evidence
+            "thought": answers.compact.thought, "alternatives": alternatives})
+        inquiry = InquiryReport(step=step, original_text=graph_result.thought,
+            original_alternatives=tuple(branch.text for branch in graph_result.alternatives))
+        write_report(context.runtime.environment, inquiry)
         return {"status": "done", "summary": graph_result.reason}
     parsed = request
     prompts = load_prompts()
@@ -189,5 +227,11 @@ def run(context: RoleContext) -> PrivateRoleResult:
             context.runtime.environment.write_text(f"scratch/thought-rejected-{attempt:03}.txt", raw + "\n" + correction)
             continue
         break
-    write_report(context.runtime.environment, result)
+    accepted_thought = RenderedInput(invocation_id=context.run_id, phase="private_thought",
+        scope=parsed.request.run_id, turns=rendered.turns)
+    recipe = ResolvedSpec.load(WORKFLOW_DIR / "thought_passes.yaml")
+    compact = runtime.compact(accepted_thought, recipe, raw, ghost_id=parsed.request.companion_name)
+    report = ThoughtReport(thought=result.model_copy(update={"thought": compact}),  # pm-lint: allow PM005 -- only replace the thought
+                           original_text=result.thought)
+    write_report(context.runtime.environment, report)
     return {"status": "done", "summary": f"performed thought with reality {result.reality}"}

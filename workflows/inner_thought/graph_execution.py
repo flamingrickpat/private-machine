@@ -773,8 +773,9 @@ def run_graph_opportunity(request: InnerRequest, *, owner: PrivateInquiryOwner,
         # work, so a parked question never causes an extra model call by itself.
         nominations = read_nomination_batch(view, batch_id)
         if nominations is None:
-            result = run_stage.nominate(request)
-            nominations = owner.accept_nominations(result, grant=grant, batch_id=batch_id)
+            proposals = run_stage.nominate(request)
+            nominations = owner.accept_nominations(proposals.batch, grant=grant, batch_id=batch_id,
+                                                   original_texts=proposals.original_texts)
         admission = admit_opportunity(request, owner=owner, grant=grant, run_stage=run_stage,
             nominations=nominations, batch_id=batch_id, pending_input_ids=pending_input_ids,
             focus=focus, mental_state=mental_state, memory_access=memory_access)
@@ -964,7 +965,8 @@ def run_graph_opportunity(request: InnerRequest, *, owner: PrivateInquiryOwner,
     # collections behind them stay out of the serialized request, so no store
     # record reaches the prompt without its renderer.
     try:
-        step = run_stage.inquiry(supplied)
+        report = run_stage.inquiry(supplied)
+        step = report.step
     except InquiryCorrectionRejected as rejection:
         if retry is not None:
             retry.reject(parent.record.id, grant, rejection.feedback, monotonic())
@@ -1012,6 +1014,7 @@ def run_graph_opportunity(request: InnerRequest, *, owner: PrivateInquiryOwner,
         outcome = capture_graph_outcome(execution_grant, step, integration)
     active_seconds = monotonic() - started
     accepted = owner.accept_step(parent, step, grant=execution_grant,
+        original_text=report.original_text, original_alternatives=report.original_alternatives,
         commit_id=f"inquiry-step:{parent.record.id}", active_seconds=active_seconds,
         now_utc=vclock.utcnow(), mental_state=mental_state, control_generation=control_generation,
         outcome=outcome, activity=activity, main_basis_tick=request.main_frame.tick)

@@ -686,6 +686,7 @@ class PrivateThoughtLoop(CognitiveWorkflow):
                 source_event_ids=list(parsed.evidence_ids), intention_ids=self._active_goal_ids,
                 topic_hints=list(parsed.topic_hints), reality=parsed.reality),
             metadata={
+                "original_text": parsed.original_text,
                 "loop": "inner", "operation": parsed.operation, "trigger": parsed.trigger,
                 "reflection": parsed.reflection.model_dump(mode="json"),
                 "reflection_experiment_id": experiment_record.id if experiment_record is not None else None,

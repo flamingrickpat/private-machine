@@ -9,27 +9,48 @@ from __future__ import annotations
 
 from pm.utils.llm_validation import format_error
 from pm.llm.generation import GenerationSettings
+from pm.context_render.compiler import ResolvedSpec
+from pm.context_render.turns import Role, Turn
+from pm.llm.prompt_compiler import CompilerRuntime, PassOutputs, RenderedInput
+from typing import Annotated, Self
 
 import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, model_validator
 from pm.constants import Sampler
 from pm_workflows.python_role import RoleContext
 
 from workflows.inner_thought.operations import OPERATIONS
 from workflows.inner_thought.pipeline import citable_ids
 from workflows.inner_thought.schemas import PrivateRoleResult
-from workflows.inner_thought.schemas import InnerRequest, NominationBatch
+from workflows.inner_thought.schemas import InnerRequest, NominationBatch, NominationReport
 from pm.runs.role_io import load_yaml, read_request, write_report
 from pm.llm.role_model import role_model
 from pm.llm.structured import parse_response, JsonOutputError
-from pydantic import ValidationError
 from pm.context_render.prompt import RenderSettings, RenderedPrompt
 from workflows.inner_thought.prompt_selection import PrivatePromptInput, private_frame, private_source_blocks, select_private_evidence
 
 WORKFLOW_DIR = Path(__file__).resolve().parent
+
+
+class CompactNominations(BaseModel):
+    """Exactly one compact thought for each admitted nomination."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    nominations: tuple[Annotated[str, Field(min_length=1)], ...] = Field(min_length=1, max_length=3)
+
+    @model_validator(mode="after")
+    def check_alignment(self, info: ValidationInfo) -> Self:
+        draft = info.context
+        if isinstance(draft, NominationBatch) and len(draft.nominations) != len(self.nominations):
+            raise ValueError(f"Return exactly {len(draft.nominations)} nominations in their original order.")
+        return self
+
+
+class NominationPasses(PassOutputs):
+    compact: CompactNominations
 
 
 class NominationPrompts(BaseModel):
@@ -79,12 +100,13 @@ def run(context: RoleContext) -> PrivateRoleResult:
     assert context.runtime is not None
     request = read_request(context.runtime.environment, InnerRequest)
     session = role_model(context.runtime)
-    settings = session.render_settings()
+    runtime = CompilerRuntime(session, session.model.owner.database or context.kernel_data / "private.sqlite")
+    limits = session.render_settings()
+    settings = limits.model_copy(update={"correction_tokens": limits.correction_tokens + 2048})  # pm-lint: allow PM005 -- reserve for second pass
     prompts = load_prompts()
     correction = ""
     attempt = 0
     while True:
-        render_input = NominationRenderInput(request, prompts, correction)
         rendered = render_nomination(request, prompts, settings, correction)
         raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct,
             enable_thinking=False, fresh_sample=bool(correction)))
@@ -103,5 +125,17 @@ def run(context: RoleContext) -> PrivateRoleResult:
             context.runtime.environment.write_text(f"scratch/nomination-rejected-{attempt:03}.txt", raw + "\n" + correction)
             continue
         break
-    write_report(context.runtime.environment, result)
+    original_texts = tuple(item.text for item in result.nominations)
+    if result.nominations:
+        accepted = RenderedInput(invocation_id=context.run_id, phase="private_nomination",
+            scope=request.run_id, turns=(*rendered.turns, Turn(Role.Assistant, raw)))
+        recipe = ResolvedSpec.load(WORKFLOW_DIR / "nomination_passes.yaml")
+        answers = runtime.complete_rendered(accepted, recipe, NominationPasses, result,
+            GenerationSettings(temperature=0.2, enable_thinking=False, max_tokens=1024),
+            ghost_id=request.companion_name)
+        nominations = tuple(
+            proposal.model_copy(update={"text": text})  # pm-lint: allow PM005 -- preserve admission criteria
+            for proposal, text in zip(result.nominations, answers.compact.nominations, strict=True))
+        result = NominationBatch(nominations=nominations, reason=result.reason)
+    write_report(context.runtime.environment, NominationReport(batch=result, original_texts=original_texts))
     return {"status": "done", "summary": f"proposed {len(result.nominations)} private questions: {result.reason}"}

@@ -128,6 +128,31 @@ class GraphHostTests(unittest.TestCase):
         self.assertEqual(restored.gwt_turns, {})
         self.assertEqual(pending_findings(restored), ())
 
+    def test_original_private_text_survives_reload_outside_graph_input(self) -> None:
+        proposal = ThoughtNomination(text="Jesse may revisit the sketch.", evidence_ids=(self.source.id,),
+            question="What supports this?", reality="inferred", judgments=self.judgments,
+            suggested_operation="future_projection")
+        proposals = self.owner.accept_nominations(NominationBatch(nominations=(proposal,), reason="Unfinished."),
+            grant=self.grant, batch_id="drafts", original_texts=("I wonder if Jesse might try again.",))
+        selected = self.begin()
+        originals = ("I can imagine Jesse going back to it.", "I can imagine a whole new subject.")
+        generated = self.owner.accept_step(selected, self.generation(), grant=self.owner.execution_grant(selected),
+            commit_id="generation", active_seconds=1.5, now_utc=self.now, mental_state=FullMentalState(),
+            control_generation=0, original_text="To me either path seems possible.", original_alternatives=originals)
+        restored = MemoryStore.load(self.path)
+        view = restored.snapshot(capture=False)
+        nomination = view.get(proposals.nominations[0].record.id)
+        self.assertEqual(nomination.metadata["original_text"], "I wonder if Jesse might try again.")
+        self.assertEqual(nomination.content, proposal.text)
+        operation_id = generated.receipt.operation_record_id
+        assert operation_id is not None
+        self.assertEqual(view.get(operation_id).metadata["original_text"], "To me either path seems possible.")
+        self.assertEqual(self.store.gwt_turns_of("inner", limit=1)[0].summary, self.generation().thought)
+        request = graph_thought_request(view, InnerRequest(), generated, self.owner.execution_grant(generated))
+        for branch_id, original in zip(generated.receipt.alternative_record_ids, originals, strict=True):
+            self.assertEqual(view.get(branch_id).metadata["original_text"], original)
+            self.assertNotIn(original, str(request.nodes))
+
     def test_generation_retains_graph_and_derived_inner_turn_without_main_finding(self) -> None:
         selected = self.begin()
         generated = self.advance(selected, self.generation(), "generation")

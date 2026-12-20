@@ -1,0 +1,12 @@
+spec_version: 2
+prompt_id: private_inquiry_compact
+contract_version: "1"
+layout: [story]
+steps:
+  - name: compact
+    include: ../../../../pm/llm/prompts/telegraphic_english.yaml
+    instruction: |
+      Extract the private thought field only into "thought". Preserve uncertainty, cited observations and any information gap.
+      Return "alternatives" as an array of compact strings, one per alternative.text in original order.
+      Do not merge or invent alternatives. Return [] when there were none. Return only this JSON object.
+      Aim for 30 words for the thought and 15 per alternative. Drop repetitive reasoning.

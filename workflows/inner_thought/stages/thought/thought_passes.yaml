@@ -1,0 +1,11 @@
+spec_version: 2
+prompt_id: private_thought_compact
+contract_version: "1"
+layout: [story]
+steps:
+  - name: compact
+    include: ../../../../pm/llm/prompts/telegraphic_english.yaml
+    instruction: |
+      Extract only the thought field from the preceding JSON. Retain the difference between
+      observation, imagination and interpretation. Return only 1–3 short fragments as plain text.
+      Omit duplicate inferences and figurative descriptions. Aim for 30 words total.

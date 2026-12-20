@@ -134,7 +134,8 @@ def run_cycle(
     trigger.candidate_ids = narrowed
 
     operation_choice = OperationSuggestion(name=operation.name)
-    thought = run_stage.thought(ThoughtEnvelope(request=request, trigger=trigger, operation=operation_choice))
+    report = run_stage.thought(ThoughtEnvelope(request=request, trigger=trigger, operation=operation_choice))
+    thought = report.thought
     if thought.reality not in REALITY_LABELS:
         raise ModelProposalError(f"the thought stage returned an unknown reality label: {thought.reality}")
     invalid = [int(item) for item in thought.evidence_ids if int(item) not in known]
@@ -170,6 +171,7 @@ def run_cycle(
         temporal_focus=focus,
         candidate_ids=trigger.candidate_ids,
         thought=thought.thought,
+        original_text=report.original_text,
         evidence_ids=[int(item) for item in thought.evidence_ids],
         evidence_summary=thought.evidence_summary,
         interpretation=thought.interpretation,

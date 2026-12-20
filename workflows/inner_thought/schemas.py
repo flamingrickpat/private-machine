@@ -203,6 +203,13 @@ class IntegrationResult(BaseModel):
     progress_reason: str = ""
 
 
+class ThoughtReport(BaseModel):
+    """Send only the compact thought to integration. Retain the draft until commit."""
+
+    thought: ThoughtResult
+    original_text: str
+
+
 class InnerReport(BaseModel):
     """The parent report the private loop's host commits."""
 
@@ -212,6 +219,7 @@ class InnerReport(BaseModel):
     trigger_reason: str = ""
     temporal_focus: str = "present"
     candidate_ids: list[int] = Field(default_factory=list[int])
+    original_text: str | None = None
     thought: str = ""
     evidence_ids: list[int] = Field(default_factory=list[int])
     evidence_summary: str = ""
@@ -294,6 +302,13 @@ class NominationBatch(InquiryContract):
 
     nominations: tuple[ThoughtNomination, ...] = Field(max_length=3)
     reason: str = Field(min_length=1)
+
+
+class NominationReport(InquiryContract):
+    """Original proposals in exactly the same order as the compact batch."""
+
+    batch: NominationBatch
+    original_texts: tuple[str, ...]
 
 
 class NominationBatchReceipt(InquiryContract):
@@ -531,6 +546,14 @@ class InquiryStep(InquiryContract):
         if self.outcome == "information_gap" and not self.information_gap.strip():
             raise ValueError("An information-gap outcome requires its missing evidence.")
         return self
+
+
+class InquiryReport(InquiryContract):
+    """Keep the original wordings out of the accepted graph and its descendants."""
+
+    step: InquiryStep
+    original_text: str
+    original_alternatives: tuple[str, ...]
 
 
 class InquiryState(InquiryContract):

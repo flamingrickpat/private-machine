@@ -8,7 +8,7 @@ from threading import Event, Timer
 import unittest
 
 from pm.llm.activation import ModelActivation
-from pm.llm.config import Connection, InferenceIO
+from pm.llm.config import load_config, resolve_connection
 from pm.llm.stage_model import LazyStageModel
 from pm.records.base import RecordScope
 from workflows.inner_thought.graph_execution import GraphThoughtRequest
@@ -30,8 +30,7 @@ class LocalInquiryRepairTests(unittest.TestCase):
             evidence_ids=(), judgments=None, suggested_operation="")
         request = GraphThoughtRequest(request=InnerRequest(companion_name="Scale", user_name="Synthetic Tester"),
             state=state, grant=grant, origin=origin, nodes=(), original_source_ids=())
-        connection = Connection(base_url="http://127.0.0.1:8080/v1", model="qwen", context_window=32_000,
-            completion_token_limit=4096, request_timeout_seconds=120, io=InferenceIO(prompt_log=False))
+        connection = resolve_connection(load_config(Path.cwd() / "config.yaml"))
         stop = Event()
         deadline = Timer(300, stop.set)
         self.addCleanup(deadline.cancel)
@@ -44,7 +43,7 @@ class LocalInquiryRepairTests(unittest.TestCase):
         sample = PrivateStageRunner(model, folder / "original", stop, Event()).inquiry(request)
 
         # Reproduce a previously cached invalid proposal. Only the temporary cache is edited.
-        malformed = sample.model_copy(update={  # pm-lint: allow PM005 -- reproduce invalid fields in a cached provider answer
+        malformed = sample.step.model_copy(update={  # pm-lint: allow PM005 -- reproduce invalid fields in a cached provider answer
             "outcome": "continue", "next_operation": "memory_search — recall the label",
         })
         content = malformed.model_dump_json()  # pm-lint: allow PM007 -- serialized answer in the temporary provider cache
@@ -67,11 +66,15 @@ class LocalInquiryRepairTests(unittest.TestCase):
                     self.assertEqual(len(list(evidence.rglob("inquiry-rejected-002.txt"))), 1)
                     accepted = False
                 else:
-                    self.assertEqual(corrected.operation, state.next_operation)
+                    self.assertEqual(corrected.step.operation, state.next_operation)
+                    self.assertTrue(corrected.original_text.strip())
+                    self.assertTrue(corrected.step.thought.strip())
+                    self.assertEqual(len(corrected.original_alternatives), len(corrected.step.alternatives))
                     accepted = True
                 transport = model.ensure_client().client
                 self.assertEqual(transport.cache_hits, 1)
-                self.assertEqual(transport.request_count, 1)
+                # A rejected draft has no compact pass. An accepted repair gets one follow-up.
+                self.assertEqual(transport.request_count, 2 if accepted else 1)
                 receipts = list(evidence.rglob("inquiry-rejected-001.txt"))
                 self.assertEqual(len(receipts), 1)
                 self.assertIn("exact catalogue name", receipts[0].read_text(encoding="utf-8"))

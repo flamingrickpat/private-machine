@@ -337,11 +337,14 @@ class PrivateInquiryOwner:
         self.limits: ControlConfig = limits
 
     def accept_nominations(self, result: NominationBatch, *, grant: InquiryGrant,
-                           batch_id: str) -> NominationBatchRecord:
+                           batch_id: str, original_texts: tuple[str, ...] | None = None) -> NominationBatchRecord:
         """Retain a generated batch, including a genuine empty result."""
         with self.store.lock:
             batch = self.store.begin_batch("nomination:" + batch_id, thread_name="inner_thought", embed=False, cancel=self.cancel)
             accepted = stage_nomination_batch(batch, result, grant=grant, batch_id=batch_id)
+            if original_texts is not None:
+                for proposal, original in zip(accepted.nominations, original_texts, strict=True):
+                    proposal.record.metadata["original_text"] = original
             batch.preserve_on_recovery()
             self.commit_owner.commit(batch)
             return accepted
@@ -593,7 +596,9 @@ class PrivateInquiryOwner:
                     mental_state: FullMentalState, control_generation: int,
                     main_basis_tick: int = 0,
                     outcome: GraphOutcomePayload | None = None,
-                    activity: ThoughtActivityView | None = None) -> InquiryRecord:
+                    activity: ThoughtActivityView | None = None,
+                    original_text: str | None = None,
+                    original_alternatives: tuple[str, ...] | None = None) -> InquiryRecord:
         """Commit the graph atomically, then derive its inner GWT projection.
 
         Generation and comparison nodes remain internal graph events. A finding
@@ -618,6 +623,11 @@ class PrivateInquiryOwner:
             operation = batch.view().get(operation_id)
             if not isinstance(operation, Feature):
                 raise TypeError("An executed inquiry operation must be a Feature.")
+            if original_text is not None:
+                operation.metadata["original_text"] = original_text
+            if original_alternatives is not None:
+                for branch_id, original in zip(accepted.receipt.alternative_record_ids, original_alternatives, strict=True):
+                    batch.view().get(branch_id).metadata["original_text"] = original
             operation.metadata.update({"loop": "inquiry", "control_generation": control_generation,
                 "private_inquiry_finding": step.outcome != "continue"
                 or step.operation in METACOGNITION_OPERATIONS,

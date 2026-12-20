@@ -17,7 +17,7 @@ from pm.llm.stage_model import LazyStageModel
 from pm.runs.role_io import PythonRoleFiles
 from pm.runs.workflow_runner import PROJECT_ROOT, WorkflowRequest, WorkflowRunner, WorkflowStatus, WorkflowResult
 
-from workflows.inner_thought.schemas import InnerRequest, TriggerChoice, ThoughtAttentionDecision, ThoughtResult, InquiryStep, IntegrationResult, NominationBatch
+from workflows.inner_thought.schemas import InnerRequest, TriggerChoice, ThoughtAttentionDecision, ThoughtReport, InquiryReport, IntegrationResult, NominationReport
 from workflows.reflection.schemas import ReflectionDecision
 
 if TYPE_CHECKING:
@@ -52,17 +52,17 @@ class PrivateStageRunner:
         from workflows.inner_thought.stages.trigger.rendering import TriggerEnvelope
         return TriggerChoice.model_validate(self.invoke_stage(PrivateStage.Trigger, TriggerEnvelope(request=request)).report)
 
-    def nominate(self, request: InnerRequest) -> NominationBatch:
-        return NominationBatch.model_validate(self.invoke_stage(PrivateStage.Nominate, request).report)
+    def nominate(self, request: InnerRequest) -> NominationReport:
+        return NominationReport.model_validate(self.invoke_stage(PrivateStage.Nominate, request).report)
 
     def attention(self, request: AttentionStageRequest) -> ThoughtAttentionDecision:
         return ThoughtAttentionDecision.model_validate(self.invoke_stage(PrivateStage.Trigger, request).report)
 
-    def thought(self, request: ThoughtEnvelope) -> ThoughtResult:
-        return ThoughtResult.model_validate(self.invoke_stage(PrivateStage.Thought, request).report)
+    def thought(self, request: ThoughtEnvelope) -> ThoughtReport:
+        return ThoughtReport.model_validate(self.invoke_stage(PrivateStage.Thought, request).report)
 
-    def inquiry(self, request: GraphThoughtRequest) -> InquiryStep:
-        return InquiryStep.model_validate(self.invoke_stage(PrivateStage.Thought, request).report)
+    def inquiry(self, request: GraphThoughtRequest) -> InquiryReport:
+        return InquiryReport.model_validate(self.invoke_stage(PrivateStage.Thought, request).report)
 
     def integrate(self, request: IntegrationEnvelope) -> IntegrationResult:
         return IntegrationResult.model_validate(self.invoke_stage(PrivateStage.Integrate, request).report)
