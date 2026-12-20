@@ -27,6 +27,12 @@ seed phrases (``_generate_state_seed_phrases``).
 """
 from __future__ import annotations
 
+if __name__ == "__main__" and not __package__:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
 from pm.utils.llm_validation import format_error
 from workflows.main_cognition.experience_rendering import ExperienceRenderInput, render_experience
 
@@ -371,3 +377,10 @@ __all__ = [
     "seed_text",
     "tier_word",
 ]
+
+
+if __name__ == "__main__":
+    from pm import dummy_data
+    from workflows.main_cognition import dummy_data as cognition_data
+
+    print(run(dummy_data.context("experience"), cognition_data.work()))
