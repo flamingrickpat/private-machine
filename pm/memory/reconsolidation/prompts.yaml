@@ -18,6 +18,12 @@ system_prompt: |
 story_intro: |
   I'm writing a story about {companion_name} and {user_name}. They talk through text messages.
 
+compact_memory: |
+  Keep chronological order, time boundaries, speakers, corrections, evidence and unresolved changes.
+  Distinguish reported speech, recorded affect, internal impressions and events. Keep names and numbers.
+  For a profile, preserve all still-supported traits and their exceptions, including prior context in the draft.
+  Return only one JSON object with the same field name as the preceding answer, containing the compact notes.
+
 topic_summary: |
   {intro}
   Here is one scene of the story, in time order:

@@ -81,6 +81,7 @@ class ReconsolidationPrompts(BaseModel):
 
     system_prompt: str = ""
     story_intro: str = ""
+    compact_memory: str = Field(pattern=r"\S")
     topic_summary: str = ""
     temporal_raw: str = ""
     temporal_children: str = ""

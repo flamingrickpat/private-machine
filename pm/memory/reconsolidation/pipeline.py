@@ -27,12 +27,13 @@ from pm.memory.reconsolidation import RECEIPT_PREFIX, ReconsolidationProgress, r
 from pm.memory.reconsolidation.clustering import allowed_cluster_counts, contextual_embeddings, cosine_distances, optimal_labels, smooth_labels, topic_blocks
 from pm.memory.reconsolidation.facts import EpisodeFacts, FiledFact
 from pm.memory.reconsolidation.membership import EpisodeFrontier, EpisodeSources, covered_episode_ids, external_event
-from pm.memory.reconsolidation.model_calls import ModelCalls
+from pm.memory.reconsolidation.model_calls import MemoryPasses, ModelCalls
 from pm.memory.reconsolidation.ordering import chronological_records, newest_narrative_version
 from pm.memory.reconsolidation.publication import CapturedCaption, MemoryPreparation, MemoryUnitReceipt, PreparedMemoryUnit
 from pm.memory.reconsolidation.rendering import (FactClassificationInput, FactExtractionInput, NarrativeEvidence,
     NarrativeRenderInput, RecordedStateInput, SceneSummaryInput, TemporalSummaryInput)
-from pm.memory.reconsolidation.schemas import NarrativeDefinition, ReconsolidationConfig, ReconsolidationPrompts, ReconsolidationReport, load_prompts, naive_utc_now
+from pm.memory.reconsolidation.schemas import (MentalStateAnswer, NarrativeDefinition, ReconsolidationConfig,
+    ReconsolidationPrompts, ReconsolidationReport, load_prompts, naive_utc_now)
 from pm.memory.reconsolidation.story import ImageCatalog, count_tokens, feature_line, feature_text, render_story, render_summaries
 from pm.memory.reconsolidation.temporal import CHILD_LEVEL, LEVEL_DAY, LEVEL_TOPICAL, TimeRange, closed_ranges
 from pm.memory.snapshot import GhostCancelled
@@ -76,7 +77,7 @@ class ReconsolidationPass:
         self.prompts = prompts or load_prompts()
         self.now = now if now is not None else vclock.utcnow()
         self.cancel = cancel if cancel is not None else Event()
-        self.calls = ModelCalls(complete, cancel=self.cancel,
+        self.calls = ModelCalls(complete, cancel=self.cancel, prompts=self.prompts,
                                 retry_exhausted_answers=self.config.retry_exhausted_answers)
         self.progress = progress
         self.report = ReconsolidationReport(run_id=uuid4().hex[:12], forced=force)
@@ -195,7 +196,7 @@ class ReconsolidationPass:
     def scene_input(self, template: str, story: str) -> SceneSummaryInput:
         return SceneSummaryInput(self.system, template, self.intro, story, self.companion_name, self.user_name)
 
-    def state_description(self, features: Sequence[Feature], story: str) -> str:
+    def state_description(self, features: Sequence[Feature], story: str) -> MemoryPasses[MentalStateAnswer] | None:
         """Describe measured affect at cited ticks. Imported neutral states carry no affect evidence."""
         lines: list[str] = []
         for tick in sorted({row.tick_id for row in features}):
@@ -211,9 +212,9 @@ class ReconsolidationPass:
             felt = ", ".join(f"{name} {value:.2f}" for value, name in emotions[:3])
             lines.append(f"{state.timestamp:%d %b %Y %H:%M}: valence {core.valence:+.2f}, arousal {core.arousal:.2f}, {felt}")
         if not lines:
-            return ""
+            return None
         input = RecordedStateInput(self.scene_input(self.prompts.mental_state, story), "\n".join(lines))
-        return self.calls.describe_recorded_state(input).description
+        return self.calls.describe_recorded_state(input)
 
     def extract_facts(self, scene: Sequence[Feature], participants: Sequence[int]) -> list[FiledFact]:
         """Extract from original lines and bind every classification to the same source grant."""
@@ -308,11 +309,17 @@ class ReconsolidationPass:
         source_ids = [item.id for item in members]
         if previous is None:
             story = render_story(evidence, RECONSOLIDATION_TIME_FORMAT, images=self.capture_images(evidence))
-            summary = self.calls.summarize_scene(self.scene_input(self.prompts.topic_summary, story)).summary
-            description = self.state_description(evidence, story)
+            answers = self.calls.summarize_scene(self.scene_input(self.prompts.topic_summary, story))
+            summary = answers.compact.summary
+            original_text = answers.draft.summary
+            affect = self.state_description(evidence, story)
+            description = affect.compact.description if affect else None
+            original_description = affect.draft.description if affect else None
         else:
             summary = previous.content
             description = previous.emotion_description
+            original_text = previous.metadata.get("original_text")
+            original_description = previous.metadata.get("original_emotion_description")
         originals = [row for row in evidence if external_event(row, self.config)]
         facts = self.extract_facts(originals, sources.participant_ids)
         needed = set(source_ids) | self.facts.prerequisites(facts)
@@ -334,6 +341,10 @@ class ReconsolidationPass:
             provenance=self.provenance,
             lineage=RecordLineage(episode_id=batch.commit_id, operation=OPERATION_TOPICAL, source_event_ids=[item.id for item in evidence]))
         cluster.metadata["memory_kind"] = "experience_summary"
+        if original_text is not None:
+            cluster.metadata["original_text"] = original_text
+        if original_description is not None:
+            cluster.metadata["original_emotion_description"] = original_description
         cluster.metadata["participant_ids"] = list(sources.participant_ids)
         if previous is None:
             batch.create(cluster)
@@ -421,7 +432,8 @@ class ReconsolidationPass:
         template = self.prompts.temporal_children if children else self.prompts.temporal_raw
         request = TemporalSummaryInput(self.scene_input(template, story), span.start.strftime(RECONSOLIDATION_TIME_FORMAT),
                                       span.end.strftime(RECONSOLIDATION_TIME_FORMAT))
-        summary = self.calls.summarize_temporal(request).summary
+        answers = self.calls.summarize_temporal(request)
+        summary = answers.compact.summary
         child_ids = [child.id for child in children]
         needed = ids | set(child_ids)
         needed.update(key for key in selected.participant_ids if key in self.facts.entities)
@@ -440,6 +452,7 @@ class ReconsolidationPass:
             lineage=RecordLineage(episode_id=batch.commit_id, operation=OPERATION_TEMPORAL, parent_record_ids=child_ids,
                                   source_event_ids=[row.id for row in evidence]))
         cluster.metadata["memory_kind"] = "experience_summary"
+        cluster.metadata["original_text"] = answers.draft.summary
         cluster.metadata["participant_ids"] = list(selected.participant_ids)
         if previous is None:
             batch.create(cluster)
@@ -506,11 +519,14 @@ class ReconsolidationPass:
             receipt = self.new_receipt("narrative")
             accepted_days = {days[key].id for key in refinement.selected_ids}
             batch = self.preparation.begin(receipt.unit, [target_id, *refinement.selected_ids, *previous_ids, *accepted_days])
-            latest = batch.create(Narrative(scope=scope, content=refinement.answer.narrative, narrative_type=definition.type,
+            narrative = Narrative(scope=scope, content=refinement.answers.compact.narrative,
+                narrative_type=definition.type,
                 entity_id=target_id, last_refined_with_tick=max(row.tick_id for row in sources),
                 timestamp_world_begin=sources[0].timestamp_world_begin, timestamp_world_end=sources[-1].timestamp_world_end,
                 provenance=self.provenance, lineage=RecordLineage(episode_id=batch.commit_id, operation=OPERATION_NARRATIVE,
-                    source_event_ids=list(refinement.selected_ids), parent_record_ids=previous_ids)))
+                    source_event_ids=list(refinement.selected_ids), parent_record_ids=previous_ids))
+            narrative.metadata["original_text"] = refinement.answers.draft.narrative
+            latest = batch.create(narrative)
             receipt.narrative_ids.append(latest.id)
             yield self.seal(batch, receipt)
             position += len(sources)

@@ -13,21 +13,29 @@ Each episode finishes its own requests before the next episode starts.
 from __future__ import annotations
 
 import logging
-from threading import Event
 from dataclasses import dataclass, replace
+from pathlib import Path
+from threading import Event
+from typing import Generic, TypeVar
+
 from pm.utils.llm_validation import format_error
 from pm.context_render.budget import TokenEstimator
 from pm.llm.generation import GenerationSettings
-from typing import TypeVar
+from pm.context_render.compiler.specification import SharedInstruction
+from pm.context_render.turns import Role, Turn
+from pm.utils.yaml_util import safe_load
 from pydantic import BaseModel, ValidationError
 from pm.constants import CYCLE_RETRY_DELAY_SECONDS, CYCLE_RETRY_MAX_DELAY_SECONDS, RECONSOLIDATION_TEMPERATURE
 from pm.llm.stage_model import LazyStageModel
 from pm.llm.session import ModelSession
 from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
-from pm.context_render.prompt import RenderedPrompt
+from pm.context_render.prompt import RenderedPrompt, RenderSettings, require_rendered_prompt
 from pm.context_render.correction import CorrectionHistory, JsonCorrectionInput, render_json_correction
 from pm.llm.structured import parse_response, JsonOutputError, extract_json as extract_object, ModelFormatError as ReconsolidationOutputError
-from pm.memory.reconsolidation.schemas import SummaryAnswer, MentalStateAnswer, FactsAnswer, FilingAnswer, FactFiling, NarrativeAnswer, FactExtractionValidation, FactClassificationValidation
+from pm.memory.reconsolidation.schemas import (
+    FactClassificationValidation, FactExtractionValidation, FactFiling, FactsAnswer, FilingAnswer,
+    MentalStateAnswer, NarrativeAnswer, ReconsolidationPrompts, SummaryAnswer, load_prompts,
+)
 from pm.memory.reconsolidation.rendering import (
     SceneSummaryInput, TemporalSummaryInput, RecordedStateInput, FactExtractionInput, FactClassificationInput, NarrativeRenderInput,
     render_scene_summary, render_temporal_summary, render_recorded_state, render_fact_extraction, render_fact_classification, render_narrative,
@@ -36,8 +44,23 @@ T = TypeVar("T", bound=BaseModel)
 
 
 @dataclass(frozen=True, slots=True)
+class AcceptedAnswer(Generic[T]):
+    """Preserve the accepted request (including any repair) and verbatim model reply for follow-up."""
+
+    prompt: RenderedPrompt
+    raw: str
+    parsed: T
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryPasses(Generic[T]):
+    draft: T
+    compact: T
+
+
+@dataclass(frozen=True, slots=True)
 class NarrativeRefinement:
-    answer: NarrativeAnswer
+    answers: MemoryPasses[NarrativeAnswer]
     selected_ids: tuple[int, ...]
 
 
@@ -50,6 +73,7 @@ class ModelCalls:
     """
 
     def __init__(self, complete: LazyStageModel, *, cancel: Event | None = None,
+                 prompts: ReconsolidationPrompts | None = None,
                  temperature: float = RECONSOLIDATION_TEMPERATURE, retry_exhausted_answers: bool = False) -> None:
         self.model = complete
         self.cancel = cancel if cancel is not None else Event()
@@ -58,8 +82,11 @@ class ModelCalls:
         self.temperature = temperature
         self.generation = GenerationSettings(temperature=temperature, enable_thinking=False)
         self.calls = 0
+        resource = Path(__file__).parents[2] / "llm/prompts/telegraphic_english.yaml"
+        shared = SharedInstruction.model_validate(safe_load(resource.read_text(encoding="utf-8")))
+        self.compact_instruction = shared.instruction.strip() + "\n" + (prompts or load_prompts()).compact_memory
 
-    def json(self, rendered: RenderedPrompt, schema: type[T], *, context: BaseModel | None = None) -> T:
+    def json(self, rendered: RenderedPrompt, schema: type[T], *, context: BaseModel | None = None) -> AcceptedAnswer[T]:
         original = rendered.turns
         operation = rendered.operation
         corrections = CorrectionHistory()
@@ -80,7 +107,8 @@ class ModelCalls:
                 failure: AnswerAttemptsExhausted | JsonOutputError | ValidationError = error
             else:
                 try:
-                    return parse_response(raw, schema, validation_context=context)
+                    parsed = parse_response(raw, schema, validation_context=context)
+                    return AcceptedAnswer(rendered, raw, parsed)
                 except (JsonOutputError, ValidationError) as error:
                     diagnostic = corrections.record_rejection(operation, format_error(error))
                     if budget.exhausted and not self.retry_exhausted_answers:
@@ -101,34 +129,49 @@ class ModelCalls:
             budget = SampleBudget(self.session.validation_attempts)
             delay_seconds = min(delay_seconds * 2, CYCLE_RETRY_MAX_DELAY_SECONDS)
 
+    def draft_settings(self) -> RenderSettings:
+        """Reserve room for the accepted draft and follow-up before selecting narrative evidence."""
+        settings = self.session.renderer_settings_for(self.generation)
+        reserve = min(4096, settings.reserved_output_tokens) + 768
+        return settings.model_copy(update={"correction_tokens": settings.correction_tokens + reserve})  # pm-lint: allow PM005 -- immutable render settings
+
+    def memory_passes(self, rendered: RenderedPrompt, schema: type[T]) -> MemoryPasses[T]:
+        """Keep validation and CSV import retries local to each pass, even after a repaired draft."""
+        draft = self.json(rendered, schema)
+        turns = (*draft.prompt.turns, Turn(Role.Assistant, draft.raw), Turn(Role.User, self.compact_instruction))
+        settings = self.session.renderer_settings_for(self.generation)
+        follow_up = require_rendered_prompt(rendered.operation + " compact", turns, settings)
+        compact = self.json(follow_up, schema)
+        return MemoryPasses(draft.parsed, compact.parsed)
+
     def bounded_scene(self, scene: SceneSummaryInput, field_tokens: int) -> SceneSummaryInput:
         intro = self.session.summarize_long_source(scene.intro, "character introduction", field_tokens)
         story = self.session.summarize_long_source(scene.story, "scene", field_tokens)
         return replace(scene, intro=intro, story=story)
 
-    def summarize_scene(self, input: SceneSummaryInput) -> SummaryAnswer:
-        settings = self.session.renderer_settings_for(self.generation)
+    def summarize_scene(self, input: SceneSummaryInput) -> MemoryPasses[SummaryAnswer]:
+        settings = self.draft_settings()
         input = self.bounded_scene(input, settings.input_ceiling // 5)
         rendered = render_scene_summary(input, settings)
-        return self.json(rendered, SummaryAnswer)
+        return self.memory_passes(rendered, SummaryAnswer)
 
-    def summarize_temporal(self, input: TemporalSummaryInput) -> SummaryAnswer:
-        settings = self.session.renderer_settings_for(self.generation)
+    def summarize_temporal(self, input: TemporalSummaryInput) -> MemoryPasses[SummaryAnswer]:
+        settings = self.draft_settings()
         input = replace(input, scene=self.bounded_scene(input.scene, settings.input_ceiling // 5))
         rendered = render_temporal_summary(input, settings)
-        return self.json(rendered, SummaryAnswer)
+        return self.memory_passes(rendered, SummaryAnswer)
 
-    def describe_recorded_state(self, input: RecordedStateInput) -> MentalStateAnswer:
-        settings = self.session.renderer_settings_for(self.generation)
+    def describe_recorded_state(self, input: RecordedStateInput) -> MemoryPasses[MentalStateAnswer]:
+        settings = self.draft_settings()
         input = replace(input, scene=self.bounded_scene(input.scene, settings.input_ceiling // 6),
             recorded=self.session.summarize_long_source(input.recorded, "recorded state", settings.input_ceiling // 6))
         rendered = render_recorded_state(input, settings)
-        return self.json(rendered, MentalStateAnswer)
+        return self.memory_passes(rendered, MentalStateAnswer)
 
     def extract_facts(self, input: FactExtractionInput, line_count: int) -> FactsAnswer:
         settings = self.session.renderer_settings_for(self.generation)
         rendered = render_fact_extraction(input, settings)
-        return self.json(rendered, FactsAnswer, context=FactExtractionValidation(line_count=line_count))
+        return self.json(rendered, FactsAnswer, context=FactExtractionValidation(line_count=line_count)).parsed
 
     def classify_facts(self, input: FactClassificationInput) -> list[FactFiling]:
         settings = self.session.renderer_settings_for(self.generation)
@@ -158,13 +201,13 @@ class ModelCalls:
         allowed = subjects or (input.companion_name, input.user_name, "both", "other")
         return self.json(rendered, FilingAnswer, context=FactClassificationValidation(
             fact_count=len(input.facts), allowed_subjects=allowed, claim_options=input.claim_options,
-            canonical_options=input.canonical_options)).facts
+            canonical_options=input.canonical_options)).parsed.facts
 
     def refine_narrative(self, input: NarrativeRenderInput) -> NarrativeRefinement:
-        settings = self.session.renderer_settings_for(self.generation)
+        settings = self.draft_settings()
         rendered = render_narrative(input, settings)
         selected_ids = tuple(item.record_id for item in rendered.evidence if item.included)
-        return NarrativeRefinement(self.json(rendered, NarrativeAnswer), selected_ids)
+        return NarrativeRefinement(self.memory_passes(rendered, NarrativeAnswer), selected_ids)
 
 
 __all__ = ["ModelCalls", "ReconsolidationOutputError", "extract_object"]
