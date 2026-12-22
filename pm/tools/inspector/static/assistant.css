@@ -1,0 +1,222 @@
+#tabs {
+  flex-wrap: nowrap;
+  align-items: stretch;
+}
+#tabs .ask-toggle {
+  position: sticky;
+  right: 0;
+  margin: 5px 0 5px auto;
+  align-self: center;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border-color: #aec9ed;
+  color: #134e92;
+  font-size: 13px;
+  font-weight: 600;
+  background: #eff6ff;
+  box-shadow: -7px 0 6px white;
+}
+#tabs .ask-toggle[aria-expanded="true"],
+#tabs .ask-toggle:hover,
+.ask-panel button[type="submit"] {
+  background: #175fa8;
+  color: white;
+}
+.ask-panel {
+  position: fixed;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  z-index: 90;
+  box-shadow: -4px 0 18px #12294914;
+  border-left: 1px solid var(--line);
+  width: min(420px, 100%);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.ask-panel[hidden],
+.ask-panel [hidden] {
+  display: none;
+}
+.ask-panel .ask-head,
+.ask-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ask-head {
+  padding: 10px 13px;
+  border-bottom: 1px solid var(--line);
+  min-height: 53px;
+}
+.ask-panel h2 {
+  margin: 0 auto 0 0;
+}
+.ask-panel button {
+  font-size: 13px;
+}
+.ask-scope,
+.ask-panel small,
+.ask-progress,
+.ask-panel details {
+  font-size: 12px;
+  color: #516681;
+}
+.ask-scope {
+  background: #f0f6ff;
+  padding: 11px 16px;
+}
+.ask-panel form {
+  border-top: 1px solid var(--line);
+  padding: 14px;
+}
+.ask-panel textarea {
+  width: 100%;
+  font: inherit;
+  min-height: 60px;
+  max-height: 40dvh;
+  resize: vertical;
+  padding: 9px;
+}
+.ask-actions {
+  justify-content: space-between;
+  margin-top: 8px;
+}
+.ask-progress:not(:empty) {
+  padding: 0 0 10px;
+}
+.ask-thread {
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 18px;
+}
+.ask-thread > button,
+.ask-answer a {
+  display: block;
+  text-align: left;
+  width: 100%;
+  padding: 9px 11px;
+  margin-top: 9px;
+  border: 1px solid #c0d3ec;
+  border-radius: 6px;
+  color: #195897;
+  font-size: 13px;
+  background: #f7faff;
+}
+.ask-thread > button:hover,
+.ask-answer a:hover {
+  background: #e5f1ff;
+}
+.ask-question {
+  background: #e6f0ff;
+  white-space: pre-wrap;
+  padding: 10px 14px;
+  border-radius: 10px 10px 2px 10px;
+  margin: 12px 0 4px 20px;
+}
+.ask-answer {
+  padding: 15px 0;
+  border-bottom: 1px solid var(--line);
+}
+.ask-markdown {
+  line-height: 1.5;
+  margin: 6px 0 10px;
+}
+.ask-markdown :is(p, ol, ul, blockquote, pre, table) {
+  margin: 0.65em 0;
+}
+.ask-markdown :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 1em;
+  font-weight: 650;
+  margin: 1.1em 0 0.35em;
+  letter-spacing: normal;
+  color: #142e4b;
+  line-height: 1.35;
+}
+.ask-markdown :is(h1, h2) {
+  font-size: 1.12em;
+}
+.ask-markdown :is(ul, ol) {
+  padding-left: 1.45em;
+}
+.ask-markdown li + li {
+  margin-top: 0.3em;
+}
+.ask-markdown li :is(ul, ol) {
+  margin: 0.2em 0;
+}
+.ask-markdown blockquote {
+  border-left: 3px solid #aac5e4;
+  padding-left: 0.75em;
+  color: #415975;
+}
+.ask-markdown code {
+  font: 0.91em/1.5 var(--mono);
+}
+.ask-markdown :not(pre) > code {
+  background: #edf3fa;
+  color: #174875;
+  padding: 1px 3px;
+  border-radius: 3px;
+}
+.ask-markdown pre {
+  white-space: pre;
+  overflow: auto;
+  border-radius: 5px;
+  font-size: 1em;
+}
+.ask-markdown table {
+  display: block;
+  overflow-x: auto;
+  font-size: 0.93em;
+}
+.ask-markdown :is(th, td) {
+  min-width: 6em;
+  padding: 5px 7px;
+}
+.ask-markdown hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 1em 0;
+}
+.ask-markdown > :first-child {
+  margin-top: 0;
+}
+.ask-markdown > :last-child {
+  margin-bottom: 0;
+}
+.ask-error {
+  color: #942c27;
+}
+@media (min-width: 1200px) {
+  body:has(.ask-panel:not([hidden])) {
+    margin-right: 420px;
+  }
+}
+@media (max-width: 700px) {
+  .workspace-header {
+    padding: 8px;
+  }
+  .workspace-title {
+    gap: 7px;
+  }
+  .workspace-title strong {
+    font-size: 14px;
+  }
+  #tabs {
+    padding: 0 6px;
+  }
+  #meta {
+    display: none;
+  }
+  #tabs a {
+    padding: 9px;
+  }
+  #tabs .ask-toggle {
+    box-shadow: -4px 0 4px white;
+  }
+}

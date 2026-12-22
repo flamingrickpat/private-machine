@@ -17,11 +17,11 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from datetime import datetime
-from operator import attrgetter
+from operator import attrgetter, itemgetter
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, JsonValue
 
 from pm.constants import INSPECTOR_PAGE_SIZE
 from pm.context_render.story import RecordView, record_view
@@ -53,6 +53,7 @@ class RecordLabel(BaseModel):
     tick_id: int = 0
     timestamp: datetime | None = None
     in_checkpoint: bool = True
+    historical: bool = False
 
     @classmethod
     def from_content(cls, record_id: int, record_class: type[RecordBase], subtype: str, content: str,
@@ -110,12 +111,46 @@ class TickRow(BaseModel):
     llm_calls: int = 0
 
 
+class SubtypeRow(TypedDict):
+    subtype: str
+    count: int
+
+
+class KindRow(TypedDict):
+    kind: str
+    count: int
+    subtypes: list[SubtypeRow]
+
+
+class CountRow(TypedDict):
+    name: str
+    count: int
+
+
+class OverviewRow(TypedDict):
+    companion_name: str
+    user_name: str
+    checkpoint: str
+    records: int
+    entities: int
+    cycles: int
+    first_tick: int
+    last_tick: int
+    kinds: list[CountRow]
+    subtypes: list[CountRow]
+    relations: list[CountRow]
+    character_card_chars: int
+
+
+type FieldValue = str | int | float | bool | datetime | None
+
+
 class RecordDetail(BaseModel):
     """Everything the index knows about one record."""
 
     label: RecordLabel
     content: str = ""
-    fields: dict[str, Any] = Field(default_factory=dict)
+    fields: dict[str, FieldValue] = Field(default_factory=dict[str, FieldValue])  # pm-lint: allow PM004 -- display fields by stored field name
     outgoing: list[Relation] = Field(default_factory=list[Relation])
     incoming: list[Relation] = Field(default_factory=list[Relation])
     shard_hits: list[ShardHit] = Field(default_factory=list[ShardHit])
@@ -132,7 +167,7 @@ def _csv_ids(value: str) -> list[int]:
     return [int(part) for part in (value or "").replace(" ", "").split(",") if part.lstrip("-").isdigit()]
 
 
-def _hidden_field(name: str, value: Any) -> bool:
+def _hidden_field(name: str, value: JsonValue | datetime | BaseModel) -> bool:
     """Return True for a field that the inspector must not show.
 
     Embeddings are vectors of hundreds of floats. They are noise in a text
@@ -141,6 +176,31 @@ def _hidden_field(name: str, value: Any) -> bool:
     if name.startswith("_") or name in {"embedding", "emotion_embedding"}:
         return True
     return isinstance(value, list) and len(value) > 32 and all(isinstance(item, float) for item in value)
+
+
+class ReferenceMetadata(BaseModel):
+    """Only fields naming durable records, never invocation-local action IDs."""
+
+    evidence_ids: tuple[int, ...] = ()
+    about_ids: tuple[int, ...] = ()
+    responding_to_ids: tuple[int, ...] = ()
+    replaces_expectation_ids: tuple[int, ...] = ()
+    interaction_source_ids: tuple[int, ...] = ()
+    workflow_request_source_ids: tuple[int, ...] = ()
+    appraisal_id: int | None = None
+    action_schema_id: int | None = None
+
+
+def _positive_ids(values: JsonValue | tuple[int, ...]) -> list[int]:
+    if not isinstance(values, (list, tuple)):
+        return []
+    ids: list[int] = []
+    for value in values:
+        if not isinstance(value, int) or isinstance(value, bool):
+            return []
+        if value > 0:
+            ids.append(value)
+    return ids
 
 
 def relation_edges(record: RecordBase) -> list[tuple[str, int]]:
@@ -154,17 +214,32 @@ def relation_edges(record: RecordBase) -> list[tuple[str, int]]:
     Fields in ``NOT_RECORD_IDS`` hold numbers that name something else.
     """
     edges: list[tuple[str, int]] = []
-    for name, value in record.__dict__.items():
+    for name, value in record:
         if name.startswith("_") or name in NOT_RECORD_IDS or isinstance(value, bool):
             continue
         if isinstance(value, int) and name.endswith("_id"):
-            if value:
+            if value > 0:
                 edges.append((name, value))
-        elif isinstance(value, (list, tuple)) and name.endswith("ids") and value:
-            if all(isinstance(item, int) and not isinstance(item, bool) for item in value):
-                edges += [(name, item) for item in value if item]
+        elif name.endswith("ids") and value:
+            edges.extend((name, item) for item in _positive_ids(value))
         elif isinstance(value, str) and name in CSV_ID_FIELDS:
             edges += [(name, item) for item in _csv_ids(value)]
+    if record.lineage:
+        edges.extend(("parent_record_ids", key) for key in record.lineage.parent_record_ids if key > 0)
+        edges.extend(("source_event_ids", key) for key in record.lineage.source_event_ids if key > 0)
+        edges.extend(("lineage.intention_ids", key) for key in record.lineage.intention_ids if key > 0 and key != record.id)
+    if record.metadata:
+        meta = ReferenceMetadata.model_validate(record.metadata)
+        edges.extend(("metadata.evidence_ids", key) for key in meta.evidence_ids if key > 0)
+        edges.extend(("metadata.about_ids", key) for key in meta.about_ids if key > 0)
+        edges.extend(("metadata.responding_to_ids", key) for key in meta.responding_to_ids if key > 0)
+        edges.extend(("metadata.replaces_expectation_ids", key) for key in meta.replaces_expectation_ids if key > 0)
+        edges.extend(("metadata.interaction_source_ids", key) for key in meta.interaction_source_ids if key > 0)
+        edges.extend(("metadata.workflow_request_source_ids", key) for key in meta.workflow_request_source_ids if key > 0)
+        if meta.appraisal_id:
+            edges.append(("metadata.appraisal_id", meta.appraisal_id))
+        if meta.action_schema_id:
+            edges.append(("metadata.action_schema_id", meta.action_schema_id))
     return edges
 
 
@@ -195,7 +270,7 @@ class ClusterSummary(BaseModel):
 
     @property
     def child_count(self) -> int:
-        return len(self.clusters)
+        return len(self.clusters)  # pm-lint: allow PM003 -- length of stored list
 
 
 class ClusterPage(BaseModel):
@@ -245,14 +320,19 @@ class MemoryIndex:
         self.user_name = store.get_user_name()
         self.entity_names = {entity.id: entity.content for entity in store.all_entities}
         self.user_entity_id = store.get_entity_id(self.user_name) or 0
-        self.records: Mapping[int, RecordBase] = store.all_knoxels
-        self.states: dict[int, CycleState] = {state.tick_id: state for state in store.states}
-        self.turns: dict[int, GwtTurnRecord] = dict(store.gwt_turns)
-        self._views: dict[int, RecordView] = {}
-        self._labels: dict[int, RecordLabel] = {}
-        self._outgoing: dict[int, list[tuple[str, int]]] = {}
-        self._incoming: dict[int, list[tuple[str, int]]] = {}
-        self._shards: dict[int, list[ShardHit]] = {}
+        # A successor points backward to a record which is no longer a live head.
+        self.history = store.snapshot(capture=False).historical_records
+        # RecordMembership.items() shares one SQLite reader over a whole scan.
+        records = dict(store.all_knoxels.items())
+        records.update(self.history.items())
+        self.records: Mapping[int, RecordBase] = records  # pm-lint: allow PM004 -- current and historical records by ID
+        self.states: dict[int, CycleState] = {state.tick_id: state for state in store.states}  # pm-lint: allow PM004 -- by tick
+        self.turns: dict[int, GwtTurnRecord] = dict(store.gwt_turns)  # pm-lint: allow PM004 -- by tick
+        self._views: dict[int, RecordView] = {}  # pm-lint: allow PM004 -- by knoxel ID
+        self._labels: dict[int, RecordLabel] = {}  # pm-lint: allow PM004 -- by knoxel ID
+        self._outgoing: dict[int, list[tuple[str, int]]] = {}  # pm-lint: allow PM004 -- by knoxel ID
+        self._incoming: dict[int, list[tuple[str, int]]] = {}  # pm-lint: allow PM004 -- by knoxel ID
+        self._shards: dict[int, list[ShardHit]] = {}  # pm-lint: allow PM004 -- by knoxel ID
         self._scan_relations()
         self._scan_shards()
 
@@ -294,6 +374,7 @@ class MemoryIndex:
         else:
             row = RecordLabel.from_content(record_id, type(record), record.subtype.value, record.content or "",
                                           record.tick_id, record.timestamp_world_begin)
+            row.historical = record_id in self.history
         self._labels[record_id] = row
         return row
 
@@ -315,19 +396,19 @@ class MemoryIndex:
         record = self.records.get(record_id)
         view = (record_view(record) if record is not None else
                 RecordView(record_id=record_id, kind="(absent)", content="(no such record in this checkpoint)"))
-        self._views[record_id] = view
-        return view
+        self._views[record_id] = view  # pm-lint: allow PM003 -- view is a RecordView instance
+        return view  # pm-lint: allow PM003 -- view is a RecordView instance
 
-    def views(self, record_ids: Iterable[int]) -> dict[int, RecordView]:
+    def views(self, record_ids: Iterable[int]) -> dict[int, RecordView]:  # pm-lint: allow PM004 -- by knoxel ID
         """Return the ``{record_id: view}`` map that the story renderers take."""
-        return {record_id: self.view(record_id) for record_id in dict.fromkeys(record_ids)}
+        return {record_id: self.view(record_id) for record_id in dict.fromkeys(record_ids)}  # pm-lint: allow PM005 -- by knoxel ID
 
     def detail(self, record_id: int, *, limit: int = INSPECTOR_PAGE_SIZE) -> RecordDetail:
         """Return one record with its own fields, its relations, and its shard history."""
         record = self.records.get(record_id)
-        fields: dict[str, Any] = {}
+        fields: dict[str, FieldValue] = {}  # pm-lint: allow PM004 -- stored names identify fields
         if record is not None:
-            for name, value in record.__dict__.items():
+            for name, value in record:
                 if _hidden_field(name, value):
                     continue
                 fields[name] = (value if isinstance(value, (int, float, str, bool, type(None), datetime))
@@ -335,7 +416,7 @@ class MemoryIndex:
         return RecordDetail(
             label=self.label(record_id),
             content=record.content if record is not None else "",
-            fields=fields,
+            fields=fields,  # pm-lint: allow PM005 -- explicitly typed display values by field name
             outgoing=self.relations_out(record_id, limit),
             incoming=self.relations_in(record_id, limit),
             shard_hits=self.shard_hits(record_id),
@@ -369,7 +450,7 @@ class MemoryIndex:
 
     def shard_hits(self, record_id: int) -> list[ShardHit]:
         """Return the cycles and shards that held this record, oldest cycle first."""
-        return sorted(self._shards.get(record_id, []), key=lambda hit: hit.tick_id)
+        return sorted(self._shards.get(record_id, []), key=attrgetter("tick_id"))
 
     def matching(self, *, text: str = "", kind: str = "", subtype: str = "") -> list[int]:
         """Return the record ids that pass the filters, newest id first.
@@ -380,7 +461,7 @@ class MemoryIndex:
         in step with the data.
         """
         needle = text.strip().casefold()
-        found = []
+        found: list[int] = []
         for record_id in sorted(self.records, reverse=True):
             row = self.label(record_id)
             if kind and row.kind != kind:
@@ -417,21 +498,23 @@ class MemoryIndex:
                 [Count(name=f"{kind} / {subtype or '-'}", count=count)
                  for (kind, subtype), count in pairs.most_common()])
 
-    def tree(self) -> list[dict]:
+    def tree(self) -> list[KindRow]:
         """Return the kind and subtype hierarchy with counts.
 
         The hierarchy uses the persisted type name and the record's own
         subtype. Both come from the records, so the inspector invents no
         classification of its own.
         """
-        kinds: dict[str, Counter[str]] = {}
+        kinds: dict[str, Counter[str]] = {}  # pm-lint: allow PM004 -- by stored kind
         for record_id in self.records:
             row = self.label(record_id)
             kinds.setdefault(row.kind, Counter())[row.subtype] += 1
-        return [{"kind": kind, "count": sum(subtypes.values()),
-                 "subtypes": [{"subtype": name or "-", "count": count}
-                              for name, count in subtypes.most_common()]}
-                for kind, subtypes in sorted(kinds.items(), key=lambda item: -sum(item[1].values()))]
+        rows = [KindRow(kind=kind, count=sum(subtypes.values()),
+                        subtypes=[SubtypeRow(subtype=name or "-", count=count)
+                                  for name, count in subtypes.most_common()])
+                for kind, subtypes in kinds.items()]
+        rows.sort(key=itemgetter("count"), reverse=True)
+        return rows
 
     def clusters(self) -> list[ClusterSummary]:
         """Project the cluster records visible in this memory view."""
@@ -458,7 +541,7 @@ class MemoryIndex:
             csm_items=len(state.csm.items) if state is not None else 0,
             shard_items=sum(len(shard.items) for shard in shards),
             tail_items=sum(len(shard.tail_ids) for shard in shards),
-            shards=len(shards),
+            shards=len(shards),  # pm-lint: allow PM003 -- length of stored list
             stimulus_ids=[record.id for record in self.stimulus_of(tick_id)],
             token_estimate=(trace.input_tokens_estimate + trace.output_tokens_estimate) if trace else 0,
             llm_calls=trace.llm_calls if trace else 0,
@@ -488,25 +571,35 @@ class MemoryIndex:
         state = self.states.get(tick_id)
         return list(state.stimulus_groups) if state is not None else []
 
-    def summary(self) -> dict:
+    def summary(self) -> OverviewRow:
         """Return the overview block: names, sizes, and the tick range."""
         kinds, pairs = self.counts()
         ticks = self.tick_ids()
-        return {
-            "companion_name": self.companion_name,
-            "user_name": self.user_name,
-            "checkpoint": str(self.store.checkpoint or ""),
-            "records": len(self.records),
-            "entities": len(self.entity_names),
-            "cycles": len(ticks),
-            "first_tick": ticks[0] if ticks else 0,
-            "last_tick": ticks[-1] if ticks else 0,
-            "kinds": [row.model_dump() for row in kinds],
-            "subtypes": [row.model_dump() for row in pairs[:40]],
-            "relations": [row.model_dump() for row in self.relation_census()],
-            "character_card_chars": len(self.store.ghost_config.character_card_story or ""),
-        }
+        return OverviewRow(
+            companion_name=self.companion_name,
+            user_name=self.user_name,
+            checkpoint=str(self.store.checkpoint or ""),
+            records=len(self.records),
+            entities=len(self.entity_names),
+            cycles=len(ticks),
+            first_tick=ticks[0] if ticks else 0,
+            last_tick=ticks[-1] if ticks else 0,
+            kinds=[CountRow(name=row.name, count=row.count) for row in kinds],
+            subtypes=[CountRow(name=row.name, count=row.count) for row in pairs[:40]],
+            relations=[CountRow(name=row.name, count=row.count) for row in self.relation_census()],
+            character_card_chars=len(self.store.ghost_config.character_card_story or ""),
+        )
 
 
-__all__ = ["CSV_ID_FIELDS", "Count", "MemoryIndex", "NOT_RECORD_IDS", "RecordDetail", "RecordLabel", "Relation",
-           "ShardHit", "TickRow", "relation_edges"]
+__all__ = [
+    "CSV_ID_FIELDS",
+    "NOT_RECORD_IDS",
+    "Count",
+    "MemoryIndex",
+    "RecordDetail",
+    "RecordLabel",
+    "Relation",
+    "ShardHit",
+    "TickRow",
+    "relation_edges",
+]

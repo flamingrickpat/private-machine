@@ -573,8 +573,8 @@ function pageRecord(id) {
     clear(page).append(
       pageHead(h("h1", {}, "record " + id),
                h("span", { class: "meta" }, (label.kind || "?") + (label.subtype ? " \u00b7 " + label.subtype : "")),
-               badge(label.in_checkpoint ? "in checkpoint" : "absent from checkpoint",
-                     label.in_checkpoint ? "on" : "off"),
+               badge(label.historical ? "historical revision" : "current head", label.historical ? "off" : "on"),
+               label.tick_id > 0 ? h("a", {href: "#/flow?tick=" + label.tick_id + "&record=" + id}, "Cycle flow") : null,
                label.tick_id ? h("span", { class: "meta" }, "born in ",
                                         h("a", { href: href("cycle", label.tick_id) }, "cycle " + label.tick_id)) : null),
       h("div", { class: "grid" },

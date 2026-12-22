@@ -1,5 +1,5 @@
 // The cycle picker, shared timeline, and evidence pane all inspect the same selection.
-import { api, count, make, pretty } from "./investigation-ui.js";
+import { api, count, make, pretty, route } from "./investigation-ui.js";
 import { MentalStateChart } from "./mental-chart.js";
 import { CognitionTimeline } from "./cognition-timeline.js";
 import { SpanInspector } from "./span-inspector.js";
@@ -79,12 +79,13 @@ class CycleProfiler {
     this.timeline = new CognitionTimeline(this.inspector, signal);
     this.mental = new MentalStateChart(data.mental_channels, signal);
     this.banner = make("div", null, "pr-tools");
+    this.flow = make("a", "View cycle flow", "pr-flow-link");
     const title = make("div", null, "pr-heading");
     this.selectedCount = make("small");
     title.append(make("h1", "Cycle profiler"), this.selectedCount);
     this.stateToggle = make("button");
     this.stateToggle.onclick = () => this.setChart(!this.chartVisible);
-    this.banner.append(title, this.stateToggle);
+    this.banner.append(title, this.flow, this.stateToggle);
     this.chartGroup = make("section", null, "pr-chart-group");
     this.chartGroup.append(this.mental.element);
     this.chartHandle = resizeHandle(
@@ -128,8 +129,50 @@ class CycleProfiler {
     this.shell.append(this.mobileNav, this.layout);
     root.replaceChildren(this.shell);
     this.setupPicker();
+    this.shell.addEventListener(
+      "click",
+      (event) => {
+        if (event.target.closest("a")) this.savePosition();
+      },
+      { capture: true },
+    );
     this.setChart(localStorage.getItem("pm:profiler:mental") !== "hidden");
     this.showPane("timeline");
+  }
+
+  flowRoute(span) {
+    const ticks = new Set(this.chosen);
+    if (span?.tick != null) ticks.add(span.tick);
+    return route("flow", {
+      tick: Array.from(ticks)
+        .sort((a, b) => a - b)
+        .join(","),
+      span: span?.id,
+    });
+  }
+
+  savePosition() {
+    const state = {
+      zoom: this.timeline.zoom,
+      x: this.timeline.viewport.scrollLeft,
+      y: this.timeline.viewport.scrollTop,
+      group: this.timeline.group.value,
+      colors: this.timeline.colors.value,
+      filter: this.search.value,
+      timed: this.timed.checked,
+      limit: this.limit,
+      list: this.list.scrollTop,
+      tree: this.inspector.search.value,
+      pane: this.shell.dataset.pane,
+    };
+    history.replaceState({ profiler: state }, "");
+  }
+
+  selectSpan(id) {
+    const params = new URLSearchParams({ tick: [...this.chosen].sort((a, b) => a - b).join(",") });
+    if (this.unassigned) params.set("unassigned", "1");
+    if (id) params.set("span", id);
+    history.replaceState(null, "", "#/profiler?" + params);
   }
 
   showPane(pane) {
@@ -252,16 +295,29 @@ class CycleProfiler {
     }
   }
 
-  async updateSelection() {
+  async updateSelection(spanId = "", saved = null) {
     this.request?.abort();
     this.request = new AbortController();
     const signal = AbortSignal.any([this.signal, this.request.signal]);
     const ticks = [...this.chosen].sort((a, b) => a - b);
     const selected = this.cycles.filter((c) => this.chosen.has(c.tick)).reverse();
-    const params = new URLSearchParams({ tick: ticks.join(",") });
-    if (this.unassigned) params.set("unassigned", "1");
-    history.replaceState(null, "", "#/profiler?" + params);
+    if (saved) {
+      this.search.value = saved.filter;
+      this.timed.checked = saved.timed;
+      this.limit = saved.limit;
+      this.timeline.group.value = saved.group;
+      this.timeline.colors.value = saved.colors;
+      this.inspector.search.value = saved.tree;
+      this.showPane(saved.pane);
+    } else if (spanId) {
+      const position = this.cycles.findIndex((cycle) => this.chosen.has(cycle.tick));
+      this.limit = Math.max(this.limit, position + 1);
+    }
+    this.flow.href = this.flowRoute();
+    this.flow.hidden = !ticks.length;
     this.paintList();
+    if (saved) this.list.scrollTop = saved.list;
+    else if (spanId) this.list.querySelector(".chosen")?.scrollIntoView({ block: "nearest" });
     this.mental.setCycles(selected);
     this.selectedCount.textContent =
       ticks.length + (ticks.length === 1 ? " cycle selected" : " cycles selected");
@@ -269,6 +325,7 @@ class CycleProfiler {
     this.timeline.stats.textContent = "Reading timings…";
     this.inspector.setSpans([]);
     this.inspector.showCycle(selected.at(-1), false);
+    this.selectSpan(spanId);
     try {
       const spans = new Map();
       for (let first = 0; first < Math.max(ticks.length, this.unassigned ? 1 : 0); first += 32) {
@@ -282,11 +339,44 @@ class CycleProfiler {
         } while (offset != null);
       }
       if (signal.aborted) return;
+      if (spanId && !spans.has(spanId)) {
+        // A triage call linked from Cycle flow can belong to an earlier tick.
+        // Bring in its own clock window instead of attributing it to the current cycle.
+        const owner = await api("api/profile/span", { id: spanId }, signal);
+        if (signal.aborted) return;
+        const tick = owner.span.tick;
+        if (tick != null && !this.chosen.has(tick)) {
+          this.chosen.add(tick);
+          return this.updateSelection(spanId);
+        }
+        if (tick == null && !this.unassigned) {
+          this.unassigned = true;
+          return this.updateSelection(spanId);
+        }
+      }
       const ordered = [...spans.values()].sort((a, b) => Date.parse(a.started) - Date.parse(b.started));
       this.inspector.setSpans(ordered);
       this.timeline.setSelection(selected, ordered, this.unassigned);
-      const focus = ordered.find((s) => s.kind === "workflow" && s.tick === selected[0]?.tick) || ordered[0];
-      if (focus) await this.inspector.showSpan(focus, false);
+      if (saved) {
+        this.timeline.setZoom(saved.zoom);
+        this.timeline.viewport.scrollTo(saved.x, saved.y);
+      }
+      if (spanId) {
+        const exact = spans.get(spanId);
+        if (!exact) {
+          this.inspector.detail.prepend(
+            make("p", "This span is unavailable in the selected cycles.", "pr-warning"),
+          );
+          this.showPane("evidence");
+          return;
+        }
+        if (!saved) this.timeline.focusOn(spanId);
+        await this.inspector.showSpan(exact, !saved && matchMedia("(max-width: 980px)").matches);
+      } else {
+        const focus =
+          ordered.find((s) => s.kind === "workflow" && s.tick === selected[0]?.tick) || ordered[0];
+        if (focus) await this.inspector.showSpan(focus, false);
+      }
     } catch (error) {
       if (!signal.aborted) {
         this.timeline.setSelection([], [], false);
@@ -303,7 +393,9 @@ class CycleProfiler {
 export async function renderProfiler(root, params, signal) {
   const catalog = await api("api/profile", {}, signal);
   if (!Array.isArray(catalog.mental_channels) || catalog.total_cycles == null) {
-    throw new Error("Restart the running start_memory_debugger.py or start_simulator.py server to load the updated profiler API.");
+    throw new Error(
+      "Restart the running start_memory_debugger.py or start_simulator.py server to load the updated profiler API.",
+    );
   }
   let offset = catalog.next_cycle_offset;
   while (offset != null) {
@@ -312,5 +404,5 @@ export async function renderProfiler(root, params, signal) {
     offset = page.next_cycle_offset;
   }
   const profiler = new CycleProfiler(root, catalog, params, signal);
-  await profiler.updateSelection();
+  await profiler.updateSelection(params.get("span") || "", history.state?.profiler);
 }

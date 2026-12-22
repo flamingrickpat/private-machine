@@ -1,5 +1,6 @@
 import { api, make, link, stamp, count, pretty } from "./investigation-ui.js";
 import { renderInvestigation } from "./investigations.js";
+import { installAssistant } from "./assistant.js";
 import { renderChat } from "./chat.js";
 import { renderSavedReviews } from "./reality-check.js";
 import { installKnoxelInspector } from "./knoxel-inspector.js";
@@ -418,7 +419,7 @@ async function navigate() {
     else a.removeAttribute("aria-current");
   });
   document.querySelector("#crumbs").replaceChildren();
-  root.classList.toggle("full", ["agents", "optimization", "profiler", "relations", "chat"].includes(name));
+  root.classList.toggle("full", ["agents", "optimization", "profiler", "relations", "flow", "chat"].includes(name));
   root.replaceChildren(make("p", "Loading " + (name || "ghost") + "…", "empty"));
   loader.hidden = false;
   try {
@@ -429,9 +430,9 @@ async function navigate() {
       const { renderProfiler } = await import("./profiler.js");
       await renderProfiler(root, params, signal);
     }
-    else if (name === "relations") {
-      const { renderRelations } = await import("./relations.js");
-      await renderRelations(root, params, signal);
+    else if (name === "relations" || name === "flow") {
+      const { renderGraph } = await import("./graph.js");
+      if (!signal.aborted) renderGraph(root, name, params, signal);
     } else if (name === "agents" || name === "optimization")
       await renderInvestigation(root, name, params, signal);
     else if (name === "clusters" || name === "records") await listing(name, params, signal);
@@ -446,6 +447,7 @@ async function navigate() {
 }
 window.addEventListener("hashchange", navigate);
 get("home", {}).then((home) => {
+  installAssistant(home);
   document.querySelector("#readonly").hidden = home.configured;
   document.querySelector("#meta").textContent =
     "ghost.db · " + count(Math.round(home.database_bytes / 1048576)) + " MiB";

@@ -22,17 +22,10 @@
 .knoxel-dialog-bar a { font-size: 12px; }
 .knoxel-frame { flex: 1; width: 100%; min-height: 0; border: 0; }
 .knoxel-panel :is(.workspace-header, #tabs, #crumbs, #readonly) { display: none; }
-.knoxel-panel .rel-split { min-height: 100dvh; }
-.knoxel-panel .rel-split > .pane { max-height: 100dvh; }
-.knoxel-panel .rel-canvas { height: min(76dvh, 870px); }
 @media (max-width: 760px) {
   .knoxel-dialog { width: 100vw; height: 100dvh; border: 0; border-radius: 0; }
   .knoxel-dialog-bar { gap: 6px 12px; padding: 8px 12px; }
   .knoxel-dialog-views { order: 4; margin-left: 0; }
   .knoxel-dialog-bar > a { order: 5; margin-left: auto; }
   .knoxel-close { margin-left: auto; }
-  .knoxel-panel .rel-split > .pane { max-height: none; }
-  .knoxel-panel .rel-split > .pane:nth-of-type(2) { order: -2; }
-  .knoxel-panel .rel-split > .pane:nth-of-type(3) { order: -1; }
-  .knoxel-panel .rel-canvas { height: min(47dvh, 500px); }
 }

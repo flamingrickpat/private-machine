@@ -7,32 +7,56 @@ shell and following an optimization run never require deserializing all knoxels.
 
 from __future__ import annotations
 
+import asyncio
+import json
 from contextlib import closing
 from dataclasses import dataclass
-import json
 from pathlib import Path
 from threading import Lock
 from uuid import UUID
 
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
-from pm.utils.llm_validation import format_error
 from pm.llm.config import resolve_connection
 from pm.llm.prompt_images import restore_prompt_images
-from pm.tools.inspector.catalog import GhostCatalog
-from pm.tools.inspector.chat import ChatQuery
-from pm.tools.inspector.activity import GhostActivity, InspectorAgent, InspectorCall, has_table
-from pm.tools.inspector.profile_spans import EvidencePage, ProfileQuery
+from pm.tools.inspector.activity import (
+    GhostActivity,
+    InspectorAgent,
+    InspectorCall,
+    has_table,
+)
+from pm.tools.inspector.api import (
+    InspectorApi,
+    QueryParameters,
+    query_integer,
+    query_text,
+)
 from pm.tools.inspector.archived_calls import ArchivedWire
-from pm.tools.inspector.api import InspectorApi, QueryParameters, query_integer, query_text
-from pm.tools.inspector.relations import NeighborhoodQuery, neighborhood
+from pm.tools.inspector.assets import CONTENT_TYPES, STATIC_ROOT
+from pm.tools.inspector.catalog import GhostCatalog, RecordPage
+from pm.tools.inspector.chat import ChatQuery
+from pm.tools.inspector.flow import cycle_flow
 from pm.tools.inspector.model import MemoryIndex
-from pm.tools.inspector.assets import STATIC_ROOT, CONTENT_TYPES
+from pm.tools.inspector.profile_spans import EvidencePage, ProfileQuery
+from pm.tools.inspector.relations import NeighborhoodQuery, neighborhood
 from pm.tools.timeline.studio import StudioQuery
-from simulation.prompt_debugger import CancelRequest, CancellationResult, DebuggerError, Experiment, ExperimentResult, Playground
-from simulation.ghost_reviews import GhostReviews, ReviewId, ReviewQuestion
-from simulation.reality_evidence import CallDetail, RealityEvidence, RealityTarget
+from pm.utils.llm_validation import format_error
 from simulation.ghost_optimization import GhostOptimization, OptimizationSettings
+from simulation.ghost_reviews import GhostReviews, ReviewId, ReviewQuestion
+from simulation.inspector_assistant import (
+    AssistantCancel,
+    AssistantRequest,
+    InspectorAssistant,
+)
+from simulation.prompt_debugger import (
+    CancellationResult,
+    CancelRequest,
+    DebuggerError,
+    Experiment,
+    ExperimentResult,
+    Playground,
+)
+from simulation.reality_evidence import CallDetail, RealityEvidence, RealityTarget
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +105,7 @@ class GhostInspector:
         self.playground = Playground(self.database, config)
         self.optimization = GhostOptimization(self.home, config)
         self.reviews = GhostReviews(self.database)
+        self.assistant = InspectorAssistant(self.database)
 
     def memory_api(self) -> InspectorApi:
         """Reuse the stored-record projection until a new commit, cycle or knoxel appears."""
@@ -164,6 +189,12 @@ class GhostInspector:
             # expose retained evidence from interrupted or superseded work.
             turns = self.catalog.chat(query_text(query, "entity") or None)
             return InspectorResponse(200, "application/json", json.dumps(turns, ensure_ascii=False).encode())  # pm-lint: allow PM007 -- public conversation at HTTP boundary
+        if path == "/api/assistant/status":
+            return InspectorResponse.document(self.assistant.status(UUID(query_text(query, "id"))))
+        if path == "/api/flow":
+            ticks = tuple(int(key) for key in query_text(query, "cycles").split(",") if key)
+            selection = ProfileQuery(cycles=ticks)
+            return InspectorResponse.document(cycle_flow(self.activity, selection.cycles, query_text(query, "span")))
         if path == "/api/profile":
             selected_ticks: list[int] = []
             for tick_text in query_text(query,"cycles").split(","):
@@ -193,8 +224,18 @@ class GhostInspector:
                 query_integer(query, "offset", 0), min(query_integer(query, "limit", 100), 500))
             return InspectorResponse.document(page)
         memory = self.memory_api()
+        if path == "/api/relations/search":
+            ids = memory.index.matching(text=query_text(query, "text"))
+            if query_text(query, "dir") == "asc":
+                ids.reverse()
+            offset = max(query_integer(query, "offset", 0), 0)
+            limit = min(max(query_integer(query, "limit", 12), 1), 500)
+            return InspectorResponse.document(RecordPage(total=len(ids), offset=offset,
+                                                        items=memory.index.labels(ids[offset:offset + limit])))
         if path == "/api/relations/graph":
-            graph = NeighborhoodQuery(record_id=query_integer(query, "record", 0), per_direction=query_integer(query, "limit", 4),
+            graph = NeighborhoodQuery(record_id=query_integer(query, "record", 0), per_direction=query_integer(query, "limit", 32),
+                records=tuple(int(key) for key in query_text(query, "records").split(",") if key),
+                text=query_text(query, "text"), lineage=query_text(query, "lineage") == "1",
                 excluded_fields=frozenset(filter(None, query_text(query, "exclude_fields").split(","))),
                 excluded_kinds=frozenset(filter(None, query_text(query, "exclude_kinds").split(","))))
             return InspectorResponse.document(neighborhood(memory.index, graph))
@@ -231,6 +272,16 @@ class GhostInspector:
     def post(self, path: str, body: bytes) -> InspectorResponse:
         if self.config is None:
             return InspectorResponse.document(DebuggerError(error="READ ONLY - NO MODEL CONFIGURED"), 403)
+        if path == "/api/assistant/ask":
+            if self.playground.config is None:
+                raise ValueError("The inspector assistant needs a configured model.")
+            question = AssistantRequest.model_validate_json(body)
+            try:
+                return InspectorResponse.document(self.assistant.ask(question, resolve_connection(self.playground.config)))
+            except asyncio.CancelledError:
+                return InspectorResponse.document(DebuggerError(error="Question cancelled."), 409)
+        if path == "/api/assistant/cancel":
+            return InspectorResponse.document(self.assistant.cancel(AssistantCancel.model_validate_json(body)))
         if path in ("/api/reality/start", "/api/reality/ask"):
             config = self.playground.config
             if config is None:

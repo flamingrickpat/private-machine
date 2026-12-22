@@ -82,6 +82,7 @@ export class CognitionTimeline {
       ["thread", "Native threads"],
     ]);
     this.colors = selectControl("Color timeline bars", [
+      ["operation", "Subsystem colors"],
       ["agent", "Agent colors"],
       ["kind", "Operation colors"],
     ]);
@@ -118,8 +119,12 @@ export class CognitionTimeline {
     };
     panLabel.append(this.panInput);
     this.navig.append(zoomLabel, this.zoomLevel, fit, panLabel);
-    this.element.append(header, this.viewport, this.navig);
+    this.preview = make("aside", null, "pr-preview");
+    this.preview.hidden = true;
+    this.preview.setAttribute("role", "tooltip");
+    this.element.append(header, this.viewport, this.navig, this.preview);
     this.viewport.onscroll = () => {
+      this.preview.hidden = true;
       this.syncPan();
       this.paintRuler();
     };
@@ -152,6 +157,7 @@ export class CognitionTimeline {
       if (width > 0 && width !== this.lastWidth) {
         this.lastWidth = width;
         this.layoutScale();
+        if (this.pendingFocus) this.focusOn(this.pendingFocus);
       }
     });
     observer.observe(this.viewport);
@@ -237,6 +243,7 @@ export class CognitionTimeline {
   }
 
   draw() {
+    this.preview.hidden = true;
     this.surface.replaceChildren();
     this.ruler = null;
     this.stats.textContent = "";
@@ -339,22 +346,88 @@ export class CognitionTimeline {
       const kind = pretty(span.kind);
       const button = make("button", label, "pr-bar");
       const agent = span.kind === "codelet" ? span.operation : span.agent || name;
+      const colorKey = this.colors.value === "operation" && span.operation_key ? span.operation_key : agent;
       button.style.setProperty(
         "--bar",
-        this.colors.value === "agent" ? agentColor(agent) : kindColors[span.kind] || "#546b83",
+        this.colors.value === "kind" ? kindColors[span.kind] || "#546b83" : agentColor(colorKey),
       );
-      button.title = label + " · " + kind + " · " + duration(span.seconds);
-      button.ariaLabel = button.title;
+      button.ariaLabel = label + " · " + kind + " · " + duration(span.seconds);
+      button.dataset.span = span.id;
       button.dataset.kind = span.kind;
+      button.dataset.validation = span.validation;
       button.setAttribute("aria-pressed", String(this.active === span.id));
       this.position(button, start, end, this.stack(ends, start, end));
-      button.onclick = () => this.inspector.showSpan(span, true);
+      button.onpointerenter = (event) => {
+        if (!event.buttons && event.pointerType !== "touch") this.peek(button, span, event.clientX);
+      };
+      button.onfocus = () => {
+        if (button.matches(":focus-visible")) this.peek(button, span);
+      };
+      button.onpointerleave = button.onblur = () => {
+        this.preview.hidden = true;
+      };
+      button.onkeydown = (event) => {
+        if (event.key === "Escape") this.preview.hidden = true;
+      };
+      button.onclick = () => {
+        this.preview.hidden = true;
+        this.inspector.showSpan(span, true);
+      };
       this.buttons.set(span.id, button);
       rail.append(button);
     }
     rail.style.height = Math.max(38, 4 + ends.length * 20) + "px";
     row.append(stub, rail);
     this.surface.append(row);
+  }
+
+  peek(button, span, x) {
+    const meta = [
+      pretty(span.agent),
+      span.tick != null ? "#" + span.tick : "",
+      duration(span.seconds),
+      span.validation || span.outcome,
+    ];
+    this.preview.replaceChildren(make("strong", span.label), make("small", meta.filter(Boolean).join(" · ")));
+    for (const [label, text] of [
+      ["Prompt rule", span.constraint],
+      ["Input", span.input_preview],
+      ["Output", span.output_preview],
+    ]) {
+      if (!text) continue;
+      const snippet = make("p", text);
+      snippet.prepend(make("b", label + "  "));
+      this.preview.append(snippet);
+    }
+    this.preview.hidden = false;
+    const bounds = button.getBoundingClientRect();
+    const left = Math.min(innerWidth - this.preview.offsetWidth - 8, x ?? bounds.left);
+    const top =
+      bounds.bottom + 10 + this.preview.offsetHeight < innerHeight
+        ? bounds.bottom + 10
+        : bounds.top - this.preview.offsetHeight - 10;
+    this.preview.style.left = Math.max(8, left) + "px";
+    this.preview.style.top = Math.max(8, top) + "px";
+  }
+
+  focusOn(id) {
+    const button = this.buttons.get(id);
+    if (!button) return;
+    if (!this.viewport.clientWidth) {
+      this.pendingFocus = id;
+      return;
+    }
+    this.pendingFocus = "";
+    const span = this.inspector.byId.get(id);
+    const available = this.viewport.clientWidth - this.labelWidth;
+    const readableWidth = Math.min(160, available / 3);
+    const fraction = Math.max(1, (span.seconds || 0) * 1000) / this.range;
+    this.setZoom(readableWidth / available / fraction);
+    const center = Date.parse(span.started) + (span.seconds || 0) * 500;
+    this.viewport.scrollLeft = (((center - this.first) / this.range) * this.zoom - 0.5) * available;
+    const box = button.getBoundingClientRect();
+    this.viewport.scrollTop +=
+      box.top - this.viewport.getBoundingClientRect().top - this.viewport.clientHeight / 2;
   }
 
   mark(id) {

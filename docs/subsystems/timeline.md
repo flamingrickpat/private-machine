@@ -15,6 +15,7 @@ Open [the standalone debugger](http://127.0.0.1:8771/). For a simulated particip
 | Overview | Stored record and cycle counts, recent prompt activity, and the number of replayable triage decisions. Start or cancel an optimization here. |
 | Chat | The conversation opens at the latest message. Scroll up for earlier messages or search the accepted dialogue. Select a bubble to see its knoxel and the evidence recorded for that cycle. |
 | Profiler | Click a cycle to isolate it, or use the checkboxes to compare several. Read overlapping work on one timeline. Select a bar or search the execution tree to inspect inputs, outputs, model calls and memory. |
+| Cycle flow | Follow a knoxel through an operation, inspect the stored state, and jump back to the exact timed operation. Compare up to 32 selected cycles. |
 | Records and Clusters | Search and sort the stored records before paging. Open a record for its content, rendering and references. Stored evidence can include interrupted work. |
 | Relations | Select a knoxel, filter edge fields and node types, then follow a directed reference to its neighbor. |
 | Agents | Choose a registered agent and a call. For triage, inspect the compiled messages, selected or omitted evidence, renderer source and model attempts. Open the playground to replay the same frozen input. |
@@ -25,6 +26,27 @@ Chat follows the ghost's story clock. The profiler positions execution spans by 
 Use the **Zoom** and **Pan** sliders to inspect short operations. You can also drag the timeline to pan or use Ctrl and the mouse wheel to zoom around the pointer. The mental-state plot above it samples the selected cycles in tick order. Open **Choose channels** to find an axis by name or group. **Fit plotted values** reveals small changes. **Full channel bounds** shows their size on the model's declared scale. Missing measurements appear as gaps.
 
 Select a knoxel reference to open its inspector over the current view. **Record** shows the stored content and its prompt renderings. **Relations** opens the graph around that knoxel. Type markers identify record kinds and feature subtypes. Close the inspector to return to the same selection and scroll position.
+
+## Trace a decision through the cycle
+
+Start with the exact message in **Chat** or a model bar in **Profiler**. Open **Cycle flow**. Blue operations represent work, green workspace cards describe a saved state or selection, and knoxel cards show the stored type, ID and content. Select the card to read the complete available text. For an operation, use **Zoom in Profiler** to check duration and concurrent work. The same span ID links the two views. A prompt-based operation name is marked as inferred in the evidence. [Operation names][pm.tools.inspector.profile_calls.describe_call] · [Flow projection][pm.tools.inspector.flow.cycle_flow]
+
+1. Follow an input to its triage attempt and assessment. Check the owning tick. A classification can precede the main cycle that claims the input.
+2. Inspect the current situational model (CSM), codelet competition, structures, attention ratings and GWT shard changes. A snapshot describes the saved cycle boundary. Check the model call or compiled prompt for what an individual operation saw.
+3. Inspect **Intentions** for active heads and changes. Follow a superseded intention to its successor. Use **Relations** and **Trace lineage** to look beyond the selected ticks. In Relations the arrow points from the record to the ID named by its field, so a successor points back to its predecessor. In Cycle flow the predecessor leads forward to the successor.
+4. Compare the action-selection instruction with the returned plans, retained variants and dispatch. A constant labeled current describes this checkout. Only a captured instruction establishes the request used in that run. Confirm delivery or an observed effect separately.
+
+**Highlights** starts with a subset. Switch to **All** for the projected records and operations, then filter by subsystem, type, subtype or link. Counts describe the projection. Unrelated bulk records can be summarized. **By cycle** and **By time** use ordered columns, with equal spacing independent of elapsed duration. The profiler measures elapsed time. The lane layouts group by subsystem or thread. **Dependencies** uses automatic layout. Drag cards to untangle a particular path and use **Center** to find the selection again.
+
+Select an edge to inspect its basis. Dashed links can indicate matching text, including identical passages in different revisions. Text overlap alone cannot prove which record influenced the decision. Use **Recorded links only** to remove inferred edges. Check whether a link describes an input, an output, membership, a reference or execution nesting before attributing a cause. [Graph evidence][pm.tools.inspector.flow_graph.FlowEdge] · [Directed references][pm.tools.inspector.relations.neighborhood]
+
+The graph bundle ships with the debugger. After editing its TypeScript or CSS, run `npm.cmd --prefix pm/tools/inspector/graph ci` and `npm.cmd --prefix pm/tools/inspector/graph run build` from the repository root.
+
+## Ask across views
+
+Open **Ask debugger** in any tab. A question sends the current selection, a text excerpt and the conversation to the configured model through pm-coder. Its MCP tools read evidence for this ghost and can return links or navigate to a matching view. Ask *Which triage followed my message near 12:30?* or *Find the first occurrence of this phrase in a record, a prompt and a generated answer.* Check the time basis and the linked evidence. A phrase match can establish a recorded occurrence, while its cause may remain unknown.
+
+The conversation follows tab changes and clears on reload or **New chat**. The assistant uses temporary session storage, separate from the saved reviews below. **Stop** cancels the active question. [Assistant][simulation.inspector_assistant.InspectorAssistant] · [Inspection tools][simulation.inspector_assistant_tools.InspectorTools]
 
 ## Ask about a recorded decision
 

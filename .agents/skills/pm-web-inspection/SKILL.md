@@ -28,7 +28,7 @@ Use the [debugger walkthrough](../../../docs/subsystems/timeline.md) for entry p
 
 ## Open current evidence
 
-Start `start_memory_debugger.py --home HOME --host 127.0.0.1` on a local copy of a character
+Start `start_memory_debugger.py --home HOME` on a local copy of a character
 home or a run's `participants/primary` directory. Keep logs and replay packets
 beside `ghost.db`. Pass `--config` with an absent path and check for `READ ONLY`
 when inspecting without a model. Use `start_simulator.py --home .runtime` for the
@@ -46,3 +46,10 @@ ghost with no studies as well as one with results.
 Render the actual app against a representative ghost. Use Playwright with Chromium or another available browser. Inspect screenshots at narrow and ultrawide widths, then operate the controls. For a changed investigation, open evidence by keyboard or pointer, follow one reference, close it and check which item has focus and which data is still visible. For a comparison, swap the versions and verify the signs reverse. For scrolling history, load an older page and observe the same message before and after the prepend.
 
 Report the capture, the interaction exercised and the observed result. A missing capture or unavailable browser belongs in the verification report.
+
+## Check a cycle graph
+
+- Compare **Profiler** and **Cycle flow** by span ID. From a timed action selection, open the exact operation, read its available inputs, output and constraint, and return to the same bar. Check a short overlapping operation too. Keep inference, recorded links, omission, and current checkout limits distinguishable.
+- Follow a dialogue knoxel through triage. Inspect CSM membership, a codelet, an attention result, a GWT shard and a deferred or completed action. Follow an old intention revision into the shared inspector. Relations points toward referenced IDs. Flow orders a succession from predecessor to successor.
+- Exercise multiple cycles, type filters, a dense memory neighborhood, layout changes, card dragging, edge evidence, center and fit. Check that edges stay behind card text and readable content survives at the default zoom. Verify the screenshot with an independent reader. Use the same graph bundle from both mounts. Build it with `npm.cmd --prefix pm/tools/inspector/graph run build` after installing its locked packages.
+- Test **Ask debugger** from more than one tab with the real configured model, including a no-match question. Verify a returned target against the underlying ID and confirm that queries leave the checkpoint unchanged. Report the scope of any phrase search and its time basis.

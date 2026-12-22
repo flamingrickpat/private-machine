@@ -11,16 +11,63 @@ function properties(entries) {
   return dl;
 }
 
-function recordLinks(label, ids, records) {
+function recordLinks(label, ids, records, total) {
   const group = make("section", null, "pr-records");
   if (!ids?.length) return group;
-  group.append(make("h3", label + " · " + count(ids.length)));
+  group.append(make("h3", label + " · " + count(total ?? ids.length)));
+  const remaining = make("div");
   for (const id of ids) {
     const record = records.get(id);
-    const text = "#" + id + (record ? " · " + (record.label || pretty(record.kind)) : "");
-    group.append(link(text, "record/" + id, {}));
+    const type =
+      record &&
+      [record.kind, record.subtype !== "NoSubtype" && record.subtype, record.feature_subtype]
+        .filter(Boolean)
+        .map(pretty)
+        .join(" · ");
+    const text =
+      "#" + id + (record ? " · " + type + (record.label !== record.kind ? " · " + record.label : "") : "");
+    const anchor = link(text, "record/" + id, {});
+    anchor.title = text;
+    if (group.childElementCount < 3) group.append(anchor);
+    else remaining.append(anchor);
   }
+  if (remaining.childElementCount)
+    group.append(fold("Show " + remaining.childElementCount + " more", remaining));
   return group;
+}
+
+function modelExcerpts(span) {
+  const section = make("section", null, "pr-excerpts");
+  if (span.kind !== "model") return section;
+  if (span.constraint) {
+    const limit = make("p", span.constraint, "pr-constraint");
+    limit.prepend(make("strong", "Prompt rule  "));
+    section.append(limit);
+  }
+  for (const [label, text, source] of [
+    ["Input", span.input_preview, span.input_basis],
+    [
+      "Output",
+      span.output_preview,
+      span.operation_key === "action_selection" ? "Proposed actions" : "Model response",
+    ],
+  ]) {
+    const item = make("div");
+    const heading = make("h3", label);
+    if (source) heading.append(make("small", source));
+    const excerpt = make("p", text || "No text excerpt recorded.");
+    item.append(heading, excerpt);
+    section.append(item);
+  }
+  const toggle = make("button", "Expand excerpts");
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.onclick = () => {
+    const expanded = section.classList.toggle("expanded");
+    toggle.textContent = expanded ? "Collapse excerpts" : "Expand excerpts";
+    toggle.setAttribute("aria-expanded", String(expanded));
+  };
+  if (span.input_preview.length > 100 || span.output_preview.length > 100) section.append(toggle);
+  return section;
 }
 
 export class SpanInspector {
@@ -68,7 +115,9 @@ export class SpanInspector {
     const query = normalize(this.search.value);
     if (query) {
       const matches = this.spans.filter((s) =>
-        normalize([s.operation, s.label, s.agent, s.kind, s.lane, s.tick].join(" ")).includes(query),
+        normalize(
+          [s.operation, s.label, s.operation_key, s.agent, s.kind, s.lane, s.tick, s.validation].join(" "),
+        ).includes(query),
       );
       for (const span of matches) this.branches.append(this.treeButton(span));
       if (!matches.length) this.branches.append(make("p", "No steps match this search.", "pr-empty"));
@@ -103,7 +152,13 @@ export class SpanInspector {
     const button = make("button", null, "pr-tree-button");
     button.append(make("span", span.label || pretty(span.operation)), make("small", duration(span.seconds)));
     button.title = (span.label || pretty(span.operation)) + " · " + pretty(span.kind);
-    button.onclick = () => this.showSpan(span, true);
+    button.dataset.validation = span.validation;
+    button.dataset.span = span.id;
+    if (span.validation === "rejected") button.firstChild.prepend("Rejected · ");
+    button.onclick = () => {
+      this.shell.timeline.focusOn(span.id);
+      this.showSpan(span, true);
+    };
     this.treeButtons.set(span.id, button);
     return button;
   }
@@ -123,15 +178,17 @@ export class SpanInspector {
       children.hidden = false;
       children.previousElementSibling.querySelector(".pr-expander").setAttribute("aria-expanded", "true");
     }
+    button.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
   select(id, reveal) {
     this.request?.abort();
     this.treeButtons.get(this.current)?.removeAttribute("aria-current");
     this.current = id;
+    this.shell.selectSpan(id);
     this.shell.timeline.mark(id);
-    this.markTree();
     if (reveal) this.shell.showPane("evidence");
+    this.markTree();
     this.detail.scrollTop = 0;
   }
 
@@ -146,6 +203,7 @@ export class SpanInspector {
     }
     this.detail.replaceChildren(
       make("h2", "Cycle " + cycle.tick),
+      link("View cycle flow", "flow", { tick: cycle.tick }),
       make("p", cycle.summary || "No summary was recorded for this cycle."),
       properties([
         ["Slot", pretty(cycle.slot)],
@@ -168,7 +226,15 @@ export class SpanInspector {
     this.request = new AbortController();
     const signal = AbortSignal.any([this.request.signal, this.signal]);
     const title = make("h2", span.label || pretty(span.operation));
-    const owner = make("p", pretty(span.kind) + " · " + pretty(span.agent || span.operation), "pr-owner");
+    const owner = make(
+      "p",
+      [pretty(span.agent), pretty(span.kind), duration(span.seconds), span.validation || span.outcome]
+        .filter(Boolean)
+        .join(" · "),
+      "pr-owner",
+    );
+    if (span.tick != null) owner.append(" · ", link("#" + span.tick, "cycle/" + span.tick, {}));
+    if (span.validation === "rejected") owner.classList.add("pr-warning");
     const facts = properties([
       ["Duration", duration(span.seconds)],
       ["Status", span.outcome],
@@ -184,26 +250,23 @@ export class SpanInspector {
         }),
       ],
     ]);
-    if (span.tick != null) {
-      const dd = make("dd");
-      dd.append(link("#" + span.tick, "cycle/" + span.tick, {}));
-      facts.append(make("dt", "Cycle"), dd);
-    }
     const actions = make("div", null, "pr-detail-links");
-    if (span.call || span.build)
-      actions.append(
-        link(span.build ? "Inspect compiled prompt" : "Inspect model call", "agents", {
-          agent: span.agent,
-          build: span.build,
-          call: span.call,
-        }),
-      );
-    else if (span.agent)
+    const flow = make("a", "Focus in cycle flow", "pr-flow-link");
+    flow.href = this.shell.flowRoute(span);
+    actions.append(flow);
+    if (span.call)
+      actions.append(link("Inspect model call", "agents", { agent: span.agent, call: span.call }));
+    if (span.build)
+      actions.append(link("Inspect compiled prompt", "agents", { agent: span.agent, build: span.build }));
+    if (!span.call && !span.build && span.agent)
       actions.append(link("Inspect " + pretty(span.agent), "agents", { agent: span.agent }));
     if (span.agent === "input_triage")
       actions.append(link("Triage optimization", "optimization", { agent: "input_triage" }));
     const extra = make("div", "Loading recorded evidence…", "pr-detail-extra");
-    this.detail.replaceChildren(title, owner, facts, actions, extra);
+    this.detail.replaceChildren(title, owner, actions);
+    if (span.operation_basis.startsWith("Inferred") || span.operation_basis.includes("inferred"))
+      this.detail.append(make("small", span.operation_basis, "pr-inference"));
+    this.detail.append(modelExcerpts(span), extra);
     try {
       const d = await api("api/profile/span", { id: span.id }, signal);
       if (signal.aborted) return;
@@ -211,16 +274,27 @@ export class SpanInspector {
       const topics = d.input_topics.length ? d.input_topics.join(", ") : "";
       const refs = make("div");
       refs.append(
-        recordLinks("Inputs", d.input_ids, records),
-        recordLinks("Outputs", d.output_ids, records),
-        recordLinks("Retrieved memory", d.retrieved_ids, records),
+        recordLinks("Outputs", d.output_ids, records, d.output_total),
+        recordLinks(
+          span.kind === "model" ? "Compiler inputs" : "Inputs",
+          d.input_ids,
+          records,
+          d.input_total,
+        ),
+        recordLinks("Retrieved memory", d.retrieved_ids, records, d.retrieved_total),
       );
       extra.replaceChildren(
         properties([
           ["Input topics", topics],
           ["Model", d.model],
-          ["Prompt tokens", d.prompt_tokens],
-          ["Output tokens", d.completion_tokens],
+          [
+            "Tokens",
+            d.prompt_tokens != null && d.completion_tokens != null
+              ? count(d.prompt_tokens) + " in · " + count(d.completion_tokens) + " out"
+              : "",
+          ],
+          ["Prompt tokens", d.completion_tokens == null ? d.prompt_tokens : null],
+          ["Output tokens", d.prompt_tokens == null ? d.completion_tokens : null],
           ["Diagnostic", d.diagnostic],
         ]),
         refs,
@@ -251,6 +325,9 @@ export class SpanInspector {
         extra.append(more);
       }
       const metadata = properties([
+        ["Operation", span.operation_basis],
+        ["Prompt ID", span.prompt_id],
+        ["Validation", span.validation],
         ["Receipt", pretty(span.source)],
         ["Span", span.id],
         ["Invocation", span.invocation],
@@ -274,7 +351,9 @@ export class SpanInspector {
           metadata.append(make("dt", pretty(name)), make("dd", String(value)));
         }
       }
-      extra.append(fold("Trace provenance", metadata));
+      const trace = make("div");
+      trace.append(facts, metadata);
+      extra.append(fold("Trace provenance", trace));
     } catch (error) {
       if (!signal.aborted) extra.textContent = "Could not read span evidence. " + error.message;
     }

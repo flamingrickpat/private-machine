@@ -1,0 +1,28 @@
+{
+  "name": "pm-memory-graph",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && esbuild src/graph.tsx src/assistant-markdown.ts --bundle --format=esm --outdir=../static --external:./record-links.js --external:./investigation-ui.js --minify --legal-comments=inline"
+  },
+  "dependencies": {
+    "@dagrejs/dagre": "^3.1.5",
+    "@radix-ui/react-tooltip": "^1.5.1",
+    "@xyflow/react": "^13.1.0",
+    "d3-shape": "^3.2.1",
+    "dompurify": "^3.5.2",
+    "lucide-react": "^1.94.0",
+    "marked": "^18.4.4",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/d3-shape": "^3.2.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "esbuild": "^0.28.2",
+    "playwright": "^1.66.1",
+    "prettier": "^3.10.3",
+    "typescript": "^7.1.2"
+  }
+}

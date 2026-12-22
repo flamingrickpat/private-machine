@@ -85,6 +85,7 @@ class Conversation {
     this.rows = [];
     this.revision = "";
     this.selected = null;
+    this.openRecord = Number(params.get("record"));
     this.expanded = new Set();
     this.hasOlder = false;
     this.entity = params.get("entity") || "";
@@ -183,6 +184,7 @@ class Conversation {
     this.request = request;
     const signal = AbortSignal.any([this.signal, request.signal]);
     const args = { entity: this.entity, text: this.search.value.trim() };
+    if (mode === "filter" && this.openRecord) args.from = this.openRecord;
     if (mode === "older") args.before = this.rows[0].id;
     if (mode === "refresh") {
       args.from = this.rows[0]?.id;
@@ -222,7 +224,11 @@ class Conversation {
         else this.toLatest();
         this.latest.hidden = this.nearLatest();
       }
-      if (mode === "refresh" && wasFollowing && inspectingLatest && this.rows.length && this.rows.at(-1).id !== this.selected) {
+      if (this.openRecord && this.rows.some(row=>row.id === this.openRecord)) {
+        this.select(this.openRecord, false);
+        this.stream.querySelector('[data-chat-id="'+this.openRecord+'"]')?.scrollIntoView({block:"center"});
+        this.openRecord=0;
+      } else if (mode === "refresh" && wasFollowing && inspectingLatest && this.rows.length && this.rows.at(-1).id !== this.selected) {
         this.select(this.rows.at(-1).id, false);
       } else if (!this.rows.some((row) => row.id === this.selected)) {
         if (this.rows.length) this.select(this.rows.at(-1).id, false);
@@ -259,6 +265,7 @@ class Conversation {
 
   async select(recordId, openPane) {
     this.selected = recordId;
+    history.replaceState(null, "", route("chat",{entity:this.entity,text:this.search.value.trim(), record:recordId}));
     for (const el of this.stream.querySelectorAll("[data-chat-id]")) {
       el.setAttribute("aria-pressed", String(Number(el.dataset.chatId) === recordId));
     }
@@ -288,7 +295,7 @@ class Conversation {
       const cycle = data.cycle;
       const head = make("div", null, "chat-cycle-head");
       head.append(make("h3", "Cycle " + cycle.tick + " · " + cycle.slot), link("Open in profiler →", "profiler", { tick: cycle.tick }));
-      this.paper.append(head);
+      this.paper.append(head,link("Trace in Cycle flow →","flow",{tick:cycle.tick,record:recordId,trace:"Neighbors"}));
       if (cycle.summary) this.paper.append(readableEvidence(cycle.summary, "chat-summary"));
       const appraisal = cycle.records.filter((row) => row.group === "appraisal");
       const decisions = cycle.records.filter((row) => row.group === "decision");

@@ -7,18 +7,19 @@ a cycle without acquiring that cycle's tick or becoming a child of its agent.
 
 from __future__ import annotations
 
+import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from operator import attrgetter
 from pathlib import Path
-import sqlite3
 from typing import Literal
 
 from pydantic import BaseModel, Field, TypeAdapter
 
 from pm.records.cognition_profile import ProfileEvent, SpanEvidence
 from pm.tools.inspector.archived_calls import ArchivedCalls
+from pm.tools.inspector.profile_calls import describe_call
 from pm.tools.timeline.profile import read_workflow_spans
 
 
@@ -27,6 +28,14 @@ class MeasuredSpan(BaseModel):
     kind: str
     label: str
     operation: str
+    operation_key: str = ""
+    operation_basis: str = ""
+    prompt_id: str = ""
+    validation: str = ""
+    input_preview: str = ""
+    input_basis: str = ""
+    output_preview: str = ""
+    constraint: str = ""
     agent: str = ""
     invocation: str
     started: datetime
@@ -52,6 +61,8 @@ class MeasuredSpan(BaseModel):
 class ProfileRecord(BaseModel):
     id: int
     kind: str
+    subtype: str | None
+    feature_subtype: str | None
     label: str
 
 
@@ -129,7 +140,7 @@ class TriageCommit:
 
 def wall_time(value: datetime | str) -> datetime:
     instant = datetime.fromisoformat(value) if isinstance(value, str) else value
-    return instant.astimezone(timezone.utc) if instant.tzinfo else instant.replace(tzinfo=timezone.utc)
+    return instant.astimezone(UTC) if instant.tzinfo else instant.replace(tzinfo=UTC)
 
 
 def end_time(start: datetime, seconds: float | None) -> datetime | None:
@@ -252,24 +263,54 @@ class ProfileSpanIndex:
                 name if name in columns else "NULL"
                 for name in ("process_id", "thread_id", "thread_name", "compiler_attempt")
             )
-            build = (
-                "(SELECT build_id FROM compiler_attempts a WHERE a.attempt_id=m.compiler_attempt)"
-                if "compiler_attempt" in columns and "compiler_attempts" in tables
-                else "NULL"
-            )
+            compiler = "compiler_attempt" in columns and "compiler_attempts" in tables
+            joins = ""
+            build = "NULL"
+            validation = "''"
+            prompt_id = "''"
+            preview = "''"
+            if compiler:
+                joins += " LEFT JOIN compiler_attempts a ON a.attempt_id=m.compiler_attempt"
+                build = "a.build_id"
+                validation = "a.receipt ->> '$.status'"
+                if "compiler_builds" in tables:
+                    joins += " LEFT JOIN compiler_builds b ON b.build_id=a.build_id"
+                    prompt_id = "b.prompt_id"
+                if "compiler_build_overviews" in tables:
+                    joins += " LEFT JOIN compiler_build_overviews o ON o.build_id=a.build_id"
+                    preview = "o.input_excerpt"
+            request = "NULL"
+            if "prompts" in tables and "request_hash" in columns:
+                joins += " LEFT JOIN prompts p ON p.hash=m.request_hash"
+                request = "p.request"
             studies: set[str] = set()
             if "ghost_optimizations" in tables:
                 studies.update(key for (key,) in db.execute("SELECT run_id FROM ghost_optimizations"))
-            rows = db.execute(
-                f"SELECT id,agent,invocation,started_at,seconds,status,model,{timing},{build} FROM model_call_instances m"
-            )
-            for call, agent, inv, stamp, seconds, status, model, pid, tid, name, attempt, compiled in rows:
+            rows = db.execute(f"""
+                SELECT m.id,m.agent,m.invocation,m.started_at,m.seconds,m.status,m.model,{timing},{build},
+                    {prompt_id},{validation},{preview},{request},
+                    CASE WHEN json_valid(m.response) THEN m.response ->> '$.choices[0].message.content' END
+                FROM model_call_instances m {joins}""")
+            for row in rows:
+                call, agent, inv, stamp, seconds, status, model, pid, tid, name, attempt, compiled = row[:12]
+                prompt, verdict, input_excerpt, wire, answer = row[12:]
                 start = wall_time(stamp)
+                details = describe_call(agent, prompt or "", wire, answer, input_excerpt or "")
+                operation = details.operation
+                label = operation.label if operation.key else f"Model call · {operation_label(agent) or model}"
                 span = MeasuredSpan(
                     id="call:" + call,
                     kind="model",
-                    label=f"{model} · {operation_label(agent) or 'model call'}",
-                    operation="Model call",
+                    label=label,
+                    operation=operation.label,
+                    operation_key=operation.key,
+                    operation_basis=operation.basis,
+                    prompt_id=prompt or "",
+                    validation=verdict or "",
+                    input_preview=details.input_text,
+                    input_basis=details.input_basis,
+                    output_preview=details.output_text,
+                    constraint=details.constraint,
                     agent=agent or "unattributed",
                     invocation=inv,
                     started=start,
@@ -500,7 +541,10 @@ class ProfileSpanIndex:
                 else "Unique enclosing operation in the same invocation"
             )
             if span.kind == "model":
-                span.label = f"{chosen.label} · {self.entries[span.id].model or 'model'}"
+                if chosen.kind == "codelet" and chosen.label != span.label:
+                    span.label += " · " + chosen.label
+                elif not span.operation_key and chosen.kind != "codelet":
+                    span.label = f"{chosen.label} · model call"
                 if chosen.kind == "triage":
                     span.build, span.attempt = chosen.build, chosen.attempt
         elif root:
@@ -573,7 +617,20 @@ class ProfileSpanIndex:
             ).fetchone()
             if usage:
                 document.prompt_tokens, document.completion_tokens = usage
-        if span.kind == "triage":
+            if (
+                span.build
+                and db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='compiler_record_uses'"
+                ).fetchone()
+            ):
+                included = db.execute(
+                    """SELECT DISTINCT record_id FROM compiler_record_uses WHERE build_id=? AND included=1
+                    ORDER BY record_id""",
+                    (span.build,),
+                )
+                used = [record_id for (record_id,) in included]
+                document.input_ids, document.input_total = used[section], len(used)
+        if span.kind == "triage" or (span.kind == "model" and span.validation):
             (document.diagnostic,) = db.execute(
                 """SELECT coalesce(receipt ->> '$.diagnostic','') FROM compiler_attempts
                                                WHERE attempt_id=?""",
@@ -583,12 +640,13 @@ class ProfileSpanIndex:
         if all_ids:
             placeholders = ",".join("?" for _ in all_ids)
             rows = db.execute(
-                f"""SELECT id,payload ->> '$.__type__',substr(payload ->> '$.data.content',1,220) FROM knoxels
-                                  WHERE id IN ({placeholders})""",
+                f"""SELECT id,payload ->> '$.__type__',subtype,feature_subtype,substr(payload ->> '$.data.content',1,220)
+                    FROM knoxels WHERE id IN ({placeholders})""",
                 all_ids,
             )
             document.records = [
-                ProfileRecord(id=record, kind=kind, label=label or kind) for record, kind, label in rows
+                ProfileRecord(id=record, kind=kind, subtype=subtype, feature_subtype=feature, label=label or kind)
+                for record, kind, subtype, feature, label in rows
             ]
         return document
 
