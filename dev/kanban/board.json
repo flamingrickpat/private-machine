@@ -1,6 +1,18 @@
 {
-  "next_id": 40,
+  "next_id": 42,
   "cards": [
+    {
+      "id": 41,
+      "title": "Explore PolyCog plans in the browser",
+      "description": "Standalone synthetic explorer in dev/tools/polycog/web. Browser checks in inspect.mjs cover changed goals, assumptions, competing routes, source navigation and search states.",
+      "status": "done"
+    },
+    {
+      "id": 40,
+      "title": "Delta · Explore a ghost's action space with PolyCog",
+      "description": "Experiment A in dev/tools/polycog/README.md. Real PolyCog search over a synthetic Spamuel checkpoint compared three ways to invite Jesse to choose a door. Also checked construction, missing evidence, quiet time and read-only input. Three integration tests passed. Evidence in .runtime/polycog-a/. See dev/work_items/delta/private-rehearsal.md for the wider goal.",
+      "status": "done"
+    },
     {
       "id": 39,
       "title": "Delta · Investigate interrupted private inquiries",

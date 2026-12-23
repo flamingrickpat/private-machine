@@ -1,0 +1,71 @@
+import { chromium } from "playwright";
+import assert from "node:assert/strict";
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+try {
+  const page = await browser.newPage({ viewport: { width: 2560, height: 1080 } });
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.setDefaultTimeout(15000);
+  await page.goto(process.env.EXPLORER_URL || "http://127.0.0.1:8796/");
+  const plans = page.locator(".plan");
+  const tile = page.locator(".tile");
+  await plans.nth(2).waitFor();
+  await plans.nth(1).click();
+  await page.locator(".active.Action").filter({ hasText: "Prepare screenshot" }).waitFor();
+  const source = page.locator(".Evidence").filter({ hasText: "Can share screenshots" });
+  await source.hover();
+  await page.getByRole("tooltip").waitFor();
+  await source.click();
+  const viewport = page.locator(".react-flow__viewport");
+  const position = await viewport.getAttribute("style");
+  await page.locator(".detail a").last().click();
+  const frame = page.frameLocator("dialog iframe");
+  await frame.getByText(/World event/).waitFor();
+  await frame.locator("a").first().click();
+  await frame
+    .getByText(/GraphEdge/)
+    .first()
+    .waitFor();
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  assert.equal(await viewport.getAttribute("style"), position);
+  await page.getByRole("button", { name: "Close details" }).click();
+  await page.getByText("Search states").click();
+  await tile.filter({ hasText: "Initial state" }).waitFor();
+  assert.equal(await page.locator(".react-flow__edge").count(), 8);
+  await page.getByText("Plan graph").click();
+  await page.locator("aside").getByLabel("Jesse asked for news").uncheck();
+  await plans.first().filter({ hasText: "3 effort" }).waitFor();
+  await page.getByLabel("Jesse wants quiet").check();
+  await plans.first().filter({ hasText: "Save question for later" }).waitFor();
+  await page.locator(".goals summary").click();
+  await page.locator(".goals").getByLabel("Door choice offered").check();
+  await page.locator(".warning").waitFor();
+  await page.locator(".Blocked").first().waitFor();
+  await page.getByText("Reset").click();
+  await plans.nth(2).waitFor();
+  await page.getByText("Available actions").click();
+  await page.locator("aside").getByLabel("Reply with a choice").uncheck();
+  await plans.first().filter({ hasText: "3 effort" }).waitFor();
+  await page.getByText("More assumptions").click();
+  await page.locator("aside details:not(.goals)").getByLabel("Invitation handled").check();
+  await page.getByText("All goals already hold.", { exact: false }).waitFor();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload();
+  await page.getByText("All goals already hold.", { exact: false }).waitFor();
+  await page.getByLabel("Toggle setup").click();
+  await page.getByText("Reset").click();
+  await page.getByLabel("Close setup").click();
+  await plans.nth(2).waitFor();
+  await tile.filter({ hasText: "4 source facts" }).click();
+  assert.equal(await page.locator(".detail a").count(), 8);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.selectOption("select", "/cottage/");
+  await plans.first().filter({ hasText: "12 effort" }).waitFor();
+  await plans.nth(1).filter({ hasText: "16 effort" }).click();
+  await page.getByText("Search states").click();
+  await tile.filter({ hasText: "Initial state" }).waitFor();
+  assert.deepEqual(errors, []);
+  console.log("Passed browser checks for sources, routes, states, assumptions, goals and both scenarios.");
+} finally {
+  await browser.close();
+}

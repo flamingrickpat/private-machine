@@ -33,7 +33,7 @@ I use it on Windows. A character can keep a history across sessions. I'm still t
 
 | Component | Requirements |
 | --- | --- |
-| PM | Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.12. Run `uv sync --locked` to install PM's pinned dependencies. |
+| PM | Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.13 or newer. Run `uv sync --locked` to install PM's pinned dependencies. |
 | Chat | **Qwen4** by default. An OpenAI-compatible `/v1/chat/completions` endpoint with **128K context per slot**, image input, reasoning, structured output and tool calls. **Four concurrent slots preferred**. |
 | Embeddings | **PPLX Embed v2 Context 0.6B** by default. `/v1/embeddings` must handle **32K input tokens and images** and return 1,024 dimensions for this setup. |
 | Optional Minecraft body | Minecraft Java 1.19.4, Fabric, Java 17+, Node.js 20+, RCON and [pm-minecraft](https://github.com/flamingrickpat/pm-minecraft). [Server setup](docs/workflows/simulation-minecraft-server.md) |

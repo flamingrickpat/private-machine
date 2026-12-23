@@ -1,0 +1,63 @@
+{
+  "facts": {
+    "chat": {"source":"Spamuel", "relation":"can text", "target":"Jesse"},
+    "question": {"source":"Jesse", "relation":"asked about", "target":"cottage progress"},
+    "doorway": {"source":"Spamuel", "relation":"finished", "target":"doorway"},
+    "choices": {"source":"Spamuel", "relation":"can craft", "target":"oak and birch doors"},
+    "camera": {"source":"Spamuel", "relation":"can share", "target":"screenshots"},
+    "busy": {"source":"Jesse", "relation":"asked for", "target":"quiet"},
+    "picture": {"source":"Spamuel", "relation":"prepared", "target":"doorway screenshot"},
+    "updated": {"source":"Spamuel", "relation":"sent Jesse", "target":"progress update"},
+    "invited": {"source":"Spamuel", "relation":"offered Jesse", "target":"door choice"},
+    "deferred": {"source":"Spamuel", "relation":"saved for later", "target":"door question"},
+    "handled": {"source":"Spamuel", "relation":"handled", "target":"door invitation"},
+    "picked_birch": {"source":"Jesse", "relation":"picked", "target":"birch door"},
+    "acknowledged": {"source":"Spamuel", "relation":"acknowledged", "target":"Jesse's choice"}
+  },
+  "demo_initial": ["chat", "question", "doorway", "choices", "camera"],
+  "goals": ["handled"],
+  "actions": [
+    {
+      "name":"reply with a choice", "cost":2,
+      "intent":"Answer Jesse's progress question by mentioning the finished doorway and offering her oak or birch.",
+      "requires":["chat","question","doorway","choices"], "unless":["busy","invited","updated"],
+      "add":["updated","invited","handled"]
+    },
+    {
+      "name":"prepare screenshot", "cost":2,
+      "intent":"Frame the finished doorway from outside. Keep the image private for now.",
+      "requires":["doorway","camera"], "unless":["picture","busy","invited"],
+      "add":["picture"]
+    },
+    {
+      "name":"invite with picture", "cost":1,
+      "intent":"Show Jesse the doorway and ask which wood she would use.",
+      "requires":["chat","picture","choices"], "unless":["busy","invited"],
+      "add":["updated","invited","handled"]
+    },
+    {
+      "name":"share progress", "cost":1,
+      "intent":"Tell Jesse the doorway is finished.",
+      "requires":["chat","doorway"], "unless":["busy","updated","invited"],
+      "add":["updated"]
+    },
+    {
+      "name":"ask a follow-up", "cost":3,
+      "intent":"Offer Jesse the choice between oak and birch after the progress update.",
+      "requires":["chat","updated","choices"], "unless":["busy","invited"],
+      "add":["invited","handled"]
+    },
+    {
+      "name":"save question for later", "cost":1,
+      "intent":"Respect Jesse's request for quiet. Keep the door question pending without messaging her.",
+      "requires":["busy","doorway","choices"], "unless":["deferred","invited"],
+      "add":["deferred","handled"]
+    },
+    {
+      "name":"acknowledge birch", "cost":1,
+      "intent":"Acknowledge Jesse's choice without claiming the door is installed.",
+      "requires":["chat","invited","picked_birch"], "unless":["busy","acknowledged"],
+      "add":["acknowledged"]
+    }
+  ]
+}

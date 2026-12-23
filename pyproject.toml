@@ -1,9 +1,10 @@
 [project]
-name = "pm-next-v2"
-version = "1.3.1"
-requires-python = ">=3.12,<3.13"
+name = "private-machine"
+version = "1.3.2"
+requires-python = ">=3.13"
 dependencies = [
-    "pm-workflows>=0.8.0",
+    "polycog-cognition>=1.0.6",
+    "pm-workflows @ git+https://github.com/flamingrickpat/pm-workflows.git@main",
     "pm-coder @ git+https://github.com/flamingrickpat/pm-coder.git@main",
     "pydantic>=2.9,<3",
     "PyYAML>=6,<7",
@@ -18,15 +19,9 @@ dependencies = [
     "sqliteai-vector>=1.2,<2",
     "scipy==1.18.1",
     "scikit-learn==1.9.1",
-]
-
-[tool.uv.sources]
-pm-workflows = { git = "https://github.com/flamingrickpat/pm-workflows.git", branch = "main" }
-
-[dependency-groups]
-compiler-study = [
     "gepa==0.1.4",
     "optuna==5.1.0",
     "scikit-learn-stubs>=0.0.3",
     "scipy-stubs>=1.18.1.1",
 ]
+

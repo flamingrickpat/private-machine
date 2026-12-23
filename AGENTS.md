@@ -95,7 +95,7 @@ The system uses notions such as knoxels, memory, global workspace (GWT), attenti
 
 ### Gamma entry points
 
-- Start with [the Windows setup](docs/author-setup.md), [chat as Jesse](docs/workflows/jesse-quickstart.md) or [inspect a local participant](docs/workflows/inspect-spamuel.md). Use `uv sync --locked` from the checkout. The PM environment uses Python 3.12. The two example model servers have their own environments.
+- Start with [the Windows setup](docs/author-setup.md), [chat as Jesse](docs/workflows/jesse-quickstart.md) or [inspect a local participant](docs/workflows/inspect-spamuel.md). Use `uv sync --locked` from the checkout. PM requires Python 3.13 or newer. The two example model servers have their own environments.
 - Use `config.yaml.example` for a new local installation. Preserve `config.yaml.simulation_example` as the original run snapshot, including its machine-specific paths. Keep personal credentials, logs, worlds and ghost databases in ignored storage.
 - The default Qwen4 endpoint needs 128K per slot, vision, reasoning, structured answers and tool calls. Prefer four slots. PPLX Embed v2 Context 0.6B needs 32K input and image support. Before building a seed, run `uv run --locked python dev/tools/embedding_probe.py --config config.yaml --images`. Compare encoder identity, dimensions and pooling before reusing vectors.
 - For a fresh Spamuel, use `simulation.personas.canon_home` with the active model configuration. Preserve the character home and participant logs together. The versioned scenarios in `test_data/simulation/baseline-v1/` remain current. Older overnight recordings are historical examples.

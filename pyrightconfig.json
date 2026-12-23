@@ -62,7 +62,7 @@
     "workflows/main_cognition/interval_review.py"
   ],
   "typeCheckingMode": "strict",
-  "pythonVersion": "3.12",
+  "pythonVersion": "3.13",
   "venvPath": ".",
   "venv": ".venv",
   "reportMissingTypeStubs": false

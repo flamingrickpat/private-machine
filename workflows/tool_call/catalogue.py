@@ -14,7 +14,7 @@ import threading
 import time
 
 import httpx
-from mcp.shared.exceptions import McpError
+from mcp.shared.exceptions import MCPError
 from pydantic import BaseModel, ConfigDict
 
 from pm.constants import TOOL_DISCOVERY_RETRY_SECONDS, TOOL_DISCOVERY_SECONDS
@@ -79,7 +79,7 @@ class ToolCatalogue:
                 return self._failures[server.name].error_type
         try:
             found = asyncio.run(asyncio.wait_for(_list_tools(server), timeout=TOOL_DISCOVERY_SECONDS))
-        except (OSError, TimeoutError, httpx.HTTPError, McpError, RuntimeError) as error:
+        except (OSError, TimeoutError, httpx.HTTPError, MCPError, RuntimeError) as error:
             # An unreachable server is an external state, not our bug. The
             # route then knows that this server cannot help now.
             with self._lock:

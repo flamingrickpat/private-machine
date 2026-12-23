@@ -19,7 +19,7 @@ from workflows.inner_thought.request_views import CapabilityInspection
 
 import anyio
 import httpx
-from mcp.shared.exceptions import McpError
+from mcp.shared.exceptions import MCPError
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -33,7 +33,7 @@ def _transport_failure(error: BaseException) -> bool:
     if isinstance(error, BaseExceptionGroup):
         group = cast(BaseExceptionGroup[BaseException], error)
         return all(_transport_failure(item) for item in group.exceptions)
-    if isinstance(error, (OSError, TimeoutError, httpx.HTTPError, McpError,
+    if isinstance(error, (OSError, TimeoutError, httpx.HTTPError, MCPError,
                           anyio.ClosedResourceError, anyio.BrokenResourceError, anyio.EndOfStream)):
         return True
     # FastMCP wraps closed sessions and initialization timeouts in RuntimeError.

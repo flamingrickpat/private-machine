@@ -31,10 +31,12 @@ embedding server and both Python package lists are in
 
 On a clean machine, put the Basalt executable and its distribution files under
 `C:\source\basalt-qwen4\basalt-v0.7.2-windows-x64\`. Check that the executable
-is in `bin\basalt.exe`. From the PM checkout, prepare the three environments.
+is in `bin\basalt.exe`. The current PM checkout requires Python 3.13 or newer.
+uv installs `polycog-cognition` from PyPI alongside PM.
+From the PM checkout, prepare the three environments.
 
 ```powershell
-uv sync --locked --python 3.12.13
+uv sync --locked
 $bundle = Resolve-Path .\examples\author-setup
 $ai = 'C:\source\ai'
 $helper = 'C:\source\basalt\.venv'

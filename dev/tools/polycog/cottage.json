@@ -1,0 +1,24 @@
+{
+  "facts": {
+    "at_meadow": {"source":"Spamuel", "relation":"at", "target":"meadow"},
+    "at_site": {"source":"Spamuel", "relation":"at", "target":"site"},
+    "birch": {"source":"meadow", "relation":"contains", "target":"birch"},
+    "cache": {"source":"site", "relation":"contains", "target":"plank cache"},
+    "logs": {"source":"Spamuel", "relation":"has", "target":"logs"},
+    "planks": {"source":"Spamuel", "relation":"has", "target":"planks"},
+    "wall": {"source":"Spamuel", "relation":"built", "target":"wall"},
+    "roof": {"source":"Spamuel", "relation":"built", "target":"roof"}
+  },
+  "demo_initial": ["at_meadow", "birch", "cache"],
+  "goals": ["wall", "roof"],
+  "exclusive": [["at_meadow", "at_site"]],
+  "actions": [
+    {"name":"walk to site", "cost":2, "requires":["at_meadow"], "remove":["at_meadow"], "add":["at_site"]},
+    {"name":"walk back", "cost":2, "requires":["at_site"], "remove":["at_site"], "add":["at_meadow"]},
+    {"name":"cut birch", "cost":3, "requires":["at_meadow","birch"], "remove":["birch"], "add":["logs"]},
+    {"name":"craft planks", "cost":1, "requires":["logs"], "unless":["planks"], "remove":["logs"], "add":["planks"]},
+    {"name":"open cache", "cost":1, "requires":["at_site","cache"], "unless":["planks"], "remove":["cache"], "add":["planks"]},
+    {"name":"build wall", "cost":2, "requires":["at_site","planks"], "unless":["wall"], "remove":["planks"], "add":["wall"]},
+    {"name":"build roof", "cost":3, "requires":["at_site","wall","planks"], "unless":["roof"], "remove":["planks"], "add":["roof"]}
+  ]
+}
