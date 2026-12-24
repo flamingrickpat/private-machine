@@ -9,7 +9,7 @@ from pm.paths import REPO_ROOT
 from simulation.actors import DeliveryEvidence
 from simulation.agents import Agents, StageContext
 from simulation.director_review import ReviewResult
-from simulation.engine import stage_transition
+from simulation.engine import StagePosition, stage_transition
 from simulation.plans import (
     DirectorSettings,
     Fact,
@@ -267,6 +267,29 @@ class SceneProgressTests(unittest.TestCase):
         self.assertCountEqual(intents[:count], loaded.director.free_play_intents)
         self.assertCountEqual(intents[count:], loaded.director.free_play_intents)
         self.assertNotEqual(intents[:count], intents[count:])
+
+    def test_solo_texts_leave_room_after_an_unanswered_pair(self) -> None:
+        path = REPO_ROOT / "test_data/simulation/baseline-v1/jesse-spamuel-minecraft.json"
+        plan = open_ended_minecraft_plan(SimulationTemplate.model_validate_json(path.read_bytes()))
+        first = DeliveryEvidence(kind="actor", speaker="Jesse", timestamp=self.start, content="Morning",
+                                 delivery_id="a", target="primary")
+        second = DeliveryEvidence(kind="actor", speaker="Jesse", timestamp=self.start + timedelta(minutes=30),
+                                  content="On the bus", delivery_id="b", target="primary")
+        answer = DeliveryEvidence(kind="speech", speaker="Spamuel", timestamp=self.start + timedelta(minutes=45),
+                                  content="Hi", source="primary")
+        state = StagePosition(turn=2, step_index=0, clock=second.timestamp, pending_input=None,
+                              participants=[], timeline=[first, second])
+        delayed = state.minecraft_follow_up(plan, "b")
+        self.assertEqual(delayed.at, second.timestamp + timedelta(minutes=90))
+        state.timeline.append(answer)
+        self.assertEqual(state.minecraft_follow_up(plan, "b"), delayed)
+        third = DeliveryEvidence(kind="actor", speaker="Jesse", timestamp=delayed.at, content="Back now",
+                                 delivery_id="c", target="primary")
+        state.timeline.append(third)
+        state.turn += 1
+        self.assertEqual(state.minecraft_follow_up(plan, "c").at, third.timestamp + timedelta(minutes=30))
+        with self.assertRaisesRegex(ValueError, "no recorded invitation"):
+            state.minecraft_follow_up(plan, "missing")
 
     def test_a_fact_cannot_be_credited_twice_by_different_scenes(self) -> None:
         later = Step(

@@ -137,7 +137,7 @@ class ScenarioPlan(BaseModel):
     director: DirectorSettings = Field(default_factory=DirectorSettings)
     open_ended_minecraft: bool = Field(default=False, description="Keep playing in the same world after each participant's opening invitation.")
 
-    def minecraft_follow_up(self, turn: int, previous: datetime) -> Step:
+    def minecraft_follow_up(self, turn: int, previous: datetime, *, unanswered_pair: bool = False) -> Step:
         """Schedule one phone message. A resume keeps the same target, time and private motive."""
         opening = self.steps[turn % len(self.steps)]
         intents = self.director.free_play_intents
@@ -155,7 +155,12 @@ class ScenarioPlan(BaseModel):
                            "Pick up where your conversation left off.")
             intent = ("Use what your companion told you. You can ask how things went, suggest "
                       "a survival goal or talk about your own day. Give ongoing work room to finish.")
-        return Step(id=f"free-play-{turn}", at=previous + timedelta(minutes=30),
+        delay = timedelta(minutes=30)
+        if unanswered_pair and len(self.steps) == 1:
+            delay = timedelta(minutes=90)
+            instruction = ("You have been away doing something else. Share a fresh detail from your day. "
+                           "Leave your previous messages alone. Silence needs no explanation.")
+        return Step(id=f"free-play-{turn}", at=previous + delay,
                     target=opening.target, speaker=opening.speaker, instruction=instruction,
                     actor_intent=intent, completion="Deliver one chat message.")
 

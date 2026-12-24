@@ -28,7 +28,10 @@ Jesse invites Spamuel to choose a project of his own. He can work on it without
 waiting for building instructions or narrating each step.
 
 The [run engine][simulation.engine.RunEngine.minecraft_player_turn] schedules a check-in
-every 30 minutes of story time. Jesse can also respond between check-ins. She has
+every 30 minutes of story time. If Jesse has sent two texts in a row when a
+check-in ends, the next scheduled text waits 90 story minutes. This gives
+Spamuel time to reconsider an action while he builds. Jesse can still respond
+between check-ins. She has
 her own day away from the screen. She might share something that happened, ask how
 he feels, or ask about progress when it follows naturally. The prompts are suggestions.
 A check-in need not turn into a status report.

@@ -145,6 +145,16 @@ class StagePosition(BaseModel):
     participants: list[ParticipantSelection]
     timeline: list[DeliveryEvidence]
 
+    def minecraft_follow_up(self, plan: ScenarioPlan, previous_id: str) -> Step:
+        """Use the conversation at the previous check-in to decide how long Jesse waits."""
+        for index in reversed(range(len(self.timeline))):
+            previous = self.timeline[index]
+            if previous.delivery_id == previous_id:
+                unanswered_pair = (index > 0 and previous.kind == "actor"
+                                   and self.timeline[index - 1].kind == "actor")
+                return plan.minecraft_follow_up(self.turn, previous.timestamp, unanswered_pair=unanswered_pair)
+        raise ValueError(f"Open play has no recorded invitation {previous_id}.")
+
 
 @dataclass(frozen=True, slots=True)
 class StageTransition:
@@ -667,14 +677,17 @@ class RunEngine:
                 quiet_since = None
             self.request.wait(.25)
 
-    def minecraft_player_turn(self, turn: int) -> Step:
-        """Check in by chat every half hour without assigning the human a Minecraft body."""
+    def minecraft_player_turn(self, position: StagePosition) -> Step:
+        """Give a busy solo companion time to respond before a third consecutive text.
+
+        Determine the gap at the last scheduled delivery. Later reactions and an
+        intervening checkpoint must not shift a check-in that is already due.
+        """
+        turn = position.turn
         openings = self.plan.steps
         if turn < len(openings):
             return openings[turn]
-        previous = next(DeliveryEvidence.model_validate(row) for row in reversed(self.state["timeline"])
-                        if row.get("delivery_id") == self.minecraft_turn_id(turn - 1))
-        return self.plan.minecraft_follow_up(turn, previous.timestamp)
+        return position.minecraft_follow_up(self.plan, self.minecraft_turn_id(turn - 1))
 
     def minecraft_turn_id(self, turn: int) -> str:
         """Identify an open-play invitation across controller restarts."""
@@ -698,7 +711,7 @@ class RunEngine:
         position = StagePosition.model_validate(self.state)
         turn = position.turn
         if self.plan.open_ended_minecraft:
-            step = self.minecraft_player_turn(turn)
+            step = self.minecraft_player_turn(position)
             delivery_id = self.minecraft_turn_id(turn)
         else:
             step = self.plan.steps[position.step_index]
