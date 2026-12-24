@@ -39,3 +39,7 @@ PM 1.4.1 gives the solo actor a 90-minute story gap after two consecutive texts.
 The worker completed the first room at (-6, 68, 6). Receipt #11587 describes a 5 × 5 shell with three courses of stone, an open north doorway and no roof. Screenshot `screenshots/call-00129-0.png` in managed task 51cee732 shows the opening during construction.
 
 Both jobs finished before the coordinated checkpoint. Fabric saved all dimensions. Attempt 2 loaded the same world with 055b168b. A separate read of all 48 perimeter cells found 35 cobblestone, 11 mossy cobblestone and two air cells in the doorway. See `archive-post-resume.json` and `archive-inspection.log`. A restart does not need to repeat the build.
+
+The next delivered reply #11642 used 2,603 Story input tokens. It stayed with Jesse's bakery story. It still copied the phrase “receipt candidate” from the selected purpose. Spamuel had joked about receipts in earlier dialogue. A smaller prompt alone does not settle the voice question.
+
+After a wait, #11643 prompted a new decision without another text from Jesse. Spamuel chose to finish the roof in #11677. Task 433605c9 crafted planks and filled the top of the room. A separate read of all 25 cells at Y=71 found oak planks across the entire roof. See `archive-roof.json`.
