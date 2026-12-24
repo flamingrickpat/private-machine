@@ -121,9 +121,9 @@ class MainCycle:
         selection = graph.workspace(tick, "decide", "Action selection", "Main action selection",
                                     f"Decisions {len(state.decisions)} · variants {variants} · "
                                     f"groups {len(state.stimulus_groups)}\n"
-                                    f"Current DECISION_VARIANTS = {DECISION_VARIANTS}",
+                                    f"Current maximum DECISION_VARIANTS = {DECISION_VARIANTS}",
                                     details=["Recorded variants are retained alternatives. They do not count retries.",
-                                             ("Current checkout · pm.constants.DECISION_VARIANTS per eligible group · "
+                                             ("Current checkout · StimulusGroup.option_count by triage category · "
                                              "workflows/main_cognition/phases/decide.py")])
         if self.turn.decision_id:
             graph.link(selection, graph.record(self.turn.decision_id, featured=True), "decision record",
@@ -147,11 +147,23 @@ class MainCycle:
         for decision in state.decisions:
             name = shard_name(decision.group)
             graph.nodes[selection].details.append(f"{name} · {decision.intent or decision.text}")
+            if decision.selection_reason:
+                graph.nodes[selection].details.append(f"Selected {decision.selected} · {decision.selection_reason}")
             for record_id in decision.stimulus_ids:
                 graph.link(graph.record(record_id), selection, f"selected · {name}", "decisions.stimulus_ids", "input")
             for ordinal, plan in enumerate(decision.plans, 1):
-                graph.nodes[selection].details.append(
-                    f"Plan {ordinal} · {plan.situation}\n{plan.action}\nIntended effect · {plan.intended_effect}")
+                details = [f"Plan {ordinal} · {plan.situation}", plan.action, f"Intended effect · {plan.intended_effect}"]
+                if plan.why_now:
+                    details.append(f"Why now · {plan.why_now}")
+                if plan.objection:
+                    details.append(f"Objection · {plan.objection}")
+                if plan.speech_purpose:
+                    details.append(f"Speech · {plan.speech_purpose}")
+                if plan.self_expression:
+                    details.append("Personal sources · " + ", ".join(plan.self_expression))
+                if plan.parallel_activity:
+                    details.append(f"Independent activity · {plan.parallel_activity}")
+                graph.nodes[selection].details.append("\n".join(details))
                 for record_id in plan.evidence_ids:
                     graph.link(graph.record(record_id), selection, f"plan {ordinal} evidence",
                                "decisions.plans.evidence_ids", "input")

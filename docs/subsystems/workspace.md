@@ -93,9 +93,9 @@ Larger allowances increase input cost and can displace optional evidence at the 
 Each block includes its heading and attribution. An oversized newest entry gets a marked excerpt. If even the labeled excerpt cannot fit, generation fails.
 
 The window receipt keeps its policy, read boundary, source IDs, revisions and omissions.
-Triage and fast selection can read only records admitted by their recovery snapshot.
+Triage uses the records admitted by its recovery snapshot.
 Each shard also carries a [reference to the latest screenshot](multimodal-records.md#visual-observations) from the accepted main cycle.
-A fast writer can add a newer authorized picture while keeping the original dialogue and private thought boundary.
+The writer uses [selected evidence](public-dialogue.md#what-reaches-the-writer) from the accepted decision.
 The [Minecraft context owner][workflows.minecraft.host.MinecraftContextOwner] refreshes the persona at launch, resume and new child or specialist sessions.
 An uninterrupted model turn keeps the input it started with.
 
@@ -212,7 +212,7 @@ The experience, goals, decide, and route calls build the prefix again and read t
 The goals, decide, and route calls also read the subjective experience of this cycle in the self tail.
 
 The decide and route calls of one stimulus group read the prefix of that group (`StoryPrefix(work, group=key)`): the self shard and the group's shard only, the group's stimuli as new events, and the group's entity as the other character.
-When several groups are significant, the experience phase also writes one experience for each group, from the prefix of that group.
+When several groups are present, the experience phase also writes one experience for each group from that group's prefix.
 The prefix of a group shows only its own experience of this cycle in the self tail ([`ExperienceResult.hidden_for`][workflows.main_cognition.schemas.ExperienceResult.hidden_for]).
 So the content of one group does not leak into the decision or the reply of another group.
 Each entity shard is named by the entity name (`CycleRequest.entity_names`).

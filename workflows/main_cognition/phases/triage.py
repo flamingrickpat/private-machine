@@ -5,8 +5,8 @@ offers E event labels and H history labels. The model classifies each
 stimulus by relevance, urgency, and input kind, and sets the codelet budget
 of the cycle. This decides how much effort the rest of the cycle spends.
 The phase then gives each stimulus group the highest category of its
-stimuli. A group whose stimuli are all ``Insignificant`` is marked
-insignificant and gets no decision. The phase never writes memory.
+stimuli. The category sets the group's option count. Every group can
+choose an action, including deliberate silence. The phase never writes memory.
 
 Triage must stay fast, so its prompt never plans for more than
 :data:`TRIAGE_CONTEXT_WINDOW_TOKENS` of serving context, even when the
@@ -169,7 +169,7 @@ def rate_groups(work: CycleWork) -> None:
     """Copy the triage categories onto the stimulus groups of the state.
 
     A group gets the highest category of its stimuli. A group without a
-    rated stimulus keeps an empty category and stays significant.
+    rated stimulus keeps an empty category and the ordinary option count.
     """
     for group in work.state.stimulus_groups:
         categories = [item.category for item in work.triage.items if item.knoxel_id in group.stimulus_ids]
@@ -520,7 +520,9 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
     result = TriageResult(items=items, codelet_budget=codelet_budget)
     work.triage = result
     rate_groups(work)
-    work.receipt("triage", f"triaged {len(result.items)} stimuli")
+    option_counts = [group.option_count for group in work.state.stimulus_groups]
+    work.receipt("triage", f"triaged {len(result.items)} stimuli, codelet budget {result.codelet_budget}, "
+                           f"options per group {option_counts}")
     return work
 
 

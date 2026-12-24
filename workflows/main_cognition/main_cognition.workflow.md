@@ -26,23 +26,25 @@ phases:
 
 One kernel role runs the ordered Python phases in memory. All phases share one
 `CycleWork` object (see `workflows/main_cognition/cycle_work.py`). Intake validates
-the request once; phases share the live object. Every model call of the cycle is
-an unconscious story and choice simulator: it starts with the shared story
-prefix and ends with its instruction.
+the request once. Ordinary conversation follows the same cycle as work requests.
+The private story prefix supplies the situation for each group.
 
 - intake groups the stimuli by entity, workflow, or self.
-- triage rates each group; appraise checks the open expectations and
-  appraises the events.
+- triage sets the shared codelet budget and rates each group. Its category
+  allocates one, two or three options. Appraise checks the open expectations
+  and appraises the events.
 - retrieve and the codelets fill the current situational model (CSM). The
   structure builders bind its items, and attention moves them into the
   workspace shards.
 - experience writes the subjective experience into the self shard tail.
   goals reads it.
-- decide makes zero or one in-character decision for each significant
-  group. route maps each decision to an action, checks conflicts, and
-  records the expected reactions.
-- commit writes the final report. The module, not this workflow, commits
-  the write batch and publishes the dispatches.
+- decide compares distinct effects for each unclaimed group. It can select
+  one option or take no action. The case for each option stays private.
+- route checks the winner against available workflows and resource conflicts.
+  A reply may include separate independent Minecraft work. The speech writer
+  gets the purpose and permitted facts. The worker gets its own instructions.
+- commit writes the final report. The host commits the write batch and then
+  publishes the released dispatches with their expected reactions.
 
 A role with a Markdown skill runs as a pm-coder agent, so a later item can
 insert an agent phase between two phases.

@@ -175,11 +175,9 @@ It holds a record ID, revision and image ID. Ordinary attention can still select
 The [capture selector][pm.memory.observations.latest_screenshot] compares original tool pictures from
 both direct camera checks and workflow observations in the connected session. A later task report
 can describe the same picture without moving its capture time forward.
-A fast turn refreshes the conversation while preserving the previous main cycle's picture.
-The main story prefix includes the cycle preview. Fast choice and routing add the latest distinct preview from their own snapshot.
-These previews use a 384-pixel maximum edge and carry the original capture time.
-At writer preparation the fast path checks the live camera again. Only the additional authorized camera record can extend the choice's evidence this way.
-The writer checks the session and scope, keeps both distinct frames and shows identical pixels once. Retries reuse this selection.
+The main story prefix includes the cycle preview with a 384-pixel maximum edge
+and the original capture time. The writer checks session and scope and can use
+distinct authorized pictures. Identical pixels appear once. Retries reuse the selection.
 
 `BODY_ACTIVE_MINUTES` in `pm/shard_constants.py` reserves pictures for 60 world minutes after the last visible body activity in the connected session.
 At five times normal speed that is 12 real minutes.

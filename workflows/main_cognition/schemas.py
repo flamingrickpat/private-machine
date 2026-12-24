@@ -157,6 +157,7 @@ class ActionDispatch(BaseModel):
     action_id: str = ""
     workflow_name: str = ""
     action_type: str = "Reply"
+    independent_activity: bool = False
     content: str = ""
     plan: ActionPlan | None = None
     arguments: ActionArguments = Field(default_factory=ActionArguments)
@@ -356,8 +357,8 @@ class TriageResult(BaseModel):
     """The triage answer. ``codelet_budget`` is the number of codelet runs of this cycle.
 
     A category outside :data:`TRIAGE_CATEGORIES` is invalid model output and
-    gets a repair turn. A silent fallback could mark a group insignificant
-    and so drop its decision.
+    gets a repair turn. Category sets the group's option count. Even the
+    smallest budget preserves a main-cycle decision.
     """
 
     items: list[TriageItem] = Field(default_factory=list[TriageItem])
@@ -998,6 +999,9 @@ class DecisionCheck(JsonInputCheck):
     evidence_ids: frozenset[int] = frozenset()
     recipient: str = ""
     known_fact_ids: frozenset[int] = frozenset()
+    report_ids: frozenset[int] = frozenset()
+    option_count: int | None = Field(default=None, ge=1, le=DECISION_VARIANTS)
+    allow_parallel_activity: bool = False
     allow_imperfect: bool = False
 
     def prepare_fields(self, fields: dict[str, JsonValue], schema: type[BaseModel]) -> None:  # pm-lint: allow PM004 -- raw model JSON before validation
@@ -1058,11 +1062,25 @@ class DecisionAnswer(BaseModel):
 
     plans: tuple[ActionPlan, ...] = ()
     variants: list[str] = Field(default_factory=list[str])
+    selected: int = Field(default=1, ge=1, strict=True, description="Winning option, numbered from one.")
+    selection_reason: str = ""
     answer_ids: list[int] | None = None
 
+    @property
+    def selected_action(self) -> str:
+        """One reviewed action in the original proposal order."""
+        return self.variants[self.selected - 1]
+
+    @property
+    def selected_plan(self) -> ActionPlan | None:
+        """Older proposals can carry the action alone."""
+        return self.plans[self.selected - 1] if self.plans else None
+
     def action_decision(self, group: StimulusGroup) -> ActionDecision:
-        """Both selection paths choose the first complete alternative."""
-        return ActionDecision(group=group.key, text=self.variants[0], variants=self.variants,
+        """Keep all proposals for inspection, and act on the explicit winner."""
+        action = self.selected_action  # pm-lint: allow PM003 -- selected_action is a string property
+        return ActionDecision(group=group.key, text=action, variants=self.variants,
+                              selected=self.selected, selection_reason=self.selection_reason,
                               plans=self.plans, stimulus_ids=group.stimulus_ids, answer_ids=self.answer_ids)
 
     @model_validator(mode="after")
@@ -1072,6 +1090,8 @@ class DecisionAnswer(BaseModel):
             if self.variants and self.variants != choices:
                 raise ValueError("Keep each action in its own plan. Omit variants.")
             self.variants = choices
+        if self.selected > max(1, len(self.variants)):
+            raise ValueError("Choose the winning plan by its number starting at 1.")
         if info.context is None:
             # A stored decision may have been retained after generation exhausted its wording checks.
             return self
@@ -1084,9 +1104,26 @@ class DecisionAnswer(BaseModel):
             self.answer_ids = list(dict.fromkeys(self.answer_ids))
         if "plans" not in self.model_fields_set or (self.variants and not self.plans):
             raise ValueError("Return plans with situation, action, intended_effect and evidence_ids.")
+        if len(self.plans) > 1:
+            if "selected" not in self.model_fields_set or not self.selection_reason.strip():
+                raise ValueError("Include selected (1-based winning number) and selection_reason next to plans.")
+            distinct_actions = {" ".join(plan.action.casefold().split()) for plan in self.plans}
+            distinct_effects = {" ".join(plan.intended_effect.casefold().split()) for plan in self.plans}
+            if min(len(distinct_actions), len(distinct_effects)) != len(self.plans):
+                raise ValueError("Choose different actions with different intended effects, not multiple phrasings.")
+        if self.plans and len(self.plans) != (check.option_count or 1):
+            raise ValueError(f"Write exactly {check.option_count or 1} plans or return an empty list.")
         for plan in self.plans:
             if not check.evidence_ids.issuperset(plan.evidence_ids) or (check.evidence_ids and not plan.evidence_ids):
                 raise ValueError("Cite one or more listed sources in evidence_ids, or [] when none are listed.")
+            if check.option_count and (not plan.why_now or not plan.objection):
+                raise ValueError("Give each option a specific why_now and its strongest objection.")
+            if not plan.speech_purpose and (plan.self_expression or plan.shareable_facts or plan.parallel_activity):
+                raise ValueError("Give a speech_purpose for an immediate reply. Otherwise omit its speech fields and parallel_activity.")
+            if plan.shareable_facts and not check.report_ids.intersection(plan.evidence_ids):
+                raise ValueError("Cite a spoken record, observation or outcome for shareable_facts. Omit private material.")
+            if plan.parallel_activity and not check.allow_parallel_activity:
+                raise ValueError("Omit parallel_activity. No independent physical work is offered for this group.")
             if plan.deception is not None and not plan.permits_deception(check.recipient, check.known_fact_ids):
                 raise ValueError("Deliberate deception must name the current recipient and cite original sources "
                                  "among this plan's evidence_ids. Otherwise omit deception.")
@@ -1095,11 +1132,7 @@ class DecisionAnswer(BaseModel):
                 raise ValueError("Include answer_ids next to plans, outside the plan object. Use [] for none.")
             self.answer_ids = []
         if check.allow_imperfect:
-            self.plans = self.plans[:DECISION_VARIANTS]
-            self.variants = self.variants[:DECISION_VARIANTS]
             return self
-        if len(self.variants) not in (0, DECISION_VARIANTS):
-            raise ValueError(f"Write exactly {DECISION_VARIANTS} decision variants, or an empty list.")
         for text in self.variants:
             words = text.strip()
             if not words:
@@ -1162,6 +1195,7 @@ class RouteAnswer(RouteChoice):
     # Stored RouteChoice defaults to Idle. A live router must explicitly choose it.
     action_type: str = Field()
     parallel_inquiry: str = Field(default="", description="Independent private assistant inquiry to perform alongside this managed task.")
+    activity_review: Literal["", "start", "decline"] = ""
 
     @model_validator(mode="after")
     def _known(self, info: ValidationInfo) -> Self:
@@ -1170,6 +1204,13 @@ class RouteAnswer(RouteChoice):
         check = info.context if info.context is not None else RouteCheck()
         if not isinstance(check, RouteCheck):
             raise TypeError("Route validation requires RouteCheck.")
+        if self.activity_review == "start" and (
+                self.action_type != "Reply" or "minecraft" not in check.workflow_names
+                or check.plan is None or not check.plan.parallel_activity):
+            raise ValueError("Only a Reply with a selected independent activity and available body can start that activity.")
+        if (self.action_type == "Reply" and check.plan is not None and check.plan.parallel_activity
+                and not self.activity_review and not check.allow_imperfect):
+            raise ValueError("Review the independent activity. Give activity_review as start or decline.")
         if self.presentation.mode == "deceive" and info.context is not None:
             plan = check.plan
             if (self.action_type != "Reply" or plan is None or plan.deception is None
@@ -1204,6 +1245,7 @@ class RouteAnswer(RouteChoice):
             if self.workflow_name == "self_management" and args.operation == "start" and args.workflow_name not in check.workflow_names:
                 raise ValueError("The managed workflow must be available.")
             self.parallel_inquiry = ""
+            self.activity_review = ""
             if self.action_type == "Reply" and self.workflow_name == "dialogue_story":
                 self.arguments = args = ActionArguments()
         if "reconsolidation_mode" in args.model_fields_set:
@@ -1279,6 +1321,7 @@ class RoutedDecision(BaseModel):
     stimulus_ids: list[int] = Field(default_factory=list[int])
     correlation_id: str = ""
     decision: str = ""
+    independent_activity: bool = False
     plan: ActionPlan | None = None
     answer_ids: list[int] | None = None
     route: RouteChoice = Field(default_factory=RouteChoice)

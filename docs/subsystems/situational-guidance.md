@@ -52,7 +52,7 @@ Entity workspace items also present this compact accepted view instead of the fu
 
 The projection itself runs synchronously and performs no inference.
 The surrounding main-cognition and public-dialogue workflows retain their own execution and acceptance boundaries.
-The [ordinary interaction](ordinary-interaction.md) workflow consumes this guidance alongside the main and speech paths.
+[Ordinary exchanges](ordinary-interaction.md) receive this guidance through main cognition.
 Entity-context runtime integration remains under verification.
 
 ## Reasoning about the partner

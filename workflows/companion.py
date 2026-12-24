@@ -31,6 +31,9 @@ Invariants:
 - Every managed workflow name in the action catalogue comes from the
   supervisor, so configuration alone can add or remove steerable work.
 - A module receives its collaborators before it subscribes to the bus.
+- Every live user input goes through main cognition. Triage classifies and
+  maintains the input evidence. Only main cognition gets the action catalogue.
+  The ordinary interaction selector is absent from the bus.
 
 Reading map: ``_managed_workflows`` (managed run specifications and body assignment),
 ``WorkflowCatalogue`` (the main-cognition action catalogue),
@@ -40,9 +43,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
-from collections.abc import Callable, Mapping
-from datetime import datetime
+from collections.abc import Callable
 from pathlib import Path
 from threading import Event, Thread
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
@@ -52,16 +53,15 @@ from pm.app.control import OperatorApplication
 from pm.app.operator_config import default_config_path
 from pm.bus.bus import BusSystem
 from pm.bus.envelopes import Envelope, new_id
-from pm.constants import Sampler
 from pm.host.application import AdmittedCycle, Application, BusModule
 from pm.llm.mcp_config import MinecraftConfig, ToolCallConfig
-from pm.llm.workflow_sessions import WorkflowModels
+from pm.llm.workflow_sessions import WorkflowModels, agent_context
 from pm.memory.bash_view import MemoryBashTarget
 from pm.memory.reconsolidation.coordination import ReconsolidationCoordinator
 from pm.memory.store import MemoryStore
 from pm.paths import REPO_ROOT
 from pm.runs.supervisor import ManagedRunSupervisor
-from pm.runs.workflow_module import PROJECT_ROOT, CognitiveWorkflow, WorkflowModule
+from pm.runs.workflow_module import PROJECT_ROOT, WorkflowModule
 from pm.runs.workflow_spec import WorkflowSpec
 from workflows.cognitive_control.schemas import ControlConfig
 from workflows.demo.host import (
@@ -75,7 +75,8 @@ from workflows.demo.host import (
 from workflows.dialogue_assistant.host import AssistantDialogue
 from workflows.dialogue_story.host import StoryDialogue
 from workflows.main_cognition.catalogue import WorkflowCatalogue
-from workflows.main_cognition.host import InnerThoughtLoop, KnoxelPayload, MainCogLoop
+from workflows.input_triage.schemas import InputSourcePayload
+from workflows.main_cognition.host import InnerThoughtLoop, MainCogLoop
 from workflows.memory_consolidation.artifact_consolidation import Consolidator
 from workflows.public_speech.user_input import UserInputProxy
 from workflows.self_management.host import SelfManagement
@@ -84,16 +85,15 @@ from workflows.steward.host import StewardModule
 
 if TYPE_CHECKING:
     from pm.app.lifecycle_records import StartupEvidence
-    from pm.introspection.capabilities import CapabilityOverlay
-    from pm.llm.config import ModelConfig
     from pm.llm.stage_model import LazyStageModel
     from pm.memory.embeddings import EmbeddingService
     from workflows.cognitive_control.host import CognitiveControl
     from workflows.focus_management.host import FocusManagement
+    from workflows.inner_thought.host import PrivateThoughtLoop
     from workflows.input_triage.host import InputTriage
-    from workflows.interaction.host import Interaction
     from workflows.minecraft_body.mcp_client import MinecraftTransport
-    from workflows.tool_call.catalogue import ToolCatalogue
+    from workflows.minecraft_body.world_events import WorldEvents
+    from workflows.public_speech.reply_recovery import ReplyRecovery
 
 
 BANNER = "DUMMY COGNITION \u2014 no LLM calls\n"
@@ -117,11 +117,22 @@ class CompanionApplication(OperatorApplication):
     dialogue: StoryDialogue | DummyDialogue | None
     assistant: AssistantDialogue | None
     input_triage: InputTriage | None = None
-    interaction: Interaction | None = None
+    focus_management: FocusManagement | None = None
+    inner_thought: PrivateThoughtLoop | InnerThoughtLoop
+    reply_recovery: ReplyRecovery | None = None
+    world_events: WorldEvents | None = None
+    self_management: SelfManagement | None
+    scheduler: ScheduleSubprocesses
+    status: CheckSubprocess
+    tool_dialogue: ToolPlusDialogue
+    steward_module: StewardModule | None
+    tasks: TaskTable
+    consolidator: Consolidator
+    steward: Steward
+    workflow_models: WorkflowModels | None
     lifecycle_boot: StartupEvidence | None
     shutdown_triage_sources: frozenset[int] = frozenset()
     shutdown_main_cycle: AdmittedCycle | None = None
-    shutdown_interaction_cycle: AdmittedCycle | None = None
     visual_worker: Thread | None = None
     visual_stop: Event
 
@@ -157,11 +168,9 @@ class CompanionApplication(OperatorApplication):
         self.shutdown_main_cycle = self.main_cog.active_cycle
         if self.shutdown_main_cycle is not None:
             self.shutdown_triage_sources = frozenset(
-                KnoxelPayload.model_validate(item.payload).knoxel_id
+                InputSourcePayload.model_validate(item.payload).knoxel_id
                 for item in self.shutdown_main_cycle.envelopes if item.topic == "user.input"
             )
-        if self.interaction is not None:
-            self.shutdown_interaction_cycle = self.interaction.active_cycle
         self.memory_work.close_preparation()
 
     def shutdown_can_finish_cognition(self, pending_sources: set[int]) -> bool:
@@ -171,13 +180,11 @@ class CompanionApplication(OperatorApplication):
     def shutdown_batch(self, module: BusModule, batch: list[Envelope]) -> list[Envelope]:
         if module is self.input_triage and self.main_cog.working:
             return [item for item in batch if item.topic == "user.input"
-                    and KnoxelPayload.model_validate(item.payload).knoxel_id in self.shutdown_triage_sources]
+                    and InputSourcePayload.model_validate(item.payload).knoxel_id in self.shutdown_triage_sources]
         if module is self.dialogue or module is self.assistant:
             requests: set[str] = set()
             if self.shutdown_main_cycle is not None:
                 requests.update(self.shutdown_main_cycle.dispatch_ids)
-            if self.shutdown_interaction_cycle is not None:
-                requests.update(self.shutdown_interaction_cycle.dispatch_ids)
             return [item for item in batch if item.id in requests]
         if module is self.user_input:
             return [item for item in batch if item.topic == "dialogue.reply"]
@@ -353,11 +360,11 @@ class CognitionModules(NamedTuple):
     a stand-in module, so a caller that needs one fails visibly.
     """
 
-    main_cog: CognitiveWorkflow
-    dialogue: CognitiveWorkflow
-    assistant: CognitiveWorkflow | None
-    self_management: CognitiveWorkflow | None
-    inner_thought: CognitiveWorkflow
+    main_cog: MainCogLoop | DummyMainCogLoop
+    dialogue: StoryDialogue | DummyDialogue
+    assistant: AssistantDialogue | None
+    self_management: SelfManagement | None
+    inner_thought: PrivateThoughtLoop | InnerThoughtLoop
     focus_management: FocusManagement | None
 
 
@@ -438,7 +445,7 @@ def _cognition_modules(
             stage_model=stage_model,
             ghost=ghost,
         )
-        admission = getattr(stage_model, "admission", None)
+        admission = stage_model.admission
         main_cog.inference_admission = admission
         story.inference_admission = admission
         assistant.inference_admission = admission
@@ -709,21 +716,24 @@ def build_app(
             runtime_root=runtime_root, ghost=ghost, stage_model=stage_model,
         )
 
-    modules = [
+    modules: list[BusModule] = [
         user_input, main_cog, dialogue, inner_thought,
         scheduler, status, tool_dialogue,
     ]
     control: CognitiveControl | None = None
     if cognition == "real":
         from workflows.cognitive_control.host import CognitiveControl
+        from workflows.inner_thought.host import PrivateThoughtLoop
 
         assert isinstance(main_cog, MainCogLoop)
+        assert isinstance(dialogue, StoryDialogue)
+        assert isinstance(assistant, AssistantDialogue)
+        assert isinstance(inner_thought, PrivateThoughtLoop)
         control = CognitiveControl(
             "cognitive_control", app, 1.0, ghost=ghost,
             config=ControlConfig.model_validate(cognitive_control_config or {}),
             reconsolidation=app.memory_work,
         )
-        control.workflow_catalogue = WorkflowCatalogue(supervisor, None)
         from workflows.entity_context.owner import EntityContextOwner
 
         entity_context_owner = EntityContextOwner(ghost)
@@ -741,16 +751,13 @@ def build_app(
         control.enable_input_triage()
         user_input.cognitive_control = control
         dialogue.cognitive_control = control.publication_control()
-        if assistant is not None:
-            assistant.cognitive_control = control.publication_control()
+        assistant.cognitive_control = control.publication_control()
         def cancel_public_drafts(epoch: int) -> None:
             """Cancel obsolete speech calculation without retracting accepted speech."""
             dialogue.defer_for_critical(epoch)
-            if assistant is not None:
-                assistant.defer_for_critical(epoch)
+            assistant.defer_for_critical(epoch)
         control.cancel_public_drafts = cancel_public_drafts
         from workflows.input_triage.host import InputTriage
-        from workflows.main_cognition.host import MainCognitionOptions
 
         if stage_model is None:
             raise RuntimeError("Early input triage requires the real configured stage model.")
@@ -766,28 +773,13 @@ def build_app(
         )
         input_triage.cognitive_control = control
         input_triage.embedding_service = context_embeddings
-        input_triage.workflow_catalogue = control.workflow_catalogue
+        # Triage has no workflow grants. Leave both its catalogue and the
+        # control owner's dispatch catalogue unset so a classification can
+        # neither propose nor stage a body action or a direct reply.
         input_triage.entity_context_owner = entity_context_owner
         modules.insert(1, input_triage)
         app.input_triage = input_triage
-        from workflows.interaction.host import Interaction
-        from workflows.interaction.records import interaction_receipts
-
-        interaction = Interaction(
-            "interaction", app, None,
-            working_target=MemoryBashTarget(ghost, mode="read", recovery_only=True),
-            workflow=PROJECT_ROOT / "workflows" / "interaction" / "interaction.workflow.md",
-            tools_factory=None,
-            runtime_root=runtime_root, ghost=ghost, stage_model=stage_model,
-        )
-        interaction.embedding_service = context_embeddings
-        interaction.cognitive_control = control
-        control.interaction = interaction
-        app.interaction = interaction
         control.main_cognition = main_cog
-        interaction.main_cognition = main_cog
-        main_cog.interaction_enabled = True
-        modules.insert(2, interaction)
         main_cog.cognitive_control = control
         main_cog.entity_context_owner = entity_context_owner
         control.prioritize_critical = main_cog.prioritize_critical
@@ -832,7 +824,7 @@ def build_app(
             catalogue = ToolCatalogue(general_tools)
             main_cog.workflow_catalogue_owner = WorkflowCatalogue(supervisor, catalogue)
         else:
-            main_cog.workflow_catalogue_owner = control.workflow_catalogue
+            main_cog.workflow_catalogue_owner = WorkflowCatalogue(supervisor, None)
         from workflows.main_cognition.retrieval_query import QueryRewriter
         main_cog.retrieval_query_provider = QueryRewriter(stage_model)
         dialogue.capability_owner = capability_owner
@@ -841,17 +833,13 @@ def build_app(
         # its disk cache. Construction makes no network request.
         dialogue.context_embeddings = context_embeddings
         assistant.context_embeddings = context_embeddings
-        # Compute the input token budget from the model's serving context.
-        if stage_model is not None:
-            import asyncio as _aio
-            from threading import Event as _Evt
-
-            from pm.llm.workflow_sessions import serving_context as _serving
-            _ctx, _ = _aio.run(_serving(stage_model.connection, app.shutdown_event))
-            _budget = min(int(_ctx * stage_model.connection.context_input_fraction),
-                          _ctx - (stage_model.connection.completion_token_limit or 0))
-            dialogue.context_budget = _budget
-            assistant.context_budget = _budget
+        # Use the same capped input and response budget as both writer sessions.
+        capacity = asyncio.run(agent_context(stage_model.connection, app.shutdown_event))
+        window = capacity.context_window
+        input_budget = min(int(window * stage_model.connection.context_input_fraction),
+                           window - (stage_model.connection.completion_token_limit or 0))
+        dialogue.context_budget = input_budget
+        assistant.context_budget = input_budget
         recovery = ReplyRecovery("reply_recovery", app, None, ghost=ghost, supervisor=supervisor)
         recovery.selection = ReplyRecoverySelection(ghost, control, main_cog)
         modules.append(recovery)
@@ -891,12 +879,13 @@ def build_app(
     # The dialogue modules read the cached public projection; the loop rebuilds
     # it each cycle, so a source or configuration change becomes visible.
     if cognition == "real":
+        from workflows.inner_thought.host import PrivateThoughtLoop
         from workflows.introspection.inspection_owner import CapabilityInspectionOwner
+        assert isinstance(inner_thought, PrivateThoughtLoop)
         inspection_owner = CapabilityInspectionOwner(ghost,
             frozenset(module.module_id for module in modules), Path(resolved_config), app)
         inspection_owner.refresh()
-        if inner_thought is not None:
-            inner_thought.inspection_owner = inspection_owner
+        inner_thought.inspection_owner = inspection_owner
 
     # Durable lifecycle evidence. The boot event feeds the first main cycle so
     # the companion can appraise a real offline gap. Only real cognition runs

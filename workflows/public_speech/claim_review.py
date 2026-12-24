@@ -41,6 +41,7 @@ from workflows.public_speech.public_context import (
     tool_lines,
 )
 from workflows.public_speech.speech_slip import PossibleSlip
+from workflows.public_speech.writer_context import asks_about_thought, preceding_thought
 
 CLAIM_SPEC = Path(__file__).with_name("claim_review.yaml")
 CLAIM_TASK = TaskContract(prompt_id="public_speech_claim_review", contract_version="6",
@@ -305,6 +306,8 @@ class ClaimRequest(GradingRequest):
         if not archived and (self.body_snapshot or observed) and not self.selected_action:
             numbered += (
                 "\nEnd draft. Verify all reported actions, physical discoveries and current status. "
+                "Check claims of inactivity against earlier results. An unchanged position now cannot "
+                "establish that the speaker never left or did nothing in between. "
                 "Even if an opening statement is right, what else could materially mislead their partner? "
                 "Respect ordinary imprecision, plans and attempts in progress."
             )
@@ -439,6 +442,7 @@ def capture_claim_request(candidate: str, context: PublicContext, conversation: 
     if _SOCIAL_ONLY.fullmatch(greeting):
         return None
     history_turns = [turn for turn in conversation if turn.kind == "speech"]
+    question_time = history_turns[-1].timestamp if history_turns else None
     question = ""
     question_id: int | None = None
     if history_turns and history_turns[-1].speaker in (context.partner_name, context.user_name):
@@ -451,6 +455,7 @@ def capture_claim_request(candidate: str, context: PublicContext, conversation: 
         for index in reversed(range(len(history_turns))):
             if history_turns[index].knoxel_id in context.stimulus_user_ids:
                 question_id = history_turns[index].knoxel_id
+                question_time = history_turns[index].timestamp
                 question = history_turns.pop(index).text
                 break
     body = context.capabilities.minecraft
@@ -497,6 +502,17 @@ def capture_claim_request(candidate: str, context: PublicContext, conversation: 
             text=f"Worker report at {outcome.timestamp or 'unknown time'} (world time). {outcome.text}"))
         if outcome.timestamp and outcome.knoxel_id:
             slip_rows.append(len(facts))
+    if asks_about_thought(question) and context.presentation.mode != "deceive":
+        thought = preceding_thought(context, question_time, question_id)
+        if thought is not None and thought.mode == "withhold":
+            facts.append(ClaimFact(record_id=thought.record_id, text=(
+                "Disclosure boundary: the speaker chose to keep the pre-question thought private. "
+                "No subject or replacement thought is authorized. A refusal or deflection is fine.")))
+        elif thought is not None and thought.shareable_summary.strip():
+            facts.append(ClaimFact(record_id=thought.record_id,
+                text=f"Permitted pre-question thought ({thought.timestamp.isoformat()}): {thought.shareable_summary}"))
+        else:
+            facts.append(ClaimFact(text="No specific pre-question thought is available to report."))
     attached: list[ClaimImage] = []
     for image in images:
         image_id = image.provenance.original_image_id or image.id

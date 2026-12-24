@@ -19,11 +19,14 @@ from pm_workflows.runtime import WorkflowRuntime
 
 from pm.runs.workflow_runner import PROJECT_ROOT, WorkflowRequest, WorkflowRunner, WorkflowStatus
 from workflows.minecraft_body.mcp_client import MinecraftTransport, MinecraftTransportSettings
+from pm.llm.prompt_encoding import OpenAIChatEncoder
 from workflows.dialogue_assistant import steps
 from workflows.dialogue_assistant.schemas import (
+    AssistantFunctionCall,
     AssistantMessage,
     AssistantReport,
     AssistantRequest,
+    AssistantToolCall,
     ToolDescriptor,
     ToolReceipt,
 )
@@ -80,8 +83,8 @@ class MessageTests(unittest.TestCase):
 
     def test_tool_schemas_are_function_shaped(self):
         schemas = steps.tool_schemas(example_request())
-        self.assertEqual(schemas[0]["type"], "function")
-        self.assertEqual(schemas[0]["function"]["name"], "managed_start")
+        self.assertEqual(schemas[0].type, "function")
+        self.assertEqual(schemas[0].function.name, "managed_start")
 
     def test_prior_tool_structure_is_preserved(self):
         request = example_request(prior_dialogue=[
@@ -92,24 +95,24 @@ class MessageTests(unittest.TestCase):
         ])
         messages = steps.build_messages(request, steps.load_prompts())
         self.assertEqual(messages[1].role, "assistant")
-        self.assertEqual(messages[1].tool_calls[0]["function"]["name"], "managed_status")
+        self.assertEqual(messages[1].tool_calls[0].function.name, "managed_status")
         self.assertEqual(messages[2].role, "tool")
         self.assertEqual(messages[2].tool_call_id, "c1")
 
     def test_wire_message_drops_empty_tool_fields(self):
-        plain = steps.wire_message(AssistantMessage(role="user", content="hi"))
+        plain = OpenAIChatEncoder().message(steps.completion_turns([AssistantMessage(role="user", content="hi")])[0])
         self.assertEqual(plain, {"role": "user", "content": "hi"})
-        call = steps.wire_message(AssistantMessage(role="assistant", content="", tool_calls=[
-            {"id": "c1", "type": "function", "function": {"name": "managed_list", "arguments": "{}"}},
-        ]))
+        tool = AssistantToolCall(id="c1", function=AssistantFunctionCall(name="managed_list", arguments="{}"))
+        message = AssistantMessage(role="assistant", content="", tool_calls=[tool])
+        call = OpenAIChatEncoder().message(steps.completion_turns([message])[0])
         self.assertIn("tool_calls", call)
         self.assertEqual(call["content"], "")
-        result = steps.wire_message(AssistantMessage(role="tool", content="[]", tool_call_id="c1"))
+        result = OpenAIChatEncoder().message(steps.completion_turns([AssistantMessage(role="tool", content="[]", tool_call_id="c1")])[0])
         self.assertEqual(result, {"role": "tool", "content": "[]", "tool_call_id": "c1"})
 
     def test_wire_messages_never_contains_empty_tool_calls(self):
         messages = steps.build_messages(example_request(), steps.load_prompts())
-        for message in steps.wire_messages(messages):
+        for message in OpenAIChatEncoder().encode(steps.completion_turns(messages))["messages"]:
             self.assertNotEqual(message.get("tool_calls"), [])
 
 

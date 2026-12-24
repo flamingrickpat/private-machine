@@ -145,7 +145,7 @@ class MemorySleepTests(unittest.TestCase):
         self.assertEqual((memory.status, speech.status), ("rejected", "dispatched"))
         self_group.category, partner.category = "Critical", "Moderate"
         memory, speech = resolve_conflicts([sleep, reply], [self_group, partner])
-        self.assertEqual((memory.status, speech.status), ("dispatched", "rejected"))
+        self.assertEqual((memory.status, speech.status), ("rejected", "dispatched"))
         sleep.arguments.reconsolidation_mode = ReconsolidationMode.Background
         memory, speech = resolve_conflicts([sleep, reply], [self_group, partner])
         self.assertEqual((memory.status, speech.status), ("dispatched", "dispatched"))

@@ -236,7 +236,7 @@ A rename changes Python identifiers only.
 
 ### interval review
 
-- Definition: the read-only view, built for each main cycle, of what the companion did since its last accepted cycle: each action with its delivery status, the intention versions that held when it was chosen and how those goals stand now, the expectations it opened, and the fast-path exchanges that set accepted guidance aside.
+- Definition: a read-only account of actions since the last accepted cycle, their delivery status, the intentions in effect then and now, and the expectations they opened. Earlier runs can also contain exchanges that set accepted guidance aside.
 - Owner: `workflows/main_cognition/interval_review.py`.
 - Relations: appraisal and goals read it. The review tracks the producer sequence and pending speech actions.
 - Not: a summary or a memory record. It writes nothing.

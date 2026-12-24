@@ -40,7 +40,7 @@ The assistant side of Story contains only attributed entity speech. The writer r
 | Reviewer | Consumer and evidence boundary |
 | --- | --- |
 | Companion claim checker | Story and Assistant share a publication decision. The speaker and the checker see dated task evidence. An unusable judgment releases the original draft. |
-| Social move review | Main cognition and ordinary interaction review a proposed move against delivered moves and the current partner or world evidence before routing. This check can run before a speech draft exists. |
+| Social move review | Main cognition reviews a proposed move against delivered moves and the current partner or world evidence before routing. This check can run before a speech draft exists. |
 | Simulation controller | The actor checker can request a fresh draft. The plan checker assesses the scenario. The stage checker associates a fact with its eligible delivery. An actor judgment cannot establish that an event was delivered. |
 | Minecraft plan reviewer and verifier | The first determines plan feasibility. The second interprets observed completion. Independent criteria, the actor journal and provenance govern acceptance. |
 | Run observer | A goal-evidence question concerns the final evidence row. A runtime observation interprets cited log evidence and records a diagnostic for the operator. |

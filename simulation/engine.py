@@ -670,18 +670,11 @@ class RunEngine:
     def minecraft_player_turn(self, turn: int) -> Step:
         """Check in by chat every half hour without assigning the human a Minecraft body."""
         openings = self.plan.steps
-        opening = openings[turn % len(openings)]
         if turn < len(openings):
-            return opening
+            return openings[turn]
         previous = next(DeliveryEvidence.model_validate(row) for row in reversed(self.state["timeline"])
                         if row.get("delivery_id") == self.minecraft_turn_id(turn - 1))
-        return Step(id=f"free-play-{turn}", at=previous.timestamp + timedelta(minutes=30),
-                    target=opening.target, speaker=opening.speaker,
-                    instruction="Catch up by chat on your companion's Minecraft session. "
-                                "Pick up where your conversation left off.",
-                    actor_intent="Use what your companion told you. You can ask how things went, suggest "
-                                 "a survival goal or talk about your own day. Give ongoing work room to finish.",
-                    completion="Deliver one chat message.")
+        return self.plan.minecraft_follow_up(turn, previous.timestamp)
 
     def minecraft_turn_id(self, turn: int) -> str:
         """Identify an open-play invitation across controller restarts."""

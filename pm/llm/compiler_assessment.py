@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from math import sqrt, sumprod
 import secrets
+from threading import Event
 from time import monotonic
 from typing import Literal
 from urllib.parse import urlsplit
@@ -19,10 +20,15 @@ from pm.context_render.compiler.contracts import (
     BuildSnapshot, Candidate, EmbeddingReply, OracleArtifact, OracleKind, OracleSpec, OracleValue, TaskContract, UtilityLabel,
 )
 from pm.context_render.compiler.preparation import RequestControl
+from pm.context_render.prompt import RenderSettings, require_rendered_prompt
+from pm.context_render.turns import Role, Turn
 from pm.llm.concurrency import admission_request
 from uuid import uuid4
 from pm.llm.config import Connection, EmbeddingConfig, ProviderSelection
+from pm.llm.generation import GenerationSettings, ResponseFormat
 from pm.llm.http_client import JsonClient
+from pm.llm.protocol_context import reserve_protocol
+from pm.llm.workflow_sessions import agent_context
 
 
 class EmbeddingRequest(BaseModel):
@@ -185,6 +191,18 @@ class CompilerAssessmentService:
                 request = ChatAssessmentRequest(model=spec.model, messages=(instructions, WireMessage(role="user",content=state)),
                     seed=secrets.randbelow(2**31), max_tokens=spec.max_output_tokens, provider=provider,
                     response_format=response_format)  # pm-lint: allow PM005 -- external structured-output schema
+                # This batch goes directly to JsonClient. Candidate count alone cannot bound the text.
+                cancel = control.cancel if control.cancel is not None else Event()
+                capacity = await agent_context(client.connection, cancel, live_test=client.live_test)
+                limits = RenderSettings(context_window=capacity.context_window,
+                    input_fraction=client.connection.context_input_fraction,
+                    reserved_output_tokens=request.max_tokens, correction_tokens=0)
+                generation = GenerationSettings(max_tokens=request.max_tokens,
+                    response_format=ResponseFormat.model_validate(request.response_format))
+                turns = tuple(Turn(Role(message.role), message.content) for message in request.messages)
+                require_rendered_prompt(f"{contract.prompt_id} usefulness assessment", turns,
+                                        reserve_protocol(limits, generation))
+                control.check()
         request_json = request.model_dump_json(exclude_none=True)  # pm-lint: allow PM007 -- exact external protocol payload
         wire = TypeAdapter(dict[str, JsonValue]).validate_json(request_json)
         remaining = None if control.deadline_monotonic is None else control.deadline_monotonic - monotonic()

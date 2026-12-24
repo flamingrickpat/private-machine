@@ -61,6 +61,8 @@ class ConversationContext(BaseModel):
     matters: dict[int, ConversationMatter] = Field(default_factory=dict[int, ConversationMatter])  # pm-lint: allow PM004 -- keyed by opening message ID
     quiet_source_id: int | None = Field(default=None, gt=0, description="Explicit request to stay quiet until invited again.")
     recent_dialogue_ids: tuple[int, ...] = Field(default=(), description="Public turns in commit order, oldest first.")
+    reconsidered_turn_ids: tuple[int, ...] = Field(default=(),
+        description="Still-pending turns from a deferred reply, eligible for this selection only.")
 
     @model_validator(mode="after")
     def check_keys(self) -> Self:
@@ -71,7 +73,7 @@ class ConversationContext(BaseModel):
 
     def source_ids(self) -> list[int]:
         """Return the messages grounding active matters and the current quiet request."""
-        ids: list[int] = []
+        ids = list(self.reconsidered_turn_ids)
         if self.quiet_source_id is not None:
             ids.append(self.quiet_source_id)
         for matter in self.matters.values():

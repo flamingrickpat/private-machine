@@ -14,7 +14,19 @@ flowchart LR
 
 The workflow owns evidence selection and meaning. The model session supplies the
 serving limits. The transport encodes the prepared turns and sends them.
-Configuration controls the context cap and input fraction.
+For ordinary PM model calls, `pm.llm.workflow_sessions.agent_context`
+takes the smaller of the resolved per-slot window and **65,536 tokens**.
+The ceiling covers input, protocol and completion together. A workflow can
+choose a smaller window. Native pm-coder sessions keep the configured serving
+window for their initial task, tool turns and compaction. Embeddings have their
+own endpoint capacity.
+
+The renderer first reserves the response and applies the configured input
+fraction (80% by default). Tool schemas, protocol tokens and correction space
+reduce what remains for instructions and evidence. A mandatory prompt that
+exceeds this allowance fails before inference. The ceiling leaves room for
+complex tasks. [Public dialogue](public-dialogue.md#complete-prompt-fitting)
+uses much smaller allowances for ordinary conversation.
 
 - [Model session][pm.llm.session.ModelSession]
 - [Chat transport][pm.llm.activation.ChatClient]

@@ -38,6 +38,8 @@ from pm.llm.http_client import TruncatedCompletionError
 from pm.llm.generation import GenerationSettings, ResponseFormat
 from pm.context_render.turns import Role, Turn, ProviderState, ToolCall
 from pm.context_render.prompt import RenderSettings, require_rendered_prompt
+from pm.constants import AGENT_CONTEXT_WINDOW_TOKENS
+from pm.context_render.budget import RequiredContextTooLarge
 
 
 class ModelDiscoveryLimits(TypedDict, total=False):
@@ -376,12 +378,12 @@ class ChatClient:
         """Return one validated completion for these turns."""
         if cancel is not None and cancel.is_set():
             raise asyncio.CancelledError
-        from pm.llm.workflow_sessions import serving_context
+        from pm.llm.workflow_sessions import agent_context
         from pm.llm.prompt_encoding import normalize_turns
         from pm.llm.protocol_context import reserve_protocol
-        window, _source = await serving_context(self.connection, cancel if cancel is not None else Event(),
+        capacity = await agent_context(self.connection, cancel if cancel is not None else Event(),
                                                 live_test=self.client.live_test)
-        limits = RenderSettings(context_window=window, input_fraction=self.connection.context_input_fraction,
+        limits = RenderSettings(context_window=capacity.context_window, input_fraction=self.connection.context_input_fraction,
             reserved_output_tokens=settings.output_allowance(self.connection.completion_token_limit), correction_tokens=0)
         limits = reserve_protocol(limits, settings)
         prompt = require_rendered_prompt("chat transport", tuple(normalize_turns(messages)), limits)
@@ -402,6 +404,10 @@ class ChatClient:
     async def send_prepared(self, request: FittedChatRequest, wire: PreparedChat, cancel: Event | None,
                             exchange: HttpExchange | None = None) -> ChatResult:
         """Send the already encoded request under the shared model lease and admission limit."""
+        if request.limits.context_window > AGENT_CONTEXT_WINDOW_TOKENS:
+            raise RequiredContextTooLarge(
+                f"{request.prompt.operation} was fitted with {request.limits.context_window} tokens. "
+                f"Rebuild under the PM agent limit of {AGENT_CONTEXT_WINDOW_TOKENS}.")
         payload = TypeAdapter(dict[str, JsonValue]).validate_json(wire.body)
         settings = request.generation
         with self.activation.use(self.connection, expected_epoch=request.expected_load_epoch):

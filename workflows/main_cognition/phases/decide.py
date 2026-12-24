@@ -1,7 +1,7 @@
-"""Decide phase: one in-character decision for each significant stimulus group.
+"""Decide phase: one in-character choice per unclaimed stimulus group.
 
 A19F step 8 and decision D28. The phase runs one story-framed call for each
-stimulus group that triage did not mark insignificant. The calls run in
+stimulus group, with the number of options determined by triage. The calls run in
 parallel. Each call reads the story prefix of its own group (the self shard
 and the group's shard after attention, the group's subjective experience in
 the self tail, the group's new events). Its instruction identifies the events
@@ -9,14 +9,11 @@ still awaiting a decision and gives the feeling, the subjective experience,
 the causal codelet percepts in the self shard and the group shard, the goals,
 and the current receipts for managed work.
 
-Each call returns zero or ``DECISION_VARIANTS`` grounded alternatives. A decision
-is a recommendation to the character in the story, in the character's voice
-and attitude, for example "He has dodged choosing four times. Call him a
-coward for it, then admit that you like the story unfinished too." It holds
-no routing rules, no capability lists, and no workflow names. A text that
-names a workflow or opens like a planner ticket fails validation and gets a
-repair turn (``DecisionAnswer``). The route phase maps each decision to an
-action.
+Each call proposes distinct effects and picks a winner. It may decline to
+act. The options and their arguments stay in the cycle. Only the winner
+reaches inhibition and routing. A short speech purpose directs a writer,
+whose access to personal experience is separate from task execution.
+Independent physical work can accompany a reply when a free body is offered.
 
 A nonempty proposal passes one focused inhibition judgment over the current
 events and recorded situation. This compares purposes and interaction pressure,
@@ -25,8 +22,7 @@ from the original evidence with private direction. An explicit quiet boundary
 or a second grounded material objection withholds the move. Both judgments
 are retained with the phase receipt and in kernel scratch.
 
-An insignificant group gets no call and no decision. A group whose call
-returns an empty list gets no decision: the character does nothing about it.
+A group whose call returns an empty list gets no decision.
 """
 from __future__ import annotations
 
@@ -49,7 +45,7 @@ from pydantic import BaseModel
 
 from pm_workflows.python_role import RoleContext
 
-from pm.constants import DECISION_VARIANTS
+from pm.runs.run_receipt import ACTIVE_STATES
 from pm.context_render.budget import evidence_excerpt
 from pm.context_render.shards import fit_shard_instruction
 from pm.context_render.turns import Role, Turn
@@ -164,6 +160,7 @@ class DecisionSource:
     record_id: int
     label: str
     original: bool = False
+    spoken: bool = False
 
 
 def decision_sources(work: CycleWork, group: StimulusGroup) -> tuple[DecisionSource, ...]:
@@ -198,7 +195,7 @@ def decision_sources(work: CycleWork, group: StimulusGroup) -> tuple[DecisionSou
                 # Another agent's utterance remains attributable history. Only user reports establish a
                 # known fact here, matching the public speech evidence check.
                 sources[row.record_id] = DecisionSource(row.record_id,
-                    f"Earlier words of {row.speaker} at {row.timestamp.isoformat()}", partner == request.user_entity_id)
+                    f"Earlier words of {row.speaker} at {row.timestamp.isoformat()}", partner == request.user_entity_id, True)
         for memory in work.selected_memories:
             key = memory.knoxel_id
             if key in reserved or key in sources or key in group.stimulus_ids or key <= 0:
@@ -209,11 +206,29 @@ def decision_sources(work: CycleWork, group: StimulusGroup) -> tuple[DecisionSou
     return tuple(sources.values())
 
 
+def free_minecraft_body(work: CycleWork) -> bool:
+    """Offer self-chosen building only for a configured, presently unclaimed body."""
+    offered = any(item.name == "minecraft" for item in work.request.available_workflows)
+    occupied = any(run.state in ACTIVE_STATES and run.workflow_name in {"minecraft", "minecraft_project"}
+                   for run in work.request.managed_runs)
+    return offered and not occupied
+
+
+def can_combine_activity(work: CycleWork, group: StimulusGroup) -> bool:
+    """Scope an independent activity to a live exchange with the user's entity."""
+    return (group.key.kind == "entity" and group.key.ref == str(work.request.user_entity_id)
+            and free_minecraft_body(work)
+            and any(event.kind == "user.input" and event.knoxel_id in group.stimulus_ids
+                    for event in work.request.stimuli))
+
+
 def decision_check(work: CycleWork, group: StimulusGroup) -> DecisionCheck:
     """Offer the same scoped answer targets to main cognition and local selection."""
     sources = decision_sources(work, group)
     check = DecisionCheck(workflow_names=[item.name for item in available_workflows(work)],
+        option_count=group.option_count, allow_parallel_activity=can_combine_activity(work, group),
         evidence_ids=frozenset(item.record_id for item in sources),
+        report_ids=frozenset(item.record_id for item in sources if item.original or item.spoken),
         known_fact_ids=frozenset(item.record_id for item in sources if item.original))
     if group.key.kind != "entity":
         return check
@@ -223,8 +238,9 @@ def decision_check(work: CycleWork, group: StimulusGroup) -> DecisionCheck:
                if item.knoxel_id in group.stimulus_ids and item.kind == "user.input"}
     if conversation is not None:
         current.update(conversation.matters)
+        current.update(conversation.reconsidered_turn_ids)
     current.difference_update(work.request.reserved_selection_sources())
-    if len(current) > 1 or (conversation is not None and conversation.matters):
+    if len(current) > 1 or (conversation is not None and (conversation.matters or conversation.reconsidered_turn_ids)):
         check.eligible_answer_ids = frozenset(current)
     return check
 
@@ -246,14 +262,20 @@ def conversation_instruction(work: CycleWork, group: StimulusGroup) -> str:
                        "Weigh it against what was said since. An old unsent plan may have lost its purpose.")])
     targets = decision_check(work, group).eligible_answer_ids
     if targets:
+        if conversation is not None:
+            for key in conversation.reconsidered_turn_ids:
+                if key in targets:
+                    lines.append(f"Earlier turn awaiting a reply #{key} {evidence_excerpt(work.records[key].content, 240)!r}")
         for item in work.request.stimuli:
             if item.knoxel_id in targets and item.knoxel_id in group.stimulus_ids:
                 lines.append(f"Current turn #{item.knoxel_id} {evidence_excerpt(item.text, 240)!r}")
-        lines.append(f'Include "answer_ids" alongside "plans". Choose IDs from {sorted(targets)}. '
+        lines.append(f'Only after the plans close, give ONE top-level "answer_ids" for the winner. '
+                     f'Choose IDs from {sorted(targets)}. Never put answer_ids inside an option. '
                      "Use only the IDs your spoken move directly addresses. For an open question use its "
                      "opening ID. Leave it out if you change subject, postpone or merely acknowledge presence. "
                      "Include the concrete point to answer in your direction to the writer. Keep IDs out of it. "
-                     'Use "answer_ids": [] for silence or unrelated action.')
+                     'Use "answer_ids": [] for silence or unrelated action. '
+                     'The final keys are "selected", "selection_reason", "answer_ids".')
     return "\n".join(lines)
 
 
@@ -275,15 +297,33 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
         impulses=group_percepts(work, group),
         goals=render_goals(work),
         managed_runs=render_managed_runs(work.request.runs_for(group)),
-        variants=DECISION_VARIANTS)
+        variants=group.option_count)
     template = prefix.fill(prompts.user_template)
+    if free_minecraft_body(work):
+        template += (
+            "\n\nYour Minecraft body is free. Consider one achievable project of your own. "
+            "Use the site, needs and materials you actually know. Choose a visible, finishable change "
+            "or a first step to remove a concrete blocker. Compare acting now with a reason to wait. "
+            "Ordinary chat and quiet company leave your hands free. Keep commitments to the player. "
+            "Leave other people's property alone. A requested task or control takes priority.")
+        if can_combine_activity(work, group) and not exchange_instruction:
+            template += (
+                '\nAn immediate reply can include "parallel_activity", a single plain string naming a separate '
+                "self-chosen Minecraft goal. Describe the finished object, site and constraints. Give a private "
+                "physical task only. The worker cannot speak or promise updates. Include the intended physical "
+                "change in intended_effect. In speech_purpose put ONLY what you can say before any work starts. "
+                "A later report is a different decision. Never promise a report or describe an unverified result. "
+                "Check that the activity and the chosen effect can both happen. If this option leaves something "
+                "unchanged, do not add a task to change it. Omit parallel_activity for requested work, controls, "
+                "a busy body or a reply that needs the result first. This task has not started yet.")
     assessment = work.request.memory_work
     if assessment is not None and assessment.external_features:
         template += "\n\n" + assessment.decision_evidence()
     if exchange_instruction:
         template += "\n\n" + exchange_instruction
     sources = decision_sources(work, group)
-    labels = "\n".join(f"{item.record_id}  {item.label}" + (" [original source]" if item.original else "")
+    labels = "\n".join(f"{item.record_id}  {item.label}" + (" [original source]" if item.original else
+                       " [spoken]" if item.spoken else "")
                        for item in sources) or "(none)"
     template += "\n\nAvailable evidence IDs for this choice\n" + labels.replace("{", "{{").replace("}", "}}")
     conversation = conversation_instruction(work, group)
@@ -306,7 +346,7 @@ def review_selection[D: DecisionAnswer](context: RoleContext, work: CycleWork, g
     if not proposal.variants:
         return DecisionSelection(proposal, None)
     runtime = cycle_compiler(context, MOVE_TASK.prompt_id)
-    case = MoveCase.from_group(work, group, proposal)
+    case = MoveCase.from_group(work, group, proposal, proposal_check=check)
     first = assess_move(runtime, case)
     reviews = [first]
     decision = first.judgment
@@ -316,7 +356,7 @@ def review_selection[D: DecisionAnswer](context: RoleContext, work: CycleWork, g
     if decision.verdict is InhibitionVerdict.REVISE:
         retry = [*messages, Turn(Role.User, "Director's note: " + decision.director_note)]
         try:
-            revised = complete(context, retry, schema, validation_context=check)
+            revised = complete(context, retry, schema, validation_context=check, require_valid_json=True)
         except AnswerAttemptsExhausted as error:
             rewrite_diagnostic = format_error(error)
             decision = DecisionInhibition(verdict=InhibitionVerdict.SILENCE,
@@ -325,7 +365,7 @@ def review_selection[D: DecisionAnswer](context: RoleContext, work: CycleWork, g
             selected = revised
             selected_messages = retry
             if revised.variants:
-                second = assess_move(runtime, MoveCase.from_group(work, group, revised))
+                second = assess_move(runtime, MoveCase.from_group(work, group, revised, proposal_check=check))
                 reviews.append(second)
                 decision = second.judgment
                 if decision.verdict is InhibitionVerdict.REVISE:
@@ -346,15 +386,18 @@ def review_selection[D: DecisionAnswer](context: RoleContext, work: CycleWork, g
     receipt_path.write_text(receipt_text, encoding="utf-8")
     if decision.verdict is InhibitionVerdict.SILENCE:
         return DecisionSelection(selected, decision)
+    chosen = selected.selected_plan
+    if chosen is not None and chosen.speech_purpose:
+        return DecisionSelection(selected, decision, chosen.speech_purpose)
     recipe = ResolvedSpec.load(PROMPTS_DIR / "action_selection_compact.yaml")
     request = RenderedInput(invocation_id=context.run_id, phase=context.phase,
                             scope=f"{group.key.kind}:{group.key.ref}", turns=tuple(selected_messages))
-    intent = runtime.compact(request, recipe, selected.variants[0], ghost_id=work.request.ghost_id)
+    intent = runtime.compact(request, recipe, selected.selected_action, ghost_id=work.request.ghost_id)
     return DecisionSelection(selected, decision, intent)
 
 
 def retained_decision[D: DecisionAnswer](schema: type[D], error: AnswerAttemptsExhausted, check: DecisionCheck) -> D:
-    """Keep the newest usable proposal when only its wording or variant count failed."""
+    """Retain a complete election when a wording check alone failed."""
     relaxed = check.model_copy()
     relaxed.allow_imperfect = True
     for sample in reversed(error.samples):
@@ -376,8 +419,7 @@ def decide(context: RoleContext, work: CycleWork, prompts: PhasePrompts, prefix:
     check = decision_check(work, group)
     messages = build_messages(work, prompts, prefix, group)
     try:
-        proposal = complete(context, messages, DecisionAnswer,
-                            validation_context=check)
+        proposal = complete(context, messages, DecisionAnswer, validation_context=check, require_valid_json=True)
     except AnswerAttemptsExhausted as error:
         logging.getLogger(__name__).warning("No valid decision for group %s: %s", group.key, format_error(error))
         proposal = retained_decision(DecisionAnswer, error, check)
@@ -390,7 +432,7 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
     groups: list[StimulusGroup] = []
     for group in work.state.stimulus_groups:
         remaining_ids = [source_id for source_id in group.stimulus_ids if source_id not in reserved_sources]
-        if not group.insignificant and remaining_ids:
+        if remaining_ids:
             remaining_group = group.model_copy()
             remaining_group.stimulus_ids = remaining_ids
             groups.append(remaining_group)
@@ -417,8 +459,8 @@ def run(context: RoleContext, work: CycleWork) -> CycleWork:
             work.receipt("action_inhibition", f"{group.key.kind}:{group.key.ref}: "
                          f"{result.verdict.value}: {result.reason}")
     skipped = len(work.state.stimulus_groups) - len(groups)
-    work.receipt("decide", f"{len(work.state.decisions)} decisions for {len(groups)} significant groups; "
-                           f"{skipped} insignificant groups skipped")
+    work.receipt("decide", f"{len(work.state.decisions)} decisions for {len(groups)} groups; "
+                           f"{skipped} groups already owned")
     return work
 
 

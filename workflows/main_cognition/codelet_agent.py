@@ -197,7 +197,7 @@ class CodeletAgent:
                         if image is None:
                             raise ValueError(f"Native codelet references missing image {image_id}.")
                         images.append(image.model_copy(deep=True))
-                    settings = reserve_skill_context(model_session.render_settings(), library)
+                    settings = reserve_skill_context(model_session.pm_coder_render_settings(), library)
                     render_input = CodeletAgentRenderInput(job, SKILL.read_text(encoding="utf-8"), tuple(problems), tuple(images))
                     rendered = render_codelet_agent(render_input, settings)
                     try:

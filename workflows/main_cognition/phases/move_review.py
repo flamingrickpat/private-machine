@@ -32,6 +32,7 @@ from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.rendering import render_managed_runs
 from workflows.main_cognition.schemas import (
     DecisionAnswer,
+    DecisionCheck,
     DecisionInhibition,
     InhibitionVerdict,
     ReminderEvidence,
@@ -70,10 +71,12 @@ class MoveCase(BaseModel):
     orientation: str
     at: datetime
     proposal: DecisionAnswer
+    proposal_check: DecisionCheck | None = None
     evidence: tuple[MoveSource, ...]
 
     @classmethod
-    def from_group(cls, work: CycleWork, group: StimulusGroup, proposal: DecisionAnswer) -> Self:
+    def from_group(cls, work: CycleWork, group: StimulusGroup, proposal: DecisionAnswer,
+                   *, proposal_check: DecisionCheck | None = None) -> Self:
         req = work.request
         target_id = int(group.key.ref) if group.key.kind == "entity" else req.user_entity_id
         spoken: dict[int, MoveSource] = {}
@@ -125,7 +128,8 @@ class MoveCase(BaseModel):
         return cls(invocation=uuid4().hex, ghost=str(req.self_entity_id or req.companion_name),
                    identity=req.identity.for_partner(target_id) if req.identity is not None else None,
                    character=req.character_card or req.companion_name, partner=partner,
-                   orientation="\n".join(orientation), at=req.cycle_time, proposal=proposal, evidence=tuple(sources))
+                   orientation="\n".join(orientation), at=req.cycle_time, proposal=proposal,
+                   proposal_check=proposal_check, evidence=tuple(sources))
 
     def snapshot(self) -> BuildSnapshot:
         frame = f"Participant: {self.partner}\nTime: {self.at.isoformat()}\n{self.orientation}"
@@ -137,12 +141,13 @@ class MoveCase(BaseModel):
             rows.append(Candidate(key=item.key, source="event" if item.current else "history",
                 required=item.current, record_id=item.record_id, event_time=item.at,
                 turn=Turn(Role.User,f"[{item.key}] {item.kind.value} at {stamp}: {item.text}")))
-        if self.proposal.plans:
-            proposed = "\n".join(IMAGE_TAG.sub("[picture reference]", plan.private_description())
-                                 for plan in self.proposal.plans)
-            proposed += "\nQuote a clause only from the action. The private situation and desired effect are context."
+        plan = self.proposal.selected_plan
+        if plan is not None:
+            proposed = IMAGE_TAG.sub("[picture reference]", plan.private_description())
+            proposed += ("\nQuote a clause only from the chosen action, speech purpose or independent activity. "
+                         "The private situation and desired effect are context.")
         else:
-            proposed = "\n".join(self.proposal.variants)
+            proposed = self.proposal.selected_action
         rows.append(Candidate(key="proposal", source="proposal", required=True,
                               turn=Turn(Role.User, "Proposed move for this group\n" + proposed + "\n\nDoes this move chase an unanswered question, repeat a delivered purpose, violate a stated quiet boundary, or act on a superseded task? Judge this proposed move only.")))
         return BuildSnapshot(invocation_id=self.invocation, phase="move_review", state_revision=0, scope=self.ghost,
@@ -200,8 +205,13 @@ class MoveAnswer(BaseModel):
     def check_findings(self, info: ValidationInfo) -> Self:
         if isinstance(info.context, MoveCase):
             visible = {row.key for row in info.context.evidence}
+            proposal = info.context.proposal
+            clauses = [proposal.selected_action]
+            plan = proposal.selected_plan
+            if plan is not None:
+                clauses.extend((plan.speech_purpose, plan.parallel_activity))
             for finding in self.findings:
-                if not any(finding.clause in line for line in info.context.proposal.variants):
+                if not any(finding.clause in line for line in clauses):
                     raise ValueError("Copy the proposed clause exactly.")
                 if finding.source is not None and finding.source not in visible:
                     raise ValueError("Use only a bare source ID from " + ", ".join(sorted(visible)) + " or null.")

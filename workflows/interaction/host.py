@@ -490,7 +490,7 @@ class Interaction(CognitiveWorkflow):
                                                          "classified_minecraft_source_id": None})
             if (receipt.outcome == InteractionOutcome.Reconsider and receipt.route is not None
                     and receipt.route.action_type == "ToolCallAndReply"):
-                if not receipt.decision.variants or not receipt.decision.variants[0].strip():
+                if not receipt.decision.variants or not receipt.decision.selected_action.strip():
                     raise ValueError("A combined reply awaiting reconsideration needs its proposed action.")
                 group = prepare_work(self._request).state.stimulus_groups[0]
                 reply = ActionDispatch(action_id=receipt.selection_id + ":reply", workflow_name="dialogue_story",
@@ -526,12 +526,12 @@ class Interaction(CognitiveWorkflow):
                     conversation_frontier=receipt.dependencies.conversation_frontier,
                     answer_ids=dispatch.answer_ids,
                     workflow_deferred=receipt.reconsider_after_reply,
-                    deferred_action=(receipt.intent or receipt.decision.variants[0]) if receipt.reconsider_after_reply else "",
+                    deferred_action=(receipt.intent or receipt.decision.selected_action) if receipt.reconsider_after_reply else "",
                     interaction_dependencies=receipt.dependencies, entity_contexts=list(receipt.dependencies.entity_contexts))
                 action = batch.create(ActionSchemaRecord(content=dispatch.content, action_type=ActionType(dispatch.action_type),
                     scope=scope, intention_ids=list(self._request.intention_ids),
                     lineage=lineage, metadata={"action_id": dispatch.action_id, "workflow_name": dispatch.workflow_name,
-                        "original_text": receipt.decision.variants[0] if receipt.intent else dispatch.content,
+                        "original_text": receipt.decision.selected_action if receipt.intent else dispatch.content,
                         "dispatch_status": "pending", "dispatch_target": dispatch.workflow_name,
                         "dispatch_correlation": request.correlation_id,
                         "presentation": dispatch.presentation.model_dump(mode="json"),
@@ -543,7 +543,7 @@ class Interaction(CognitiveWorkflow):
                     stage_expectations(batch, batch.view(), prepare_work(self._request), dispatch, action.id)
                 receipt = receipt.model_copy(update={"action_request": action_request})
             original = "\n".join(f"[{item.knoxel_id}] {item.source}: {item.text}" for item in request.stimuli)
-            decision = receipt.decision.variants[0] if receipt.decision.variants else "No local move."
+            decision = receipt.decision.selected_action if receipt.decision.variants else "No local move."
             route_summary = ""
             if receipt.route is not None:
                 route_summary = (f"\nProposed action: {receipt.route.action_type}, {receipt.route.workflow_name}. "

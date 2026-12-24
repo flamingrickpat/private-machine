@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from workflows.public_speech.public_context import fit_workspace_lines, rank_public_evidence, rank_memory_texts
+from workflows.public_speech.public_context import rank_public_evidence, rank_memory_texts, plain_memory_text
+from workflows.public_speech.writer_context import DIALOGUE_TOKENS, MEMORY_TOKENS, usable_memory, select_writer_context
+from workflows.public_speech.writer_context import memory_terms, memory_limit
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TypedDict, NotRequired
 
 from pm.context_render.budget import StoryTokenEstimator, TokenEstimator, evidence_excerpt
@@ -78,7 +80,7 @@ def render_assistant_prompt(input: AssistantRenderInput, settings: RenderSetting
 
 
 def select_assistant_prompt(input: AssistantRenderInput, settings: RenderSettings) -> AssistantPrompt:
-    """Fit contiguous speech and recent thoughts before optional distant memories."""
+    """Fit recent speech and the selected act. Keep real tool exchanges indivisible."""
     request, prompts = input.request, input.prompts
     settings = assistant_protocol_settings(settings, input.tools, prompts.get("generation", GenerationSettings()))
     from workflows.dialogue_assistant.steps import build_messages, completion_turns
@@ -87,138 +89,98 @@ def select_assistant_prompt(input: AssistantRenderInput, settings: RenderSetting
     vision = speech_vision(context)
     images = ImageBudget(request.images, estimator, settings.input_ceiling, assistant_image_priority(request),
                          max_tool_images=2 + len(vision.required_ids), guidance=vision)
-    selected_context = context.model_copy() if context is not None else None
-    if selected_context is not None:
-        selected_context.evidence = []
-        selected_context.memories = []
     selected = request.model_copy()
-    selected.public_context = selected_context
     selected.memories = []
-    selected.prior_dialogue = list(request.prior_dialogue)
-    groups: list[str] = []
-    turns = images.resolve(completion_turns(build_messages(selected, prompts)))
-    window = context.shard_window if context is not None else None
-    if estimator.estimate(turns) > settings.input_ceiling:
-        if window is not None:
-            native_ids = {line.record_id for line in window.dialogue}
-            if context is not None:
-                native_ids.update(context.stimulus_user_ids)
-            selected.prior_dialogue = [message for message in request.prior_dialogue
-                                       if message.knoxel_id is None or message.knoxel_id in native_ids]
-        turns = images.resolve(completion_turns(build_messages(selected, prompts)))
-    if estimator.estimate(turns) > settings.input_ceiling and selected_context is not None and context is not None:
-        # Keep the character card, current work and feelings independent of
-        # the much larger workspace. Fit whole attributed records by ID.
-        selected_context.shard_story = ""
-        selected_context.shard_story_ids = ()
-        turns = images.resolve(completion_turns(build_messages(selected, prompts)))
-        room = settings.input_ceiling - estimator.estimate(turns)
-        while room > 0 and context.shard_lines:
-            lines = fit_workspace_lines(context.shard_lines, room, estimator)
-            if not lines:
-                break
-            selected_context.shard_story = "\n".join(line.text for line in lines)
-            selected_context.shard_story_ids = tuple(line.record_id for line in lines)
-            trial = images.resolve(completion_turns(build_messages(selected, prompts)))
-            excess = estimator.estimate(trial) - settings.input_ceiling
-            if excess <= 0:
-                turns = trial
-                break
-            selected_context.shard_story = ""
-            selected_context.shard_story_ids = ()
-            room -= excess
-        groups.append("compact Assistant workspace")
-    if estimator.estimate(turns) > settings.input_ceiling and selected_context is not None:
-        selected_context.capabilities = selected_context.capabilities.model_copy(deep=True)
-        body = selected_context.capabilities.minecraft
-        if body.play_observation and body.observation_summary:
-            body.play_observation = ""
-            groups.append("compact Minecraft observation")
-        turns = images.resolve(completion_turns(build_messages(selected, prompts)), fit_required=True)
-    # Keep both the original question and the already sent acknowledgment
-    # for a delayed report. A captured tool call/result is indivisible.
+    mandatory: set[int] = set(context.stimulus_user_ids) if context else set()
+    if context is not None:
+        selected.public_context = context.model_copy()
+        selected.public_context.evidence = []
+        selected.public_context.memories = []
+        if context.shard_window is not None:
+            mandatory.update(context.shard_window.request.dialogue_after_ids)
+    messages = request.prior_dialogue
+    start = len(messages)
+    budget = DIALOGUE_TOKENS
     minimum = 2 if request.acknowledged_task else 1
+    for index in reversed(range(len(messages))):
+        message = messages[index]
+        budget -= estimator.text_tokens(message.content) + 10
+        if budget >= 0 or len(messages) - index <= minimum or message.knoxel_id in mandatory:
+            start = index
+    while start > 0 and start < len(messages) and messages[start].role == Role.Tool:
+        start -= 1
+    selected.prior_dialogue = messages[start:]
+    turns = images.resolve(completion_turns(build_messages(selected, prompts)), fit_required=True)
     while estimator.estimate(turns) > settings.input_ceiling and len(selected.prior_dialogue) > minimum:
+        if selected.prior_dialogue[0].knoxel_id in mandatory:
+            break
         removed = selected.prior_dialogue.pop(0)
         if removed.tool_calls:
             while selected.prior_dialogue and selected.prior_dialogue[0].role == Role.Tool:
                 selected.prior_dialogue.pop(0)
         turns = images.resolve(completion_turns(build_messages(selected, prompts)), fit_required=True)
-    retained = settings.input_ceiling
-    pinned = tuple(selected.prior_dialogue)
-    while estimator.estimate(turns) > settings.input_ceiling and retained:
-        retained //= 2
-        selected.character_card = evidence_excerpt(request.character_card, retained)
-        selected.workspace = evidence_excerpt(request.workspace, retained)
-        selected.selected_action = evidence_excerpt(request.selected_action, retained)
-        selected.abilities = evidence_excerpt(request.abilities, retained)
-        selected.prior_dialogue = []
-        for message in pinned:
-            excerpt = message.model_copy()
-            excerpt.content = evidence_excerpt(message.content, retained)
-            selected.prior_dialogue.append(excerpt)
-        if selected_context is not None and context is not None:
-            if context.task_receipt is not None:
-                selected_context.task_receipt = context.task_receipt.prompt_excerpt(retained)
-            if window is not None and window.thoughts:
-                selected_context.shard_window = window.fitted(window.dialogue_budget, max(1, retained))
-        turns = images.resolve(completion_turns(build_messages(selected, prompts)), fit_required=True)
-    if retained != settings.input_ceiling:
-        groups.append("marked Assistant excerpts")
     require_rendered_prompt("assistant dialogue", turns, settings)
     decisions: list[EvidenceDecision] = []
     seen = {message.knoxel_id for message in selected.prior_dialogue if message.knoxel_id is not None}
-    for message in request.prior_dialogue:
+    for message in messages:
         if message.knoxel_id is not None:
-            included = message.knoxel_id in seen
-            decisions.append(EvidenceDecision(message.knoxel_id, 1, included,
-                "chronological speech" if included else "dialogue budget"))
-    if selected_context is not None and context is not None:
-        for key in context.stimulus_user_ids:
-            if key not in seen:
-                decisions.append(EvidenceDecision(key, 1, True, "current question"))
-                seen.add(key)
-        for key in context.shard_story_ids:
-            visible = key in selected_context.shard_story_ids
-            decisions.append(EvidenceDecision(key, 1, visible, "workspace background" if visible else "workspace budget"))
-            seen.add(key)
-        if window is not None and selected_context.shard_window is not None:
-            thought_ids = {thought.record_id for thought in selected_context.shard_window.thoughts}
-            for thought in window.thoughts:
-                included = thought.record_id in thought_ids
-                decisions.append(EvidenceDecision(thought.record_id, 1, included,
-                    "private direction" if included else "thought budget"))
-                seen.add(thought.record_id)
-        lanes = {section["lane"] for section in prompts["memory_lanes"]}
+            shown = message.knoxel_id in seen
+            decisions.append(EvidenceDecision(message.knoxel_id, 1, shown,
+                "chronological speech" if shown else "dialogue budget"))
+    if request.current_message_id is not None:
+        seen.add(request.current_message_id)
+    remaining = MEMORY_TOKENS
+    if context is not None:
+        seen.update(context.stimulus_user_ids)
+        seen.update(row.knoxel_id for row in context.observations)
+        if context.minecraft_history:
+            seen.update(row.record_id for row in context.minecraft_history.records)
+        focus = select_writer_context(context, request.current_user_message, request.current_message_timestamp,
+                                      request.current_message_id, request.selected_action)
+        seen.update(focus.source_ids)
+        if context.shard_window is not None:
+            for thought in context.shard_window.thoughts:
+                decisions.append(EvidenceDecision(thought.record_id, 1, thought.record_id in focus.source_ids,
+                    "sharing decision" if thought.record_id in focus.source_ids else "private thought"))
+        terms = memory_terms(request.current_user_message)
+        optional_count = memory_limit(request.current_user_message)
         for item in rank_public_evidence(context.evidence):
-            if item.knoxel_id in seen:
+            key = item.knoxel_id
+            if key in seen:
                 continue
-            seen.add(item.knoxel_id)
-            if (item.lane or "focus") not in lanes:
-                decisions.append(EvidenceDecision(item.knoxel_id, item.score, False, "outside Assistant memory lanes"))
-                continue
-            trial_context = selected_context.model_copy()
-            trial_context.evidence = [*selected_context.evidence, item]
-            trial = selected.model_copy()
-            trial.public_context = trial_context
-            trial_turns = images.resolve(completion_turns(build_messages(trial, prompts)))
-            included = trial_turns != turns and estimator.estimate(trial_turns) <= settings.input_ceiling
-            decisions.append(EvidenceDecision(item.knoxel_id, item.score, included,
-                "memory lane" if included else "duplicate or memory budget"))
-            if included:
-                selected_context = trial_context
-                selected, turns = trial, trial_turns
+            cost = estimator.text_tokens(item.text)
+            included = False
+            if (optional_count and not focus.facts and usable_memory(item) and cost <= remaining
+                    and terms.intersection(memory_terms(plain_memory_text(item.text)))):
+                trial = selected.model_copy()
+                assert selected.public_context is not None
+                trial.public_context = selected.public_context.model_copy()
+                trial.public_context.evidence = [*selected.public_context.evidence, item]
+                proposal = images.resolve(completion_turns(build_messages(trial, prompts)))
+                if proposal != turns and estimator.estimate(proposal) <= settings.input_ceiling:
+                    selected, turns = trial, proposal
+                    remaining -= cost
+                    optional_count -= 1
+                    included = True
+                    seen.add(key)
+            decisions.append(EvidenceDecision(key, item.score, included, "relevant fact" if included else "outside reply focus"))
     else:
         for memory in rank_memory_texts(request.memories, request.current_user_message):
+            cost = estimator.text_tokens(memory.text)
+            if cost > remaining:
+                continue
             trial = selected.model_copy()
             trial.memories = [*selected.memories, memory.text]
-            trial_turns = images.resolve(completion_turns(build_messages(trial, prompts)))
-            if estimator.estimate(trial_turns) <= settings.input_ceiling:
-                selected, turns = trial, trial_turns
-                groups.append(f"plain-memory:{memory.position}")
-    rendered = require_rendered_prompt("assistant dialogue", turns, settings, tuple(decisions), selected_groups=tuple(groups))
+            proposal = images.resolve(completion_turns(build_messages(trial, prompts)))
+            if estimator.estimate(proposal) <= settings.input_ceiling:
+                selected, turns = trial, proposal
+                remaining -= cost
+    rendered = require_rendered_prompt("assistant dialogue", turns, settings, tuple(decisions),
+                                       selected_groups=("selected speech purpose",))
     vision.verify(turns)
-    return AssistantPrompt(selected, rendered)
+    # Review retains the frozen grant even when the writer only needs a small part.
+    selected.public_context = context
+    return AssistantPrompt(selected, replace(rendered, visible_source_ids=tuple(sorted(seen))))
 
 
 def assistant_protocol_settings(settings: RenderSettings, tools: tuple[ToolSchema, ...], generation: GenerationSettings) -> RenderSettings:

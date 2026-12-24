@@ -150,6 +150,7 @@ def select_interaction(context: RoleContext, request: InteractionRequest) -> Int
         capture_settings=role_model(context.runtime).capture_settings("interaction"))
     messages = selection_messages(work, prefix, later_reply=request.later_reply)
     check = decide.decision_check(work, group)
+    check.allow_parallel_activity = False
     try:
         answer = complete(context, messages, InteractionDecision, validation_context=check)
     except AnswerAttemptsExhausted as error:

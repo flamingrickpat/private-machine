@@ -104,12 +104,9 @@ class LiveInputTriageTests(unittest.TestCase):
             app.shutdown()
             app.join()
 
-    def test_direct_work_body_status_and_quoted_request(self) -> None:
-        """Stage dispatch with a real, explicitly assigned body. The worker stays idle."""
-        from pm.runs.run_receipt import ManagedRunReceipt
+    def test_direct_work_body_status_and_quoted_request_wait_for_main(self) -> None:
+        """Even with a live body, triage must leave dispatch to main cognition."""
         from simulation.source import SimulationConfigOverrides, copy_simulation_config
-        from workflows.main_cognition.schemas import PendingDispatch
-        from workflows.public_speech.body_status import idle_body_receipt
 
         out = ROOT / ".runtime" / "compiler-controls" / uuid4().hex
         out.mkdir(parents=True)
@@ -120,7 +117,7 @@ class LiveInputTriageTests(unittest.TestCase):
         if not body_url:
             body = load_config(source).minecraft
             if body is None:
-                self.fail("NOT RUN — set MINECRAFT_MCP_URL for the live body dispatch test.")
+                self.fail("NOT RUN — set MINECRAFT_MCP_URL for the live body triage test.")
             body_url = body.mcp_url
         copy_simulation_config(source, config_path,
                                SimulationConfigOverrides(body_url=body_url, prompt_directory=out / "prompts"))
@@ -135,21 +132,12 @@ class LiveInputTriageTests(unittest.TestCase):
             assert app.cognitive_control is not None and app.ghost is not None and app.input_triage is not None
             control = app.cognitive_control
             direct = "Spamuel, please gather exactly three oak logs in Minecraft and bring them back to the crafting table."
-            status = "Spamuel, what is the current status of the Minecraft job you paused? Please just report; do not restart it."
+            status = "Spamuel, where are you standing in Minecraft right now? Please just report. Do not start a job."
             quote = "My friend Alex said 'stop the Minecraft job' yesterday. I am quoting Alex, not asking you to stop or change anything."
-            previous_exchange = ""
+            prior_runs = app.ghost.read_run_receipts()
             for label, message in (("direct", direct), ("status", status), ("quotation", quote)):
-                if label == "status":
-                    # The prior job is a scenario input to real triage and dispatch persistence.
-                    run = ManagedRunReceipt(run_id="pilot-paused-run", action_id="pilot-prior-action",
-                        workflow_name="minecraft", parent_correlation=previous_exchange, state="cancelled", latest_event="paused",
-                        artifact_path=str(out), execution_epoch=7)
-                    batch = app.ghost.begin_batch("pilot-paused-scenario", embed=False)
-                    batch.set_run_receipt(run.run_id, dict(run.to_dict()))  # pm-lint: allow PM005 -- managed-run persistence boundary
-                    app.ghost.commit(batch)
                 started = monotonic()
                 correlation = app.user_input.submit(message, speaker="Jesse")
-                previous_exchange = correlation
                 source_id = next(item.id for item in app.ghost.all_features if item.metadata.get("exchange_correlation") == correlation)
                 self.assertTrue(app.input_triage.step())
                 classification = control.triage_result([source_id])
@@ -162,35 +150,15 @@ class LiveInputTriageTests(unittest.TestCase):
                 accepted: EarlyTriageAssessment = next(EarlyTriageAssessment.model_validate(record.metadata["assessment"])
                     for record in reversed(app.ghost.all_features) if record.metadata.get("control_kind") == "input_triage"
                     and record.lineage is not None and source_id in record.lineage.source_event_ids)
-                if label == "quotation":
-                    self.assertIsNone(item.workflow_task)
-                    self.assertIsNone(item.body_operation)
-                    self.assertNotIn(source_id, accepted.routine_task_action_ids)
-                    continue
-                action_id = accepted.routine_task_action_ids[source_id]
-                action = app.ghost.snapshot({action_id}).get(action_id)
-                dispatch = PendingDispatch.model_validate(action.metadata).dispatch_payload
-                self.assertEqual(dispatch.stimuli[0].knoxel_id, source_id)
-                self.assertEqual(dispatch.arguments.instructions, message)
-                if label == "direct":
-                    self.assertIsNotNone(item.workflow_task)
-                    self.assertIsNone(item.body_operation)
-                    self.assertEqual(dispatch.workflow_name, "minecraft")
-                    self.assertTrue(dispatch.arguments.constraints)
-                    for clause in dispatch.arguments.constraints:
-                        self.assertIn(clause, message)
-                else:
-                    self.assertEqual(item.body_operation, "status")
-                    # A connected but idle body answers a status request with a
-                    # read. Its previous task must stay at the same cancelled epoch.
-                    self.assertEqual(dispatch.workflow_name, "dialogue_assistant")
-                    self.assertEqual(dispatch.arguments.minecraft_read, "state")
-                    self.assertFalse(dispatch.arguments.operation)
-                    assert dispatch.task_receipt is not None
-                    self.assertEqual(dispatch.task_receipt.status_source_id, source_id)
-                    self.assertEqual(idle_body_receipt(app.ghost, source_id).run_id, "pilot-paused-run")
-                    paused = app.ghost.read_run_receipts()["pilot-paused-run"]
-                    self.assertEqual((paused["state"], paused["execution_epoch"]), ("cancelled", 7))
+                self.assertIsNone(item.workflow_task)
+                self.assertIsNone(item.body_operation)
+                self.assertFalse(accepted.routine_task_action_ids)
+                self.assertFalse(control.routine_task_sources([source_id]))
+                self.assertFalse(app.supervisor.active_worker_ids())
+                original = app.ghost.snapshot({source_id}).get(source_id)
+                self.assertEqual(original.content, message)
+                self.assertEqual(original.metadata["exchange_status"], "pending")
+                self.assertEqual(app.ghost.read_run_receipts(), prior_runs)
         finally:
             app.shutdown()
             app.join()

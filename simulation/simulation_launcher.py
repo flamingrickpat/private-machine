@@ -14,6 +14,7 @@ from pm.llm.config import load_config
 from pm.memory.store import MemoryStore
 from pm.paths import REPO_ROOT
 from pm.utils.operating_system import OperatingSystem
+from simulation.actor_writer import ActorWriterRecipe
 from simulation.baseline import BaselineCampaign, Scenario
 from simulation.baseline_minecraft import MinecraftSetup
 from simulation.local_world import LocalWorld, Settings, SetupError
@@ -71,7 +72,7 @@ def prepare_seed(checkpoint: Path | None, destination: Path, config: Path) -> Pa
 
 
 def open_ended_minecraft_plan(template: SimulationTemplate) -> ScenarioPlan:
-    """Keep the original cast, actor perspective and one invitation per body for free play."""
+    """Freeze the invitation, role and future chat motives without changing the scripted baseline."""
     plan = template.plan
     if plan is None:
         raise SetupError("Open-ended play requires a versioned Minecraft scenario.")
@@ -83,9 +84,39 @@ def open_ended_minecraft_plan(template: SimulationTemplate) -> ScenarioPlan:
     facts = [fact.model_copy() for fact in plan.facts if fact.id in opening_facts]
     for fact in facts:
         fact.at = plan.start_time
+    director = plan.director.model_copy()
+    if len(openings) == 1:
+        # The scheduled solo scenario assigns a wood task and a progress report.
+        # Replace its fact as well as its instruction so neither leaks into free play.
+        invitation, = openings
+        opening_fact, = facts
+        opening_fact.text = ("Jesse is on her phone away from her PC. She invites Spamuel to choose "
+                             "something he wants to build for himself in his survival world.")
+        invitation.instruction = ("Invite him to start a Minecraft build of his own choosing while you're away "
+                                  "from your PC. You can text while he plays. Skip requests for updates.")
+        invitation.actor_intent = "Let him know you'd love him to go make something for himself."
+        director.actor_guidance = (
+            "You are Jesse (she/her), texting from your phone away from your PC. Spamuel (he/him) plays alone. "
+            "You have no avatar, inventory, controls or view of his screen. His messages are your only view of the game. "
+            "You have your own day away from the screen. Ordinary details of your day can develop as time passes. "
+            "If a conversation winds down, you can get on with your day and let him play.")
+        director.actor_writer_recipe = ActorWriterRecipe.load(Path(__file__).with_name("actor_writer_solo.yaml"))
+        director.free_play_intents = (
+            "You want to share a small moment from your day that has nothing to do with the game.",
+            "Something caught your attention. You could share an opinion and see whether he agrees.",
+            "If his last message left you wondering, you might ask what was on his mind before you texted.",
+            "You have time for a quick reaction. It can stand on its own.",
+            "A small decision in your own life could use a second opinion.",
+            "If some time has passed, you might be curious what changed in his world or what got in the way.",
+            "You feel like joking about something new, if the mood fits.",
+            "Something you mentioned earlier may have moved on. Share the development if it matters.",
+            "If he just shared a choice or a setback, you might be curious how he feels about it.",
+            "You have a passing observation or an unrelated question about something you enjoy.",
+            "Give him room to lead. Let your message be brief if you have little to add.",
+        )
     return ScenarioPlan(title=plan.title, brief=f"{plan.title}. Ongoing survival play.",
                         start_time=plan.start_time, facts=facts, steps=openings,
-                        director=plan.director, open_ended_minecraft=True)
+                        director=director, open_ended_minecraft=True)
 
 
 def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_services: bool, resume: bool) -> bool:
@@ -108,6 +139,7 @@ def launch(config: Path, sim_config: Path, run_id: str, preflight: bool, check_s
             raise SetupError("Open-ended play requires a versioned Minecraft scenario.")
         run.template.plan = open_ended_minecraft_plan(run.template)
         run.template.brief = run.template.plan.brief
+        run.template.director = run.template.plan.director
     if installation.time_multiplier is not None:
         run.template.time_multiplier = installation.time_multiplier
     root = DEFAULT_RUNS / "instances" / run.root.name

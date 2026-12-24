@@ -26,6 +26,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from pm_coder import ModelOutputExhausted, ModelRequestPolicy
+from pm.constants import AGENT_CONTEXT_WINDOW_TOKENS
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.concurrency import connection_admission
 from pm_workflows.inputs import InputError
@@ -133,6 +134,28 @@ def per_slot_context(connection: Connection, serving_window: int) -> int:
     if connection.shared_context_tokens is None:
         return serving_window
     return min(serving_window, connection.shared_context_tokens // connection.max_concurrent_requests)
+
+
+@dataclass(frozen=True, slots=True)
+class AgentContext:
+    """Keep the per-slot serving capacity and the ordinary PM chat budget inspectable together."""
+
+    serving_window: int
+    context_window: int
+    source: str
+
+
+async def agent_context(connection: Connection, cancel: Event, *, live_test: bool = False) -> AgentContext:
+    """Apply PM's total ceiling after endpoint discovery, before any input or output reservations.
+
+    Native pm-coder sessions and embeddings use serving_context directly. They share discovery
+    with ordinary calls, so the PM limit must stay out of the endpoint cache.
+    """
+    serving_window, source = await serving_context(connection, cancel, live_test=live_test)
+    window = min(serving_window, AGENT_CONTEXT_WINDOW_TOKENS)
+    if window < serving_window:
+        source = f"{source} ({serving_window} per slot, PM agent limit {window})"
+    return AgentContext(serving_window=serving_window, context_window=window, source=source)
 
 
 async def _discover_serving_context(connection: Connection, cancel: Event) -> tuple[int, str]:

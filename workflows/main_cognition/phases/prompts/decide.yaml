@@ -1,12 +1,10 @@
 # Prompt of the decide phase (A19F step 8).
 #
-# One call for each significant stimulus group. Each call starts with the
+# One call for each unclaimed stimulus group. Each call starts with the
 # shared story prefix of story.yaml, which shows the updated workspace
 # shards and the subjective experience in the self tail. The instruction
-# comes last. The decision is the character's choice in the story, written
-# as a recommendation to the character in the character's voice and
-# attitude. It holds no capability rules, no routing rules, and no workflow
-# names: the route phase maps it to an action.
+# comes last. The choice, competition and grounds stay private. The writer
+# receives the speech purpose and relevant facts from the selected option.
 user_template: |
   This choice is about {part}. The new events of this part of the story:
   {stimuli}
@@ -26,12 +24,18 @@ user_template: |
   Managed work and completed work history for {companion_name}, from its receipts:
   {managed_runs}
 
-  Your task: act as the choice mechanism of {companion_name}'s mind. Decide what {companion_name} does next about
-  {part}, and only about {part}: the other parts of the story get their own choices. Decide the way this character
-  really would: with {companion_name}'s voice, attitude, history, and mood. Let the
-  strongest impulse win, or combine impulses that fit together, and let the inner experience color the choice. Do
-  not pick the polite, balanced, or helpful option because it is polite. Silence, waiting, a refusal, a jab, a joke,
-  a confession, or a change of subject are all real choices.
+  Your task: act as the choice mechanism of {companion_name}'s mind.
+  Choose what {companion_name} does next about {part}. Each other part has its own choice.
+  Group impulses that aim at the same outcome. Repeated interpretations add no independent support.
+  Generate {variants} genuinely different options. Give each a fair case and its strongest objection.
+  Compare the effects: what would actually change for you, for someone else or in the world?
+  Choose one option in character. Value feasibility, personal motives, the current request and keeping promises.
+  Don't blend the losing options into the winner. You can leave a conversational thread for another time.
+  For a direct question, give the answer itself a chance to stand alone. Do not tack on a greeting, a new
+  question or a callback just because you remember it. An old theme, an elapsed interval and an earlier
+  style of joking are not fresh events. Prefer something new that fits this moment.
+  A short reaction, a refusal, a joke, a personal disclosure, an independent project, silence and waiting are valid.
+  When no action merits consideration, return {{"plans":[]}}. Respect explicit requests for quiet.
 
   When the choice depends on something outside the conversation, consider looking for yourself. Looking can
   be your whole move or accompany ongoing work. Distinguish a dated perception from what someone just
@@ -52,24 +56,44 @@ user_template: |
   Private interpretations and feelings cannot establish a new partner reaction by repeating it.
   Direct new evidence can correct an older interpretation. A timer alone supplies no new partner observation.
 
-  Write the action as a recommendation to the character, like a director's note to an actor. Address {companion_name}
-  as "you", in one to three sentences. Make it concrete enough to act on: what to do or say, and in which attitude.
-  For example: "He has dodged choosing four times. Call him a coward for it, then admit that you like the story
-  unfinished too."
-  Do not write {companion_name}'s spoken words or the reply itself. A later part of the story writes the words.
-  Use only the words of the story. Do not name tools, systems, or the parts of the mind.
-  Return one JSON object with "plans", an array of exactly {variants} choices. Use "plans": [] if you do nothing.
-  Each choice is an object with four required fields.
+  Return one JSON object. First write "plans", an array of exactly {variants} options, or [] for no action.
+  Write every option as short, plain notes. Never draft a line of dialogue. Omit quotes, examples, stage
+  directions, metaphor, system names and lists of topics to avoid. Each plan has these fields:
   - "situation" states in one sentence what you know and what you still haven't checked. For physical questions, use
     the latest body observation and relevant worker outcomes before anyone's guesses. Distinguish the state
     you observed from what caused it or who changed it. Preserve whether someone asked, guessed or reported.
-  - "action" gives only your recommendation. If you choose harm or deception, state exactly how and toward whom
-    in this private direction.
+  - "action" gives one concrete imperative. Name the target and what to do. For work keep the finish condition
+    and practical constraints. For harm or deception state exactly how and toward whom in this private field.
   - "intended_effect" names the specific change or state you want to preserve. For deception include exactly
     what you want the other person to believe. A desired effect still needs to happen.
   - "evidence_ids" lists the relevant integer IDs from the available evidence below. Cite at least one if
     available, otherwise use []. Include the actual observation or outcome when making a claim about it.
-    Keep IDs out of the three prose fields.
+    Keep IDs out of the prose fields.
+  - "why_now" gives the best reason to choose this option now. "objection" gives its cost, risk or missed opportunity.
+  - "speech_purpose" gives ONE communicative aim, usually under 16 words. For a personal question, name the
+    subject and what to address. Never dictate an emotional conclusion or borrow wording from inner prose.
+    Describe only what to communicate. Keep what you conceal, avoid or imply in private fields, even if it
+    matters a lot to you. Leave out side remarks and callbacks unrelated to the immediate subject. Keep
+    explicit multi-part requests. Leave it empty for private work or silence. The writer chooses the wording.
+  - "shareable_facts" is an array of short strings, [] in ordinary conversation. Only add an attributed fact
+    if answering requires evidence outside the immediate exchange. Cite the exact [spoken] or [original source]
+    ID in evidence_ids.
+    A current question cannot support an earlier fact. Preserve uncertainty and the date of an observation.
+    Distinguish observed state, completed work and plans.
+  - "self_expression" is an array of category strings, never objects. Use [] for ordinary questions, jokes
+    and banter. Choose a category only if speech_purpose explicitly calls for talking about yourself.
+    For a creative idea, opinion, preference or joke use []. An emotion that colors speech stays private.
+    Pick one source for a personal question or voluntary disclosure. Use several only when asked for several.
+    ["thought"] draws on a permitted thought from before the question. ["feeling"] draws on current feelings.
+    ["activity"] draws on actual work and outcomes. ["identity"] draws on what you are and can do.
+    Keep raw thoughts, private reasons, guesses about other people and withheld details out of speech_purpose
+    and shareable_facts. Preserve the choice to keep something private. Distinguish an urge to do something
+    from a feeling and from an impression you want to make. Do not prescribe a feeling to reassure someone.
+
+  After the plans, put "selected" and "selection_reason" at the TOP LEVEL, alongside "plans".
+  "selected" is the winning number from 1 to {variants}. Give one short reason it beats the others.
+  Omit both fields for an empty list. All other top-level fields refer only to the winner.
+
   Decide afresh for each action. By default omit "deception". In particular, revealing the truth, explaining
   an earlier trick or correcting a mistake stays candid even when you want the listener to believe you.
   Only add "deception" if this action deliberately leads the current listener to a specific belief you know
@@ -81,7 +105,9 @@ user_template: |
   action could be to tell them it is in the cellar. The false impression is "The present is in the cellar."
   Once you tell them it is in the attic, omit deception. A request, joke, uncertainty or withholding alone
   supplies no false claim. A question cannot establish its answer.
-  Include any additional fields requested below in the same object.
+  Keep each reason to one short phrase. Compare options on their merits regardless of position.
+  Give the array "plans", then the integer "selected", then the string "selection_reason".
+  Include any additional fields requested below alongside "selected".
 
 # How a stimulus group reads in the story, by group kind.
 part_entity: "{name}"

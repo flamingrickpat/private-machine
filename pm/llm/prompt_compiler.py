@@ -40,7 +40,7 @@ from pm.llm.completion import AnswerAttemptsExhausted, SampleBudget
 from pm.llm.generation import GenerationSettings
 from pm.llm.http_client import RetryableCompletionError
 from pm.llm.protocol_context import reserve_protocol
-from pm.llm.workflow_sessions import serving_context
+from pm.llm.workflow_sessions import agent_context
 from pm.llm.session import ModelSession
 from pm.llm.structured import JsonOutputError
 from pm.llm.compiler_citations import validate_wire_output
@@ -186,7 +186,7 @@ class CompilerRuntime:
                     async with asyncio.timeout(primary.model.readiness_timeout_seconds):
                         client = await model.ensure_client_async(cancel=primary.cancel)
                         connection = client.connection
-                        window, source = await serving_context(connection, primary.cancel or Event(), live_test=client.client.live_test)
+                        capacity = await agent_context(connection, primary.cancel or Event(), live_test=client.client.live_test)
                 except TimeoutError:
                     if index + 1 == len(routes):
                         raise
@@ -199,7 +199,7 @@ class CompilerRuntime:
 
         generation = generation.with_default_effort(connection.io.reasoning_effort)
         allowance = generation.output_allowance(connection.completion_token_limit)
-        resolved = reserve_protocol(RenderSettings(context_window=window, input_fraction=connection.context_input_fraction,
+        resolved = reserve_protocol(RenderSettings(context_window=capacity.context_window, input_fraction=connection.context_input_fraction,
                                                    reserved_output_tokens=allowance), generation)
 
         render_limits = RenderSettings(context_window=min(resolved.context_window, context_cap or resolved.context_window),
@@ -212,7 +212,7 @@ class CompilerRuntime:
         metadata = self.session.model.owner.metadata(connection)
         capabilities = ServingCapabilities.from_catalog(metadata)
         capability_bytes = capabilities.model_dump_json().encode("utf-8")  # pm-lint: allow PM007 -- canonical serving capability identity
-        profile = ProfileIdentity(chat=chat, serving_window=resolved.context_window,
+        profile = ProfileIdentity(chat=chat, serving_window=capacity.serving_window,
             input_fraction=resolved.input_fraction, counter_version=version("tiktoken"),
             operator_revision=connection.profile_revision, catalog_fingerprint=sha256(capability_bytes).hexdigest())
         profile_bytes = profile.model_dump_json().encode()  # pm-lint: allow PM007 -- versioned model profile identity
@@ -222,12 +222,12 @@ class CompilerRuntime:
         return ExecutionBinding(prompt_id=prompt_id, pool_id=connection.capacity_pool_id or connection.base_url,
             load_group_id=connection.load_group_id or "default", operator_revision=connection.profile_revision,
             catalog_fingerprint=profile.catalog_fingerprint, counter_version=profile.counter_version,
-            context_source=source, rejected_routes=tuple(rejected), load_epoch=self.session.model.owner.load_epoch, endpoint_id=connection.base_url, model_profile=model_profile,
+            context_source=capacity.source, rejected_routes=tuple(rejected), load_epoch=self.session.model.owner.load_epoch, endpoint_id=connection.base_url, model_profile=model_profile,
             model_id=connection.model, provider_id=connection.provider, require_reasoning=connection.require_reasoning,
             banned_providers=connection.banned_providers,
             bundle_id="unresolved", render_settings=render_limits, generation=generation,
             seed=secrets.randbelow(2**31) if seed is None else seed, response_schema_hash=schema_digest(response_model),
-            serving_window=resolved.context_window, max_concurrent_requests=connection.max_concurrent_requests)
+            serving_window=capacity.serving_window, max_concurrent_requests=connection.max_concurrent_requests)
 
     def bind(self, prompt_id: str, response_model: type[BaseModel], generation: GenerationSettings, *,
              seed: int | None = None, context_cap: int | None = None) -> ExecutionBinding:

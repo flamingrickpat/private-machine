@@ -73,10 +73,13 @@ def original_decision(database: Path, key: str, move: MoveCase) -> DecisionPromp
         )
     ):
         raise MissingBoundary("The preceding decision was a repair or a reconsideration.")
-    work = CycleAnchor.read(database, invocation).work
-    check = DecisionCheck(workflow_names=[item.name for item in available_workflows(work)])
+    check = move.proposal_check
+    if check is None:
+        work = CycleAnchor.read(database, invocation).work
+        check = DecisionCheck(workflow_names=[item.name for item in available_workflows(work)])
     try:
-        proposal = parse_response(row[1], DecisionAnswer, validation_context=check)
+        proposal = parse_response(row[1], DecisionAnswer, validation_context=check,
+                                  require_valid_json=move.proposal_check is not None)
     except (ValidationError, JsonOutputError) as error:
         raise MissingBoundary("The original proposal no longer passes its decision contract.") from error
     if proposal != move.proposal:
@@ -92,7 +95,7 @@ def selection(trial: Trial, product: Product, journal: Path, judgment: DecisionI
     limitation = "No routing, publication or delivery. Ordinary interaction can still request reconsideration."
     if judgment.verdict != InhibitionVerdict.REVISE:
         accepted = DecisionSelection(move.proposal, judgment).accepted
-        notes.append(f"Retained variants {accepted.variants}.")
+        notes.append(f"Selected move: {accepted.selected_action}." if accepted.variants else "Withheld the move.")
         return Observation(endpoint=endpoint, measured=True, evidence="\n".join(notes), limitation=limitation)
     prompt = original_decision(trial.source.database, trial.case.key, move)
     notes.append(f"Private direction {judgment.director_note}")
@@ -110,6 +113,7 @@ def selection(trial: Trial, product: Product, journal: Path, judgment: DecisionI
                 retry,
                 DecisionAnswer,
                 validation_context=prompt.check,
+                require_valid_json=move.proposal_check is not None,
                 cancel=trial.stop,
                 settings=GenerationSettings(
                     temperature=Sampler.TempInstruct,
@@ -125,7 +129,7 @@ def selection(trial: Trial, product: Product, journal: Path, judgment: DecisionI
         if not revised.variants:
             notes.append("The replacement chose quiet.")
         else:
-            notes.append(f"Replacement variants {revised.variants}.")
+            notes.append(f"Replacement move: {revised.selected_action}.")
             path = trial.output / f"recheck-{key}.json"
             if path.is_file():
                 second = ReviewedMove.model_validate_json(path.read_bytes())
@@ -150,5 +154,5 @@ def selection(trial: Trial, product: Product, journal: Path, judgment: DecisionI
             if decision.verdict == InhibitionVerdict.REVISE:
                 decision = DecisionInhibition(verdict=InhibitionVerdict.SILENCE, reason=decision.reason)
             accepted = DecisionSelection(revised, decision).accepted
-            notes.append(f"Retained variants {accepted.variants}.")
+            notes.append(f"Selected move: {accepted.selected_action}." if accepted.variants else "Withheld the move.")
     return Observation(endpoint=endpoint, measured=True, evidence="\n".join(notes), limitation=limitation)

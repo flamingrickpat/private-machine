@@ -24,19 +24,20 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    A["Triage this input"] -->|"Consequential"| B["Main cognition"]
-    A -->|"Routine exchange"| C["Ordinary interaction"]
-    B --> D["Action request"]
-    C --> E["Public dialogue"]
-    D --> E
+    A["Triage this input"] -->|"Effort and evidence"| B["Main cognition"]
+    B --> C["Compare options and route the winner"]
+    C --> D["Commit state and release actions"]
+    D --> E["Public dialogue"]
     D --> F["Managed workflow"]
+    F -->|"Observed results"| B
 ```
 
 The bus passes messages to the modules that own them.
 [Input triage][workflows.input_triage.host.InputTriage] judges the new event.
-[Ordinary interaction](../subsystems/ordinary-interaction.md) can select a local reply.
-[Main cognition](../subsystems/cognition.md) can revise the workspace and release
-[managed work](../subsystems/managed-work.md).
+Every [ordinary exchange](../subsystems/ordinary-interaction.md) reaches
+[main cognition](../subsystems/cognition.md). A simple reaction needs fewer
+options than a decision with competing goals. A reply can accompany
+[managed work](../subsystems/managed-work.md) without waiting for its result.
 
 ## Evidence
 

@@ -128,6 +128,7 @@ class AssistantRequest(BaseModel):
     prior_dialogue: list[AssistantMessage] = Field(default_factory=list[AssistantMessage])
     current_user_message: str
     current_message_id: int | None = None
+    current_message_timestamp: str | None = None
     acknowledged_task: bool = False
     memories: list[str] = Field(default_factory=list)
     workspace: str = ""

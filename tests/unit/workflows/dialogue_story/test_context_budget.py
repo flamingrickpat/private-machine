@@ -128,7 +128,7 @@ class StoryContextBudgetTests(unittest.TestCase):
             self.assertEqual(text.count(request.current_user_message), 1)
             self.assertIn('Alex says: "I saw a sign."', text)
             self.assertIn('Jesse says: "It was from a photo."', text)
-            self.assertIn('Spamuel thinks: *Maybe Alex took it.*', text)
+            self.assertNotIn("Maybe Alex took it.", text)
 
         # A saved speaker-turns recipe has no authority to override the writer protocol.
         prompts["dialogue_layout"] = "speaker_turns"
@@ -143,8 +143,8 @@ class StoryContextBudgetTests(unittest.TestCase):
         for authored in (prompts["system_prompt"], "Write a scene."):
             prompts["system_prompt"] = authored
             system = build_story_messages(request, prompts)[0].content.text
-            self.assertIn('A: "..." and B: "..."', system)
-            self.assertIn('Only the user, acting as director, supplies contextual information, internal thoughts, and worldbuilding.', system)
+            self.assertIn("Assistant turns contain the actual dialogue of all speakers.", system)
+            self.assertIn("Only user turns give private direction.", system)
             self.assertIn("only Rowan's next spoken line", system)
             self.assertNotIn("Spamuel", system)
 
@@ -287,7 +287,7 @@ class StoryContextBudgetTests(unittest.TestCase):
         text = "\n".join(turn.content.text for turn in fitted.selection.turns)
         self.assertIn(request.current_user_message, text)
         self.assertIn("This earlier line must remain.", text)
-        self.assertIn("The accepted shard state.", text)
+        self.assertNotIn("The accepted shard state.", text)
         self.assertNotIn(weak.text, text)
         self.assertLessEqual(fitted.selection.estimated_tokens, request.input_budget_tokens)
         self.assertEqual(len(request.public_context.evidence), 3)
@@ -351,6 +351,7 @@ class StoryContextBudgetTests(unittest.TestCase):
     def test_director_notes_preserve_original_selected_evidence_and_respect_headroom(self) -> None:
         optional = EvidenceItem(knoxel_id=2, text="A private recollection.", lane="facts", score=0.9)
         request = self.request([optional])
+        request.required_evidence_ids = (optional.knoxel_id,)
         settings = RenderSettings(context_window=32000, input_fraction=0.8, reserved_output_tokens=8192)
         original = render_story(StoryRenderInput(request, load_prompts()), settings)
         fitted = with_director_notes(original, ("The order remains pending.",), settings)
@@ -448,11 +449,11 @@ class StoryContextBudgetTests(unittest.TestCase):
         self.assertIn(fact.knoxel_id, fitted.selection.source_ids)
         self.assertIn(fact.text, "\n".join(turn.content.text for turn in fitted.selection.turns))
         assert fitted.history is not None
-        self.assertTrue(fitted.history.items)
+        self.assertFalse(fitted.history.items)
         self.assertTrue(fitted.history.omitted_feature_ids)
         self.assertLessEqual(fitted.selection.estimated_tokens, request.input_budget_tokens)
 
-    def test_summary_can_cover_a_verbatim_required_event(self) -> None:
+    def test_pinned_speech_survives_without_unrelated_summary(self) -> None:
         request = self.request([])
         prompts = load_prompts()
         moment = datetime(2026, 1, 1, tzinfo=UTC)
@@ -470,12 +471,12 @@ class StoryContextBudgetTests(unittest.TestCase):
         request.input_budget_tokens = TokenEstimator().estimate(build_story_messages(request, prompts)) + 500
         fitted = select_story_prompt(request, prompts)
         assert fitted.history is not None
-        self.assertEqual(fitted.history.covered_feature_ids, (51, 52))
+        self.assertEqual(fitted.history.covered_feature_ids, (51,))
         self.assertIn(51, fitted.selection.source_ids)
-        self.assertIn(53, fitted.selection.source_ids)
+        self.assertNotIn(53, fitted.selection.source_ids)
         self.assertNotIn(52, fitted.selection.source_ids)
 
-    def test_complete_hierarchical_cover_can_use_real_headroom_above_the_raw_detail_allowance(self) -> None:
+    def test_spare_headroom_never_invites_unrelated_lifetime_history(self) -> None:
         story_request = self.request([])
         prompts = load_prompts()
         moment = datetime(2026, 1, 1, tzinfo=UTC)
@@ -492,8 +493,8 @@ class StoryContextBudgetTests(unittest.TestCase):
         story_request.public_context.temporal_history = TemporalHistoryInput(items=(first, second, summary))
         story_request.input_budget_tokens = 14000
         fitted = select_story_prompt(story_request, prompts)
-        assert fitted.history is not None and fitted.history_measurement is not None
-        self.assertGreater(fitted.history_measurement.minimum_cover_prompt_tokens, 4096)
-        self.assertEqual(fitted.history.covered_feature_ids, (61, 62))
-        self.assertIn(63, fitted.selection.source_ids)
+        assert fitted.history is not None
+        self.assertIsNone(fitted.history_measurement)
+        self.assertEqual(fitted.history.omitted_feature_ids, (61, 62))
+        self.assertNotIn(63, fitted.selection.source_ids)
         self.assertLessEqual(fitted.selection.estimated_tokens, story_request.input_budget_tokens)

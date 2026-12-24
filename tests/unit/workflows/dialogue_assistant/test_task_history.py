@@ -19,6 +19,7 @@ from pm.bus.envelopes import new_envelope
 from pm.context_render.prompt import RenderSettings
 from pm.host.application import Application
 from pm.memory.bash_view import MemoryBashTarget
+from pm.memory.evidence import EvidenceItem
 from pm.memory.snapshot import GhostConflict
 from pm.paths import REPO_ROOT
 from pm.records.base import Provenance, RecordScope
@@ -98,7 +99,11 @@ class TaskHistoryTests(unittest.TestCase):
             AssistantRenderInput(request, load_prompts(), tool_schemas(request)),
             settings,
         )
-        return [turn.content.text for turn in prompt.turns]
+        self.assertEqual(prompt.turns[-2].tool_calls[0].name, "get_gwt_content")
+        self.assertEqual(prompt.turns[-1].tool_call_id, "context_get_gwt_content")
+        # Inspect the spoken exchange and final direction separately from the synthetic calls.
+        return [turn.content.text for turn in prompt.turns if not turn.tool_calls
+                and turn.tool_call_id != "context_get_history"]
 
     def test_admission_with_empty_shards_recalls_the_object_and_guards_its_source(
         self,
@@ -163,6 +168,26 @@ class TaskHistoryTests(unittest.TestCase):
         assert read is not None
         self.assertEqual(read.function.name, "minecraft_observe")
         self.assertEqual(json.loads(read.function.arguments), {"include_image": True, "include_ground": True})
+
+    def test_current_position_and_earlier_sleep_have_distinct_evidence(self) -> None:
+        question = say(self.store, "Jesse", "Did you get in the bed while I was away?")
+        self.action.task_receipt = TaskReceipt(workflow_name="minecraft", state="idle", status_source_id=question)
+        request = self.prepare(question)
+        context = request.public_context
+        assert context is not None
+        context.capabilities.minecraft.status = "connected"
+        context.capabilities.minecraft.observation_summary = "Currently beside the fence."
+        context.recent_outcomes = (EvidenceItem(knoxel_id=123, timestamp=NOW.isoformat(),
+            text="The server returned slept=true. Suggested speech: I'm still in bed."),)
+        wire = "\n".join(self.render(request))
+        self.assertIn(f"{request.companion_name} got into the bed and slept", wire)
+        self.assertIn("Currently beside the fence.", wire)
+        self.assertNotIn("slept=true", wire)
+        self.assertNotIn("I'm still in bed.", wire)
+        context.recent_outcomes = ()
+        unknown = "\n".join(self.render(request))
+        self.assertIn("Leave past outcomes open", unknown)
+        self.assertNotIn("got into the bed and slept", unknown)
 
     def test_idle_status_has_no_tool_or_forced_read_without_a_body(self) -> None:
         current = say(self.store, "Jesse", "What do you see?")
@@ -236,7 +261,7 @@ class TaskHistoryTests(unittest.TestCase):
         self.assertFalse(request.tools)
         wire = self.render(request)
         self.assertEqual(wire.count("I see a hill."), 1)
-        self.assertEqual(wire[-1], "Climb it.")
+        self.assertEqual(wire[-2], "Climb it.")
         for excluded in (
             "Starting now.",
             "Private.",
@@ -300,7 +325,7 @@ class TaskHistoryTests(unittest.TestCase):
         self.assertNotIn("Look at the roof.", "\n".join(wire))
         self.assertEqual([turn.text for turn in review_conversation(request)], wire[1:4])
 
-    def test_private_thought_is_labeled_once_and_never_becomes_a_claim_fact(self) -> None:
+    def test_withheld_thought_never_reaches_speech_or_becomes_a_claim_fact(self) -> None:
         thought = self.store.store_knoxel(Feature(content="I may have misplaced the little red map.",
             feature_type=FeatureType.InnerMonologue, causal=False, override_source="Spamuel",
             interlocus=InterlocusType.PrivateInternal, timestamp_world_begin=NOW, timestamp_world_end=NOW,
@@ -312,8 +337,8 @@ class TaskHistoryTests(unittest.TestCase):
             items=[WorkspaceItem(record_id=thought.id)], tail_ids=[thought.id]))]
         request = self.prepare(current)
         wire = self.render(request)
-        self.assertEqual("\n".join(wire).count(thought.content), 1)
-        self.assertIn("would not want to say it out loud", "\n".join(wire))
+        self.assertNotIn(thought.content, "\n".join(wire))
+        self.assertIn("Keep the thought private", "\n".join(wire))
         self.assertNotIn("for my eyes only", "\n".join(wire))
         context = request.public_context
         assert context is not None
@@ -340,11 +365,12 @@ class TaskHistoryTests(unittest.TestCase):
         self.assertEqual(selected, prior[-len(selected):])
         self.assertTrue(set(selected).issubset(fitted.rendered.visible_source_ids))
         self.assertNotIn(prior[0], fitted.rendered.visible_source_ids)
-        wire = [turn.content.text for turn in fitted.rendered.turns]
+        wire = [turn.content.text for turn in fitted.rendered.turns if not turn.tool_calls
+                and turn.tool_call_id != "context_get_history"]
         self.assertIn("before this task begins", wire[-1])
-        self.assertEqual([turn.text for turn in review_conversation(fitted.request)], [*wire[1:-3], wire[-2]])
+        self.assertEqual([turn.text for turn in review_conversation(fitted.request)], wire[1:-1])
 
-    def test_large_shards_keep_the_character_card_and_whole_dated_records(self) -> None:
+    def test_large_shards_stay_private_while_the_character_card_survives(self) -> None:
         old = self.store.store_knoxel(Feature(content="Old weather recall. " * 4800,
             feature_type=FeatureType.WorldEvent, causal=True, override_source="weather"))
         recent = self.store.store_knoxel(Feature(content="A tiny red sapling appeared near the gate.",
@@ -361,14 +387,14 @@ class TaskHistoryTests(unittest.TestCase):
         request.character_card = "I say everything with a theatrical flourish."
         settings = RenderSettings(context_window=32000, reserved_output_tokens=4096, input_fraction=0.15)
         fitted = select_assistant_prompt(AssistantRenderInput(request, load_prompts(), tool_schemas(request)), settings)
-        self.assertIn("compact Assistant workspace", fitted.rendered.selected_groups)
+        self.assertIn("selected speech purpose", fitted.rendered.selected_groups)
         self.assertIn(request.character_card, fitted.rendered.raw_text)
-        self.assertIn(self.action.workspace, fitted.rendered.raw_text)
+        self.assertNotIn(self.action.workspace, fitted.rendered.raw_text)
         self.assertNotIn("Old weather recall.", fitted.rendered.raw_text)
         self.assertNotIn(old.id, fitted.rendered.visible_source_ids)
         for record in (impression, recent):
-            self.assertIn(record.id, fitted.rendered.visible_source_ids)
-            self.assertEqual(fitted.rendered.raw_text.count(record.content), 1)
+            self.assertNotIn(record.id, fitted.rendered.visible_source_ids)
+            self.assertNotIn(record.content, fitted.rendered.raw_text)
 
     def test_live_request_missing_a_required_shard_fails_at_the_speech_boundary(self) -> None:
         current = say(self.store, "Jesse", "What are you doing?")

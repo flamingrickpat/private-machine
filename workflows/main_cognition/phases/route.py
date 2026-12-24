@@ -9,15 +9,13 @@ A19F step 8 and decision D28. Steps:
    Minecraft, task, and presentation rule. It returns the action type, the
    workflow, the arguments, and the presentation (``RouteAnswer``). It never
    writes the decision text.
-2. Dispatches (Python). A quiet route (Ignore, Idle, Sleep) makes no
-   dispatch. Every other route makes one ``ActionDispatch`` whose
-   ``content`` is the decision text, unchanged. So the target workflow
-   reads the character's own decision as its intent. Each dispatch carries
-   its group, the group's stimulus ids, and the group's correlation id, and
-   gets a durable action id.
-3. Conflict check (Python, :func:`resolve_conflicts`). One group gets at
-   most one action, and two actions cannot claim the same body lease. The
-   group with the higher triage category keeps its action.
+2. Dispatches (Python). A quiet route makes no dispatch. Speech uses the
+   selected purpose. A task keeps the reviewed move. An approved independent
+   activity starts in a separate private exchange so that Minecraft never
+   interprets the user's conversational turn as the worker's instructions.
+3. Conflict check (Python, :func:`resolve_conflicts`). One primary move per
+   group can coexist with a private inquiry or independent activity. A free
+   body can have only one owner. Primary moves take precedence over side work.
 4. Ordering and prerequisites (``workflows.main_cognition.dispatch``).
 5. Expectations (model). For each released dispatch, one story-framed call
    writes the reaction that the companion now expects
@@ -64,13 +62,13 @@ from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
 from workflows.main_cognition.dispatch import resolve_prerequisites, resolve_same_cycle
 from workflows.main_cognition.phases.decide import (
     available_workflows,
+    can_combine_activity,
     decision_sources,
     group_part,
 )
 from workflows.main_cognition.phases.intake import group_stimuli
 from workflows.main_cognition.phases.model import complete, phase_prompts
 from workflows.main_cognition.phases.selection_input import additional_memories
-from workflows.main_cognition.phases.triage import CATEGORIES
 from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.prompt_values import RouteTemplateValues
 from workflows.main_cognition.rendering import render_goal_changes, render_managed_runs
@@ -248,7 +246,7 @@ def retained_route(samples: tuple[str, ...], check: RouteCheck, *, partner_reply
     if partner_reply and "dialogue_story" in check.workflow_names:
         reply = RouteChoice(action_type="Reply", workflow_name="dialogue_story",
             reasoning="No executable route. Answer the partner without reporting a world action.")
-        return RouteAnswer.model_validate(reply, from_attributes=True, context=check)
+        return RouteAnswer.model_validate(reply, from_attributes=True, context=relaxed)
     return RouteAnswer(action_type="Idle", reasoning="No executable route within the validation budget.")
 
 
@@ -263,11 +261,24 @@ def routed_decisions(work: CycleWork, answers: list[RouteAnswer]) -> list[Routed
         if answer.action_type == "Reply" and decision.intent:
             text = decision.intent
             if plan is not None:
-                plan = plan.model_copy(update={"action": text})  # pm-lint: allow PM005 -- preserve evidence and chosen effect
+                plan = plan.model_copy(update={"action": text})  # pm-lint: allow PM005 -- preserve evidence and pending-work boundary
         routed.append(RoutedDecision(group=group.key, stimulus_ids=list(decision.stimulus_ids), answer_ids=decision.answer_ids,
                                      correlation_id=group.correlation_id, decision=text, plan=plan,
                                      route=RouteChoice(action_type=answer.action_type, workflow_name=answer.workflow_name,
                                          arguments=answer.arguments, presentation=answer.presentation, reasoning=answer.reasoning)))
+        if answer.activity_review == "start":
+            chosen = decision.plan
+            if (answer.action_type != "Reply" or chosen is None or not chosen.parallel_activity
+                    or not can_combine_activity(work, group)):
+                raise ValueError("The chosen reply no longer has a free body and a reviewed activity.")
+            activity = chosen.parallel_activity
+            task_plan = ActionPlan(situation=chosen.situation, action=activity, intended_effect=activity,
+                                   evidence_ids=chosen.evidence_ids)
+            routed.append(RoutedDecision(group=group.key, stimulus_ids=list(decision.stimulus_ids),
+                correlation_id=f"activity:{work.request.run_id}:{group.key.ref}", independent_activity=True,
+                decision=activity, plan=task_plan,
+                route=RouteChoice(action_type="ToolCall", workflow_name="minecraft",
+                                  arguments=ActionArguments(instructions=activity), reasoning=answer.reasoning)))
         if answer.parallel_inquiry:
             related = answer.arguments.related_run_id or answer.arguments.run_id
             inquiry = None
@@ -299,6 +310,7 @@ def action_dispatches(routes: list[RoutedDecision], decision_tick: int) -> list[
             workflow_name=answer.workflow_name, action_type=answer.action_type, content=item.decision, plan=item.plan,
             arguments=decision_goal_arguments(answer.workflow_name, answer.arguments),
             presentation=deepcopy(answer.presentation),
+            independent_activity=item.independent_activity,
             answer_ids=item.answer_ids if answer.action_type == "Reply" else None,
             group=item.group, stimulus_ids=list(item.stimulus_ids), correlation_id=item.correlation_id)
         dispatch.action_id = stable_action_id(dispatch, index)
@@ -344,32 +356,42 @@ def body_lease(dispatch: ActionDispatch, workflows: list[WorkflowOption] | None 
     return next((option.exclusive_resource for option in workflows if option.name == target), "")
 
 
+@dataclass(frozen=True, order=True, slots=True)
+class DispatchPriority:
+    """Resolve foreground actions before independent work, and both before sleep."""
+
+    starts_sleep: bool
+    independent_activity: bool
+    group_position: int
+    index: int
+
+
 def resolve_conflicts(dispatches: list[ActionDispatch], groups: list[StimulusGroup],
                       workflows: list[WorkflowOption] | None = None) -> list[ActionDispatch]:
     """Reject the dispatches that conflict with a dispatch of higher priority. Deterministic.
 
-    Priority follows the triage category of the group (``Critical`` first),
-    then the group order. A dispatch is rejected when its group already has
-    a released action, or when its body lease is already claimed. A
+    Resolve primary moves in group order, then independent activities,
+    then sleep. A dispatch is rejected when its group already has an
+    action on that channel, or when its body lease is already claimed. A
     dispatch that ordering or prerequisites did not release keeps its
     status and claims nothing. The result keeps the input order.
     """
     order = {group.key: index for index, group in enumerate(groups)}
-    rank = {group.key: CATEGORIES.index(group.category) if group.category else 0 for group in groups}
-    by_priority = sorted(range(len(dispatches)), key=lambda index: (-rank[dispatches[index].group],
-                                                                     order[dispatches[index].group], index))
+    priorities = [DispatchPriority(item.starts_memory_sleep(), item.independent_activity, order[item.group], index)
+                  for index, item in enumerate(dispatches)]
     resolved = list(dispatches)
     acting: dict[tuple[ShardKey, bool], str] = {}
     sleep_action: str | None = None
     leases: dict[str, str] = {}
     updates: set[str] = set()
-    for index in by_priority:
+    for priority in sorted(priorities):
+        index = priority.index
         dispatch = dispatches[index]
         if dispatch.status != "dispatched":
             continue
         lease = body_lease(dispatch, workflows)
         reason = ""
-        channel = (dispatch.group, dispatch.workflow_name == "assistant")
+        channel = (dispatch.group, dispatch.workflow_name == "assistant" or dispatch.independent_activity)
         starts_sleep = dispatch.starts_memory_sleep()
         if sleep_action is not None:
             reason = f"higher-priority action {sleep_action} puts the character to sleep"

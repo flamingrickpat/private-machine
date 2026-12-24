@@ -45,6 +45,20 @@ user_template: |
     task event, or a world change can wake {companion_name} earlier. A timeout gives another choice; it does not
     force speech.
 
+  First check whether the speech purpose depends on the work. If it asks to report the result of a proposed
+  task, use ToolCallAndReply for the whole task. Report only after actual evidence arrives. In that case
+  omit activity_review. That task is a prerequisite even if the decision called it independent.
+  If the listed independent activity and speech really can proceed separately, route the conversation as
+  Reply. Compare the physical result of that activity with the Action and Intended effect. What does the
+  character intend to change or preserve? If the worker would alter something meant to stay unchanged,
+  require a user report, conflict with a commitment or break a boundary, use "activity_review": "decline".
+  Treat an unsafe or unavailable action or stop request the same way. Otherwise give "activity_review": "start"
+  only for a compatible, self-chosen, private physical goal with a free Minecraft worker. Explain the comparison
+  in reasoning. Use this top-level key only when an independent activity is explicitly listed.
+  The host gives an approved activity to a separate private worker after checking availability.
+  Never state that the activity started or succeeded on the strength of the choice alone. A requested task
+  with a result to deliver still uses ToolCallAndReply. Ongoing work continues during ordinary conversation.
+
   Rules of the world:
   - For an update, set arguments.run_id, instructions, change_reason, and change_source_id (one current event ID).
     Name what changed in the intended result or what observation invalidates the current task.

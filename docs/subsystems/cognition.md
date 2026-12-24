@@ -2,7 +2,8 @@
 
 A companion needs time to reconsider an event that changes what matters.
 Main cognition brings the event together with memories, feelings, and goals.
-For routine conversation, see [ordinary interaction](ordinary-interaction.md).
+Even an [ordinary exchange](ordinary-interaction.md) follows this sequence.
+Triage sets the cycle's codelet budget and the number of alternatives per group.
 
 ```mermaid
 flowchart LR
@@ -33,7 +34,7 @@ can make it an unintended example of how to speak. A second pass asks for the sa
 in short third-person notes. Only the compact text enters the self shard and the cycle summary.
 The compiler trace retains both answers for comparison.
 
-The whole moment and each significant group in a multi-group cycle get separate conversations.
+The whole moment and each group in a multi-group cycle get separate conversations.
 Each group sees its own story and the shared self context. The phase keeps the new whole-moment
 experience out of those group prompts. See the [prompt compiler](prompt-compiler.md#multiple-passes)
 for how a follow-up reads the original answer.

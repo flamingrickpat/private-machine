@@ -105,7 +105,7 @@ def run_specialist_session(context: RoleContext) -> BodyRoleResult:
     request.goal = require_minecraft_runtime(runtime).instructions()["instruction"] or request.goal or request.instruction
     current_leaf = leaf_execution_context(request)
     session_model = role_model(runtime)
-    settings = session_model.render_settings()
+    settings = session_model.pm_coder_render_settings()
     leaf_input = LeafRenderInput(current_leaf)
     leaf_prompt = render_leaf_specification(leaf_input, settings)
     environment.write_text("inbox/leaf-specification.md", leaf_prompt.turns[1].content.text)

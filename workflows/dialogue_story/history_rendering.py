@@ -8,15 +8,12 @@ from datetime import datetime
 from pm.context_render.budget import TokenEstimator
 from pm.context_render.images import ImageBudget
 from pm.context_render.prompt import RenderedPrompt
-from pm.context_render.turns import Role, Turn
+from pm.context_render.turns import Turn
 from pm.memory.retrieval import distinctive_terms
-from pm.memory.temporal_context import (TemporalCoverageProblem, TemporalHistoryInput, TemporalHistoryItem,
-    TemporalCoverageSelection, TemporalSelectionSettings)
+from pm.memory.temporal_context import TemporalHistoryItem, TemporalCoverageSelection
 from pm.records.enums import FeatureType
 from workflows.dialogue_story.schemas import StoryRequest, StoryPrompts
-from workflows.public_speech.public_context import DialogueTurn, EvidenceItem, PublicContext, order_dialogue, plain_memory_text
-from workflows.dialogue_story.media import split_story_attachments
-from workflows.public_speech.story_rendering import dialogue_lines
+from workflows.public_speech.public_context import DialogueTurn, EvidenceItem, PublicContext, order_dialogue
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,16 +21,14 @@ class StoryHistorySelection:
     request: StoryRequest
     turns: tuple[Turn, ...]
     coverage: TemporalCoverageSelection
-    baseline_tokens: int
-    minimum_rendered_tokens: int
-    rendered_tokens: int
-    refinement_attempts: int
 
 
 @dataclass(order=True, frozen=True, slots=True)
-class ChronologicalHistoryUnit:
-    started_at: datetime
-    record_id: int
+class RankedRecall:
+    """Priority among verified public passages for the present question."""
+    negative_overlap: int
+    negative_relevance: float
+    negative_id: int
     item: TemporalHistoryItem = field(compare=False)
 
 
@@ -220,85 +215,92 @@ def history_turns(request: StoryRequest, prompts: StoryPrompts, images: ImageBud
     return images.resolve(tuple(build_story_messages(request, prompts)), fit_required=fit_required)
 
 
-def select_story_history(request: StoryRequest, prompts: StoryPrompts,
-                         estimator: TokenEstimator, images: ImageBudget) -> StoryHistorySelection:
+def select_story_history(request: StoryRequest, prompts: StoryPrompts, estimator: TokenEstimator,
+                         images: ImageBudget, remaining_tokens: int) -> StoryHistorySelection:
+    """Recall public speech on demand, leaving all private temporal features with cognition.
+
+    A derived state update can point to an exact quote in a much longer public
+    message. Only the matching public passage is eligible. The surrounding
+    interpretation never becomes evidence for the writer.
+    """
     context = request.public_context
     if context is None or context.temporal_history is None or request.input_budget_tokens is None:
-        raise ValueError("Story temporal selection requires its frozen lifetime catalog and actual input ceiling.")
-    baseline_turns = history_turns(request, prompts, images, fit_required=True)
-    baseline_tokens = estimator.estimate(baseline_turns)
+        raise ValueError("Topical recall needs dated evidence and a writer budget.")
+    history = context.temporal_history.items
     represented = visible_history_ids(request, prompts)
-    priced: list[TemporalHistoryItem] = []
-    speakers = historical_speakers(request)
-    for item in context.temporal_history.items:
-        if item.record_id in represented:
-            cost = 0
-        elif historical_utterance(item, speakers):
-            split = split_story_attachments([DialogueTurn(speaker=item.source, text=item.content,
-                knoxel_id=item.record_id, timestamp=item.started_at.isoformat())])
-            lines = [Turn(Role.Assistant, f'{row.speaker} says: "{row.text}"') for row in dialogue_lines(split.speech)]
-            lines.extend(Turn(Role.User, row.text) for row in split.artifacts)
-            cost = estimator.estimate(images.resolve(lines)) - estimator.estimate(())
-        else:
-            entry = Turn(Role.User, "- " + plain_memory_text(history_evidence(item).text))
-            cost = estimator.estimate(images.resolve((entry,))) - estimator.estimate(())
-        priced.append(item.model_copy(update={"token_cost": cost}))  # pm-lint: allow PM005 -- preserve the frozen source when pricing
-    problem = TemporalCoverageProblem(TemporalHistoryInput(items=tuple(priced)))
-    minimum = problem.minimum_cover()
-    minimum_request = history_request(request, minimum.items, represented)
-    minimum_turns = history_turns(minimum_request, prompts, images)
-    minimum_tokens = estimator.estimate(minimum_turns)
-    # Preserve as much chronological coverage as the remaining prompt permits.
-    # Spend the smaller raw-detail allowance only after the coarsest cover fits.
-    detail_allowance = min(4096, request.input_budget_tokens // 4)
-    history_ceiling = min(request.input_budget_tokens, minimum_tokens + detail_allowance)
-    whole_life_fits = minimum_tokens <= request.input_budget_tokens
-    token_budget = max(0, minimum.total_tokens + history_ceiling - minimum_tokens)
-    attempts = 0
-    while True:
-        attempts += 1
-        if whole_life_fits and token_budget <= minimum.total_tokens:
-            coverage = minimum
-            selected, turns, tokens = minimum_request, minimum_turns, minimum_tokens
-        else:
-            coverage = problem.select(TemporalSelectionSettings(max_tokens=token_budget,
-                allow_coverage_omissions=not whole_life_fits))
-            selected = history_request(request, coverage.items, represented)
-            turns = history_turns(selected, prompts, images)
-            tokens = estimator.estimate(turns)
-        if tokens <= history_ceiling:
-            break
-        if token_budget == 0:
-            omitted = tuple(item.record_id for item in minimum.items)
-            coverage = problem.selection((), omitted)
-            selected, turns, tokens = request, baseline_turns, baseline_tokens
-            break
-        token_budget = max(0, token_budget - (tokens - history_ceiling))
-    if not whole_life_fits:
-        coarse_by_id = {item.record_id: item for item in minimum.items}
-        for record_id in reversed(coverage.omitted_record_ids):
-            room = history_ceiling - tokens
-            if room == 0:
-                break
-            unit = coarse_by_id[record_id]
-            # Joining neighboring blocks can save a turn header and day marker.
-            # Try a borderline unit when its text can fit. Rebuilding a full
-            # prompt for every long omitted transcript stalls an older home.
-            if unit.token_cost > room and estimator.text_tokens(unit.content) > room:
+    focus = recall_terms(request.current_user_message)
+    plan = context.action_plan
+    requested = set(request.required_evidence_ids)
+    if plan and not plan.shareable_facts:
+        requested.update(plan.evidence_ids)
+    question = request.current_user_message.casefold()
+    retrospective = bool(re.search(
+        r"\b(remember|recall|recap|previously|yesterday|earlier|last time|used to|told you|who wrote|what did)\b", question))
+    candidates: list[RankedRecall] = []
+    speakers = {request.partner_name, request.companion_name}
+    public = {row.record_id: row for row in history if historical_utterance(row, speakers)
+              and row.source in speakers}
+    if remaining_tokens > 0 and (retrospective or requested):
+        for row in history:
+            if row.record_id in represented or not (retrospective or row.record_id in requested):
                 continue
-            trial_items = (*coverage.items, unit)
-            ordered = sorted(ChronologicalHistoryUnit(item.started_at, item.record_id, item) for item in trial_items)
-            trial_items = tuple(unit.item for unit in ordered)
-            trial_request = history_request(request, trial_items, represented)
-            trial_turns = history_turns(trial_request, prompts, images)
-            trial_tokens = estimator.estimate(trial_turns)
-            attempts += 1
-            if trial_tokens <= history_ceiling:
-                selected_ids = {item.record_id for item in trial_items}
-                omitted_ids = tuple(item.record_id for item in minimum.items if item.record_id not in selected_ids)
-                coverage = problem.selection(trial_items, omitted_ids)
-                selected, turns, tokens = trial_request, trial_turns, trial_tokens
-    coverage = problem.include_visible_records(coverage, represented)
-    if whole_life_fits and coverage.omitted_feature_ids:
-        raise ValueError("Story omitted lifetime history although its complete minimum cover fits.")
-    return StoryHistorySelection(selected, turns, coverage, baseline_tokens, minimum_tokens, tokens, attempts)
+            passage = ""
+            if row.record_id in public:
+                if row.token_cost <= remaining_tokens:
+                    passage = row.content
+            elif (row.feature_type == FeatureType.StateUpdate and row.source == request.partner_name
+                  and row.evidence_role == "derived"):
+                for source_id in row.source_ids:
+                    source = public.get(source_id)
+                    if (source is None or not source.public_utterance or source.source != row.source
+                            or source.started_at > row.started_at):
+                        continue
+                    for quote in quoted_passages(source.content, row.content):
+                        if focus.intersection(recall_terms(quote)):
+                            passage = quote
+                            break
+                    if passage:
+                        break
+            if not passage:
+                continue
+            overlap = len(focus.intersection(recall_terms(passage)))
+            if overlap == 0 and row.record_id not in requested:
+                continue
+            selected = row.model_copy()
+            if passage != row.content:
+                selected = row.model_copy(update={"content": passage})  # pm-lint: allow PM005 -- exact public quotation
+            candidates.append(RankedRecall(-overlap, -row.relevance, -row.record_id, selected))
+
+    fitted = request
+    turns = history_turns(request, prompts, images, fit_required=True)
+    used = 0
+    accepted: list[TemporalHistoryItem] = []
+    for candidate in sorted(candidates):
+        row = candidate.item
+        if row.record_id in represented or represented.intersection(row.source_ids):
+            continue
+        cost = estimator.text_tokens(row.content)
+        if used + cost > remaining_tokens:
+            continue
+        trial = history_request(fitted, (row,), represented)
+        if row.record_id not in public:
+            # Give an exact, attributed public passage its own dated evidence line.
+            assert trial.public_context is not None
+            quote = trial.public_context.evidence[-1]
+            quote.lane = "facts"
+            quote.text = f"Earlier words from {row.source}: {row.content}"
+        proposal = history_turns(trial, prompts, images)
+        if proposal == turns or estimator.estimate(proposal) > request.input_budget_tokens:
+            continue
+        represented.add(row.record_id)
+        represented.update(row.source_ids)
+        accepted.append(row)
+        fitted, turns = trial, proposal
+        used += cost
+        if len(accepted) >= 2:
+            break
+
+    selected_ids = {row.record_id for row in accepted}
+    omitted = tuple(row.record_id for row in history if row.kind == "feature" and row.record_id not in represented)
+    coverage = TemporalCoverageSelection(tuple(accepted), used, used, 0, tuple(sorted(selected_ids)), omitted)
+    return StoryHistorySelection(fitted, turns, coverage)

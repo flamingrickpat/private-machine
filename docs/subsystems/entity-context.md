@@ -72,10 +72,10 @@ flowchart LR
     Input[Durable input] --> Triage[Classification and extraction]
     Triage --> Stage[Owner staging under store lock]
     Stage --> Commit[Atomic assessment and receipt commit]
-    Commit --> Ordinary[Release ordinary selection hold]
+    Commit --> Main[Main cognition considers the input]
 ```
 
-Main cognition, ordinary interaction, and speech receive the compact projection through shared situational guidance.
+Main cognition and speech receive the compact projection through shared situational guidance.
 Entity workspace items render that projection rather than the full receipt payload.
 Main cognition stages entity proposals at its final acceptance boundary and records each outcome.
 A stale proposal does not discard valid historical appraisal.
@@ -141,8 +141,7 @@ Current validation conservatively rejects a crossed captured review or applicabi
 This requires fresh direction even when newer equivalent support could preserve the estimate.
 Historical main appraisal does not require the latest family receipt merely because it read an earlier view.
 
-An ordinary stale reply returns its unresolved causes to local selection.
-A stale main action instead creates a distinct internal reconsideration event.
+A stale main action can create a distinct internal reconsideration event.
 That event preserves the selected move without appraising the original user message again.
 Task-result reconsideration must preserve the actual terminal receipt and must not repeat task execution.
 An explicitly deferred action cannot publish an old draft even if its earlier entity estimate later becomes applicable again.

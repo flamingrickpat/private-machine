@@ -2,42 +2,42 @@
 
 ## Permanent Story writer contract
 
-The model is the writer of **all** the dialogue. Jesse's and Spamuel's delivered words share the assistant role. Private Machine is the director. It puts the character card, perceptions, memories, feelings, intentions, GWT shards and scene directions in the user role. This lets the model learn the public voice from the conversation and use cognition to decide what the character says next. The contract applies to ordinary generation, regeneration, and every prompt recipe used in replay.
+The model writes every speaker's dialogue. Jesse's and Spamuel's delivered words share
+the assistant role. Private Machine supplies the scene, the chosen purpose and the
+evidence the speaker may use. A quick exchange can stay short. A question that needs
+an explanation can take more space.
 
 Parent: [public dialogue](public-dialogue.md). Entry points: [`build_story_messages`][workflows.dialogue_story.steps.build_story_messages], [`generate_reviewed`][workflows.dialogue_story.steps.generate_reviewed], and [`review_public_draft`][workflows.public_speech.speech_review.review_public_draft].
 
-## Why the design changed
+## Why the writer sees a small selection
 
-The A09 path checked every sentence of a reply as a factual claim against record IDs.
-In-character speech is full of inference, metaphor, and exaggeration, so most drafts failed.
-A rejected draft went to a recovery prompt that told the model to "say the user reported" and to quote dated sources.
-That produced replies such as "Jesse, you reported on October 13, 2026, that…".
-When the recovery also failed, the user saw "I could not ground that reply in the available evidence. Please ask again."
-In the A15 live gate, three of five turns ended in that text, and each turn spent 8 to 15 minutes in review.
-
-The Story prompt also contained a JSON dump of the whole public context and a second block of evidence rules.
-The voice therefore read like a careful witness instead of the character.
+A cycle can consider a remembered trip, a worry about the weather and what to build next
+while Jesse asks how the roof is going. Showing all three in story prose invites the
+writer to connect them in one line. Main cognition first decides which issue matters.
+The writer can answer from the last confirmed building result and let the other two pass.
+The host retains the [frozen evidence](public-dialogue.md) for review and publication.
 
 ## Message layout
 
-The wire roles have these meanings.
-
-| Role | What goes there |
+| Role | Contents |
 | --- | --- |
-| System | Instructions for writing the companion's next spoken line in character. |
-| First user | Stable character frame, including the character card, selected enduring facts and self-narratives. |
-| Chronological assistant | Verbatim, attributed public speech by any entity, including Jesse's current question. Consecutive utterances by different speakers can occupy the same message. |
-| Chronological user | Dated events, attachments, summaries, thoughts and the GWT frame at its snapshot frontier. An intervention from the director changes the role back to user. |
-| Last user | Private direction for the next utterance. A correction adds a short director's note at the end of this message. The next assistant turn is generated. |
+| System | Instructions for writing the next spoken turn in character. |
+| First user | Stable character frame. |
+| Assistant | Named public utterances in order, including Jesse's current line. |
+| Chronological user | Relevant dated evidence or attachments between spoken turns. |
+| Last user | Private direction for this reply, its allowed facts and any short correction. |
 
-For example, the director describes the skeleton fight in a user message. The next assistant message contains Jesse and Spamuel's actual exchange. Another user message supplies Spamuel's recollection of the safehouse and his current GWT state. The writer now speaks as Spamuel. The same role boundaries apply when the partner is another companion or when a proactive utterance has no incoming question.
+Consecutive lines of public speech can share an assistant turn. The director's evidence
+stays separate so the writer can follow the conversation's rhythm without copying a
+private account of the scene into speech.
 
 ### Context capacity
 
 The runtime supplies the conservative input ceiling for the complete Story prompt.
-[`select_story_prompt`][workflows.dialogue_story.context.select_story_prompt] reserves instructions, current speech, dialogue, shard evidence, and correction feedback first.
-The shared selector then admits optional memory by its recorded relevance score.
-Selected memories retain their supplied source records. An omission notice identifies excluded optional groups.
+[`select_story_prompt`][workflows.dialogue_story.context.select_story_prompt] reserves the
+instructions, current speech, required evidence and space for correction. Optional recent
+dialogue and supplemental memories have [separate allowances](public-dialogue.md#complete-prompt-fitting).
+A short exchange can leave most of the window unused.
 Each completion attempt retains a typed selection receipt.
 The checker fits the complete draft, partner request and selected receipts together. Its compiler trace identifies the optional dialogue lines that fit.
 Required context that exceeds the ceiling raises before inference.
@@ -45,28 +45,20 @@ The memory lane allowance alone cannot establish that the final prompt fits.
 
 ### Context sections
 
-| Section | Content |
-| --- | --- |
-| Character card | The persona's story card, unchanged. |
-| How the companion works on the inside | A plain description of the cognitive cycle, memory, and time away. It is adapted from the `pm_next` architecture text. |
-| Abilities | Configured abilities, unavailable abilities, notes, and "no human body and no human senses". |
-| Words for inner state | The private ontology terms, from [`term_lines`][workflows.public_speech.ontology.term_lines]. Each word comes from an implemented mechanism. The companion may use these words and should not invent a state word that is not here. |
-| Time | The current time and the gap since the last prior turn, in words ("about 4 months ago, on 30 May 2026, 21:03"). |
-| Awareness | The workspace shards of the cycle that chose the reply: the self shard and the partner's shard, in the words of the cycle's story prefix (`PublicContext.shard_story`). The verbatim lines of the tails are in the transcript instead. |
-| Memories | Retrieved records and disclosed private state enter artifact blocks in recorded time order. Transcript duplicates stay outside these blocks. |
-| Goals | The active goals. |
-| Task and tool results | Worker state, effect verification, and the full durable task receipt. |
-| Inside the companion | Feelings in words from [`feelings_in_words`][workflows.public_speech.public_context.feelings_in_words], the regulation mode, the subjective experience of the cycle, the in-character decision text as the intent, and the presentation (candid, withhold, or deceive). |
+The speech purpose tells the writer what the companion wants to accomplish in this
+turn. An invitation might need a place and an opening time. It does not need the
+other proposed moves, arguments about which one to choose, or the full workspace.
+The writer chooses the words. A remembered detail earns a place when it helps with the
+current exchange. There is no requirement to call back to an older conversation.
 
 ### Transcript and partner
 
-The reply addresses the partner of the action request. All `{partner_name}` texts of the prompt name that entity.
-A reply to a second companion therefore reads "<that companion> says: …" lines and is cut at that companion's next line.
-The [shard context](context-planning.md#shard-context) refreshes the partner's dialogue and the companion's private thoughts independently.
-The newest private direction appears near the continuation request, with age and disclosure labels preserved even when the scene is older.
-Consecutive spoken lines retain their names within an assistant turn. Private thoughts enter user artifact blocks.
-Thoughts and day markers are private director material.
-A standalone situation has no shards. Its context plan fills the transcript and the memory sections.
+The host uses the [shard context](context-planning.md#shard-context) to identify
+the partner and keep their conversation separate. The renderer preserves the names
+of speakers and the order of the fitted exchange. A question about private thought
+can bring in a permitted gist from before the question. Raw private turns stay out
+of the transcript. See [personal questions](public-dialogue.md#personal-questions)
+for the disclosure boundary.
 
 ### Completion echoes
 
@@ -108,14 +100,11 @@ an unknown capture time. A historical picture can support a memory of the view. 
 the scene needs fresh evidence. A repeated frame may reuse a model caption while retaining its own provenance.
 The reviewer reads the same time distinctions. A failed or busy camera yields no new observation.
 
-An ordinary conversation can prompt the companion to consider doing something while it answers.
-For example, someone might ask whether the companion ever walks outside in the rain.
-An earlier walk in clear weather supports a memory of that walk. Reporting a new trip into the rain
-requires evidence of the new action. When [ordinary interaction](ordinary-interaction.md) defers the work,
-[Story's final private direction][workflows.dialogue_story.steps.build_directive_text] names the proposal
-and keeps the speaker at the last confirmed situation. Both reviewers see the proposal beside the draft.
-It supplies no factual citation or permission to deceive. A habit, a possible plan or an earlier confirmed
-result can still be described. The normal agreement rule applies to any requested rewrite.
+The companion can consider a walk while answering Jesse. An earlier walk in clear weather
+supports a memory of that walk. Reporting a new trip into the rain requires evidence of
+the new action. When [main cognition](ordinary-interaction.md) proposes independent work,
+[Story's final direction][workflows.dialogue_story.steps.build_directive_text] keeps
+its start and outcome open. An accepted task and a completed task are different claims.
 
 Story and Assistant share a [publication decision][workflows.public_speech.speech_review.publication_review]. A greeting can pass immediately. For other drafts the host numbers the speaker's words, labels the observations and receipts with E, and labels public speech with D.
 Review requires the current question and offers the writer's fitted spoken history with source IDs. Recent lines have priority when the review budget is tight. Private thoughts stay out of that conversation. [ClaimRequest][workflows.public_speech.claim_review.ClaimRequest] verifies older captures with their original renderer before replay.
@@ -237,7 +226,7 @@ version performed on conversations held out from selection.
 ## Limits
 
 - Changed evidence and unexpected errors stop execution. Declared model-output failures leave a pending exchange and a diagnostic receipt.
-- Private thoughts in the director turns guide the voice. The writer chooses what the companion says aloud.
+- A permitted thought summary can inform a personal answer. The writer chooses what to say aloud.
 - The private ontology is implemented as durable state in [the private ontology](private-ontology.md). It is advisory and grows only from implemented mechanisms.
 - Receipts retain the configured model and the actual provider response.
 
@@ -245,7 +234,7 @@ version performed on conversations held out from selection.
 
 The host resolves current speakers from accepted stimulus records.
 An incoming partner line is an attributed assistant utterance in the Story transcript.
-Private thoughts, lifecycle events, and action intent remain context.
+The host keeps private records, lifecycle events and the action's evidence separate from speech.
 A proactive speaking action can have no current user line.
 Several user messages in one batch retain their order.
 New user speech can arrive while an unsolicited reply is in preparation.

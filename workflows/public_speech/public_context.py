@@ -266,6 +266,7 @@ class PublicContext(BaseModel):
     affect: str = ""
     # The same accepted state in words, without numbers, for public prompts.
     feelings: str = ""
+    relationship: str = Field(default="", description="Accepted relationship with this addressee only.")
     regulation: str = ""
     goals: list[str] = Field(default_factory=list)
     memories: list[str] = Field(default_factory=list)
@@ -540,6 +541,7 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         state = next((cycle for cycle in reversed(ghost.read_cycles()) if cycle.tick_id not in ghost.gwt_turns), None)
     affect = metadata.affect_summary or request.affect
     feelings = ""
+    relationship_words = ""
     regulation = metadata.regulation or request.regulation
     if state is not None:
         from workflows.main_cognition.affect import describe_mental_state
@@ -551,6 +553,9 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
                    if relationship is not None and relationship.entity_id else "")
         affect = describe_mental_state(accepted, name=ghost.get_companion_name(), partner_name=partner)
         feelings = feelings_in_words(accepted)
+        if relationship is not None and partner and partner == (request.partner_name or ghost.get_user_name()):
+            from workflows.main_cognition.verbalization import verbalize_relationship_state
+            relationship_words = verbalize_relationship_state(relationship)
         for ranked in ranked_records:
             record = ranked.record
             if not isinstance(record, Feature) or record.tick_id != state.tick_id:
@@ -601,6 +606,7 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
     answered_matter_ids: list[int] = []
     if request.answer_ids is not None:
         matters: set[int] = set()
+        reconsidered: list[int] = []
         for item in request.shards:
             conversation = item.shard.conversation
             if conversation is None or conversation.partner_entity_id != request.partner_entity_id:
@@ -608,6 +614,10 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
             if request.conversation_frontier is None or conversation.scope not in request.conversation_frontier.scopes:
                 raise ValueError("A conversational answer must retain its original audience.")
             matters.update(conversation.matters)
+            for key in conversation.reconsidered_turn_ids:
+                if key in request.answer_ids and key not in partner_inputs:
+                    reconsidered.append(key)
+        partner_inputs = [*reconsidered, *partner_inputs]
         if not set(request.answer_ids).issubset(matters.union(partner_inputs)):
             raise ValueError("An answer can only address this partner's selected turns or open questions.")
         answered_matter_ids = [key for key in request.answer_ids if key in matters]
@@ -729,7 +739,7 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         companion_name=ghost.get_companion_name(), user_name=ghost.get_user_name(),
         partner_name=request.partner_name or ghost.get_user_name(),
         character=ghost.get_simple_character_story_block(), affect=str(affect), feelings=feelings,
-        regulation=regulation,
+        regulation=regulation, relationship=relationship_words,
         goals=active_goal_texts(view)[:12], action_plan=action_plan,
         deferred_action=stored.deferred_action,
         memories=[item.text for item in originals],

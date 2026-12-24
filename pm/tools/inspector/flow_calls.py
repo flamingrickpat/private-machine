@@ -120,7 +120,7 @@ class FlowCalls:
         counts = f"Inputs {len(inputs)} · outputs {len(outputs)} · retrieved {len(retrieved)}"
         content = span.output_preview or span.input_preview or counts
         if span.operation_key == "action_selection":
-            content = f"Current DECISION_VARIANTS = {DECISION_VARIANTS}\n{content}"
+            content = f"Current maximum DECISION_VARIANTS = {DECISION_VARIANTS}\n{content}"
         elif span.constraint:
             content = f"{span.constraint}\n{content}"
         elif span.kind == "triage":

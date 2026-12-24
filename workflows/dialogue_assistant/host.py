@@ -42,7 +42,6 @@ from workflows.public_speech.public_context import (
     DialogueTurn,
     PromptNames,
     PublicContext,
-    ability_lines,
     order_dialogue,
     time_lines,
 )
@@ -170,6 +169,13 @@ class AssistantDialogue(PublicDialogue):
             history = order_dialogue(history)
             current_lines = [item for item in current_lines if item.knoxel_id not in source_ids]
         current = "\n".join(item.text for item in current_lines)
+        current_timestamp: str | None = None
+        if current_lines:
+            with self.ghost.lock:
+                latest = self.ghost.get_knoxel_by_id(current_lines[-1].knoxel_id)
+                if not isinstance(latest, Feature):
+                    raise ValueError("Current Assistant input must be an attributed dialogue feature.")
+                current_timestamp = latest.timestamp_world_begin.isoformat()
         task_receipt = action_request.task_receipt
         # Receipt replies render the accepted evidence. Re-reading a run can
         # return its entire event history and does not prove any further work.
@@ -184,11 +190,11 @@ class AssistantDialogue(PublicDialogue):
             companion_name=self.ghost.get_companion_name(),
             partner_name=public.partner_name,
             character_card=self.ghost.get_simple_character_story_block(),
-            abilities="\n".join(ability_lines(public)),
+            abilities="\n".join(public.capabilities.body_abilities(public.companion_name)),
             time="\n".join(time_lines(public.writer_time().isoformat(), history, load_prompts(), names)),
             feelings=public.feelings,
             prior_dialogue=self._prior_dialogue(history, public),
-            current_user_message=current, acknowledged_task=acknowledged,
+            current_user_message=current, current_message_timestamp=current_timestamp, acknowledged_task=acknowledged,
             current_message_id=current_lines[0].knoxel_id if len(current_lines) == 1 else None,
             memories=public.memories,
             workspace=public.workspace,

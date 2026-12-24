@@ -22,11 +22,20 @@ In `config_simulation.yaml`, set `base_checkpoint: null` to start from the
 [synthetic Spamuel canon][simulation.simulation_launcher.prepare_seed].
 Preflight stops if a configured checkpoint path points to a missing file.
 
-The default plan covers six scenes over three story days. For ongoing play,
-set `open_ended_minecraft: true` in the same file. The launcher keeps Jesse’s
-opening request and the [run engine][simulation.engine.RunEngine.minecraft_player_turn]
-schedules another chat check-in every 30 minutes of story time. She can also
-respond to Spamuel between check-ins.
+The default plan covers six scenes over three story days. For ongoing solo play,
+set `open_ended_minecraft: true` in the same file and start a fresh run.
+Jesse invites Spamuel to choose a project of his own. He can work on it without
+waiting for building instructions or narrating each step.
+
+The [run engine][simulation.engine.RunEngine.minecraft_player_turn] schedules a check-in
+every 30 minutes of story time. Jesse can also respond between check-ins. She has
+her own day away from the screen. She might share something that happened, ask how
+he feels, or ask about progress when it follows naturally. The prompts are suggestions.
+A check-in need not turn into a status report.
+
+The launcher saves the solo writer instructions from `simulation/actor_writer_solo.yaml`
+and a set of conversation ideas in the run plan. Later rounds vary their order.
+Resuming uses the saved plan. A new run picks up changes to the instructions.
 
 ## Start the simulation
 

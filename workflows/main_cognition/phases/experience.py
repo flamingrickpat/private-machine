@@ -1,4 +1,4 @@
-"""Subjective experience for the whole moment and each significant partner group.
+"""Subjective experience for the whole moment and each concurrent stimulus group.
 
 The story renderer selects evidence within each group's visibility boundary.
 The first pass continues a felt seed. The second reports that private experience
@@ -319,8 +319,8 @@ def record_experience(work: CycleWork, text: str) -> int:
 
 
 def experience_groups(work: CycleWork) -> list[ShardKey]:
-    """Return the groups that get an experience of their own: none, or every significant group when there are several."""
-    keys = [group.key for group in work.state.stimulus_groups if not group.insignificant]
+    """Keep experiences separate for concurrent groups, including low-effort ones."""
+    keys = [group.key for group in work.state.stimulus_groups]
     return keys if len(keys) > 1 else []
 
 

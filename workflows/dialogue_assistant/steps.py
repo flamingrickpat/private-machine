@@ -38,7 +38,8 @@ from workflows.dialogue_assistant.rendering import (AssistantPrompts, AssistantR
     select_assistant_prompt, render_assistant_continuation, assistant_transcript, assistant_image_priority)
 from pm.utils import yaml_util
 import httpx
-from workflows.public_speech.public_context import DialogueTurn, memory_sections, task_lines, thought_direction
+from workflows.public_speech.public_context import DialogueTurn, plain_memory_text
+from workflows.public_speech.writer_context import select_writer_context, writer_tasks, usable_memory
 from workflows.public_speech.visual_guidance import picture_source, speech_vision
 from workflows.public_speech.speech_text import (
     SpeechOutputError, strip_classifier_report, strip_narrator_setup, validate_public_speech,
@@ -68,31 +69,12 @@ def load_prompts(path: Path | None = None) -> AssistantPrompts:
     return TypeAdapter(AssistantPrompts).validate_python(yaml_util.safe_load((path or WORKFLOW_DIR / "prompts.yaml").read_text(encoding="utf-8")))
 
 
-def _bullets(items: list[str]) -> str:
-    return "\n".join(f"- {item.strip()}" for item in items if str(item).strip()) or "(none)"
-
-
 def render_memories(request: AssistantRequest, prompts: AssistantPrompts) -> str:
-    """Keep the original shards, private thoughts and current evidence together."""
-    if request.public_context is None:
-        return "## What comes back to you right now\n" + _bullets(request.memories)
+    """Only fitted historical facts belong to the synthetic history result."""
     context = request.public_context
-    shown = {message.knoxel_id for message in request.prior_dialogue if message.knoxel_id is not None}
-    shown.update(context.stimulus_user_ids)
-    if context.shard_story:
-        shown.update(context.shard_story_ids)
-    if context.shard_window is not None:
-        shown.update(context.shard_window.source_ids)
-    lanes = [section for section in prompts["memory_lanes"] if section["lane"] != "summaries"]
-    blocks = memory_sections(context, lanes, exclude_ids=shown)
-    if context.shard_story.strip():
-        title = prompts["shards_title"].format(companion_name=request.companion_name,
-                                               partner_name=request.partner_name)
-        blocks.insert(0, title + "\n" + context.shard_story.strip())
-    if context.shard_window is not None and context.shard_window.thoughts:
-        blocks.append(context.shard_window.render_thoughts())
-        blocks.append(thought_direction(context))
-    return "\n\n".join(blocks) or "## What comes back to you right now\n(nothing in particular)"
+    if context is None:
+        return "\n".join(request.memories)
+    return "\n".join(plain_memory_text(item.text) for item in context.evidence if usable_memory(item))
 
 
 def append_context(messages: list[AssistantMessage], name: Literal["get_history", "get_gwt_content"],
@@ -105,16 +87,27 @@ def append_context(messages: list[AssistantMessage], name: Literal["get_history"
 
 def build_messages(request: AssistantRequest, prompts: AssistantPrompts) -> list[AssistantMessage]:
     """Place summaries after the first user turn and current context after the conversation."""
-    system = prompts["system_prompt"].format(
-        companion_name=request.companion_name,
-        partner_name=request.partner_name,
-        abilities=request.abilities.strip() or "- Text conversation only.",
-    ).strip()
     context = request.public_context
+    purpose = request.selected_action
+    personal: list[str] = []
+    abilities = request.abilities
+    tasks: list[str] = []
+    if context is not None:
+        focus = select_writer_context(context, request.current_user_message, request.current_message_timestamp,
+                                      request.current_message_id, request.selected_action)
+        abilities = "\n".join(context.capabilities.body_abilities(request.companion_name))
+        personal.extend(focus.personal)
+        personal.extend(focus.facts)
+        purpose = focus.purpose
+        tasks = writer_tasks(context, activity=focus.activity, observations=True, message=request.current_user_message)
+    else:
+        personal.extend(value for value in (request.feelings, request.workspace) if value)
+    system = prompts["system_prompt"].format(
+        companion_name=request.companion_name, partner_name=request.partner_name, abilities=abilities,
+    ).strip()
     receipt = context.task_receipt if context is not None else None
     admission = (receipt is not None and receipt.admission_only and not receipt.blocked_by_run_id
                  and not request.acknowledged_task and request.initial_observation is None)
-    tasks = task_lines(context, shown_request=request.current_user_message) if context is not None else []
     tool_guidance = "Answer in ordinary speech from the supplied observations and task results."
     if request.tool_grant and request.max_tool_turns > 1 and request.initial_observation is None:
         tool_guidance = "Use a granted tool if the reply needs a fresh observation."
@@ -123,11 +116,10 @@ def build_messages(request: AssistantRequest, prompts: AssistantPrompts) -> list
         partner_name=request.partner_name,
         character_card=request.character_card.strip() or "(none)",
         time=request.time.strip() or "(unknown)",
-        memories=render_memories(request, prompts),
-        feelings=request.feelings.strip() or "calm, nothing strong",
-        workspace=request.workspace.strip() or "(nothing in particular)",
-        intent=request.selected_action.strip() or "answer in your own voice",
-        tasks="\n".join(tasks) or "- No task result yet.",
+        memories="\n".join(personal),
+        feelings="", workspace="",
+        intent=f"Purpose of this reply: {purpose}" if purpose else "",
+        tasks="\n".join(tasks),
         tool_guidance=tool_guidance,
         current_user_message=request.current_user_message,
     ).strip()
@@ -141,10 +133,7 @@ def build_messages(request: AssistantRequest, prompts: AssistantPrompts) -> list
                 "movement and results for later. If they also asked an independent question, answer it briefly "
                 "from what you know.")
 
-    history = ""
-    if context is not None:
-        lanes = [section for section in prompts["memory_lanes"] if section["lane"] == "summaries"]
-        history = "\n\n".join(memory_sections(context, lanes, exclude_ids=context.shard_story_ids))
+    history = render_memories(request, prompts)
     dialogue = list(request.prior_dialogue)
     if request.current_user_message:
         dialogue.append(AssistantMessage(role=Role.User, content=request.current_user_message))
@@ -356,7 +345,7 @@ def review_conversation(request: AssistantRequest) -> list[DialogueTurn]:
              for message in request.prior_dialogue if message.role in {"user", "assistant"} and message.content.strip()]
     if request.current_user_message.strip():
         turns.append(DialogueTurn(speaker=request.partner_name, text=request.current_user_message,
-                                  knoxel_id=request.current_message_id))
+                                  knoxel_id=request.current_message_id, timestamp=request.current_message_timestamp))
     return turns
 
 
@@ -443,8 +432,6 @@ def run(context: RoleContext) -> AssistantRoleResult:
     completion = role_model(context.runtime)
     generation = prompts.get("generation", GenerationSettings())
     settings = completion.render_settings(max_tokens=generation.output_allowance(completion.model.connection.completion_token_limit))
-    request.current_user_message = completion.summarize_long_source(request.current_user_message,
-        "current partner message", settings.input_ceiling // 3)
     schemas = tool_schemas(request)
     render_input = AssistantRenderInput(request, prompts, schemas)
     fitted = select_assistant_prompt(render_input, settings)

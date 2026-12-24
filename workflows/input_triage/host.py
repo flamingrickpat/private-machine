@@ -31,11 +31,11 @@ batch. An indivisible oversized source retains its text and receives a
 terminal budget rejection. Restart derives pending work from durable input
 and assessment records. Internal errors propagate.
 
-When a workflow opts in, the classification call can also identify a direct
-partner request. Cognitive control stages its action beside the assessment.
-The host then publishes the committed dispatch to SelfManagement. The
-supervisor owns worker admission and later receipts. Main cognition still
-appraises the source but leaves action selection to the accepted dispatch.
+The companion assembly withholds direct workflow grants. Every request,
+including body status and explicit work, goes through main action selection.
+The standalone workflow can inspect earlier direct-dispatch captures with
+their original grants. Supplying such a catalogue to both triage and control
+enables direct dispatch, so the companion gives it only to main cognition.
 
 This first boundary covers ``user.input``, including attributed peer input.
 Other stimulus kinds retain their existing full-cycle triage.

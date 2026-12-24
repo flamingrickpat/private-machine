@@ -58,7 +58,8 @@ class MessageContractTests(unittest.TestCase):
         self.assertEqual(roles[-1], "user")
         self.assertIn("assistant", roles)
         # Opening text is in the first user turn.
-        self.assertIn("story writer", messages[0].content.text)
+        self.assertIn("only Spamuel's next spoken line", messages[0].content.text)
+        self.assertNotIn("expert story writer", messages[0].content.text)
         self.assertIn("Character card", messages[1].content.text)
         for message in messages:
             self.assertFalse(message.content.text.endswith('Spamuel says: "'))
@@ -129,8 +130,8 @@ class CleanReplyTests(unittest.TestCase):
 class ReviewContextTests(unittest.TestCase):
     def test_no_context_review_keeps_abilities_and_memories(self):
         context = review_context(example_request())
-        self.assertIn("I can communicate via text.", context.capabilities["configured"])
-        self.assertIn("Cannot: I cannot directly act in the physical world.", context.capabilities["configured"])
+        self.assertIn("I can communicate via text.", context.capabilities.configured)
+        self.assertIn("I cannot directly act in the physical world.", context.capabilities.unavailable)
         self.assertIn("Jesse has a sink.", context.memories)
 
 

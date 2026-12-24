@@ -5,16 +5,15 @@
 Main cognition decides in character and routes in a separate step (decision D28).
 
 1. The intake phase puts each stimulus into one stimulus group: an entity, a workflow, or the self.
-2. Triage rates each group. An insignificant group gets no decision.
-3. The decide phase makes zero or one decision for each other group. A decision is a recommendation to the character, in the character's voice.
-4. The route phase maps each decision to an action type, a workflow, arguments, and a presentation. It holds all capability and workflow rules.
-5. A deterministic conflict check rejects a second action for one group and a second claim on one body lease.
+2. Triage sets a shared codelet budget and a number of alternatives for each group.
+3. Main cognition compares concrete moves for each group that still needs a decision.
+4. Routing maps the chosen move to an action type, workflow, arguments and presentation.
+5. Conflict checks prevent competing claims on the same body and limit accompanying work.
 6. Each released action records the reaction that the companion expects. A later appraisal checks that expectation against new observed stimuli, once per observation.
 7. Appraisal and goals also read an interval review: what the companion did since its last accepted cycle, under the goal versions that held then (see [interval review](cognition-state.md#interval-review)).
 
-The decision text goes to the target workflow unchanged. So the dialogue prompt reads the character's own choice as its intent.
-
-A19F steps 7 and 8 replaced the single action selection call, its planner-style intents, and the `ActionIntent` and `ActionSelectionResult` models.
+The selector decides what to do and why. The writer needs the purpose of the reply and
+the few facts that support it. The alternatives and their arguments stay in the cycle record.
 
 Parent: [cognitive pipeline](cognition.md).
 Related: [structures, attention, and the workspace](workspace.md), [story speech](story-speech.md), [wait for a stimulus](inference-wait.md).
@@ -26,7 +25,7 @@ flowchart LR
     I[intake: groups] --> T[triage: category per group]
     T --> A[appraise: expectation check]
     A --> X[... attention ...] --> E[experience] --> G[goals]
-    G --> D[decide: one call per significant group]
+    G --> D[decide: compare moves for each unclaimed group]
     D --> R[route: one call per decision]
     R --> C[conflict check]
     C --> P[anticipation: one call per released action]
@@ -49,39 +48,40 @@ The correlation of a group is the correlation of its newest stimulus.
 The host supplies the names of the group entities in `CycleRequest.entity_names`.
 
 [`rate_groups`][workflows.main_cognition.phases.triage.rate_groups] gives each group the highest triage category of its stimuli.
-A group whose stimuli are all `Insignificant` is insignificant.
+The group's `option_count` is one for Insignificant, two for Moderate or an unrated group,
+and three for Significant or Critical. Even the smallest choice goes through main cognition.
 A category outside the four names is invalid model output. The repair turn asks for a valid name. A silent fallback could drop a decision.
 
 ## Decide
 
-[`workflows.main_cognition.phases.decide.run`][] makes one story-framed call for each significant group. The calls run in parallel (`DECISION_WORKERS`).
+[`workflows.main_cognition.phases.decide.run`][] considers each group that still needs a choice.
 
 Each call reads the story prefix of its group and then the instruction of `phases/prompts/decide.yaml`.
 The prefix of a group shows the self shard and the group's shard only, not the shards of the other groups ([structures, attention, and the workspace](workspace.md#the-shared-story-prefix)).
-The instruction holds:
+The instruction includes the new stimuli, the companion's feeling and regulation,
+the group's subjective experience, the [codelet findings][workflows.main_cognition.phases.decide.group_percepts]
+and the active and newly proposed goals. A single group uses the whole cycle's experience.
 
-- the part of the story that the group is, and its new stimuli;
-- the feeling in words and the regulation mode;
-- the subjective experience of this cycle, or the experience of the group when several groups are significant;
-- the causal codelet percepts in the self shard and in the group shard ([`group_percepts`][workflows.main_cognition.phases.decide.group_percepts]);
-- the active goals and the goals that this cycle adds.
+The [decision answer][workflows.main_cognition.schemas.DecisionAnswer] can be empty.
+Silence and waiting are also possible choices. An explicit quiet choice gives routing
+a reason for the pause.
 
-The answer is a [`DecisionAnswer`][workflows.main_cognition.schemas.DecisionAnswer] with zero or `DECISION_VARIANTS` texts.
-An empty list means that the character does nothing about this group.
-Silence and waiting can also be decisions. The route maps them to quiet actions.
+For a concrete move, compare different effects. If Jesse says she has a spare minute,
+the companion might send directions, ask what she wants to see, or leave her time free.
+Three phrasings of the same invitation offer little choice.
 
-The shared [situational guidance](situational-guidance.md) supplies configured capabilities and relevant partner evidence.
-It also distinguishes selected purposes from actual delivery.
-The decision instruction holds no workflow list or routing rule.
-Validation rejects a text that names a configured workflow or a system word (`ToolCall`, `workflow`, `action_type`).
-It also rejects a text that opens like a planner ticket, for example "Generate", "Validate", or "Respond to".
-The repair turn asks for the choice in the words of the story.
+Each `ActionPlan` names the situation, action, intended effect and supporting evidence IDs.
+It argues why the move matters now and gives an objection. A speaking move also supplies
+a speech purpose, shareable facts and any requested self-expression. The
+[situational guidance](situational-guidance.md) identifies what the companion can actually do.
+The plan describes the move in character and leaves the tool or workflow choice to routing.
 
-The phase writes each decision as an [`ActionDecision`][pm.records.cycle_records.ActionDecision] into `CycleState.decisions`.
+An [`ActionDecision`][pm.records.cycle_records.ActionDecision] keeps the plans and the
+one-based number of the selected plan. Inspect the reviewed move alongside the alternatives
+to understand the choice. Neither the rejected plans nor the selected plan's sales pitch
+belong in the [writer's prompt](public-dialogue.md).
 
 ## Route
-
-When a proposed move is reconsidered and the companion chooses quiet, the interaction retains the original proposal for the inhibition record. It dispatches nothing. A reply can target a dialogue workflow. Tool actions must target a worker, including when a management action starts that worker. Waiting for the partner can remain private without starting a speech job.
 
 [`workflows.main_cognition.phases.route.run`][] makes one story-framed call for each decision. The calls run in parallel.
 
@@ -89,8 +89,7 @@ Each call reads the story prefix of the decision's group and then the instructio
 the decision, the group's stimuli with their ids, the selected memories, the goal changes, the managed-run receipts, the capabilities, and the available workflows.
 Only this call gets the capability section of the private grounding turn.
 
-The route prompt holds every capability, Minecraft, task, and presentation rule of the old action selection prompt.
-It tells the model to keep the intent and the attitude of the decision.
+Routing preserves the purpose and attitude of the reviewed move.
 A tool workflow reads its task from `arguments.instructions`, so the route writes the task there.
 The [`tool_call`](../workflows/tool-call.md) workflow is the exception: its goal is the decision text itself.
 
@@ -110,8 +109,8 @@ The cycle stores the validated answer as a [`RouteChoice`][workflows.main_cognit
 
 | Field | Value |
 | --- | --- |
-| `content` | The decision text, unchanged. |
-| `group`, `stimulus_ids`, `correlation_id` | The stimulus group of the decision. |
+| `content` | The chosen move, or the task for accompanying work. |
+| `group`, `stimulus_ids`, `correlation_id` | The originating group and its evidence. Independent work gets a separate correlation. |
 | `action_id` | [`stable_action_id`][workflows.main_cognition.phases.route.stable_action_id] of the workflow, the action type, the content, and the arguments. |
 | `expectations` | The expected reactions (see below). |
 
@@ -121,19 +120,26 @@ Quiet routes (`Ignore`, `Idle`, `Sleep`) make no dispatch. A Sleep route sets th
 
 [`resolve_conflicts`][workflows.main_cognition.phases.route.resolve_conflicts] runs after the ordering and prerequisite checks:
 
-- One group gets at most one released action.
+- Primary moves have first claim in group order. A group can also have one accompanying
+  inquiry or independent activity. Sleep is considered last.
 - Two released actions cannot claim the same body lease. A start of `minecraft` or `minecraft_project`, directly or through `self_management`, claims the `minecraft` body ([`body_lease`][workflows.main_cognition.phases.route.body_lease]). An update, a stop, or a read-only observation claims nothing.
-- The group with the higher triage category keeps its action. Equal categories keep the group order.
 
 A rejected dispatch gets a reason. The host publishes an `action.receipt` with status `rejected` for it.
 
 ## Dialogue intent and partner
 
-The host stores each released dispatch as an `ActionSchemaRecord` whose content is the decision text.
-The `action.request` envelope carries a typed [`ActionRequest`][workflows.main_cognition.schemas.ActionRequest]: the same text in `content`, the group's stimuli, the group's correlation, the partner, and the shards.
-Story and Assistant dialogue read the intent from the stored action record (`action.content`).
-Story renders it as "What {companion} decided to do with this reply: …" in its context message.
-The workspace line of the dialogue prompt is the subjective experience of the cycle.
+The host stores the released move in an `ActionSchemaRecord`. The
+[`ActionRequest`][workflows.main_cognition.schemas.ActionRequest] identifies the partner,
+stimuli, correlation and supporting context. Story and Assistant receive a short purpose
+and permitted evidence through the [writer context](public-dialogue.md).
+The full evidence remains available for checks.
+
+For example, Jesse might ask how the morning is going while the companion wants to
+start a roof. A live user message can support both a reply and an independent activity
+when Minecraft is available and no Minecraft task or project is already active. The
+selector proposes the activity separately. If routing accepts it, the body gets the roof
+task under its own correlation. An intention to build still cannot support a claim that
+the roof is finished.
 
 The partner is the entity that the reply addresses ([`partner_key`][workflows.main_cognition.action_request.partner_key]).
 A reply to a second companion addresses that companion: its name, its shard, and its dialogue tail.
@@ -198,8 +204,8 @@ Attention can then move it into a shard. The entity requirement `interpersonal_e
 
 ## Inspect a real cycle
 
-1. In the prompt logs, a decide call ends with "act as the choice mechanism". A route call ends with "act as the mechanism that turns". An anticipation call ends with "act as the anticipation mechanism". An expectation check ends with "act as the expectation check".
-2. In the checkpoint, read `decisions` and `dispatches` of the last cycle state.
+1. In the prompt logs, follow the group through decision, routing and anticipation.
+2. In the checkpoint, compare the group's option count with the plans, selected index and dispatches.
 3. Read the `StateUpdate` feature with the metadata operation `action_selection`: its `decisions` and `routes`.
 4. Read the `ExpectationRecord` records and their `metadata.last_check`.
 
@@ -207,10 +213,9 @@ Attention can then move it into a shard. The entity requirement `interpersonal_e
 
 - Every checked expectation is replaced by a successor to record its count. Every pending expectation is a governing source of a private grant, so an active private inquiry is closed after such a check and its question returns to private attention (see [private loop](private-loop.md#a-changed-grant-source)).
 - In the B07 live gate the model moved an expectation from a real confirmation in three of three attempts, but completed the matching goal in none: it added a new goal instead.
-- `DECISION_VARIANTS` is 1. No selection among several variants exists yet.
 - A dispatch that depends on another dispatch of the same cycle is possible only across groups. The route answer has no `depends_on` field.
 
 ## Departures from the base references
 
-- Zero or one action per group. LIDA Smooth Coping allows several non-conflicting behaviors in one selection. A19F uses groups and a conflict check in place of a behavior network.
+- A group has one primary move and at most one accompanying inquiry or independent activity.
 - The expectation check is a model call with deterministic arithmetic, as in the old code. LIDA has no explicit expectation records.

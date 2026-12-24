@@ -13,8 +13,9 @@ defaults are part of the run format. The package overview is in
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
+from random import Random
 from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -79,6 +80,8 @@ class DirectorSettings(BaseModel):
     scheduled_events: str = ""
     guidance: str = "Let conversations breathe. Mix ordinary chat with consequential events."
     actor_guidance: str = "Respond naturally and preserve the user's established voice."
+    free_play_intents: tuple[str, ...] = Field(default=(),
+        description="Optional conversational motives for scheduled messages after the free-play opening.")
 
     @model_validator(mode="after")
     def ordered_hours(self) -> Self:
@@ -133,6 +136,28 @@ class ScenarioPlan(BaseModel):
     steps: list[Step] = Field(min_length=1)
     director: DirectorSettings = Field(default_factory=DirectorSettings)
     open_ended_minecraft: bool = Field(default=False, description="Keep playing in the same world after each participant's opening invitation.")
+
+    def minecraft_follow_up(self, turn: int, previous: datetime) -> Step:
+        """Schedule one phone message. A resume keeps the same target, time and private motive."""
+        opening = self.steps[turn % len(self.steps)]
+        intents = self.director.free_play_intents
+        if intents:
+            instruction = ("You have a moment to text. The invitation to play stands. "
+                           "Skip game reminders and repeated questions. Your own day moves on.")
+            cycle, index = divmod(turn - len(self.steps), len(intents))
+            choices = list(intents)
+            if cycle:
+                # Vary later rounds while keeping the same next turn after a restart.
+                Random(f"{self.start_time.isoformat()}:{cycle}").shuffle(choices)
+            intent = choices[index]
+        else:
+            instruction = ("Catch up by chat on your companion's Minecraft session. "
+                           "Pick up where your conversation left off.")
+            intent = ("Use what your companion told you. You can ask how things went, suggest "
+                      "a survival goal or talk about your own day. Give ongoing work room to finish.")
+        return Step(id=f"free-play-{turn}", at=previous + timedelta(minutes=30),
+                    target=opening.target, speaker=opening.speaker, instruction=instruction,
+                    actor_intent=intent, completion="Deliver one chat message.")
 
     @model_validator(mode="after")
     def complete_chronology(self) -> Self:

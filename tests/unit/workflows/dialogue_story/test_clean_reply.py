@@ -58,6 +58,17 @@ class CleanReplyBubblesTest(unittest.TestCase):
         # run bz_p_e2e_live_10426 call 465: the model returned a single '"'
         self.assertEqual(clean_reply('"', "Momoka", "User", prefill=PREFILL), "")
 
+    def test_title_and_punchline_are_separately_quoted(self) -> None:
+        speech = ('"The Ghost of Lunches Past." Rye, smoked turkey, three kinds of cheese, '
+                  'pickled onions, and a single olive with a note saying "we weren\'t ready."')
+        for prefix in ("", "Spamuel says: ", "Spamuel to Jesse: "):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(clean_reply(prefix + speech, "Spamuel", "Jesse"), speech)
+
+    def test_quoted_nonpublic_line_after_own_marker_is_rejected(self) -> None:
+        self.assertEqual(clean_reply('Spamuel says: "StateUpdate: Still here."', "Spamuel", "Jesse"), "")
+        self.assertEqual(clean_reply('Spamuel says: "Jesse says: Anyone there?"', "Spamuel", "Jesse"), "")
+
     def test_other_speaker_first_gives_nothing_invented(self):
         raw = 'Momoka says: "one"\nUser says: "x"\nMomoka says: "late"'
         self.assertEqual(clean_reply(raw, "Momoka", "User"), "one")

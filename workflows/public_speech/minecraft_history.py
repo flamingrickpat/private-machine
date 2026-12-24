@@ -37,10 +37,13 @@ class Effect(StrEnum):
     Combat = "combat"
     Inventory = "inventory"
     Observation = "observation"
+    Sleep = "sleep"
 
 
 def tool_effect(tool: str) -> Effect:
     name = tool.removeprefix("minecraft_")
+    if name.startswith("sleep"):
+        return Effect.Sleep
     if name.startswith(("build", "place", "break")):
         return Effect.Build
     if name.startswith(("walk", "go_to", "navigate", "follow", "jump", "fine_control")):
@@ -197,9 +200,13 @@ class HistoryQuestion(BaseModel):
         retrospective = words & {"did", "was", "were", "got", "reports", "remember", "recap", "ledger", "since",
             "yesterday", "earlier", "ever", "changed", "last", "latest", "past", "previous", "today", "recently",
             "said", "claimed", "reported", "saved", "happened"}
-        if not (retrospective or built or moved or marked or fought or handled):
+        sleeping = bool(words & {"sleep", "slept", "bed"} and words & {"you", "minecraft"})
+        update = "minecraft" in words and bool(words & {"going", "progress", "update", "doing"})
+        if not (retrospective or built or moved or marked or fought or handled or update or "slept" in words):
             return None
         effects: set[Effect] = set()
+        if sleeping:
+            effects.add(Effect.Sleep)
         if built or words & {"build", "place", "shed", "windbreak", "block", "blocks"}:
             effects.add(Effect.Build)
         if moved or words & {"walk", "walking", "visit"}:
@@ -229,12 +236,15 @@ class HistoryQuestion(BaseModel):
             if window:
                 hours = int(window[1]) * (24 if window[2].startswith("day") else 1)
                 start = as_of - timedelta(hours=hours)
-        terms = frozenset(distinctive_terms(text)) - {"world", "actually", "what", "still", "report", "built", "moved",
+        terms: frozenset[str] = frozenset(distinctive_terms(text)) - {"world", "actually", "what", "still", "report", "built", "moved",
             "died", "ever", "minecraft", "changed", "things", "idea", "describing", "happened", "ledger", "last", "latest",
             "most", "recent", "attempt", "build", "place", "yesterday", "today", "past", "days", "hours", "tried",
             "marker", "markers", "mark", "marked", "leave", "waypoints", "walked", "visited", "visit",
             "earlier", "previous", "recently"}
-        latest = bool(re.search(r"\b(?:latest|last|most recent) (?:attempt|build|run|try)\b", text.casefold()))
+        if sleeping and effects == {Effect.Sleep}:
+            terms = frozenset()
+        latest = (update and not retrospective) or bool(re.search(
+            r"\b(?:latest|last|most recent) (?:attempt|build|run|try)\b", text.casefold()))
         compare_current = (not broad and start is None and "ever" not in words
                            and bool(words & {"now", "currently", "still"}))
         return cls(terms=terms, effects=frozenset(effects), broad=broad, latest_attempt=latest,

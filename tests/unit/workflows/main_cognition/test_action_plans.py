@@ -9,23 +9,29 @@ from pm.records.cycle_records import (
     ActionDecision,
     ActionPlan,
     IntendedDeception,
+    SelfExpression,
     StimulusGroup,
 )
 from pm.records.workspace import ShardKey
 from workflows.interaction.schemas import InteractionDecision
 from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
-from workflows.main_cognition.phases.decide import decision_check, decision_sources, retained_decision
+from workflows.main_cognition.phases.decide import can_combine_activity, decision_check, decision_sources, retained_decision
+from workflows.main_cognition.phases.move_review import MoveCase
 from workflows.main_cognition.phases.route import (
     action_dispatches,
+    resolve_conflicts,
     retained_route,
     routed_decisions,
 )
 from workflows.main_cognition.schemas import (
+    ActionDispatch,
     DecisionAnswer,
     DecisionCheck,
     ManagedRunView,
     RouteAnswer,
     RouteCheck,
+    Stimulus,
+    WorkflowOption,
 )
 
 
@@ -40,8 +46,10 @@ class ActionPlanTests(unittest.TestCase):
         self.group = StimulusGroup(key=ShardKey(kind="entity", ref="3"), stimulus_ids=[12])
         self.bluff = ActionPlan(situation="The word is pear.", action="Pass plum off as the word.",
             intended_effect="Jesse believes the wrong codeword.", evidence_ids=(7, 12),
+            why_now="The joke could still work.", objection="Unfair.",
             deception=IntendedDeception(recipient="Jesse", false_impression="The word is plum.", known_fact_ids=(7,)))
         self.candid = ActionPlan(situation="The game ended.", action="Stop pretending and tell her the truth.",
+            why_now="She asked.", objection="Ends the joke.",
             intended_effect="Jesse hears the real codeword.", evidence_ids=(7, 12))
         self.check = DecisionCheck(recipient="Jesse", evidence_ids=frozenset({7, 12}), known_fact_ids=frozenset({7}))
 
@@ -238,3 +246,97 @@ class ActionPlanTests(unittest.TestCase):
         self.assertNotEqual(inquiry.plan.intended_effect, self.candid.intended_effect)
         self.assertIsNone(inquiry.plan.deception)
         self.assertEqual(inquiry.presentation.mode, "candid")
+
+    def test_only_the_winning_action_reaches_the_move_review_and_dispatch(self) -> None:
+        self.check.option_count = 2
+        self.check.report_ids = frozenset({7})
+        first = self.bluff
+        second = ActionPlan(situation="The game ended.", action="Reveal the real word.",
+            intended_effect="Jesse knows the answer.", why_now="She asked.", objection="Ends the joke.",
+            evidence_ids=(7,), speech_purpose="Tell Jesse the answer.", shareable_facts=("The word was pear.",),
+            self_expression=(SelfExpression.FEELING,))
+        offered = DecisionAnswer(plans=(first, second), selected=2, selection_reason="She wants the truth.")
+        wire = offered.model_dump_json()  # pm-lint: allow PM007 -- test the complete election on the wire
+        answer = DecisionAnswer.model_validate_json(wire, context=self.check)
+        work = CycleWork(request=CycleRequest(companion_name="Spamuel", user_name="Jesse"))
+        group = StimulusGroup(key=self.group.key)
+        case = MoveCase.from_group(work, group, answer)
+        prompt = case.snapshot().query
+        self.assertIn(second.action, prompt)
+        self.assertNotIn(first.action, prompt)
+        self.assertNotIn(first.objection, prompt)
+        decision = answer.action_decision(group)
+        saved = decision.model_dump_json()  # pm-lint: allow PM007 -- verify a persisted selection
+        self.assertEqual(ActionDecision.model_validate_json(saved).plan, second)
+        self.assertEqual(decision.plans, (first, second))
+        work.state.decisions = [decision]
+        work.state.stimulus_groups = [group]
+        reply = RouteAnswer.model_validate_json('{"action_type":"Reply"}',
+            context=RouteCheck(workflow_names=["dialogue_story"], plan=decision.plan))
+        speech, = action_dispatches(routed_decisions(work, [reply]), decision_tick=2)
+        self.assertEqual(speech.plan, second)
+        self.assertEqual(speech.content, second.action)
+
+    def test_incomplete_or_duplicate_options_cannot_win_by_position(self) -> None:
+        self.check.option_count = 2
+        first = self.bluff
+        second = self.candid
+        answer = DecisionAnswer(plans=(first, second), selected=2, selection_reason="She wants the truth.")
+        missing = answer.model_dump_json(exclude={"selected"})  # pm-lint: allow PM007 -- remove a required JSON field
+        with self.assertRaises(ValidationError):
+            DecisionAnswer.model_validate_json(missing, context=self.check)
+        answer.selected = 3
+        for invalid in (DecisionAnswer(plans=(first, first), selected=2, selection_reason="Same."),
+                        DecisionAnswer(plans=(first,)), answer):
+            wire = invalid.model_dump_json()  # pm-lint: allow PM007 -- invalid elections at the model boundary
+            with self.assertRaises(ValidationError):
+                DecisionAnswer.model_validate_json(wire, context=self.check)
+
+    def test_body_work_requires_a_free_body_and_its_own_scope(self) -> None:
+        self.group.correlation_id = "conversation"
+        request = CycleRequest(run_id="main-2", user_entity_id=3,
+            available_workflows=[WorkflowOption(name="minecraft", exclusive_resource="minecraft_body")],
+            stimuli=[Stimulus(knoxel_id=12, kind="user.input", entity_id=3)])
+        work = CycleWork(request=request)
+        work.state.stimulus_groups = [self.group]
+        activity = "Build a roof over the existing entry."
+        plan = ActionPlan(situation="Jesse asked for the answer.", action="Tell her the truth.",
+            intended_effect="Jesse learns the answer.", evidence_ids=(12,), speech_purpose="Tell her the truth.",
+            parallel_activity=activity)
+        decision = DecisionAnswer(plans=(plan,)).action_decision(self.group)
+        decision.intent = plan.speech_purpose
+        work.state.decisions = [decision]
+        route = '{"action_type":"Reply","activity_review":"start"}'
+        check = RouteCheck(workflow_names=["dialogue_story", "minecraft"], plan=plan)
+        answer = RouteAnswer.model_validate_json(route, context=check)
+        routes = routed_decisions(work, [answer])
+        proposals = action_dispatches(routes, decision_tick=2)
+        for proposal in proposals:
+            proposal.status = "dispatched"
+        speech, task = resolve_conflicts(proposals, [self.group])
+        self.assertEqual((speech.status, task.status), ("dispatched", "dispatched"))
+        self.assertEqual((task.action_type, task.workflow_name), ("ToolCall", "minecraft"))
+        self.assertEqual(task.arguments.instructions, activity)
+        self.assertTrue(task.independent_activity)
+        self.assertIsNone(task.answer_ids)
+        self.assertNotEqual(speech.correlation_id, task.correlation_id)
+        self.assertNotIn(activity, speech.content)
+        assert speech.plan is not None
+        self.assertEqual(speech.plan.parallel_activity, activity)
+        self.assertEqual(len(routed_decisions(work, [retained_route((), check, partner_reply=True)])), 1)
+        retained = retained_route((route,), check, partner_reply=True)
+        self.assertEqual(len(routed_decisions(work, [retained])), 1)
+        report = RouteAnswer.model_validate_json(
+            '{"action_type":"ToolCallAndReply","workflow_name":"minecraft"}', context=check)
+        single, = routed_decisions(work, [report])
+        self.assertEqual(single.route.action_type, "ToolCallAndReply")
+        other = StimulusGroup(key=ShardKey(kind="workflow", ref="minecraft"))
+        principal = ActionDispatch(action_id="main", group=other.key, workflow_name="minecraft",
+                                    status="dispatched", action_type="ToolCall")
+        resolved = resolve_conflicts([speech, task, principal], [self.group, other], request.available_workflows)
+        self.assertEqual([item.status for item in resolved], ["dispatched", "rejected", "dispatched"])
+        request.managed_runs = [ManagedRunView(state="running", workflow_name="minecraft")]
+        self.assertFalse(can_combine_activity(work, self.group))
+        check.workflow_names = ["dialogue_story"]
+        with self.assertRaises(ValidationError):
+            RouteAnswer.model_validate_json(route, context=check)

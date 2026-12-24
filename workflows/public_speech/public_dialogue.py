@@ -18,7 +18,7 @@ from pm import vclock
 from pm.memory.observations import CameraContinuity
 from pm.bus.envelopes import Envelope, new_envelope, new_id
 from pm.llm.completion import AnswerAttemptsExhausted
-from pm.llm.concurrency import InferenceRole, inference_role
+from pm.llm.concurrency import InferenceAdmission, InferenceRole, inference_role
 from pm.memory.evidence import EvidenceItem
 from pm.memory.snapshot import Snapshot
 from pm.records.cognitive_records import ExpectationRecord
@@ -54,6 +54,7 @@ from workflows.public_speech.shard_context import capture_reply_window, shard_co
 if TYPE_CHECKING:
     from pydantic import JsonValue
 
+    from pm.memory.embeddings import EmbeddingService
     from workflows.public_speech.context_planning import PlannedContext
     from workflows.public_speech.public_context import PublicContext
     from workflows.public_speech.speech_slip import PossibleSlip
@@ -76,11 +77,11 @@ class PublicDialogue(CognitiveWorkflow):
     WORKFLOW_NAME: str
     CONTEXT_PLAN: str = "story"
     capability_owner: CapabilitySnapshotOwner | None = None
-    inference_admission = None
+    inference_admission: InferenceAdmission | None = None
 
     # Shared embedding service for context planning. The assembly sets it;
     # without it, planning scores lexically.
-    context_embeddings = None
+    context_embeddings: EmbeddingService | None = None
 
     # Input token budget from the model's serving context * context_input_fraction.
     # The assembly sets it once at startup. Without it, the plan YAML value is used.

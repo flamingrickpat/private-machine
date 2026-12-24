@@ -46,12 +46,14 @@ from workflows.interaction.schemas import InteractionDecision, InteractionOutcom
 from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
 from workflows.main_cognition.entity_updates import EntityActionMetadata, prepare_entity_beliefs
 from workflows.main_cognition.host import MainCogLoop, MainCognitionOptions
+from workflows.main_cognition.phases.decide import conversation_instruction, decision_check
 from workflows.main_cognition.phases.intake import start
 from workflows.main_cognition.phases.appraise import apply_needs, before_appraisal
 from workflows.main_cognition.needs_contract import NeedsAnswer
 from workflows.main_cognition.needs_evidence import build_packet
 from workflows.main_cognition.schemas import ActionDispatch, ActionRequest, BeliefUpdate, CorrectionCheck, PendingDispatch, RouteChoice, Stimulus, TriageItem, TriageResult
 from workflows.public_speech.public_context import build_public_context
+from workflows.public_speech.publication import commit_public_reply
 from workflows.public_speech.situational_guidance import build_situational_guidance
 from workflows.public_speech.task_receipts import TaskReceipt
 from workflows.public_speech.user_input import UserInputProxy
@@ -338,17 +340,24 @@ class MainAndReselectTests(unittest.TestCase):
         self.assertEqual(self.events[-1].topic, "entity.action_reconsider")
         return self.events[-1]
 
-    def reconsider(self, batch: list[Envelope], *, action_type: Literal["Reply", "ToolCallAndReply"] = "Reply") -> None:
-        self.main.last_environment = MemoryBashTarget(self.store).open("reconsider")
+    def reconsider(self, batch: list[Envelope], *, action_type: Literal["Reply", "ToolCallAndReply"] = "Reply",
+                   answer_ids: list[int] | None = None) -> None:
+        self.main.invocation_id = "reconsider-" + str(len(self.store.states))
+        self.main.last_environment = MemoryBashTarget(self.store).open(self.main.invocation_id)
         cycle = start(CycleRequest.model_validate(self.main.prepare_input(batch)))
         # A finished cycle carries an explicit appraisal even when no axis moved.
         current = before_appraisal(cycle)
         packet = build_packet(cycle, current.state_needs)
         apply_needs(cycle, cycle.appraisal, packet, NeedsAnswer(changes=[]), prestate=current)
         group, = cycle.state.stimulus_groups
+        if answer_ids:
+            offered = decision_check(cycle, group).eligible_answer_ids
+            self.assertTrue(offered.issuperset(answer_ids))
+            self.assertIn("Earlier turn awaiting a reply", conversation_instruction(cycle, group))
         cycle.experience.text = "Considering what Jesse asked."
         cycle.experience.record_id = -2
         cycle.dispatches = [ActionDispatch(action_id="reconsidered", action_type=action_type,
+            answer_ids=answer_ids,
             workflow_name="dialogue_story" if action_type == "Reply" else "minecraft",
             content="Answer Jesse." if action_type == "Reply" else "Check the path to the bridge.",
             group=group.key, stimulus_ids=group.stimulus_ids,
@@ -434,6 +443,50 @@ class MainAndReselectTests(unittest.TestCase):
         self.assertEqual(PendingDispatch.model_validate(action.metadata).dispatch_payload.gwt_tick, self.store.states[-1].tick_id)
         self.assertEqual(sum(event.topic == "entity.action_reconsider" for event in self.events), 1)
         self.assertEqual(sum(work.request.stimuli[0].knoxel_id in state.claimed_ids() for state in self.store.states), 1)
+
+    def test_followup_during_triage_belongs_to_the_next_main_cycle(self) -> None:
+        first = self.submit("Who wrote the note?")
+        followup = self.submit("That can wait. What next?")
+        frozen = self.target.open("both-visible-first-admitted")
+        cycle = self.work(first, frozen, reply=True)
+        self.events.clear()
+        self.main.accept_boundary(cycle, first, frozen)
+        self.assertFalse(any(item.topic in {"user.input", "action.request"} for item in self.events))
+        marker, = [item for item in self.events if item.topic == "entity.action_reconsider"]
+        self.assertTrue(self.main.accepts(marker))
+        saved, = [item for item in self.store.all_features if "entity_action_reconsideration" in item.metadata]
+        cause = EntityActionMetadata.model_validate(saved.metadata).entity_action_reconsideration
+        self.assertIsNone(cause.refresh_input_id)
+        followup_id = InputSourcePayload.model_validate(followup.payload).knoxel_id
+        self.assertIn(f"Partner input {followup_id}", cause.reason)
+        self.assertNotIn(followup_id, self.store.states[-1].claimed_ids())
+
+    def test_same_reply_can_cover_both_untracked_turns_without_reappraisal(self) -> None:
+        first = self.submit("Give the new sandwich a name.")
+        followup = self.submit("And what goes in it?")
+        frozen = self.target.open("both-visible-first-admitted")
+        cycle = self.work(first, frozen, reply=True)
+        cycle.request.stimuli[0].kind = "user.input"
+        self.events.clear()
+        self.main.accept_boundary(cycle, first, frozen)
+        marker, = [item for item in self.events if item.topic == "entity.action_reconsider"]
+        first_id = InputSourcePayload.model_validate(first.payload).knoxel_id
+        followup_id = InputSourcePayload.model_validate(followup.payload).knoxel_id
+        self.reconsider([followup, marker], answer_ids=[first_id, followup_id])
+        self.assertNotIn(first_id, self.store.states[-1].claimed_ids())
+        event, = [item for item in self.events if item.topic == "action.request"]
+        request = ActionRequest.model_validate(event.payload)
+        draft = build_public_context(self.store, request)
+        self.assertEqual(draft.stimulus_user_ids, [first_id, followup_id])
+        self.assertFalse(draft.answered_matter_ids)
+        reply_id = commit_public_reply(self.store, "Brie Mine. Brie and cranberry.", event.correlation_id,
+            commit_id="two-part-answer", action_id=request.knoxel_id, context=draft,
+            addressee_entity_id=request.partner_entity_id)
+        self.assertIsNotNone(reply_id)
+        saved = self.store.snapshot()
+        for key in (first_id, followup_id):
+            self.assertEqual(saved.get(key).metadata["exchange_status"], "resolved")
+            self.assertEqual(saved.get(key).metadata["public_reply_id"], reply_id)
 
     def test_overtaken_speech_wakes_only_the_newer_local_exchange(self) -> None:
         self.main.interaction_enabled = True

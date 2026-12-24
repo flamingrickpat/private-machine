@@ -226,13 +226,47 @@ class SceneProgressTests(unittest.TestCase):
             template = SimulationTemplate.model_validate_json((directory / f"{scenario}.json").read_bytes())
             assert template.plan is not None
             free = open_ended_minecraft_plan(template)
-            self.assertEqual(free.director.actor_guidance, template.director.actor_guidance)
+            if scenario == "two-spamuels-minecraft":
+                self.assertEqual(free.director.actor_guidance, template.director.actor_guidance)
+                self.assertEqual(free.director.free_play_intents, ())
+                self.assertIsNone(free.director.actor_writer_recipe)
             self.assertIn("she/her", free.director.actor_guidance)
             self.assertIn("no avatar", free.director.actor_guidance)
             self.assertEqual([step.target for step in free.steps], [body.id for body in template.participants])
             self.assertTrue(all(step.speaker == "Jesse" and step.at == free.start_time for step in free.steps))
             self.assertTrue(all(fact.at == free.start_time for fact in free.facts))
             self.assertTrue(all(fact.at is None for fact in template.plan.facts))
+
+    def test_solo_free_play_keeps_the_invitation_and_varied_phone_motives_on_resume(self) -> None:
+        path = REPO_ROOT / "test_data/simulation/baseline-v1/jesse-spamuel-minecraft.json"
+        template = SimulationTemplate.model_validate_json(path.read_bytes())
+        assert template.plan is not None
+        free = open_ended_minecraft_plan(template)
+        loaded = ScenarioPlan.model_validate_json(free.model_dump_json())  # pm-lint: allow PM007 -- frozen scenario wire round trip
+        self.assertIn("wood", template.plan.facts[0].text)
+        self.assertIn("of his own choosing", loaded.steps[0].instruction)
+        self.assertNotIn("gather wood", loaded.facts[0].text)
+        self.assertIn("your phone", loaded.director.actor_guidance)
+        writer = loaded.director.actor_writer_recipe
+        assert writer is not None
+        self.assertIn("only player", writer.instruction)
+        self.assertIsNone(template.plan.director.actor_writer_recipe)
+        self.assertEqual(template.plan.director.free_play_intents, ())
+        count = len(loaded.director.free_play_intents)
+        self.assertGreater(count, 3)
+        previous = loaded.start_time
+        intents: list[str] = []
+        for turn in range(1, count * 2 + 1):
+            step = loaded.minecraft_follow_up(turn, previous)
+            self.assertEqual(step, free.minecraft_follow_up(turn, previous))
+            self.assertEqual(step.at, previous + timedelta(minutes=30))
+            self.assertEqual(step.target, "primary")
+            self.assertEqual(step.fact_ids, [])
+            intents.append(step.actor_intent)
+            previous = step.at
+        self.assertCountEqual(intents[:count], loaded.director.free_play_intents)
+        self.assertCountEqual(intents[count:], loaded.director.free_play_intents)
+        self.assertNotEqual(intents[:count], intents[count:])
 
     def test_a_fact_cannot_be_credited_twice_by_different_scenes(self) -> None:
         later = Step(

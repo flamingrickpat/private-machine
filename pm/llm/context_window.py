@@ -7,7 +7,7 @@ from collections.abc import Sequence
 
 
 from pm.llm.config import Connection
-from pm.llm.workflow_sessions import serving_context
+from pm.llm.workflow_sessions import agent_context
 from pm.llm.prompt_encoding import TurnInput
 from pm.llm.contracts import ContextMeasurement
 from pm.llm.generation import GenerationSettings
@@ -39,17 +39,17 @@ async def measure_context(connection: Connection, messages: Sequence[TurnInput],
     if cancel.is_set():
         raise asyncio.CancelledError
     from pm.context_render.budget import ContextBudget
-    context, source = await serving_context(connection, cancel, live_test=live_test)
+    capacity = await agent_context(connection, cancel, live_test=live_test)
+    context = capacity.context_window
     output_tokens = settings.output_allowance(connection.completion_token_limit)
     input_ceiling = min(int(context * connection.context_input_fraction), context - output_tokens)
     budget = ContextBudget(context_window=context, input_fraction=connection.context_input_fraction)
     turns = measured_turns(messages)
     turns.extend(protocol_turns(settings))
     count = budget.estimate(turns)
-    return {"context_window": context, "context_source": source, "input_tokens": count,
-            "measurement": budget.measurement_label(turns),
-            "input_fraction": budget.input_fraction, "input_budget_tokens": input_ceiling,
-            "measurement_complete": True}
+    return ContextMeasurement(context_window=context, context_source=capacity.source, input_tokens=count,
+                              measurement=budget.measurement_label(turns), input_fraction=budget.input_fraction,
+                              input_budget_tokens=input_ceiling, measurement_complete=True)
 
 
 def estimate_tokens(model: str, messages: Sequence[TurnInput]) -> tuple[int, str]:

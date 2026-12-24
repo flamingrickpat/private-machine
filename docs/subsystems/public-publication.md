@@ -91,7 +91,7 @@ New input, a different partner or a new decision cycle allows the same words aga
 An explicit terminal-task reply can follow an interim answer because the completed outcome is new evidence.
 Generic recovery text alone does not grant that exception.
 
-Both main speech and [ordinary interaction](ordinary-interaction.md) capture the original partner input frontier.
+Main cognition captures the original partner input frontier for [ordinary exchanges](ordinary-interaction.md).
 New input from that partner supersedes the older draft without an application error.
 The refreshed selection retains still-unanswered input.
 Messages from another partner do not invalidate this exchange.

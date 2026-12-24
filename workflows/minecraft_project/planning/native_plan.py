@@ -126,7 +126,7 @@ def plan_session(context: RoleContext, store: TreeStore, payload: PlanningContex
     session_model = role_model(runtime)
     library = skill_library(LibraryId.PROJECT, gameplay=SkillCatalog.discover().entries,
                             memory_available=isinstance(runtime, PMWorkflowRuntime) and runtime.memory_context is not None)
-    render_settings = reserve_skill_context(session_model.render_settings(), library)
+    render_settings = reserve_skill_context(session_model.pm_coder_render_settings(), library)
     context_input = ProjectDecisionRenderInput("Minecraft native context",
         "Read these original task facts and technical operands.", (), context=selected_context, native=True)
     tools = NativePlanningTools(boundary, session_model, render_settings, context_input, sources)

@@ -45,15 +45,22 @@ The trace retains excluded IDs under `speech_only_excluded_ids`.
 Retrieval reserves eight of 24 slots for imported episodes and original user reports.
 This reserve prevents recent recall questions and generated answers from consuming the whole older-history pool.
 
-A reply that main cognition chose reads the workspace shards of its cycle ([shard context](context-planning.md#shard-context)).
-The reply addresses the partner of the action request: the user, or another entity such as a second companion.
-The prompt names the partner, and the transcript is the dialogue with that partner.
-The [context planner](context-planning.md) can add scoped memories to a runtime reply. A standalone Story situation can use the planner on its own.
-The canonical records remain complete.
-Current input IDs are excluded from that prior transcript.
-Only actual dialogue of the user or another agent appears as the current message ([`partner_stimuli`][workflows.public_speech.public_dialogue.PublicDialogue.partner_stimuli]). Private and system events keep their attribution.
-Both builders repeat original reports at the answer boundary after the voice context.
-The block includes each record's timestamp and the actual current clock.
+## What reaches the writer
+
+The host freezes the [shard context](context-planning.md#shard-context) and source revisions
+for review and publication. A standalone Story situation can use the [context planner](context-planning.md)
+on its own. In both paths the writer gets a smaller selection. The selection starts at
+`select_writer_context` in `workflows/public_speech/writer_context.py`.
+
+The writer gets the partner's recent words, the chosen speech purpose and a few shareable
+facts. It can use the relationship and current feeling for tone. It does not read the
+other plans, their arguments, full workspace shards, past private monologues or a running
+account of the companion's life. Space left in the window can stay empty.
+
+Only [attributed partner speech][workflows.public_speech.public_dialogue.PublicDialogue.partner_stimuli]
+supplies the current partner message. Its IDs stay out of the prior transcript.
+The writer can use relevant results and dated reports. The host retains the original
+records and timestamps for checks.
 Selected reports form a partial snapshot, rather than an exhaustive record of every event.
 That block preserves exact report text, actor attribution, timestamps, and uncertainty.
 Imported history carries an explicit historical flag, even when its record status is active.
@@ -63,23 +70,35 @@ Stable names, preferences, and plans remain usable until later evidence changes 
 For technical advice, missing object details or verified sources require an uncertainty statement or a question.
 The selected action cannot supply missing treatment evidence.
 
-The evidence holds the shard records or the planned lane records.
-Without either, it holds the stimuli, the startup events, and the disclosed private state.
-Current stimuli, known deception facts, and startup events always precede the shard or planned records.
-The revisions of planned records and of their sources guard the commit.
+## Personal questions
 
-Raw recent thoughts no longer become Story's `feelings` field.
-Accepted affect values supply that field.
-The selected workspace guides speech but does not grant raw thought disclosure.
+The chosen move can ask for self-expression. A relevant question can also bring
+the matching evidence into the reply.
+
+| Jesse asks | What the writer can use |
+| --- | --- |
+| What were you thinking about? | The permitted gist of the latest eligible thought before the question. An unfinished thought remains tentative. |
+| How do you feel? | Up to three leading accepted feelings. A missing feeling leaves room for uncertainty. |
+| How is Minecraft going? | Active work, dated progress, observations and verified task results. Images support visual claims only when supplied to the model. |
+| What can you do? | Configured abilities, known limits and the companion's orientation to its environment. |
+
+If the latest thought is withheld, the direction asks the speaker to keep it private.
+There is no search for a more convenient older thought. A gap in task history also
+leaves past progress open. A proposed activity alone cannot justify saying it started.
 
 ## Two generation paths
 
-Story is directed fiction. Every entity's public utterance goes into assistant history. The opening user turn gives a stable character frame. Later user turns supply the dated features, GWT and private direction. Read [Story speech](story-speech.md) for the role contract and retry example.
+Story puts each speaker's public words in the assistant role. The opening user turn
+establishes the character. Later user turns supply relevant dated evidence and private
+direction. Read [Story speech](story-speech.md) for the role contract and retry example.
 Earlier generated speech cannot independently establish its described event.
 
 Assistant preserves normal user, assistant, and tool messages.
 The action selection set does not offer it, so it answers direct requests and recovered task replies.
-Its derived context has a separate turn. The current partner message stays verbatim.
+The renderer adds a synthetic `get_history` call and result after the first available
+user message. This holds fitted historical facts. After the conversation,
+`get_gwt_content` supplies the chosen purpose and current evidence. These pairs
+organize context without executing tools. The partner's message stays verbatim.
 For task replies, [the frozen exchange][workflows.dialogue_assistant.host.task_reply_history] keeps the partner's speech before the original question.
 If the companion has already acknowledged that exact task, the acknowledgment follows the question in its original place.
 Later unrelated requests stay out. Assistant keeps a contiguous recent exchange without a keyword filter.
@@ -104,12 +123,16 @@ The prompts do not require a repeated disclaimer about the companion's nature.
 
 ## Complete prompt fitting
 
-Generation and review use the serving-window input budget.
-Optional retrieval and older dialogue use the shared 40% recency, 40% salience, and 20% randomness ranking.
-The current message, newest four dialogue lines, required purpose, and mandatory evidence remain intact.
-The review retains every evidence record supplied to the generated reply, including its supplied source support.
-Correction requests can displace optional conversation history; they do not erase the review's factual evidence.
-Original dialogue and full source records remain in the Ghost.
+Generation and review each fit the complete request within the [agent window](llm-context.md).
+Optional dialogue gets a 1,600-token allowance. Supplemental memory gets 300 tokens.
+These limits apply to the optional material. Current input, required facts, tool results,
+images and instructions have their own cost. A request can therefore exceed 1,900 tokens.
+
+Ordinary exchanges favor recent speech and at most one relevant extra memory. A detailed
+request can admit more if space allows. The writer can rely on the selected facts alone.
+Review fits the draft and supporting evidence independently. It can check the original
+frozen sources even when the writer saw only a small selection. Original dialogue and
+full records remain in the Ghost.
 
 ## Domain capabilities and private ontology
 
@@ -129,7 +152,7 @@ The [visual instruction](multimodal-records.md#story-and-assistant-allowances) f
 Implemented emotion names come from `StateEmotions`.
 [The private ontology](private-ontology.md) writes durable terms and bindings for those implemented states.
 The host observes the ontology before it freezes the public context.
-Accepted values and the active ontology terms and bindings accompany the prompt.
+The frozen context retains accepted values and the active ontology terms and bindings.
 The host retains at most 24 ontology records in this context.
 An imported term cannot establish a new sensory mechanism.
 Metaphor and compound emotion descriptions remain permitted with clear attribution.

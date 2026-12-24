@@ -4,10 +4,12 @@
 
 The context planner selects memory records for public replies within a lane allowance.
 It divides the budget into lanes: verbatim dialogue, focus, earlier times, facts, and narratives.
-A runtime reply retains the deciding cycle's workspace shards as its core context.
-With a configured encoder, it adds memory from the planner and merges older speech in recorded time order.
+A runtime reply starts with the deciding cycle's workspace shards. With a configured
+encoder the host can add memory and merge older speech in recorded time order.
 A standalone Story situation uses the planner without a deciding cycle's shards.
-The complete Story prompt receives a separate [capacity check and selection](story-speech.md#context-capacity).
+This supplies candidate evidence. The [writer selection](public-dialogue.md#what-reaches-the-writer)
+then narrows it to the conversation and chosen purpose. The final prompt gets its own
+[capacity check](story-speech.md#context-capacity).
 
 Parent: [public dialogue](public-dialogue.md).
 Related: [Story speech](story-speech.md) and [codelets and attention](codelets.md).
@@ -40,8 +42,8 @@ The v2 planner keeps the lane design and adds the workspace focus.
 | Part | Source | Goes to |
 | --- | --- | --- |
 | Transcript | The partner's refreshed public exchange, excluding current inputs | Spoken history in Story and Assistant |
-| Private thoughts | The companion's accepted inner and inquiry operations in the [request window](workspace.md#what-a-request-can-see) | Private direction for both writers |
-| Shard story | Dated items and native lines with sources already shown elsewhere removed | Writer context |
+| Private thoughts | Accepted inner and inquiry operations in the [request window](workspace.md#what-a-request-can-see) | Possible source for a permitted pre-question gist |
+| Shard story | Dated items and native lines with duplicate sources removed | Frozen context for the host |
 | Evidence | Selected source IDs and revisions | Publication guard. The claim reviewer sees the fitted spoken conversation and its own factual evidence. |
 
 Runtime planning excludes current stimuli and shard transcript IDs from the retrieval lanes.
@@ -53,9 +55,9 @@ The shared model HTTP boundary retries transient transport failures.
 [`capture_reply_window`][workflows.public_speech.shard_context.capture_reply_window] reads the window at reply preparation, even with an older Story frame.
 The current private window has its own age and budget, independent of the oldest spoken line.
 The older self-tail transcript path still has a separate `DIALOGUE_THOUGHT_LIMIT`. Additional recall cannot turn a rejected alternative into a recent thought.
-The writer sees the thought's words and its sharing choice together. A candid thought retains its chosen summary.
-A withheld thought is marked as something the companion wants to keep private. An unfinished inquiry remains tentative.
-Neither establishes what happened in the world. The label guides generation and cannot guarantee secrecy.
+The writer can use the permitted summary of the latest eligible thought before a question.
+A withheld thought keeps its subject private. An unfinished inquiry remains tentative.
+Neither establishes what happened in the world.
 
 ### Empty history records
 
@@ -89,8 +91,8 @@ Prompts, rejected outputs, repaired outputs, public contexts, reports, and trans
 These checks establish execution boundaries. They supply no human quality rating or full-application acceptance.
 
 The shards already have token budgets (`WORKSPACE_SHARD_TOKENS`, `WORKSPACE_TAIL_TOKENS`) and content requirements.
-So the reply reads the same conscious content as the decision, and no record is retrieved again.
-The current stimuli are not in any tail. The prompt shows them as the current line.
+The host retains that evidence without sending the entire shard to the writer.
+Current stimuli stay outside the tail. Only partner speech becomes the current line.
 
 ## The focus of a standalone plan
 
@@ -129,15 +131,18 @@ Further rules:
 The plan file defaults to 9,000 lane tokens. The runtime supplies its model-derived allowance instead.
 Final Story selection separately fits the complete generation and review prompts.
 
-| Lane | Share | Content | Goes to |
-| --- | --- | --- | --- |
-| `dialogue` | 30% | Dialogue, thoughts, and inner monologue, newest first | Speech in assistant turns; private thoughts in user artifacts |
-| `focus` | 5% | Records that the workspace points at | User artifacts |
-| `history` | 40% | Temporal summaries and raw features older than the dialogue window | User artifacts |
-| `facts` | 8% | Facts, preferences, traits, relationships, capabilities, locations, and resources | User artifacts |
-| `inner` | 5% | Beliefs and goals | User artifacts |
-| `rules` | 4% | Causal patterns, rules, hazards, procedures, and event outcomes | User artifacts |
-| `narratives` | 8% | The latest narrative of each kind and person | User artifacts |
+The shares describe retrieval. A record can remain in the frozen plan without appearing
+in a generation prompt.
+
+| Lane | Share | Candidate records |
+| --- | --- | --- |
+| `dialogue` | 30% | Dialogue, thoughts and inner monologue, newest first |
+| `focus` | 5% | Records that the workspace points at |
+| `history` | 40% | Temporal summaries and raw features older than the dialogue window |
+| `facts` | 8% | Facts, preferences, traits, relationships, capabilities, locations and resources |
+| `inner` | 5% | Beliefs and goals |
+| `rules` | 4% | Causal patterns, rules, hazards, procedures and event outcomes |
+| `narratives` | 8% | The latest narrative of each kind and person |
 
 ## Embeddings
 

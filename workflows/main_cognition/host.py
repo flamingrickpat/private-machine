@@ -117,7 +117,7 @@ from pm.constants import (
 from pm.llm.stage_model import LazyStageModel
 from pm.host.mcp_listeners import McpServerDescriptor
 from workflows.main_cognition.retrieval_query import QueryRewrite, QueryRewriter
-from pm.llm.concurrency import InferenceRole, inference_role
+from pm.llm.concurrency import InferenceAdmission, InferenceRole, inference_role
 from pm.memory.dependencies import SourceDependency, capture_source
 from pm.llm.http_client import ModelError
 from pm.llm.prompt_encoding import TurnInput
@@ -253,6 +253,42 @@ def dialogue_partner(feature: Feature, entity_ids: dict[str, int], user_entity_i
     return speaker or None
 
 
+def reconsidered_conversation(view: Snapshot, conversation: ConversationContext,
+                              sources: list[RecordBase]) -> ConversationContext:
+    """Offer an unsent reply's recent turns without appraising the input twice.
+
+    A quick follow-up can overtake a turn that triage did not turn into a
+    durable question. Only the deferred speech's own targets qualify. Leave
+    tracked questions to the conversation projection so that withdrawing one
+    cannot bring it back through its old action.
+    """
+    if conversation.quiet_source_id is not None:
+        return conversation
+    pending: set[int] = set()
+    for source in sources:
+        if "entity_action_reconsideration" not in source.metadata:
+            continue
+        prior = EntityActionMetadata.model_validate(source.metadata).entity_action_reconsideration.request
+        if (prior.action_origin != "main" or prior.conversation_frontier is None
+                or prior.partner_entity_id != conversation.partner_entity_id
+                or conversation.scope not in prior.conversation_frontier.scopes):
+            continue
+        targets = {item.knoxel_id for item in prior.stimuli if item.kind == "user.input"}
+        if prior.answer_ids is not None:
+            targets = set(prior.answer_ids)
+        for shard in prior.shards:
+            previous = shard.shard.conversation
+            if previous is not None:
+                targets.difference_update(previous.matters)
+        pending.update(targets)
+    if not pending:
+        return conversation
+    carried = tuple(key for key in conversation.recent_dialogue_ids
+                    if key in pending and key not in conversation.matters
+                    and view.get(key).metadata.get("exchange_status") == "pending")
+    return conversation.model_copy(update={"reconsidered_turn_ids": carried})  # pm-lint: allow PM005 -- immutable exchange
+
+
 def seconds_since_user_input(ghost: MemoryStore, exclude_ids: Iterable[int]) -> float | None:
     """Return seconds since the newest earlier user message, or None.
 
@@ -304,7 +340,7 @@ class MainCogLoop(CognitiveWorkflow):
 
     ghost: MemoryStore
     WORKFLOW_NAME = "main_cognition"
-    inference_admission = None
+    inference_admission: InferenceAdmission | None = None
     DATA_TOPICS = frozenset({
         "user.input", "thought.created", "task.telemetry", "workflow.question", "workflow.event",
         "system.lifecycle",
@@ -826,8 +862,9 @@ class MainCogLoop(CognitiveWorkflow):
         conversations: list[ConversationContext] = []
         for partner_id, partner_scopes in sorted(guidance_scopes.items()):
             if len(partner_scopes) == 1:
-                conversations.append(conversation_context(memory_view, partner_entity_id=partner_id,
-                    scope=partner_scopes[0], audience=conversation_audience))
+                conversation = conversation_context(memory_view, partner_entity_id=partner_id,
+                    scope=partner_scopes[0], audience=conversation_audience)
+                conversations.append(reconsidered_conversation(memory_view, conversation, sources))
         dialogue = candidates.dialogue
         # Older cycles or an explicit recall can bring in a rejected branch
         # independently of the current native tail. Apply the same boundary
@@ -860,6 +897,7 @@ class MainCogLoop(CognitiveWorkflow):
         workspace_ids = ([*previous.workspace.item_ids(), *previous.workspace.tail_ids()]
                          if previous is not None else [])
         extra = [*window.source_ids, *narrative_ids, *workspace_ids, *(key for stream in streams for key in stream.record_ids),
+                 *(key for context in conversations for key in context.reconsidered_turn_ids),
                  *(int(item.id) for item in active_intentions(memory_view)[:8]),
                  *(item.record_id for item in open_expectations)]
         if world is not None:
@@ -1489,7 +1527,7 @@ class MainCogLoop(CognitiveWorkflow):
                     "group": dispatch.group.model_dump(mode="json"),
                     "decision": dispatch.content,
                     "original_text": original_action,
-                    "self_origin": not user_stimuli.intersection(dispatch.stimulus_ids),
+                    "self_origin": dispatch.independent_activity or not user_stimuli.intersection(dispatch.stimulus_ids),
                     "regulation": work.affect.regulation,
                     "memory_evidence": memory_evidence,
                     "memory_trace": memory_trace.model_dump(mode="json"),
@@ -1835,7 +1873,7 @@ class MainCogLoop(CognitiveWorkflow):
         return None
 
     def _stale_conversation_direction(self, request: ActionRequest) -> str | None:
-        """Find partner dialogue that arrived after this cycle's frozen view.
+        """Find partner dialogue that overtook this cycle's claimed inputs.
 
         A newly committed utterance already owns its conversational move even
         while publication is pending. It must not be duplicated by an older
@@ -1856,6 +1894,17 @@ class MainCogLoop(CognitiveWorkflow):
             frontier.validate_current(current)
         except PartnerFrontierChanged as error:
             return str(error)
+        # A second message can commit while this batch waits for triage,
+        # before the snapshot opens. It then appears in the frozen history
+        # even though its own main cycle is still queued. Let that cycle
+        # reconsider the unsent reply together with the new message.
+        latest_id = frontier.latest_partner_input_id
+        claimed_inputs = [item.knoxel_id for item in request.stimuli if item.source == "user_input"]
+        if latest_id is not None and claimed_inputs and latest_id not in self._stimulus_ids:
+            claimed_id = frozen.latest_committed(claimed_inputs)
+            if (frozen.commit_order(latest_id) > frozen.commit_order(claimed_id)
+                    and current.get(latest_id).metadata.get("exchange_status") == "pending"):
+                return f"Partner input {latest_id} arrived after admission of input {claimed_id}."
         companion_name = self.ghost.get_companion_name()
         user_id = self.ghost.get_entity_id(self.ghost.get_user_name())
         for record in current.all_knoxels.values():

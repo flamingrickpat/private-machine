@@ -47,7 +47,6 @@ launcher's model file when reusing an older installation.
 ## Response validation
 
 Structured generation and its output repairs share the same sample count. A valid answer ends the decision immediately.
-After exhaustion, ordinary interaction can retain a usable decision and choose a sample from the most frequent executable route.
 Triage can keep attributable categories without authorizing an operation. Flexible Minecraft plan review can release a structurally valid plan.
 The worker still needs evidence of the result before it reports success.
 

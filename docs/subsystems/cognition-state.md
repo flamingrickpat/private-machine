@@ -82,8 +82,11 @@ The request builder reads only active goals.
 
 **Implemented (B07).** A person who takes stock looks back at what they did since they last took stock, whether it arrived, and what they were trying to do then.
 Each main cycle builds that view as a read-only [`IntervalReview`][workflows.main_cognition.interval_review.IntervalReview] from its frozen request view ([`build_interval_review`][workflows.main_cognition.interval_review.build_interval_review]).
-It lists every action committed since the last accepted review: who chose it (main cognition, the fast path, or a task reply), its utterance and delivery status (the shared [`recent_move`][workflows.public_speech.situational_guidance.recent_move] projection), the exact intention versions that held when it was chosen, how each of those goals stands now, and the expectations it opened.
-It also lists every ordinary exchange in which the fast path set accepted guidance aside, with its reason.
+It lists each committed action, the producer, the utterance and its delivery status
+through the shared [recent move][workflows.public_speech.situational_guidance.recent_move]
+projection. It includes the intention versions that held at selection, how those goals
+stand now and the expectations the action opened. Historical runs can include
+fast-path exchanges that set accepted guidance aside and the reasons for doing so.
 The appraise and goals prompts render it ([`render_interval_review`][workflows.main_cognition.interval_review.render_interval_review]) with three rules: an asked question is not an answer, a sent request is not a finished task, and something good after a move does not prove the move caused it.
 
 ```mermaid

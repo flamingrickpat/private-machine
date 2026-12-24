@@ -31,21 +31,34 @@ class ModelSession:
         return self.model.connection.io.validation_attempts
 
     def render_settings(self, *, max_tokens: int | None = None) -> RenderSettings:
-        from pm.llm.workflow_sessions import serving_context
+        """Fit ordinary model calls inside the PM agent ceiling, including reserved output."""
+        from pm.llm.workflow_sessions import agent_context
         connection = self.model.connection
         output_tokens = max_tokens if max_tokens is not None else connection.completion_token_limit
         if output_tokens is None:
             raise ValueError("Prompt rendering requires an explicit output token allowance.")
         if self._settings is None or self._settings_epoch != self.model.owner.load_epoch:
-            self._settings_epoch = self.model.owner.load_epoch
-            context_window, _source = asyncio.run(serving_context(
+            epoch = self.model.owner.load_epoch
+            capacity = asyncio.run(agent_context(
                 connection, self.cancel if self.cancel is not None else Event(), live_test=self.model.live_test))
-            self._settings = RenderSettings(context_window=context_window,
+            self._settings = RenderSettings(context_window=capacity.context_window,
                 input_fraction=connection.context_input_fraction, reserved_output_tokens=output_tokens)
+            self._settings_epoch = epoch
         return RenderSettings(context_window=self._settings.context_window, input_fraction=self._settings.input_fraction,
             reserved_output_tokens=output_tokens, protocol_tokens=self._settings.protocol_tokens,
             correction_tokens=self._settings.correction_tokens,
             estimate_factor=self._settings.estimate_factor)
+
+    def pm_coder_render_settings(self) -> RenderSettings:
+        """Use the full per-slot window for the initial task and tools of a native pm-coder session."""
+        from pm.llm.workflow_sessions import serving_context
+        connection = self.model.connection
+        window, _source = asyncio.run(serving_context(
+            connection, self.cancel if self.cancel is not None else Event(), live_test=self.model.live_test))
+        if connection.completion_token_limit is None:
+            raise ValueError("A pm-coder launch requires an explicit output token allowance.")
+        return RenderSettings(context_window=window, input_fraction=connection.context_input_fraction,
+                              reserved_output_tokens=connection.completion_token_limit)
 
     def renderer_settings_for(self, generation: GenerationSettings) -> RenderSettings:
         from pm.llm.protocol_context import reserve_protocol

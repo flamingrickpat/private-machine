@@ -358,12 +358,19 @@ def capture_triage(request: InputTriageRequest, projection: str | None = None) -
                 "relevance from 0 to 1, one sentence of reasoning, evidence_ids, body_operation, and workflow_task. "
                 "For knoxel_id and evidence_ids copy integer reference numbers shown on the corresponding sources. "
                 "Use [] for absent evidence. Leave unrequested actions null."]
+    has_body_grant = request.body_target is not None or request.allow_idle_status or request.pending_report_id is not None
+    if not request.direct_workflows and not has_body_grant:
+        response.append(
+            "Main cognition considers every message and chooses all replies and work. "
+            "Set body_operation and workflow_task to null. Describe concrete requests in input_kind and reasoning. "
+            "Choose a shared codelet budget for the most demanding event. Use one or two for background noise, "
+            "the ordinary default for a simple exchange and more for uncertainty, commitments or conflicting aims.")
+    elif not has_body_grant:
+        response.append("Set body_operation to null. Body controls are unavailable to triage.")
+    elif not request.direct_workflows:
+        response.append("Set workflow_task to null. Worker dispatch is unavailable to triage.")
     if refined:
         response[0] = "Classification\n" + response[0]
-        if request.body_target is None and not request.allow_idle_status and request.pending_report_id is None:
-            response.append("Body control: no active body run. Set body_operation to null.")
-        if not request.direct_workflows:
-            response.append("Workflow dispatch: no workers available for this input. Set workflow_task to null.")
     if request.allow_idle_status:
         response.append(
             "Minecraft is connected with no active run. Set body_operation to status for a direct request for "

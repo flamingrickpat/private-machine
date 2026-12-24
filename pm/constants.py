@@ -79,7 +79,7 @@ ATTENTION_WINNERS_BROAD = 3  # Structures per shard that can win at a broad aper
 
 # Codelets and decisions.
 CODELET_OUTPUT_VARIANTS = 1  # Number of output variants that each codelet returns.
-DECISION_VARIANTS = 1  # Number of decision variants for each stimulus group.
+DECISION_VARIANTS = 3  # Maximum alternatives for a group. StimulusGroup.option_count sets the live budget.
 CODELET_BASE_ACTIVATION = 0.5  # Initial base-level activation of a codelet.
 PATHWAY_SKIP_DECAY = 0.5  # Pathway strength factor for each unregistered codelet that a chain skips.
 PATHWAY_BOOST_SCALE = 0.25  # Stored activation that a pathway step of strength 1.0 adds. Old strengths are 1.4 to 1.9.
@@ -265,6 +265,10 @@ TOOL_CALL_TURN_LIMIT = 8  # Newest complete GWT turns, up to the source cycle, t
 TOOL_DISCOVERY_SECONDS = 5.0  # Deadline of one MCP tool listing for the route prompt, in seconds (as the Minecraft discovery).
 MINECRAFT_REQUEST_SECONDS = 660  # Default deadline of one Minecraft body MCP request, in seconds. A long mining or building command needs room.
 TOOL_DISCOVERY_RETRY_SECONDS = 60.0  # A server that did not answer is asked again after this many seconds, so a down server does not delay every cycle.
+
+# Ordinary PM chat calls, including the response and tool or schema overhead.
+# Native pm-coder sessions and embeddings retain their configured serving windows.
+AGENT_CONTEXT_WINDOW_TOKENS = 65_536
 
 # Images in records (pm.records.media, pm.llm.multimodal, pm.memory.media_alt).
 MEDIA_MAX_IMAGE_BYTES = 8 * 1024 * 1024  # Largest decoded image that a record accepts, in bytes.

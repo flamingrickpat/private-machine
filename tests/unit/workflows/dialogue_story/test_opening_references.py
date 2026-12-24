@@ -10,6 +10,7 @@ from pm.memory.bash_view import MemoryBashTarget
 from pm.memory.evidence import EvidenceItem
 from pm.memory.store import MemoryStore
 from pm.records.cycle_state import CycleState, PersonaConfig
+from pm.records.cycle_records import ActionPlan, SelfExpression
 from pm.records.global_workspace import GwtTurnRecord
 from pm.records.mental_state import FullMentalState
 from pm.records.workspace import ShardKey, WorkspaceItem, WorkspaceShard
@@ -70,7 +71,7 @@ class OpeningReferenceTests(unittest.TestCase):
         self.assertIn(f'Lark to Rill: "{latest.content}"', speech)
         self.assertNotIn(private.content, speech)
 
-    def test_fast_writer_keeps_the_old_frame_and_current_private_thoughts_separate(self) -> None:
+    def test_speaker_sees_only_the_latest_pre_question_disclosure_boundary(self) -> None:
         store = MemoryStore(PersonaConfig(companion_name="Rill", user_name="Ari"))
         store.store_knoxel(Entity(content="Rill", aliases=[], entity_class=EntityClass.Self))
         partner = store.store_knoxel(Entity(content="Ari", aliases=[], entity_class=EntityClass.Human))
@@ -116,16 +117,45 @@ class OpeningReferenceTests(unittest.TestCase):
         self.assertNotIn(secret.content, captured.guidance.shard_story)
         settings = RenderSettings(context_window=32000, input_fraction=0.8, reserved_output_tokens=4096)
         fitted = render_story(StoryRenderInput(captured, load_prompts()), settings)
-        self.assertIn("compact Story workspace", fitted.selected_groups)
         self.assertNotIn(old.id, fitted.visible_source_ids)
-        self.assertIn(latest.id, fitted.visible_source_ids)
-        self.assertEqual(fitted.raw_text.count(latest.content), 1)
-        self.assertEqual(fitted.raw_text.count(secret.content), 1)
+        self.assertNotIn(latest.id, fitted.visible_source_ids)
+        self.assertNotIn(latest.content, fitted.raw_text)
+        self.assertNotIn(secret.content, fitted.raw_text)
         self.assertEqual(fitted.raw_text.count(before.content), 1)
-        self.assertIn("would not want to say it out loud", fitted.turns[-1].content.text)
-        self.assertIn("Decorating our boat with flowers.", fitted.turns[-1].content.text)
-        self.assertTrue({candid.id, secret.id, before.id, current.id}.issubset(fitted.visible_source_ids))
+        self.assertIn("Keep the thought private", fitted.turns[-1].content.text)
+        self.assertNotIn("Decorating our boat with flowers.", fitted.raw_text)
+        self.assertNotIn(candid.content, fitted.raw_text)
+        self.assertNotIn(candid.id, fitted.visible_source_ids)
+        self.assertTrue({secret.id, before.id, current.id}.issubset(fitted.visible_source_ids))
         speech = "\n".join(turn.content.text for turn in fitted.turns if turn.role == Role.Assistant)
         self.assertNotIn(secret.content, speech)
         self.assertNotIn(candid.content, speech)
         self.assertEqual([turn.knoxel_id for turn in review_conversation(captured)], [before.id, current.id])
+
+        # A later thought cannot replace the one the speaker was having before the question.
+        original_window = captured.public_context.shard_window
+        assert original_window is not None
+        early, late = original_window.thoughts
+        late = late.model_copy(update={"record_id": current.id + 1})  # pm-lint: allow PM005 -- immutable thought
+        revised = original_window.model_copy(update={"thoughts": (early, late)})  # pm-lint: allow PM005 -- immutable window
+        captured.public_context.shard_window = revised
+        candid_answer = render_story(StoryRenderInput(captured, load_prompts()), settings)
+        self.assertIn("Decorating our boat with flowers.", candid_answer.raw_text)
+        self.assertNotIn(candid.content, candid_answer.raw_text)
+        self.assertNotIn(secret.content, candid_answer.raw_text)
+        self.assertIn(candid.id, candid_answer.visible_source_ids)
+
+        # A private thought cannot hijack a different communicative purpose.
+        captured.current_user_message = "What would you call the boat?"
+        captured.public_context.shard_window = original_window
+        captured.public_context.action_plan = ActionPlan(
+            situation="Private situation", action="Choose a name.", intended_effect="Secret rationale",
+            evidence_ids=(current.id,), speech_purpose="Name the boat.", why_now="Private argument",
+            objection="Private objection", self_expression=(SelfExpression.THOUGHT,),
+            parallel_activity="An independent plan to get flowers.")
+        name = render_story(StoryRenderInput(captured, load_prompts()), settings)
+        self.assertIn("Name the boat.", name.raw_text)
+        self.assertIn("Independent work is only proposed.", name.raw_text)
+        for excluded in ("Private situation", "Secret rationale", "Private argument", "Private objection",
+                         "An independent plan to get flowers.", secret.content, "Keep the thought private"):
+            self.assertNotIn(excluded, name.raw_text)

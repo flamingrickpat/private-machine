@@ -18,6 +18,6 @@ steps:
       Output: Jo plans to accept the offer.
       Example: "Wait for the cart to stop, then leave two bags by gate 4 and don't touch the others."
       Output: Jo plans to wait for the cart to stop, then place only two bags by gate 4.
-      For a draft reply, include each distinct purpose: what to acknowledge, promise, report and ask.
-      Retain the report's concrete facts and numbers. Attribute them to the intended speaker.
-      Express all purposes as one intent note. No commentary.
+      For a reply, preserve the selected conversational aim and the facts needed to carry it out.
+      Keep explicit requests and constraints. Leave incidental topics and possible follow-ups out.
+      Omit dialogue, quotations of private thoughts and examples of wording. No commentary.

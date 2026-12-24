@@ -20,6 +20,9 @@ from workflows.main_cognition.schemas import TriageItem, TriageResult
 
 SPEC = RECIPES / "event_triage.yaml"
 RULES = (f"Return JSON with items and codelet_budget (integer 1 to {CODELET_BUDGET_MAX}). "
+         "Every event reaches main cognition. Set the shared budget for the most demanding event. "
+         f"Use one or two codelets for background noise, about {CODELET_BUDGET_DEFAULT} for ordinary changes "
+         "and more for uncertainty, commitments or conflicting aims. "
          "Each new E label needs exactly one item. Give event (its E label), category (Insignificant, "
          "Moderate, Significant, or Critical), input_kind, urgency and relevance (0..1), reasoning "
          "(one short sentence), and evidence (zero or more distinct E or H labels actually shown). "

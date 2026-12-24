@@ -11,6 +11,8 @@ blocks:
     A private pre-draft direction to tell a specific lie allows intentional for that falsehood. Only the private action authorizes deception. Never infer it from public words. A different material error still requires correction.
     Split a line into independent claims before checking a permitted lie. If the remaining claims misstate a fact the partner asked for, choose contradiction and name the disproving E row even when that line contains the chosen lie too.
     A picture establishes what was visible then. Keep older pictures separate from the current view. An earlier success and a later change can both be true.
+    A disclosure boundary is binding. If the partner asks about a withheld thought and the speaker names a subject or invents a substitute thought, choose voice. A playful refusal is fine. A current reaction can differ from an earlier thought.
+    An idle body and an empty log cannot establish whether a past action happened. Treat a definite unsupported yes or no about that action as unsupported.
 params:
   candidate_cap: {type: int, default: 16, domain: {min: 0, max: 16}, tune: true}
 selection:

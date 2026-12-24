@@ -34,7 +34,7 @@ I use it on Windows. A character can keep a history across sessions. I'm still t
 | Component | Requirements |
 | --- | --- |
 | PM | Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.13 or newer. Run `uv sync --locked` to install PM's pinned dependencies. |
-| Chat | **Qwen4** by default. An OpenAI-compatible `/v1/chat/completions` endpoint with **128K context per slot**, image input, reasoning, structured output and tool calls. **Four concurrent slots preferred**. |
+| Chat | **Qwen4** by default. An OpenAI-compatible `/v1/chat/completions` endpoint with **128K context per slot**, image input, reasoning, structured output and tool calls. **Four concurrent slots preferred**. Ordinary PM agents use [at most 65,536 tokens per request](docs/subsystems/llm-context.md) including output. Native pm-coder sessions retain the configured window. |
 | Embeddings | **PPLX Embed v2 Context 0.6B** by default. `/v1/embeddings` must handle **32K input tokens and images** and return 1,024 dimensions for this setup. |
 | Optional Minecraft body | Minecraft Java 1.19.4, Fabric, Java 17+, Node.js 20+, RCON and [pm-minecraft](https://github.com/flamingrickpat/pm-minecraft). [Server setup](docs/workflows/simulation-minecraft-server.md) |
 
@@ -118,22 +118,31 @@ PM's cycle draws on LIDA's progression from understanding a situation to selecti
 
 Imagine a Socrates persona that promised to keep asking questions during a game of Minecraft. Then you write, "We need shelter before dark. Help me find wood, and hold the questions for now."
 
-1. **Intake and triage decide what needs attention.** PM records the source of each event and groups related events. A message from you, a game observation, and a private thought can all contribute. Triage checks whether ordinary interaction can proceed or whether the character needs to reconsider its current direction. [Input significance](docs/subsystems/ordinary-interaction.md)
+1. **Intake and triage set the effort for each cycle.** PM records the source of each event and groups related events. A message from you, a game observation and a private thought can all contribute. Each group reaches main cognition. Triage guides how many codelets run and how many moves the character considers. [Input significance](docs/subsystems/ordinary-interaction.md)
 2. **Appraisal asks what the event means to this character.** The cycle checks open expectations against new evidence and updates emotional and relationship state. A sudden change of plan can create surprise or urgency. The personality stays recognizable while the situation changes how the character responds. [Cognitive pipeline](docs/subsystems/cognition.md) · [Main cognition source](workflows/main_cognition/host.py)
 3. **Retrieval and codelets bring relevant material into consideration.** Memory can supply the earlier promise to ask questions. One codelet might surface a shift in tone. Another might offer an analogy. These findings have sources and can disagree. [Experienced memory](docs/subsystems/experienced-memory.md) · [Codelets](docs/subsystems/codelets.md)
 4. **Attention builds a small picture of the current situation.** The cycle groups related findings and selects what fits in the global workspace. It keeps sections for the self, other people, and workflows. The request for shelter and the earlier promise can both matter. The cycle also saves a record of how the situation seems to the character. [Workspace](docs/subsystems/workspace.md)
 5. **Goals and action selection turn that picture into a choice.** Socrates can defer the questions, keep the broader intention to help, and choose to look for wood. Routing selects a workflow that can act on that choice. The cycle can also record what it expects the action to achieve. A later failure gives it something specific to revisit. [Decisions, routing, and expectations](docs/subsystems/decisions-and-routing.md)
-6. **Commit, act, and check the result.** The runtime saves accepted state before releasing the action. A Minecraft worker can report what it observed, what it tried, and what remains blocked. A speech workflow uses the evidence to reply in character. Those results become new inputs to the loop. [Public speech](docs/subsystems/public-publication.md)
+6. **Commit, act, and check the result.** The runtime saves accepted state before releasing the action. A Minecraft worker can gather wood while the companion replies. The [writer](docs/subsystems/public-dialogue.md) sees recent speech, the chosen purpose and supporting facts. It can say what Socrates intends to do. A claim that he has wood needs evidence from the game. [Public speech](docs/subsystems/public-publication.md)
 
 If Socrates gives a bad reply, you can check whether PM retrieved the promise, dropped the urgent request during attention, chose the wrong workflow, or received a failed run receipt.
 
 ### Between messages
 
-[![Cognition loops diagram. A timer can start a private inquiry while input triage, ordinary interaction, and main cognition process conversation and world events. A private finding or tool result can feed a later cycle.](docs/assets/readme/cognition-loops.png)](docs/assets/readme/cognition-loops.png)
+```mermaid
+flowchart LR
+    A["Conversation and world events"] --> B["Triage"]
+    B --> C["Main cognition"]
+    D["Private inquiry"] -->|Finding| C
+    C --> E["Accepted choices"]
+    E --> F["Write and review speech"]
+    E --> G["Minecraft and tool workflows"]
+    G -->|Evidence| A
+```
 
 PM takes inspiration from MIDCA's distinction between acting in the world and reflecting on one's own work. Its private thought loop can revisit a memory, compare explanations, or propose a new focus. A timer gives the loop a chance to nominate a question. Attention decides whether to investigate, defer, or dismiss it. A finding can give later decisions something to consider. [MIDCA architecture](https://drum.lib.umd.edu/items/7ed71b26-3a9e-4705-a038-eb18671bed41) · [Private thought](docs/subsystems/private-loop.md) · [Private loop source](workflows/inner_thought/host.py)
 
-Ordinary conversation can use the latest accepted guidance while deeper cognition is still working. Critical input can require a new decision before the companion speaks. [Ordinary interaction](docs/subsystems/ordinary-interaction.md)
+Ordinary conversation goes through main cognition while private thought and independent work can continue in parallel. Critical input can require a new decision before the companion speaks. [Ordinary interaction](docs/subsystems/ordinary-interaction.md)
 
 ### When the character has a body
 

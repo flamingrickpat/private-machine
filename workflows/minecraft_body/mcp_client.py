@@ -79,7 +79,7 @@ def _extract_images(content: list[ContentBlock]) -> list[MinecraftImageWire]:
     images: list[MinecraftImageWire] = []
     for block in content:
         if isinstance(block, ImageContent):
-            images.append(MinecraftImageWire(media_type=block.mimeType, base64=block.data))
+            images.append(MinecraftImageWire(media_type=block.mime_type, base64=block.data))
     return images
 
 
@@ -144,8 +144,10 @@ class MinecraftTransport:
                         if str(error).endswith("Stale Minecraft body epoch."):
                             raise BodyLeaseLost(f"Minecraft rejected the lease during {name}: {error}") from error
                     raise
+                # FastMCP can decode data into a generated result class. The
+                # structured wire payload is the JSON object the body consumes.
                 data = TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_python(
-                    result.data if result.data is not None else result.structured_content)
+                    result.structured_content if result.structured_content is not None else result.data)
                 observed_at = datetime.now(UTC)
                 with self.read_lock:
                     prior = self.latest
@@ -257,9 +259,11 @@ class MinecraftTransport:
         return asyncio.run(self.list_tools_async())
 
     async def tool_schemas_async(self) -> tuple[MinecraftActionTool, ...]:
+        # MCP advertises an open JSON Schema for each tool at this wire boundary.
+        schema: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])  # pm-lint: allow PM004 -- MCP JSON Schema
         async with _client(self.settings.endpoint, headers=self.headers, timeout=self.settings.request_timeout_seconds) as client:
             return tuple(MinecraftActionTool(name=tool.name, description=tool.description,
-                parameters=TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue]).validate_python(tool.inputSchema))
+                parameters=schema.validate_python(tool.input_schema))
                 for tool in await client.list_tools() if not tool.name.startswith("minecraft_body_")
                 and tool.name not in {"minecraft_connect", "minecraft_disconnect", "minecraft_execute_typescript", "minecraft_suicide"})
 
