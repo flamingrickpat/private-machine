@@ -132,6 +132,15 @@ class ExpectationDraft(BaseModel):
     supersedes_ids: list[int] = Field(default_factory=list[int])
 
 
+class LimitReview(BaseModel):
+    """Private approval frontier for one action. No partner wording crosses the handoff."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    partner_entity_id: int = Field(gt=0)
+    scopes: tuple[RecordScope, ...] = Field(min_length=1)
+    source_ids: tuple[int, ...] = Field(default=(), description="Limit sources in the checked conversation.")
+
+
 class ActionDispatch(BaseModel):
     """Typed application dispatch record (plan: workflows.md, action dispatch).
 
@@ -158,6 +167,7 @@ class ActionDispatch(BaseModel):
     workflow_name: str = ""
     action_type: str = "Reply"
     independent_activity: bool = False
+    limit_review: LimitReview | None = None
     content: str = ""
     plan: ActionPlan | None = None
     arguments: ActionArguments = Field(default_factory=ActionArguments)
@@ -245,6 +255,7 @@ class ActionRequest(BaseModel):
     task_receipt: TaskReceipt | None = None
     recovery_outcome: str = ""
     action_origin: ActionOrigin = "main"
+    limit_review: LimitReview | None = None
     workflow_deferred: bool = False
     deferred_action: str = Field(default="", exclude_if=not_,
         description="Proposed work left to main cognition. Only the conversational reply was dispatched.")
@@ -1235,17 +1246,17 @@ class RouteAnswer(RouteChoice):
         if self.action_type == "Reply" and self.workflow_name not in DIALOGUE_WORKFLOWS:
             raise ValueError("A spoken reply requires a dialogue workflow.")
         if self.action_type in {"ToolCall", "ToolCallAndReply"}:
+            # The worker projections derive from ActionArguments in this module.
+            from workflows.main_cognition.route_validation import validate_worker_arguments
+
             target = self.workflow_name
             if target == "self_management" and args.operation == "start":
                 target = args.workflow_name
             if target in DIALOGUE_WORKFLOWS:
                 raise ValueError("A tool action requires a worker. For a private hold choose Idle. "
                                  "Use Reply only if this decision calls for speech now.")
+            validate_worker_arguments(self, check)
         if check.allow_imperfect:
-            if self.workflow_name == "self_management" and args.operation in {"terminate", "answer", "status", "resume"} and args.run_id not in check.visible_run_ids:
-                raise ValueError("The management target must be a visible run.")
-            if self.workflow_name == "self_management" and args.operation == "start" and args.workflow_name not in check.workflow_names:
-                raise ValueError("The managed workflow must be available.")
             self.parallel_inquiry = ""
             self.activity_review = ""
             if self.action_type == "Reply" and self.workflow_name == "dialogue_story":

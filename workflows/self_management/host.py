@@ -21,6 +21,7 @@ from pm.records.enums import ActionType
 from pm.bus.envelopes import Envelope
 from workflows.self_management.schemas import ManagementAction, SelfManagementRequest, SelfManagementReport
 from workflows.main_cognition.schemas import change_request_id
+from workflows.main_cognition.action_limits import admit_managed_action
 from workflows.public_speech.publication import exchange_record
 from pm.bus.envelopes import new_envelope
 from pm.runs.workflow_module import CognitiveWorkflow
@@ -63,6 +64,17 @@ class SelfManagement(CognitiveWorkflow):
         for envelope in batch:
             selected = ManagementAction.model_validate(envelope.payload)
             operation = selected.arguments.operation
+            if selected.knoxel_id is not None and operation not in {"status", "terminate", "list"}:
+                # The bus can redeliver an old durable intent after a restart.
+                # A later prohibition must not be bypassed by that frozen payload.
+                if self.ghost is None:
+                    raise ValueError("A managed action requires companion memory.")
+                if not admit_managed_action(self.ghost, selected.knoxel_id):
+                    rejected = SelfManagementReport(operation=operation or "start", accepted=False,
+                        summary="The partner's instructions changed or await classification. Reconsider the work.")
+                    payload = rejected.model_dump(mode="json")  # pm-lint: allow PM007 -- serialize the workflow report
+                    self.publish_output(payload, [envelope])
+                    continue
             body_revision = operation in {"update", "resume"} and selected.arguments.expected_epoch is not None
             if self.steward is None or envelope.target != self.module_id or (operation not in {"status", "terminate"} and not body_revision):
                 super().handle_batch([envelope])

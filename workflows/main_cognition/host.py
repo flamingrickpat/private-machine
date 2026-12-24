@@ -862,9 +862,9 @@ class MainCogLoop(CognitiveWorkflow):
         conversation_audience = window_request.model_copy(update={"excluded_ids": frozenset()})  # pm-lint: allow PM005 -- include current stimuli in the typed grant
         conversations: list[ConversationContext] = []
         for partner_id, partner_scopes in sorted(guidance_scopes.items()):
-            if len(partner_scopes) == 1:
+            for scope in partner_scopes:
                 conversation = conversation_context(memory_view, partner_entity_id=partner_id,
-                    scope=partner_scopes[0], audience=conversation_audience)
+                    scope=scope, audience=conversation_audience)
                 conversations.append(reconsidered_conversation(memory_view, conversation, sources))
         dialogue = candidates.dialogue
         # Older cycles or an explicit recall can bring in a rejected branch
@@ -1478,6 +1478,7 @@ class MainCogLoop(CognitiveWorkflow):
             partner = partner_key(dispatch.group, request.user_entity_id)
             action_request = ActionRequest(
                 action_id=dispatch.action_id, workflow_name=dispatch.workflow_name, gwt_tick=tick,
+                limit_review=dispatch.limit_review,
                 answer_ids=dispatch.answer_ids if terminal_reply is None else None,
                 content=dispatch.content, arguments=dispatch.arguments, group=dispatch.group,
                 partner_entity_id=int(partner.ref) if partner is not None else None,

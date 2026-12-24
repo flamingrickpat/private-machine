@@ -13,10 +13,11 @@ A19F step 8 and decision D28. Steps:
    selected purpose. A task keeps the reviewed move. An approved independent
    activity starts in a separate private exchange so that Minecraft never
    interprets the user's conversational turn as the worker's instructions.
-3. Conflict check (Python, :func:`resolve_conflicts`). One primary move per
-   group can coexist with a private inquiry or independent activity. A free
-   body can have only one owner. Primary moves take precedence over side work.
-4. Ordering and prerequisites (``workflows.main_cognition.dispatch``).
+3. Ordering and prerequisites (``workflows.main_cognition.dispatch``).
+4. Conflict check (Python, :func:`resolve_conflicts`). Groups compete for
+   one public move per recipient, including a task with a promised result.
+   A free body can have only one owner. A primary move can coexist with
+   a private inquiry or independent activity.
 5. Expectations (model). For each released dispatch, one story-framed call
    writes the reaction that the companion now expects
    (:func:`workflows.main_cognition.expectations.anticipate`).
@@ -57,9 +58,13 @@ from pm.records.workspace import ShardKey
 from pm.utils.llm_validation import format_error
 from workflows.inference_settings import DECISION_WORKERS
 from workflows.main_cognition import expectations
+from workflows.main_cognition.action_limits import apply_action_limits
+from workflows.main_cognition.action_request import partner_key
 from workflows.main_cognition.csm_view import Embedder
-from workflows.main_cognition.cycle_work import CycleWork, provisional_tick
+from workflows.main_cognition.cycle_work import CycleRequest, CycleWork, provisional_tick
 from workflows.main_cognition.dispatch import resolve_prerequisites, resolve_same_cycle
+from workflows.main_cognition.phases.commit import SPOKEN_ACTIONS
+from workflows.main_cognition.phases.competition import DispatchPriority, dispatch_order
 from workflows.main_cognition.phases.decide import (
     available_workflows,
     can_combine_activity,
@@ -356,44 +361,37 @@ def body_lease(dispatch: ActionDispatch, workflows: list[WorkflowOption] | None 
     return next((option.exclusive_resource for option in workflows if option.name == target), "")
 
 
-@dataclass(frozen=True, order=True, slots=True)
-class DispatchPriority:
-    """Resolve foreground actions before independent work, and both before sleep."""
-
-    starts_sleep: bool
-    independent_activity: bool
-    group_position: int
-    index: int
-
-
 def resolve_conflicts(dispatches: list[ActionDispatch], groups: list[StimulusGroup],
-                      workflows: list[WorkflowOption] | None = None) -> list[ActionDispatch]:
+                      workflows: list[WorkflowOption] | None = None, *,
+                      request: CycleRequest | None = None) -> list[ActionDispatch]:
     """Reject the dispatches that conflict with a dispatch of higher priority. Deterministic.
 
-    Resolve primary moves in group order, then independent activities,
-    then sleep. A dispatch is rejected when its group already has an
-    action on that channel, or when its body lease is already claimed. A
-    dispatch that ordering or prerequisites did not release keeps its
-    status and claims nothing. The result keeps the input order.
+    The host addresses self and workflow speech to the user. Charge those
+    moves against the same turn as a direct reply to that person. A task
+    that promises a result competes as a whole. Never start it privately
+    after rejecting the public move. Distinct recipients and independent
+    work can proceed. Only a released action claims a resource.
     """
-    order = {group.key: index for index, group in enumerate(groups)}
-    priorities = [DispatchPriority(item.starts_memory_sleep(), item.independent_activity, order[item.group], index)
-                  for index, item in enumerate(dispatches)]
+    user_entity_id = request.user_entity_id if request is not None else None
+    speaking: dict[ShardKey | None, DispatchPriority] = {}  # pm-lint: allow PM004 -- winner per recipient
     resolved = list(dispatches)
     acting: dict[tuple[ShardKey, bool], str] = {}
     sleep_action: str | None = None
     leases: dict[str, str] = {}
     updates: set[str] = set()
-    for priority in sorted(priorities):
+    for priority in dispatch_order(dispatches, groups, request):
         index = priority.index
         dispatch = dispatches[index]
-        if dispatch.status != "dispatched":
-            continue
         lease = body_lease(dispatch, workflows)
+        spoken = dispatch.action_type in SPOKEN_ACTIONS
+        recipient = partner_key(dispatch.group, user_entity_id)
+        blocked = [resolved[key].action_id for key in priority.predecessors if resolved[key].status != "dispatched"]
         reason = ""
         channel = (dispatch.group, dispatch.workflow_name == "assistant" or dispatch.independent_activity)
         starts_sleep = dispatch.starts_memory_sleep()
-        if sleep_action is not None:
+        if blocked:
+            reason = "dependency not released: " + ", ".join(blocked)
+        elif sleep_action is not None:
             reason = f"higher-priority action {sleep_action} puts the character to sleep"
         elif starts_sleep and acting:
             reason = "a higher-priority action needs the character awake this cycle"
@@ -401,6 +399,12 @@ def resolve_conflicts(dispatches: list[ActionDispatch], groups: list[StimulusGro
             reason = f"group {dispatch.group.kind}:{dispatch.group.ref} already acts through {acting[channel]}"
         elif lease and lease in leases:
             reason = f"body lease {lease} already claimed by {leases[lease]}"
+        elif spoken and recipient in speaking:
+            winner = speaking[recipient]
+            accepted = resolved[winner.index]
+            target = f"entity:{recipient.ref}" if recipient is not None else "user"
+            reason = (f"public turn for {target} already claimed by {accepted.action_id} "
+                      f"from {accepted.group.kind}:{accepted.group.ref} ({winner.turn.name})")
         updating = dispatch.arguments.operation == "update" or (
             bool(dispatch.arguments.run_id) and not dispatch.arguments.operation and dispatch.workflow_name != "self_management")
         if updating and dispatch.arguments.run_id in updates:
@@ -412,6 +416,8 @@ def resolve_conflicts(dispatches: list[ActionDispatch], groups: list[StimulusGro
             resolved[index] = rejected
             continue
         acting[channel] = dispatch.action_id
+        if spoken:
+            speaking[recipient] = priority
         if starts_sleep:
             sleep_action = dispatch.action_id
         if updating:
@@ -462,7 +468,9 @@ def select_routes(context: RoleContext, work: CycleWork) -> CycleWork:
     work.routes = routed_decisions(work, answers)
     proposals = action_dispatches(work.routes, provisional_tick(work))
     dispatches = resolve_prerequisites(resolve_same_cycle(proposals), {})  # pm-lint: allow PM005 -- no prerequisite action IDs have completed at this stage
-    dispatches = resolve_conflicts(dispatches, work.state.stimulus_groups, work.request.available_workflows or None)
+    apply_action_limits(role_model(context.runtime), work.request, dispatches)
+    dispatches = resolve_conflicts(dispatches, work.state.stimulus_groups,
+                                   work.request.available_workflows or None, request=work.request)
     work.dispatches = dispatches
     return work
 

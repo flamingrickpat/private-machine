@@ -43,7 +43,9 @@ def replay_intents(ghost: MemoryStore, bus: BusSystem, supervisor: ManagedRunSup
 
     An existing body receipt proves admission, even after interruption. Replay
     never resumes its worker. Speech uses the original exchange identity.
-    Returns the correlations of the pending actions.
+    Returns the exchange correlations reserved by the recovered actions.
+    An explicit answer list can own several questions while leaving the
+    dispatch envelope's own question unanswered.
     """
     handled: set[str] = set()
     receipts = supervisor.receipts()
@@ -53,19 +55,22 @@ def replay_intents(ghost: MemoryStore, bus: BusSystem, supervisor: ManagedRunSup
             continue
         pending = PendingDispatch.model_validate(item.metadata)
         correlation = pending.dispatch_correlation
-        handled.add(correlation)
         admitted = any(row["action_id"] == pending.action_id for row in receipts.values() if "action_id" in row)
         ordinary_resolved = False
         request = pending.dispatch_payload
-        if item.action_type == ActionType.Reply and request.action_origin != "task_reply":
-            # A coalesced answer may still owe another question even if the
-            # message carrying its dispatch correlation has already been answered.
-            if request.answer_ids is None:
+        ordinary = item.action_type == ActionType.Reply and request.action_origin != "task_reply"
+        if ordinary and request.answer_ids is not None:
+            # An empty list means speech about something else, with no claim on a question.
+            if request.answer_ids:
+                coverage = ReplyCoverage.read(ghost, set(request.answer_ids))
+                handled.update(coverage.pending_correlations)
+                ordinary_resolved = not coverage.pending
+        else:
+            handled.add(correlation)
+            if ordinary:
                 exchange = exchange_record(ghost, correlation)
                 ordinary_resolved = (exchange is not None
                     and RecordMetadataView.model_validate(exchange.metadata).exchange_status == "resolved")
-            elif request.answer_ids:
-                ordinary_resolved = not ReplyCoverage.read(ghost, set(request.answer_ids)).pending
         if admitted or pending.public_reply_id is not None or ordinary_resolved:
             acknowledge_intent(ghost, item.id)
             continue

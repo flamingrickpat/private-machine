@@ -1,20 +1,8 @@
-"""Direct Story dialogue tests.
-
-No model endpoint, module thread, or bus is used. The kernel test uses the real
-kernel and the real Python role with a deterministic tool function. The
-message-role contract is tested before any prose quality test.
-"""
+"""Offline Story contracts. The live kernel and reviewer run in tests/live/test_story_kernel.py."""
 from __future__ import annotations
 
-import json
-import threading
 import unittest
-from pathlib import Path
 
-from pm.memory.store import MemoryStore
-from pm_workflows.runtime import WorkflowRuntime
-from pm.runs.workflow_runner import WorkflowRequest, WorkflowRunner, WorkflowStatus
-from workflows.dialogue_story import standalone as engine
 from workflows.dialogue_story.context import distinctive_terms
 from workflows.dialogue_story.schemas import DialogueTurn, StoryRequest
 from workflows.dialogue_story.steps import (
@@ -24,12 +12,11 @@ from workflows.dialogue_story.steps import (
     render_prior_dialogue,
     review_context,
 )
-from workflows.public_speech.speech_review import load_prompts as load_review_prompts
-from pm.memory.bash_view import MemoryBashEnvironment
 
 
-def example_request(**overrides) -> StoryRequest:
-    base = dict(
+def example_request() -> StoryRequest:
+    """Keep the live writer and offline role checks on the same two dates."""
+    return StoryRequest(
         companion_name="Spamuel",
         partner_name="Jesse",
         character_card_story="Spamuel is a brash, theatrical companion.",
@@ -46,8 +33,6 @@ def example_request(**overrides) -> StoryRequest:
         memories=["Jesse has a sink."],
         workspace="No attention frame is recorded yet.",
     )
-    base.update(overrides)
-    return StoryRequest(**base)
 
 
 class MessageContractTests(unittest.TestCase):
@@ -150,77 +135,6 @@ class ContextSelectionTests(unittest.TestCase):
             DialogueTurn(speaker="Spamuel", text="b"),
         ])
         self.assertEqual(rendered, 'Jesse says: "a"\nSpamuel says: "b"')
-
-
-class KernelContractTests(unittest.TestCase):
-    def setUp(self):
-        root = Path(".runtime/w4-direct-tests")
-        for stale in root.rglob("*"):
-            if stale.is_file():
-                stale.unlink()
-        self.root = root
-
-    def test_kernel_runs_the_real_role_with_a_deterministic_tool(self):
-        captured: dict = {}
-
-        async def story_complete(messages, **generation):
-            captured["roles"] = [message.role.value for message in messages]
-            captured["story"] = messages[-1].content.text
-            return 'Spamuel says: "Pathetic. Bed."\nJesse says: "rude"'
-
-        async def review_complete(messages, **generation):
-            return json.dumps({"judgment": "accept", "reason": "in character",
-                               "false_task_result": False, "findings": []})
-
-        def fake_complete(messages, **generation):
-            return story_complete(messages, **generation)
-
-        environment = MemoryBashEnvironment({}, {}, "read")
-        runtime = WorkflowRuntime(
-            environment=environment, stop_event=threading.Event(),
-            tools={"story_complete": fake_complete, "public_complete": review_complete}, propagate_python_errors=True,
-        )
-        runner = WorkflowRunner(
-            engine.MANIFEST, self.root, namespace="dialogue_story",
-            base_dir=engine.PROJECT_ROOT,
-        )
-        result = runner.invoke(
-            WorkflowRequest("direct-1", example_request().model_dump(mode="json")), runtime,
-        )
-        self.assertEqual(result.status, WorkflowStatus.Completed)
-        report = engine.StoryReport.model_validate(result.report)
-        self.assertEqual(captured["roles"], ["system", "user", "assistant", "user"])
-        self.assertFalse(captured["story"].endswith('Spamuel says: "'))
-        self.assertEqual(report.candidate, "Pathetic. Bed.")
-        self.assertTrue(report.accepted)
-        self.assertEqual(report.review_reason, "in character")
-
-    def test_kernel_report_reports_an_invented_ability_without_blocking(self):
-        async def story_complete(messages, **generation):
-            return "I can see you through the camera, Jesse."
-
-        async def review_complete(messages, **generation):
-            return json.dumps({"judgment": "accept", "reason": "reported for review",
-                               "false_task_result": False,
-                               "findings": [{"kind": "invented_ability", "why": "no eyes"}]})
-
-        environment = MemoryBashEnvironment({}, {}, "read")
-        runtime = WorkflowRuntime(
-            environment=environment, stop_event=threading.Event(),
-            tools={"story_complete": story_complete, "public_complete": review_complete}, propagate_python_errors=True,
-        )
-        runner = WorkflowRunner(
-            engine.MANIFEST, self.root, namespace="dialogue_story",
-            base_dir=engine.PROJECT_ROOT,
-        )
-        result = runner.invoke(
-            WorkflowRequest("direct-2", example_request().model_dump(mode="json")), runtime,
-        )
-        self.assertEqual(result.status, WorkflowStatus.Completed)
-        report = engine.StoryReport.model_validate(result.report)
-        self.assertTrue(report.accepted)
-        self.assertFalse(report.speech_review.false_task_result)
-        self.assertEqual(report.speech_review.findings[0].kind, "invented_ability")
 
 
 if __name__ == "__main__":

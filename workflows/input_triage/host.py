@@ -322,13 +322,9 @@ def build_input_request(ghost: MemoryStore, view: Snapshot, batch: list[Envelope
         conversation_audience = audience.model_copy(update={"excluded_ids": frozenset()})  # pm-lint: allow PM005 -- change a single audience constraint
         conversations: list[ConversationContext] = []
         for partner_id in sorted(partner_ids):
-            scopes_for_partner = set(partner_scopes[partner_id])
-            if len(scopes_for_partner) != 1:
-                # The entity shard cannot present two distinct realities as one.
-                continue
-            scope = next(iter(scopes_for_partner))
-            conversations.append(conversation_context(view, partner_entity_id=partner_id,
-                scope=scope, audience=conversation_audience))
+            for scope in dict.fromkeys(partner_scopes[partner_id]):
+                conversations.append(conversation_context(view, partner_entity_id=partner_id,
+                    scope=scope, audience=conversation_audience))
         dialogue = {line.record_id: line for line in candidates.dialogue}
         ordered_features = sorted(TimedFeature(record.timestamp_world_begin, record.id, record)
             for record in view.features() if record.id in view.revisions and audience.visible(record)

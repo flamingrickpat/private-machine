@@ -48,6 +48,7 @@ class _ExchangeLifecycle(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
     exchange_status: Literal["pending", "resolved"] | None = None
+    exchange_correlation: str | None = None
     public_reply_id: int | None = None
 
 
@@ -58,6 +59,7 @@ class ReplyCoverage:
     pending: set[int] = field(default_factory=set[int])
     resolved: set[int] = field(default_factory=set[int])
     reply_ids: set[int] = field(default_factory=set[int])
+    pending_correlations: set[str] = field(default_factory=set[str])
 
     @classmethod
     def read(cls, ghost: MemoryStore, targets: set[int]) -> ReplyCoverage:
@@ -72,6 +74,8 @@ class ReplyCoverage:
                     coverage.reply_ids.add(lifecycle.public_reply_id)
             else:
                 coverage.pending.add(key)
+                if lifecycle.exchange_correlation:
+                    coverage.pending_correlations.add(lifecycle.exchange_correlation)
         return coverage
 
     def reject_partial(self) -> None:

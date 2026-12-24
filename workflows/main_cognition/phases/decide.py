@@ -40,7 +40,7 @@ import logging
 from dataclasses import dataclass
 from hashlib import sha256
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 from pm_workflows.python_role import RoleContext
@@ -57,11 +57,13 @@ from pm.records.media import IMAGE_TAG
 from pm.records.workspace import SELF_SHARD, ShardKey
 
 from workflows.inference_settings import DECISION_WORKERS
+from workflows.main_cognition.action_limits import limit_instructions
 from workflows.main_cognition.csm_view import render_story
 from workflows.main_cognition.rendering import render_managed_runs
 from workflows.main_cognition.cycle_work import CycleWork
 from workflows.main_cognition.prompt_config import PhasePrompts
 from workflows.main_cognition.phases.appraise import new_event_references
+from workflows.main_cognition.phases.answer_coverage import confirmed_omissions
 from workflows.main_cognition.phases.model import PROMPTS_DIR, complete, phase_prompts
 from workflows.main_cognition.phases.move_review import MOVE_TASK, MoveCase, ReviewedMove, assess_move
 from workflows.main_cognition.phases.selection_input import cycle_compiler
@@ -93,6 +95,8 @@ class DecisionInhibitionReceipt(BaseModel):
     replacement: DecisionAnswer | None = None
     judgment: DecisionInhibition
     reviews: tuple[ReviewedMove, ...]
+    confirmed_answer_ids: list[int] = Field(default_factory=list[int],
+        description="Additional cited partner turns covered by the final speech purpose after inhibition.")
     rewrite_diagnostic: str = ""
 
 
@@ -271,7 +275,8 @@ def conversation_instruction(work: CycleWork, group: StimulusGroup) -> str:
                 lines.append(f"Current turn #{item.knoxel_id} {evidence_excerpt(item.text, 240)!r}")
         lines.append(f'Only after the plans close, give ONE top-level "answer_ids" for the winner. '
                      f'Choose IDs from {sorted(targets)}. Never put answer_ids inside an option. '
-                     "Use only the IDs your spoken move directly addresses. For an open question use its "
+                     "Include every request your speech purpose directly answers, including earlier requests "
+                     "resumed alongside a follow-up. Commands count too. For an open question use its "
                      "opening ID. Leave it out if you change subject, postpone or merely acknowledge presence. "
                      "Include the concrete point to answer in your direction to the writer. Keep IDs out of it. "
                      'Use "answer_ids": [] for silence or unrelated action. '
@@ -299,6 +304,9 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
         managed_runs=render_managed_runs(work.request.runs_for(group)),
         variants=group.option_count)
     template = prefix.fill(prompts.user_template)
+    limits = limit_instructions(work.request, group)
+    if limits:
+        template += "\n\n" + limits.replace("{", "{{").replace("}", "}}")
     if free_minecraft_body(work):
         template += (
             "\n\nYour Minecraft body is free. Consider one achievable project of your own. "
@@ -376,11 +384,15 @@ def review_selection[D: DecisionAnswer](context: RoleContext, work: CycleWork, g
                 decision = DecisionInhibition(verdict=InhibitionVerdict.SILENCE,
                     reason="The character chose quiet after reconsidering the current scene.")
     assert context.runtime is not None
+    confirmed: list[int] = []
+    if decision.verdict is InhibitionVerdict.ALLOW:
+        confirmed = confirmed_omissions(role_model(context.runtime), work, group, selected, check)
     group_identity = sha256(group.key.model_dump_json().encode("utf-8")).hexdigest()[:16]
     receipt_name = f"action-inhibition-{group_identity}.json"
     receipt = DecisionInhibitionReceipt(group=group.key, stimulus_ids=list(group.stimulus_ids), proposal=proposal,
                                        replacement=selected if selected is not proposal else None,
-                                       judgment=decision, reviews=tuple(reviews), rewrite_diagnostic=rewrite_diagnostic)
+                                       judgment=decision, reviews=tuple(reviews), confirmed_answer_ids=confirmed,
+                                       rewrite_diagnostic=rewrite_diagnostic)
     receipt_text = receipt.model_dump_json(indent=2)
     context.runtime.environment.write_text(f"scratch/{receipt_name}", receipt_text)
     receipt_path = context.kernel_data / receipt_name
@@ -388,6 +400,10 @@ def review_selection[D: DecisionAnswer](context: RoleContext, work: CycleWork, g
     receipt_path.write_text(receipt_text, encoding="utf-8")
     if decision.verdict is InhibitionVerdict.SILENCE:
         return DecisionSelection(selected, decision)
+    if confirmed:
+        selected = selected.model_copy()
+        assert selected.answer_ids
+        selected.answer_ids = [*selected.answer_ids, *confirmed]
     chosen = selected.selected_plan
     if chosen is not None and chosen.speech_purpose:
         return DecisionSelection(selected, decision, chosen.speech_purpose)

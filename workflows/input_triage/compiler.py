@@ -20,9 +20,10 @@ from pm.context_render.compiler import BuiltPrompt, ResolvedSpec, TaskContract
 from pm.context_render.compiler_trace import SavedBuild
 from pm.llm.completion import AnswerAttemptsExhausted
 from pm.llm.generation import GenerationSettings
+from pm.llm.http_client import RetryableCompletionError
 from pm.llm.prompt_compiler import CompilerRuntime
 from pm.llm.structured import ModelFormatError
-from pm.records.conversation import ConversationChange
+from pm.records.conversation import ActionLimit, ConversationChange
 from workflows.entity_context.schemas import EntityClaimDraft, EntityContextProposal, EntityExtractionDraft
 from workflows.input_triage.entity_updates import hydrate_entity_extraction
 from workflows.input_triage.projection import EVENT, EVIDENCE, TRIAGE_CONTRACT
@@ -122,21 +123,28 @@ class InputTriageCompiler:
         omitted_claims: list[str] = []
         proposals: list[EntityContextProposal] | None = None
         conversation_changes: tuple[ConversationChange, ...] = ()
+        action_limits: tuple[ActionLimit, ...] = ()
         thinking_repairs = self.runtime.session.model.connection.io.max_attempts_before_disable_thinking
+        result: TriageResult
         try:
             if extraction is None:
-                result = self.runtime.complete(built, InputClassification, validation, include_failed_output=True,
+                answer = self.runtime.complete(built, InputClassification, validation, include_failed_output=True,
                     max_attempts_before_disable_thinking=thinking_repairs)
-                conversation_changes = references.resolve_conversation(result, validation, request)
             else:
                 answer = self.runtime.complete(built, InputTriageAnswer, validation, include_failed_output=True,
                     max_attempts_before_disable_thinking=thinking_repairs)
-                conversation_changes = references.resolve_conversation(answer, validation, request)
-                result = TriageResult(items=answer.items, codelet_budget=answer.codelet_budget)
                 omitted_claims.extend(validation.malformed_claims)
                 proposals = accepted_entity_proposals(extraction, answer.entity_extraction, references, omitted_claims)
+            conversation_changes = references.resolve_conversation(answer, validation, request)
+            action_limits = references.resolve_action_limits(answer, validation, request)
+            result = answer
         except AnswerAttemptsExhausted as error:
             diagnostic = format_error(error)
+            if validation.conversations:
+                # The category-only fallback has no permission information. Keep
+                # the intake fence until the host's cancellable retry succeeds.
+                raise RetryableCompletionError(
+                    f"Cannot establish action limits for {current_ids} in build {built.build_id}: {diagnostic}") from error
             rejected_answer = f"{diagnostic}\n\n{error.raw_answer}"
             logging.getLogger(__name__).warning("Triage classification exhausted its validation budget: %s", diagnostic)
             result = retained_triage(error.samples, validation)
@@ -153,5 +161,6 @@ class InputTriageCompiler:
             guidance_tick=request.guidance_tick, result=classification, evidence=request.evidence, body_target=request.body_target,
             allow_idle_status=request.allow_idle_status,
             reminded_source_id=request.pending_report_id if classification.items[0].body_operation == "reminder" else None,
-            entity_proposals=proposals, compilation=compilation, conversation_changes=conversation_changes)
+            entity_proposals=proposals, compilation=compilation, conversation_changes=conversation_changes,
+            action_limits=action_limits)
         return ClassifiedInput(assessment, built, rejected_answer, tuple(omitted_claims))

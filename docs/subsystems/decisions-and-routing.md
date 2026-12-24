@@ -116,12 +116,39 @@ The cycle stores the validated answer as a [`RouteChoice`][workflows.main_cognit
 
 Quiet routes (`Ignore`, `Idle`, `Sleep`) make no dispatch. A Sleep route sets the wait of the cycle, with the decision text as its reason ([`wait_request`][workflows.main_cognition.phases.commit.wait_request]).
 
+### Workflow arguments
+
+The router validates the proposed operation and target before dispatch.
+Direct and self-management starts share the worker's argument rules. A
+malformed model proposal goes through correction before any worker starts.
+The same checks apply to retained candidates after unsuccessful corrections.
+
+For example, a note must name a file below the task's `outbox/`. The
+verification report owns `outbox/report.yaml`. The selector validates its
+own choice of file and content too. The worker checks the physical path
+and compares the file with the exact selected bytes. A rejected selection
+has no verified result. An outbox belongs to one task.
+
 ### Conflict check
+
+[Explicit limits](ordinary-interaction.md#explicit-limits-on-actions) apply
+before an action can claim a resource. A limit on a whole category blocks
+that effect directly. For a particular subject a separate model call checks
+the concrete proposal. Only an unrelated effect may proceed. The managed
+handoff checks for new instructions, even for a recovered action. The note
+worker checks the actual content and rechecks the conversation before writing.
+Speech review checks the final draft for restricted subjects. When a draft
+fails, the writer receives a direction to drop the subject without repeating it.
+Stopping an existing task remains possible.
 
 [`resolve_conflicts`][workflows.main_cognition.phases.route.resolve_conflicts] runs after the ordering and prerequisite checks:
 
-- Primary moves have first claim in group order. A group can also have one accompanying
-  inquiry or independent activity. Sleep is considered last.
+- A partner gets at most one public move per cycle across entity, self and workflow
+  groups. Both a reply and a task with a public reply compete for that turn. A direct
+  request for work takes priority over a spontaneous remark. The winner keeps its own
+  answer targets. Losing candidates cannot close additional questions or start a task.
+- A group can also have one accompanying inquiry or independent activity. Separate
+  recipients can each receive a reply. Rejected actions have no forecasts. Sleep comes last.
 - Two released actions cannot claim the same body lease. A start of `minecraft` or `minecraft_project`, directly or through `self_management`, claims the `minecraft` body ([`body_lease`][workflows.main_cognition.phases.route.body_lease]). An update, a stop, or a read-only observation claims nothing.
 
 A rejected dispatch gets a reason. The host publishes an `action.receipt` with status `rejected` for it.

@@ -20,6 +20,7 @@ from pm.context_render.compiler.records import FeatureFields, RecordEnvelope
 from pm.context_render.images import ImageCatalog, resolve_media
 from pm.context_render.provenance import render_field, render_section
 from pm.context_render.turns import Role, Turn
+from pm.records.conversation import ActionLimit
 from pm.memory.entity_history import EntityClaimView, EntityContextKey
 from pm.memory.identity_facts import identity_correction_target
 from pm.records.base import RecordScope
@@ -155,10 +156,20 @@ def question_labels(cycle: CycleRequest) -> dict[int, str]:  # pm-lint: allow PM
     return labels  # pm-lint: allow PM005 -- domain map keyed by opening message ID
 
 
+def displayed_action_limits(cycle: CycleRequest) -> dict[str, ActionLimit]:  # pm-lint: allow PM004 -- grant keyed by visible limit reference
+    """Grant a distinct release reference for each restriction, including shared sources."""
+    grants: dict[str, ActionLimit] = {}  # pm-lint: allow PM004 -- reference to scoped limit
+    for conversation in cycle.conversations:
+        for limit in conversation.action_limits:
+            grants[f"L{len(grants) + 1}"] = limit  # pm-lint: allow PM005 -- count displayed limit references
+    return grants  # pm-lint: allow PM005 -- references for this exact prompt
+
+
 @render_section
 def conversation_instructions(cycle: CycleRequest, instructions: str) -> str:
-    """Only these displayed questions are eligible for revision by this incoming batch."""
+    """Offer the questions and limits this batch can revise, under distinct references."""
     labels = question_labels(cycle)
+    limits = displayed_action_limits(cycle)
     lines = [instructions]
     for conversation in cycle.conversations:
         speaker = entity_name(cycle, conversation.partner_entity_id)
@@ -169,6 +180,9 @@ def conversation_instructions(cycle: CycleRequest, instructions: str) -> str:
             lines.append("No earlier question is available.")
         for topic in conversation.matters.values():
             lines.append(f"{labels[topic.source_id]} ({topic.state}) {topic.topic}")
+        for label, limit in limits.items():
+            if limit.partner_entity_id == conversation.partner_entity_id and limit.scope == conversation.scope:
+                lines.append(f"{label} restricted {limit.effect} — {limit.topic or 'all'}")
     return "\n".join(lines)
 
 

@@ -117,8 +117,12 @@ user_template: |
     precision. Never treat that judgment as evidence of an action that did not occur.
   - For a requested managed task with a public result, choose ToolCallAndReply. This includes a control-only
     local_task request that asks what its receipt verifies. Keep execution and its terminal reply in that one action.
-  - The control worker local_task cannot execute arbitrary note instructions. Use note_task for a real note. Its host
-    verifies exact UTF-8 file bytes.
+  - Use note_task for a new file in this task's own outbox. The host verifies exact UTF-8 bytes.
+    Give arguments.instructions, or arguments.note_spec with text and a relative file path starting with
+    outbox/ such as outbox/archive/entry.txt. The default is outbox/note.txt. Reserve outbox/report.yaml
+    for verification. A fresh worker cannot append to another worker's file. Never revive an earlier request.
+    For a self_management start, put worker options inside arguments.arguments. Leave host IDs, test
+    switches and specialized execution settings to the host. local_task cannot write a note.
   - No workflow edits code, prompts, configuration, or hidden files.
   - Use the dedicated workflow listed for the assigned body. Give one worker the whole goal, constraints
     and any question to answer from the world. Use a project workflow only for an explicitly requested audit.
@@ -138,9 +142,9 @@ user_template: |
   - A completed run or a remembered task request is not a new request to repeat it. Do not revive completed note
     work to answer a conversational turn or a task event.
   - Affection, frustration, and an apology call for conversation unless a new event requests new work.
-  - ToolCallAndReply already supplies its terminal public reply. A long task can coexist with a separate immediate
-    reply in another part of the story. Such an interim reply cannot claim completion. The later task receipt owns the
-    result report.
+  - ToolCallAndReply reserves this turn for a result that the partner requested. The task receipt owns that
+    report. Only one public move per person can win this cycle. Leave unrelated conversation for another turn.
+    Independently chosen private work can accompany speech. Never claim completion in advance.
   - A question on a private topic can get a candid answer or a chosen refusal to disclose. Raw private thoughts stay
     private.
 

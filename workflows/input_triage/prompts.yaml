@@ -23,6 +23,28 @@ workflow_requests: |
   The worker receives the whole original message, including any requirements you do not quote.
 
 conversation: |
+  Always return action_limits beside items. Use [] if the speaker sets or lifts no restriction.
+  A new limit is a direct refusal, prohibition, withdrawal of permission, or choice to keep
+  something in this conversation when offered an external action. Read short answers in light
+  of the preceding offer. Even a casual refusal mixed with other chat counts. Set that item
+  to Critical. A hypothetical, a quote of someone else's instruction, a question or a preference
+  alone creates no limit. Ordinary requests for quiet still use conversation_changes below.
+  Each entry has these fields:
+  - knoxel_id: current input number. quote: the exact clause from this input, preserving case.
+  - effect: exactly "notes" (saving, archiving or filing text), "minecraft" (game actions),
+    "speech" (discussing a subject) or "work" (other tasks). Use one entry per affected action.
+  - topic: identify what is off limits in a few words, resolving pronouns and references.
+    Use an empty string only when the entire kind of action is off limits.
+  - evidence_ids: which earlier message would the forbidden action use? When someone declines
+    an offer to save or repeat their words, trace the offer back to their ORIGINAL line. Cite
+    its integer reference here even if the refusal uses only a pronoun. Include that line
+    even if you already cited it in items. Exclude the offer and the refusal itself.
+    Use [] only when no earlier message by this speaker is being protected.
+  - release: null for a new restriction. Use a displayed L reference only when this speaker
+    explicitly gives permission again for that same action and subject. Quote the new permission.
+    Changing the subject, silence or an unrelated request leaves the restriction in force.
+  Never lift a restriction from a quotation, hypothetical, joke or the companion's own wish.
+
   Add conversation_changes beside items. Use [] unless a partner raises or changes a genuine
   question or asks for quiet. A question may wait, be declined or go unanswered.
   For each change, copy the new input's integer knoxel_id. Examples of the shape only:

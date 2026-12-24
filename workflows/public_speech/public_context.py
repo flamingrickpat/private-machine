@@ -18,7 +18,8 @@ from pm import vclock
 from pm.context_render import ContextKind
 from pm.context_render.budget import TokenEstimator
 from pm.context_render.turns import Content
-from pm.context_render.window import ShardContextWindow, private_thought_text
+from pm.context_render.window import ShardContextRequest, ShardContextWindow, private_thought_text
+from pm.memory.conversation import conversation_context
 from pm.memory.dependencies import SourceDependency, source_fingerprint
 from pm.memory.evidence import EvidenceItem as EvidenceItem
 from pm.memory.evidence import EvidenceScoreComponents as EvidenceScoreComponents
@@ -28,6 +29,7 @@ from pm.memory.observations import (
 from pm.memory.snapshot import Snapshot
 from pm.memory.temporal_context import TemporalHistoryInput
 from pm.records.base import RecordBase, RecordScope
+from pm.records.conversation import ActionLimit
 from pm.records.cognitive_records import ExpectationRecord, OntologyBindingRecord, OntologyTermRecord
 from pm.records.cycle_records import ActionPlan
 from pm.records.enums import FeatureType, InterlocusType, SourceKind
@@ -280,6 +282,8 @@ class PublicContext(BaseModel):
         description="Similar tool pictures including additional tags carried by the transcript or shard.")
     recent_outcomes: tuple[EvidenceItem, ...] = ()
     action_plan: ActionPlan | None = None
+    speech_limits: tuple[ActionLimit, ...] = Field(default=(), exclude_if=not_,
+        description="Only for private draft review. Never supply restricted topics as writing cues.")
     deferred_action: str = Field(default="", exclude_if=not_,
         description="Private proposal for this exchange, separate from the selected speech and all worker reports.")
     shard_story: str = ""
@@ -623,13 +627,27 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         answered_matter_ids = [key for key in request.answer_ids if key in matters]
         ids.update(request.answer_ids)
     now = window.request.as_of_utc if window is not None else vclock.utcnow()
+    scopes = tuple(dict.fromkeys(view.get(key).scope for key in stimulus_ids if key in view.revisions))
+    if not scopes:
+        scopes = (action.scope if action is not None else RecordScope(),)
+    speech_limits: list[ActionLimit] = []
+    if request.partner_entity_id is not None:
+        audience = ShardContextRequest(companion_name=ghost.get_companion_name(), user_name=ghost.get_user_name(),
+            as_of_utc=now, main_tick=request.gwt_tick, partner_entity_id=request.partner_entity_id, scopes=scopes)
+        for scope in scopes:
+            conversation = conversation_context(view, partner_entity_id=request.partner_entity_id,
+                                                scope=scope, audience=audience)
+            for limit in conversation.action_limits:
+                if limit.effect == "speech":
+                    speech_limits.append(limit)
+                    ids.add(limit.source_id)
+                    ids.update(limit.evidence_ids)
     guidance = build_situational_guidance(view, as_of_utc=now,
         companion_name=ghost.get_companion_name(), user_name=ghost.get_user_name(),
         partner_entity_id=request.partner_entity_id,
         dialogue_before_id=min(partner_inputs, default=None) if request.action_origin == "task_reply" else None,
         supported_capabilities=config.supported_capabilities,
-        scopes=tuple(view.get(key).scope for key in stimulus_ids if key in view.revisions)
-               or (action.scope if action is not None else RecordScope(),))
+        scopes=scopes)
     ids.update(guidance.source_revisions())
     entity_contexts = list(request.entity_contexts)
     if guidance.partner is not None:
@@ -740,7 +758,7 @@ def build_public_context(ghost: MemoryStore, request: ActionRequest | None = Non
         partner_name=request.partner_name or ghost.get_user_name(),
         character=ghost.get_simple_character_story_block(), affect=str(affect), feelings=feelings,
         regulation=regulation, relationship=relationship_words,
-        goals=active_goal_texts(view)[:12], action_plan=action_plan,
+        goals=active_goal_texts(view)[:12], action_plan=action_plan, speech_limits=tuple(speech_limits),
         deferred_action=stored.deferred_action,
         memories=[item.text for item in originals],
         evidence=originals, observations=observations, recent_outcomes=tuple(outcomes),

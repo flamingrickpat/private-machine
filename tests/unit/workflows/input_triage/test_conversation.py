@@ -46,7 +46,9 @@ from workflows.public_speech.publication import acknowledge_reply, exchange_reco
 from workflows.public_speech.user_input import UserInputProxy
 
 
-class ConversationTests(unittest.TestCase):
+class ConversationCase(unittest.TestCase):
+    """Capture genuine partner messages, compile the prompt and accept decisions in memory."""
+
     def setUp(self) -> None:
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.store = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"))
@@ -113,6 +115,8 @@ class ConversationTests(unittest.TestCase):
             evidence=request.evidence, conversation_changes=changes))
         return source_id
 
+
+class ConversationTests(ConversationCase):
     def test_followup_correction_and_postponement_survive_checkpoint(self) -> None:
         first = self.classify("Who wrote it?", "open", topic="Who wrote the note?")
         revised = self.classify("Correction. My sister wrote it.", "revise",

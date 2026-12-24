@@ -41,6 +41,22 @@ for an ambiguous partner. Triage can limit optional history to the recent IDs. E
 and token budgets still govern what fits. Main cognition sees the active topics during the choice.
 The actual utterance and its explicit answer IDs provide the [publication evidence](public-publication.md).
 
+## Explicit limits on actions
+
+When the partner declines an offer to save a line, that choice can outlive
+both the question and the visible dialogue. Triage records the exact clause,
+the affected action, the subject and the source of the refusal. A later
+explicit release identifies the earlier restriction. Answering a question
+or changing the subject leaves the restriction in place.
+
+The [conversation projection][pm.memory.conversation.conversation_context]
+rebuilds these limits from accepted receipts for that partner and reality.
+Self and workflow events can trigger a choice for the same partner. They
+carry the same limits into [routing](decisions-and-routing.md#conflict-check).
+This also applies after a restart. It depends on recognizing the original
+instruction during triage. A pre-existing receipt with no limit cannot
+recover one from the classifier's private reasoning.
+
 ## Concurrent execution
 
 Private thought, body work and speech can overlap. Sharing an endpoint limits the

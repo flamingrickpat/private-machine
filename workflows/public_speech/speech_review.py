@@ -478,6 +478,15 @@ def review_public_draft(complete: ModelSession, candidate: str, context: PublicC
                         conversation: Sequence[DialogueTurn] = (), receipts: Sequence[ToolEvidence] = (),
                         minecraft_death_record_id: int | None = None,
                         images: Sequence[RecordImage] = (), captions: Sequence[str] = ()) -> SpeechReview:
+    if context.speech_limits:
+        from workflows.main_cognition.action_limits import refusal_reason
+        reason = refusal_reason(complete, context.speech_limits, {"speech"}, f"Say this aloud: {candidate}")
+        if reason is not None:
+            return SpeechReview(judgment="block", reason=reason,
+                findings=[ReviewFinding(kind="partner_limit", why=reason)],
+                reviewed_evidence_ids=tuple(limit.source_id for limit in context.speech_limits),
+                director_notes=("The partner asked to leave a subject alone. Drop that part entirely. "
+                                "Answer the current message without callbacks or hints.",))
     request = capture_claim_request(candidate, context, conversation, receipts, minecraft_death_record_id, images, captions)
     if request is None:
         return SpeechReview(reason="Ordinary greeting accepted.")

@@ -15,7 +15,7 @@ from pm.context_render.provenance import RuleReturn
 from pm.memory.dependencies import SourceDependency
 from pm.records.base import RecordScope
 from pm.records.conversation import (
-    MATTER_TOPIC_CHARACTERS, ConversationAction, ConversationChange, ConversationContext,
+    MATTER_TOPIC_CHARACTERS, ActionEffect, ActionLimit, ConversationAction, ConversationChange, ConversationContext,
 )
 from workflows.entity_context.schemas import EntityClaimDraft, EntityContextKey, EntityContextProposal, EntityContextView, EntityExtractionDraft, EntityUpdateResult
 
@@ -75,6 +75,19 @@ class ConversationDraft(BaseModel):
     topic: str | None = Field(default=None, max_length=MATTER_TOPIC_CHARACTERS)
 
 
+class ActionLimitDraft(BaseModel):
+    """A partner instruction, grounded in the event and any earlier protected lines."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    knoxel_id: int = Field(strict=True, description="Displayed current event number.")
+    effect: ActionEffect
+    topic: str = Field(default="", max_length=MATTER_TOPIC_CHARACTERS,
+                       description="Specific subject. Empty for a blanket restriction or a release.")
+    quote: str = Field(min_length=1, description="Exact current clause imposing or lifting this restriction.")
+    evidence_ids: list[int] = Field(default_factory=list[int], description="Earlier partner lines being protected.")
+    release: str | None = Field(default=None, description="One displayed L reference only for explicit new permission.")
+
+
 class InputTriageCheck(TriageCheck):
     """Authority to cite a visible record in the frame of a particular event."""
 
@@ -85,12 +98,44 @@ class InputTriageCheck(TriageCheck):
     malformed_claims: list[str] = Field(default_factory=list[str])
     conversations: dict[int, ConversationContext] = Field(default_factory=dict[int, ConversationContext])  # pm-lint: allow PM004 -- captured conversation by event reference
     question_ids: dict[str, int] = Field(default_factory=dict[str, int])  # pm-lint: allow PM004 -- opening record by displayed question reference
+    limit_targets: dict[str, ActionLimit] = Field(default_factory=dict[str, ActionLimit])  # pm-lint: allow PM004 -- displayed L references
+    partner_lines: dict[int, frozenset[int]] = Field(default_factory=dict[int, frozenset[int]])  # pm-lint: allow PM004 -- earlier partner evidence aliases by event
 
 
 class InputClassification(TriageResult):
     """Enforce the early-input contract at the model-response boundary."""
 
     conversation_changes: list[ConversationDraft] = Field(default_factory=list[ConversationDraft])
+    action_limits: list[ActionLimitDraft] = Field(default_factory=list[ActionLimitDraft])
+
+    def check_limits(self, check: InputTriageCheck) -> None:
+        """Only this speaker's current words can change their limits in this frame."""
+        if check.conversations and "action_limits" not in self.model_fields_set:
+            raise ValueError("Supply action_limits alongside items. Use [] if the speaker changed no permissions.")
+        changed: set[tuple[int, ActionEffect, str]] = set()
+        releases: set[str] = set()
+        for draft in self.action_limits:
+            alias = draft.knoxel_id
+            conversation = check.conversations.get(alias)
+            if conversation is None:
+                raise ValueError(f"No conversation was offered for limit event {alias}.")
+            if draft.quote not in check.original_inputs[alias] or not any(
+                    draft.quote in part for part in check.shown_input_parts[alias]):
+                raise ValueError(f"Quote the permission change verbatim from current event {alias}.")
+            if draft.release is not None:
+                prior = check.limit_targets.get(draft.release)
+                if prior is None or prior not in conversation.action_limits or prior.effect != draft.effect:
+                    raise ValueError("Release only a displayed L reference for this speaker, effect and reality.")
+                if draft.release in releases:
+                    raise ValueError(f"Release {draft.release} only once.")
+                releases.add(draft.release)
+                continue
+            if not check.partner_lines[alias].issuperset(draft.evidence_ids):
+                raise ValueError(f"Limit evidence must cite earlier words from this speaker: {sorted(check.partner_lines[alias])}.")
+            key = (alias, draft.effect, draft.topic)
+            if key in changed:
+                raise ValueError("Specify each action limit only once per event.")
+            changed.add(key)
 
     @model_validator(mode="after")
     def check_grants(self, info: ValidationInfo) -> Self:
@@ -99,6 +144,7 @@ class InputClassification(TriageResult):
         if not isinstance(info.context, InputTriageCheck):
             raise TypeError("Input classification requires InputTriageCheck.")
         check = info.context
+        self.check_limits(check)
         categories = {item.knoxel_id: item.category for item in self.items}
         changed: set[tuple[int, str]] = set()
         for draft in self.conversation_changes:
@@ -248,6 +294,7 @@ class EarlyTriageAssessment(BaseModel):
     reminded_source_id: int | None = None
     result: TriageResult
     conversation_changes: tuple[ConversationChange, ...] = ()
+    action_limits: tuple[ActionLimit, ...] = ()
     evidence: TriageEvidence
     reconsideration_epoch: int = Field(default=0, ge=0)
     routine_task_action_ids: dict[int, int] = Field(default_factory=dict[int, int],  # pm-lint: allow PM004 -- action IDs indexed by source knoxel ID
