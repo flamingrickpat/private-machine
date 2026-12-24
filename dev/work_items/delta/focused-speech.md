@@ -35,3 +35,7 @@ The follow-up fix bases the quiet interval on dispatches actually released by th
 The third phone message overtook #11428 while the previous choice was under review. The first published reply, #11530, reached Jesse about 14 minutes after the opening invitation. The two Story calls used 4,394 and 4,417 input tokens. The short response referred to Jesse’s croissant. The exact text was in the completed note job’s archive file. Its existence does not establish a physical archive in Minecraft.
 
 PM 1.4.1 gives the solo actor a 90-minute story gap after two consecutive texts. A normal gap is 30 minutes. Reactions can still travel during either interval. The same saved controller state now schedules 09:30 instead of 08:30. See `schedule.log`. The final scoped run passed 331 checks in `focus9.log`. Some older integration checks still emit SQLite and transport resource warnings.
+
+The worker completed the first room at (-6, 68, 6). Receipt #11587 describes a 5 × 5 shell with three courses of stone, an open north doorway and no roof. Screenshot `screenshots/call-00129-0.png` in managed task 51cee732 shows the opening during construction.
+
+Both jobs finished before the coordinated checkpoint. Fabric saved all dimensions. Attempt 2 loaded the same world with 055b168b. A separate read of all 48 perimeter cells found 35 cobblestone, 11 mossy cobblestone and two air cells in the doorway. See `archive-post-resume.json` and `archive-inspection.log`. A restart does not need to repeat the build.
