@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -82,7 +83,7 @@ class MemorySleepTests(unittest.TestCase):
 
     def test_input_retries_a_failed_wake_checkpoint_before_recording_the_message(self) -> None:
         with TemporaryDirectory() as home:
-            checkpoint = Path(home) / "character.pickle"
+            checkpoint = Path(home) / "ghost.db"
             persona = PersonaConfig(companion_name="Spamuel", user_name="Jesse")
             ghost = MemoryStore(persona, checkpoint=checkpoint)
             ghost.accept_import()
@@ -98,13 +99,16 @@ class MemorySleepTests(unittest.TestCase):
             ghost.save()
             generation_before_wake = control.generation
 
-            blocked = Path(home) / "blocked.pickle"
+            blocked = Path(home) / "blocked.db"
             blocked.mkdir()
             ghost.checkpoint = blocked
             message = "Good morning!"
-            with self.assertRaises(OSError):
+            with self.assertRaises(sqlite3.OperationalError) as failure:
                 intake.submit(message, delivery_id="one-message")
+            self.assertEqual(failure.exception.sqlite_errorcode, sqlite3.SQLITE_CANTOPEN_ISDIR)
             self.assertFalse(any(row.content == message for row in ghost.all_features))
+            blocked_raw = MemoryStore.from_checkpoint(checkpoint, raw=True)
+            self.assertFalse(any(row.content == message for row in blocked_raw.all_features))
             self.assertTrue(control.waiting())
             sleep = control.reconsolidation.sleep
             self.assertIsNotNone(sleep)
@@ -117,8 +121,12 @@ class MemorySleepTests(unittest.TestCase):
             self.assertEqual(control.generation, generation_before_wake + 1)
             self.assertIsNone(control.reconsolidation.sleep)
             self.assertEqual(sum(row.content == message for row in ghost.all_features), 1)
+            # SQLite retains the accepted input in raw history. Clean recovery
+            # excludes it until the conversation has actually been committed.
             raw = MemoryStore.from_checkpoint(checkpoint, raw=True)
-            self.assertFalse(any(row.content == message for row in raw.all_features))
+            self.assertEqual(sum(row.content == message for row in raw.all_features), 1)
+            recovered = MemoryStore.from_checkpoint(checkpoint)
+            self.assertFalse(any(row.content == message for row in recovered.all_features))
             wait = next(row for row in raw.all_features if row.metadata.get("control_kind") == "inference_wait")
             self.assertEqual(wait.metadata["status"], "awake")
             self.assertEqual(wait.metadata["wake_reason"], "user.input")

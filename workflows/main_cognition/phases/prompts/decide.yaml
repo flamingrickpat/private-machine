@@ -80,12 +80,11 @@ user_template: |
     ID in evidence_ids.
     A current question cannot support an earlier fact. Preserve uncertainty and the date of an observation.
     Distinguish observed state, completed work and plans.
-  - "self_expression" is an array of category strings, never objects. Use [] for ordinary questions, jokes
-    and banter. Choose a category only if speech_purpose explicitly calls for talking about yourself.
-    For a creative idea, opinion, preference or joke use []. An emotion that colors speech stays private.
-    Pick one source for a personal question or voluntary disclosure. Use several only when asked for several.
-    ["thought"] draws on a permitted thought from before the question. ["feeling"] draws on current feelings.
-    ["activity"] draws on actual work and outcomes. ["identity"] draws on what you are and can do.
+  - "self_expression" selects extra evidence for the writer. Default to [].
+    A choice, idea or joke needs no lookup. Name a chosen project in speech_purpose and use [].
+    Only four lookups exist. ["thought"] retrieves a shareable thought from before the question.
+    ["feeling"] retrieves current feelings. ["activity"] retrieves observed work and outcomes.
+    ["identity"] retrieves capabilities. Combine lookups only when asked for several.
     Keep raw thoughts, private reasons, guesses about other people and withheld details out of speech_purpose
     and shareable_facts. Preserve the choice to keep something private. Distinguish an urge to do something
     from a feeling and from an impression you want to make. Do not prescribe a feeling to reassure someone.
@@ -108,6 +107,7 @@ user_template: |
   Keep each reason to one short phrase. Compare options on their merits regardless of position.
   Give the array "plans", then the integer "selected", then the string "selection_reason".
   Include any additional fields requested below alongside "selected".
+  In a silent option put the entire task in "action". Omit all speech fields and parallel_activity.
 
 # How a stimulus group reads in the story, by group kind.
 part_entity: "{name}"

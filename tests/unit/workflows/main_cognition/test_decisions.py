@@ -1,292 +1,319 @@
-"""A19F step 7 and 8: groups, in-character decisions, routing, expectations, and the experience.
+"""Exercise the typed boundaries on either side of model inference.
 
-No live model. The real manifest, the real phases, the real host, and the
-real MemoryStore commit run with the scripted model of ``cycle_support``.
+Start with real, attributed dialogue. Test choice validation, dispatch recovery,
+Story preparation, public delivery and forecast eligibility on a real store.
+The live cognition probes cover generation and move review.
 """
 from __future__ import annotations
 
-from workflows.memory_consolidation.artifact_consolidation import Consolidator
-
-from pm.host.application import Application
-
-import re
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 
 from pydantic import ValidationError
 
 from pm.bus.bus import BusSystem
-from pm.llm.prompt_encoding import normalize_turns
-from pm.bus.envelopes import Envelope, new_id
+from pm.bus.envelopes import Envelope
+from pm.context_render.prompt import RenderSettings
+from pm.context_render.story import record_view
+from pm.host.application import Application
 from pm.memory.bash_view import MemoryBashTarget
 from pm.memory.store import MemoryStore
 from pm.records.cognitive_records import ExpectationRecord
-from pm.records.cycle_records import StimulusGroup
+from pm.records.cycle_records import ActionPlan, StimulusGroup
 from pm.records.cycle_state import PersonaConfig
-from pm.records.base import Provenance
-from pm.records.enums import EntityClass, FeatureSubtype, FeatureType, SourceKind
-from pm.records.memory_records import ActionSchemaRecord, Entity, Feature
+from pm.records.enums import ActionType, EntityClass, FeatureType, InterlocusType, SourceKind
+from pm.records.global_workspace import ShardChange
+from pm.records.memory_records import ActionSchemaRecord, Entity, Feature, new_feature
 from pm.records.mental_state import FullMentalState, StateEmotions, StateRelationship
 from pm.records.workspace import SELF_SHARD, ShardKey
-from pm.runs.workflow_module import PROJECT_ROOT
+from pm.runs.supervisor import ManagedRunSupervisor
 from tests.support import ManualClock, Recorder
-from tests.unit.workflows.main_cognition.cycle_support import ScriptedModel, last_user_text, scripted_tools
 from workflows.dialogue_story.host import StoryDialogue
-from workflows.main_cognition.expectations import outcome_of
-from workflows.main_cognition.host import MainCogLoop, dialogue_partner
-from workflows.main_cognition.phases.decide import available_workflows
-from workflows.main_cognition.phases.experience import continuation, load_experience_prompts, seed_phrases
-from workflows.main_cognition.phases.route import body_lease, resolve_conflicts
-from workflows.main_cognition.schemas import (ActionDispatch, ActionRequest, DecisionAnswer, DecisionCheck,
-                                              OpenExpectation, WorkflowOption)
+from workflows.dialogue_story.schemas import StoryRequest
+from workflows.dialogue_story.standalone import MANIFEST as STORY_MANIFEST
+from workflows.dialogue_story.steps import build_story_messages, load_prompts
+from workflows.main_cognition.action_request import partner_key, request_shards
+from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
+from workflows.main_cognition.dispatch import resolve_prerequisites, resolve_same_cycle
+from workflows.main_cognition.dispatch_recovery import replay_intents
+from workflows.main_cognition.expectations import (
+    csm_expectation_ids, offered_expectations, outcome_of, uncounted_stimuli,
+)
+from workflows.main_cognition.host import (
+    apply_expectation_outcomes, dialogue_partner, remap_pending, stage_expectations,
+)
+from workflows.main_cognition.interval_review import build_interval_review
+from workflows.main_cognition.phases import decide, goals, intake
+from workflows.main_cognition.phases.appraise import merge_expectations
+from workflows.main_cognition.phases.experience import (
+    continuation, enter_self_tail, experience_groups, load_experience_prompts, record_experience, seed_phrases,
+)
+from workflows.main_cognition.phases.model import phase_prompts
+from workflows.main_cognition.phases.route import (
+    action_dispatches, body_lease, resolve_conflicts, routed_decisions,
+)
+from workflows.main_cognition.phases.triage import rate_groups
+from workflows.main_cognition.schemas import (
+    ActionArguments, ActionDispatch, ActionRequest, AppraisalResult, DecisionAnswer, DecisionCheck,
+    ExpectationDraft, ExperienceResult, GroupExperience, OpenExpectation, PendingDispatch, RouteAnswer, RouteCheck,
+    Stimulus, TriageItem, TriageResult, WorkflowOption,
+)
+from workflows.main_cognition.story_prefix import StoryPrefix, shard_label
+from workflows.public_speech.publication import acknowledge_reply, commit_public_reply
 
-MANIFEST = PROJECT_ROOT / "workflows" / "main_cognition" / "main_cognition.workflow.md"
-STORY_MANIFEST = PROJECT_ROOT / "workflows" / "dialogue_story" / "dialogue_story.workflow.md"
 
 USER_DECISION = "He has dodged choosing four times. Call him a coward for it, then admit that you like it unfinished."
 OTHER_DECISION = "She interrupts again. Tell her to wait her turn, with a grin."
 WORLD_DECISION = "The mine can wait. Ignore the report for now and keep your eyes on the conversation."
+JESSE_WORDS = "Fine, I still won't pick an ending."
+MARA_QUESTION = "Can I add a third ending?"
+SETTINGS = RenderSettings(context_window=64000, input_fraction=0.8, reserved_output_tokens=4096)
 
 
-def ghost_with_entities() -> MemoryStore:
-    """Return a store with entity records for the companion, the user, and a second companion."""
-    ghost = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel"))
-    for name, kind in (("Spamuel", EntityClass.Self), ("Jesse", EntityClass.Human), ("Mara", EntityClass.AI)):
-        ghost.store_knoxel(Entity(content=name, aliases=[], entity_class=kind))
-    return ghost
+def plan_for(action: str, evidence_ids: list[int], purpose: str = "") -> ActionPlan:
+    return ActionPlan(situation="The story is unfinished.", action=action, speech_purpose=purpose,
+        intended_effect="Keep the ending open.", evidence_ids=tuple(evidence_ids),
+        why_now="The author is still undecided.", objection="The joke might not land.")
 
 
-def say(ghost, speaker: str, text: str) -> int:
-    """Store one dialogue line of ``speaker`` and return its id.
-
-    The user speaks as ``User``, another companion as ``Agent``.
-    """
-    kind = SourceKind.User if speaker == ghost.get_user_name() else SourceKind.Agent
-    return ghost.store_knoxel(Feature(content=text, feature_type=FeatureType.Dialogue, causal=True,
-                                      override_source=speaker,
-                                      provenance=Provenance(source_kind=kind, source_ref="test"))).id
+def speech_route() -> RouteAnswer:
+    return RouteAnswer.model_validate_json('{"action_type":"Reply","workflow_name":"dialogue_story"}',
+                                           context=RouteCheck(workflow_names=["dialogue_story"]))
 
 
-def module_for(ghost, model: ScriptedModel, tmp: str) -> tuple[MainCogLoop, BusSystem, list]:
-    bus = BusSystem()
-    errors: list[BaseException] = []
-    module = MainCogLoop("main_cog", Application(bus, [], clock=ManualClock()), None,
-                         working_target=MemoryBashTarget(ghost, "read"), workflow=MANIFEST,
-                         tools_factory=scripted_tools(model), runtime_root=Path(tmp) / "runtime", ghost=ghost,
-                         workflow_catalogue=[{"name": "dialogue_story", "description": "speak"},
-                                             {"name": "minecraft", "description": "game body"}], consolidator=Consolidator(ghost))
-    bus.subscribe(module.module_id, module.accepts, module.deliver)
-    return module, bus, errors
+class StoryScene(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ghost = MemoryStore(PersonaConfig(user_name="Jesse", companion_name="Spamuel",
+                                               character_card_story="Spamuel likes unfinished stories."))
+        anchor = self.ghost.embedding_index.anchor
+        assert anchor is not None
+        self.addCleanup(anchor.close)
+        self.names: dict[str, int] = {}
+        for name, kind in (("Spamuel", EntityClass.Self), ("Jesse", EntityClass.Human), ("Mara", EntityClass.AI)):
+            self.names[name] = self.ghost.store_knoxel(Entity(content=name, aliases=[], entity_class=kind)).id
+        self.jesse = self.say("Jesse", JESSE_WORDS)
+
+    def say(self, speaker: str, words: str) -> Stimulus:
+        user = speaker == "Jesse"
+        line = new_feature(self.ghost, words, FeatureType.Dialogue, source=speaker,
+            source_kind=SourceKind.User if user else SourceKind.Agent,
+            entity_id=self.names[speaker], interlocus=InterlocusType.Public)
+        return Stimulus(knoxel_id=line.id, source="user_input" if user else "mara", text=words,
+                        correlation_id=f"c-{speaker.lower()}-{line.id}", entity_id=self.names[speaker])
+
+    def cycle(self, stimuli: list[Stimulus]) -> CycleWork:
+        view = self.ghost.snapshot(capture=False)
+        inputs = [item.knoxel_id for item in stimuli]
+        request = CycleRequest(companion_name="Spamuel", user_name="Jesse",
+            user_entity_id=self.names["Jesse"], self_entity_id=self.names["Spamuel"],
+            entity_names={key: name for name, key in self.names.items()}, stimuli=stimuli,
+            records={key: record_view(view.get(key)) for key in inputs},
+            interval_review=build_interval_review(view, after_record_id=None),
+            available_workflows=[WorkflowOption(name="dialogue_story", description="speak")],
+            open_expectations=offered_expectations(view, tuple(inputs)), observed_stimulus_ids=inputs)
+        work = intake.start(request)
+        work.triage = TriageResult(items=[TriageItem(knoxel_id=key, category="Insignificant") for key in inputs])
+        rate_groups(work)
+        work.affect.regulation = "reflective"
+        return work
+
+    def choose(self, work: CycleWork, group: StimulusGroup, plan: ActionPlan) -> None:
+        choice = DecisionAnswer(plans=(plan,))
+        checked = DecisionAnswer.model_validate_json(
+            choice.model_dump_json(), context=decide.decision_check(work, group))
+        work.state.decisions.append(checked.action_decision(group))
+
+    def store_reply(self, work: CycleWork, dispatch: ActionDispatch) -> int:
+        """Store an accepted speech request in the same typed form that recovery consumes."""
+        partner = partner_key(dispatch.group, work.request.user_entity_id)
+        assert partner is not None
+        labels = {key: shard_label(key, work.request) for key in (SELF_SHARD, partner)}
+        request = ActionRequest(action_id=dispatch.action_id, workflow_name=dispatch.workflow_name,
+            content=dispatch.content, group=dispatch.group, partner_entity_id=int(partner.ref),
+            partner_name=labels[partner], plan=dispatch.plan, answer_ids=dispatch.answer_ids,
+            stimuli=[item for item in work.request.stimuli if item.knoxel_id in dispatch.stimulus_ids],
+            shards=request_shards(work.state.workspace, dispatch.group, partner, labels,
+                                  work.experience.hidden_for(dispatch.group)))
+        pending = PendingDispatch(action_id=dispatch.action_id, workflow_name=dispatch.workflow_name,
+            dispatch_status="pending", dispatch_target=dispatch.workflow_name,
+            dispatch_correlation=dispatch.correlation_id, dispatch_payload=request)
+        return self.ghost.store_knoxel(ActionSchemaRecord(content=dispatch.content, action_type=ActionType.Reply,
+                                                         metadata=pending.model_dump(mode="json"))).id
+
+    def recover(self) -> list[Envelope]:
+        bus = BusSystem()
+        requests = Recorder(bus, "action.request")
+        with TemporaryDirectory() as folder:
+            supervisor = ManagedRunSupervisor(self.ghost, runtime_root=Path(folder), workflows={}, clock=ManualClock())
+            handled = replay_intents(self.ghost, bus, supervisor)
+        self.assertEqual(handled, {event.correlation_id for event in requests.events})
+        return requests.events
+
+    def writer_input(self, request: Envelope) -> StoryRequest:
+        with TemporaryDirectory() as folder:
+            writer = StoryDialogue("dialogue_story", Application(BusSystem(), []), None,
+                working_target=MemoryBashTarget(self.ghost, "read"), workflow=STORY_MANIFEST,
+                tools_factory=None, runtime_root=Path(folder), ghost=self.ghost)
+            return StoryRequest.model_validate(writer.prepare_input([request]))
 
 
-def decide_by_part(messages) -> dict:
-    """Decide by the part of the story that the instruction names."""
-    text = last_user_text(messages)
-    part = re.search(r"This choice is about (.+?)\. The new events", text).group(1)
-    if part == "Jesse":
-        return {"variants": [USER_DECISION]}
-    if part == "Mara":
-        return {"variants": [OTHER_DECISION]}
-    return {"variants": [WORLD_DECISION]}
+class GroupDecisionTests(StoryScene):
+    def test_one_decision_for_each_group_and_each_dispatch_carries_its_group(self) -> None:
+        mara = self.say("Mara", MARA_QUESTION)
+        coal = new_feature(self.ghost, "Found coal.", FeatureType.WorldEvent, source="minecraft_project")
+        world = Stimulus(knoxel_id=coal.id, kind="workflow.event", source="minecraft_project",
+                         correlation_id="c-world", text=coal.content)
+        work = self.cycle([self.jesse, mara, world])
+        groups = work.state.stimulus_groups
+        self.assertEqual([group.key for group in groups], [
+            ShardKey(kind="entity", ref=str(self.names["Jesse"])),
+            ShardKey(kind="entity", ref=str(self.names["Mara"])),
+            ShardKey(kind="workflow", ref="minecraft_project")])
+        for group, text in zip(groups, [USER_DECISION, OTHER_DECISION, WORLD_DECISION], strict=True):
+            self.choose(work, group, plan_for(text, group.stimulus_ids))
+        routes = routed_decisions(work, [speech_route(), speech_route(), RouteAnswer(action_type="Ignore")])
+        self.assertEqual([item.decision for item in routes], [USER_DECISION, OTHER_DECISION, WORLD_DECISION])
+        proposals = action_dispatches(routes, decision_tick=1)
+        released = resolve_prerequisites(resolve_same_cycle(proposals), {})
+        dispatches = resolve_conflicts(released, groups)
+        self.assertEqual([item.status for item in dispatches], ["dispatched", "dispatched"])
+        action_ids = [self.store_reply(work, dispatch) for dispatch in dispatches]
+        events = self.recover()
+        self.assertEqual([event.correlation_id for event in events], [self.jesse.correlation_id, mara.correlation_id])
+        for event, key, group, stimulus, text in zip(events, action_ids, groups[:2], [self.jesse, mara],
+                                                     [USER_DECISION, OTHER_DECISION], strict=True):
+            request = ActionRequest.model_validate(event.payload)
+            self.assertEqual((request.knoxel_id, request.group, request.content), (key, group.key, text))
+            self.assertEqual(request.stimuli, [stimulus])
+            self.assertEqual(request.plan, plan_for(text, [stimulus.knoxel_id]))
 
+    def test_each_group_reads_only_the_self_shard_and_its_own_shard(self) -> None:
+        mara = self.say("Mara", MARA_QUESTION)
+        work = self.cycle([self.jesse, mara])
+        work.attention.changes.append(ShardChange(key=SELF_SHARD))
+        overall = "Two people are arguing about endings."
+        work.experience = ExperienceResult(text=overall, record_id=record_experience(work, overall))
+        enter_self_tail(work, work.experience.record_id)
+        for key, text in zip(experience_groups(work), ["Jesse is stalling.", "Mara has another idea."], strict=True):
+            record_id = record_experience(work, text)
+            enter_self_tail(work, record_id)
+            work.experience.groups.append(GroupExperience(key=key, text=text, record_id=record_id))
+        self.assertEqual(len(work.state.workspace.self_shard.tail_ids), 3)
+        for index, group in enumerate(work.state.stimulus_groups):
+            own, other = work.experience.groups[index], work.experience.groups[1 - index]
+            prefix = StoryPrefix(work, group=group.key, settings=SETTINGS)
+            messages = decide.build_messages(work, phase_prompts("decide"), prefix, group)
+            rendered = "\n".join(turn.content.text for turn in messages)
+            self.assertIn(work.request.stimuli[index].text, rendered)
+            self.assertNotIn(work.request.stimuli[1 - index].text, rendered)
+            self.assertIn(own.text, rendered)
+            self.assertNotIn(other.text, rendered)
+            self.assertNotIn(overall, rendered)
+            labels = {key: shard_label(key, work.request) for key in (SELF_SHARD, group.key)}
+            shards = request_shards(work.state.workspace, group.key, group.key, labels,
+                                    hidden=work.experience.hidden_for(group.key))
+            self.assertEqual(shards[0].shard.tail_ids, [own.record_id])
+            self.assertEqual([item.name for item in shards], ["self", work.request.entity_names[int(group.key.ref)]])
 
-def route_reply(messages) -> dict:
-    """Route the world decision to Ignore, and every other decision to a spoken reply."""
-    if WORLD_DECISION in last_user_text(messages):
-        return {"action_type": "Ignore", "workflow_name": ""}
-    return {"action_type": "Reply", "workflow_name": "dialogue_story"}
+    def test_all_groups_retain_a_selection_budget_and_their_own_experience(self) -> None:
+        work = CycleWork()
+        work.state.stimulus_groups = [
+            StimulusGroup(key=ShardKey(kind="entity", ref="1"), stimulus_ids=[10]),
+            StimulusGroup(key=ShardKey(kind="entity", ref="2"), stimulus_ids=[11]),
+            StimulusGroup(key=ShardKey(kind="workflow", ref="minecraft"), stimulus_ids=[12, 13]),
+            StimulusGroup(key=SELF_SHARD, stimulus_ids=[14]),
+        ]
+        work.triage = TriageResult(items=[
+            TriageItem(knoxel_id=10, category="Insignificant"),
+            TriageItem(knoxel_id=11, category="Moderate"),
+            TriageItem(knoxel_id=12, category="Significant"),
+            TriageItem(knoxel_id=13, category="Insignificant"),
+            TriageItem(knoxel_id=14, category="Critical"),
+        ])
+        rate_groups(work)
+        groups = work.state.stimulus_groups
+        self.assertEqual([group.option_count for group in groups], [1, 2, 3, 3])
+        self.assertEqual(experience_groups(work), [group.key for group in groups])
+        self.assertFalse(work.request.reserved_selection_sources())
 
+    def test_followup_and_reconsideration_share_the_higher_effort_in_either_order(self) -> None:
+        message = Stimulus(knoxel_id=11, source="user_input", kind="user.input", entity_id=1,
+                           correlation_id="followup", text="What goes in it?")
+        marker = Stimulus(knoxel_id=12, source="main_cog", kind="entity.action_reconsider", entity_id=1,
+                          correlation_id="unsent", text="The unsent naming reply expired.")
+        for stimuli in ([message, marker], [marker, message]):
+            work = intake.start(CycleRequest(user_entity_id=1, stimuli=stimuli))
+            work.triage = TriageResult(items=[
+                TriageItem(knoxel_id=11, category="Moderate"),
+                TriageItem(knoxel_id=12, category="Significant"),
+            ])
+            rate_groups(work)
+            group, = work.state.stimulus_groups
+            self.assertEqual(group.correlation_id, "followup")
+            self.assertEqual(group.category, "Significant")
+            self.assertEqual(group.option_count, 3)
 
-def user(stimulus_id: int, correlation: str) -> Envelope:
-    return Envelope(id=new_id(), source="user_input", kind="data", topic="user.input",
-                    correlation_id=correlation, payload={"knoxel_id": stimulus_id})
+    def test_only_the_chosen_public_direction_reaches_the_dialogue_prompt(self) -> None:
+        work = self.cycle([self.jesse])
+        group = work.state.stimulus_groups[0]
+        purpose = "Admit to liking the unfinished story."
+        plan = plan_for(USER_DECISION, group.stimulus_ids, purpose)
+        self.choose(work, group, plan)
+        routes = routed_decisions(work, [speech_route()])
+        self.store_reply(work, action_dispatches(routes, decision_tick=1)[0])
+        event, = self.recover()
+        story = self.writer_input(event)
+        self.assertEqual(story.selected_action, USER_DECISION)
+        prompt = "\n".join(turn.content.text for turn in build_story_messages(story, load_prompts()))
+        self.assertIn(JESSE_WORDS, prompt)
+        self.assertEqual(prompt.count(purpose), 1)
+        for private in (USER_DECISION, plan.why_now, plan.objection, plan.situation):
+            self.assertNotIn(private, prompt)
 
-
-class GroupDecisionTests(unittest.TestCase):
-    def test_one_decision_for_each_group_and_each_dispatch_carries_its_group(self):
-        ghost = ghost_with_entities()
-        jesse = say(ghost, "Jesse", "Fine, I still won't pick an ending.")
-        mara = say(ghost, "Mara", "Can I add a third ending?")
-        model = ScriptedModel({"decide": decide_by_part, "route": route_reply})
-        batch = [user(jesse, "c-jesse"),
-                 Envelope(id=new_id(), source="mara", kind="data", topic="user.input", correlation_id="c-mara",
-                          payload={"knoxel_id": mara}),
-                 Envelope(id=new_id(), source="minecraft_project", kind="telemetry", topic="workflow.event",
-                          correlation_id="c-world", payload={"run_id": "run-1", "event": "progress",
-                                                             "detail": "found coal"})]
-        with TemporaryDirectory() as tmp:
-            module, bus, errors = module_for(ghost, model, tmp)
-            requests = Recorder(bus, "action.request")
-            module.handle_batch(batch)
-            self.assertEqual(errors, [])
-        self.assertEqual(model.calls.count("decide"), 3)
-        self.assertEqual(model.calls.count("route"), 3)
-        state = ghost.states[-1]
-        keys = [group.key for group in state.stimulus_groups]
-        jesse_id, mara_id = ghost.get_entity_id("Jesse"), ghost.get_entity_id("Mara")
-        self.assertEqual(keys, [ShardKey(kind="entity", ref=str(jesse_id)), ShardKey(kind="entity", ref=str(mara_id)),
-                                ShardKey(kind="workflow", ref="minecraft_project")])
-        self.assertEqual([item.text for item in state.decisions], [USER_DECISION, OTHER_DECISION, WORLD_DECISION])
-        # The world decision routed to Ignore, so two groups act, each with its own correlation.
-        self.assertEqual([(item.correlation_id, item.payload["content"]) for item in requests.events],
-                         [("c-jesse", USER_DECISION), ("c-mara", OTHER_DECISION)])
-        self.assertEqual([item.payload["stimuli"][0]["knoxel_id"] for item in requests.events], [jesse, mara])
-        self.assertEqual([(ref.group, ref.correlation_id) for ref in state.dispatches],
-                         [(keys[0], "c-jesse"), (keys[1], "c-mara")])
-        actions = {item.id: item for item in ghost.all_knoxels.values() if isinstance(item, ActionSchemaRecord)}
-        for ref, event in zip(state.dispatches, requests.events, strict=True):
-            action = actions[ref.action_id]
-            self.assertEqual(action.content, event.payload["content"])
-            self.assertEqual(action.metadata["dispatch_correlation"], ref.correlation_id)
-            self.assertEqual(action.metadata["group"], ref.group.model_dump(mode="json"))
-
-    def test_each_group_reads_only_the_self_shard_and_its_own_shard(self):
-        ghost = ghost_with_entities()
-        jesse = say(ghost, "Jesse", "Fine, I still won't pick an ending.")
-        mara = say(ghost, "Mara", "Can I add a third ending?")
-
-        def experience(messages) -> str:
-            # Echo the new events of the story prefix, so the test sees what each experience read.
-            story = normalize_turns(messages)[1].content.text
-            return " ".join(story.split("### BEGIN NEW")[1].split("### END NEW")[0].split())
-
-        model = ScriptedModel({"decide": decide_by_part, "route": route_reply, "experience": experience})
-        batch = [user(jesse, "c-jesse"),
-                 Envelope(id=new_id(), source="mara", kind="data", topic="user.input", correlation_id="c-mara",
-                          payload={"knoxel_id": mara})]
-        with TemporaryDirectory() as tmp:
-            module, bus, errors = module_for(ghost, model, tmp)
-            requests = Recorder(bus, "action.request")
-            module.handle_batch(batch)
-            self.assertEqual(errors, [])
-        # One experience of the whole moment and one for each group.
-        self.assertEqual(model.calls.count("experience"), 3)
-        decide_stories = [messages[1].content.text for phase, messages in zip(model.calls, model.messages)
-                          if phase == "decide"]
-        self.assertEqual(len(decide_stories), 2)
-        jesse_story, mara_story = sorted(decide_stories, key=lambda text: "third ending" in text)
-        self.assertNotIn("third ending", jesse_story)
-        self.assertNotIn("won't pick", mara_story)
-        by_correlation = {item.correlation_id: ActionRequest.model_validate(item.payload) for item in requests.events}
-        self.assertIn("third ending", by_correlation["c-mara"].workspace)
-        self.assertNotIn("won't pick", by_correlation["c-mara"].workspace)
-        self.assertNotIn("third ending", by_correlation["c-jesse"].workspace)
-        # The self shard copy of a request holds no experience of another group.
-        experiences = {item.id: item.content for item in ghost.all_features
-                       if item.feature_type == FeatureType.SubjectiveExperience}
-        self.assertEqual(len(experiences), 3)
-        mara_tail = by_correlation["c-mara"].shards[0].shard.tail_ids
-        self.assertEqual([experiences[key] for key in mara_tail if key in experiences],
-                         [by_correlation["c-mara"].workspace])
-
-    def test_an_insignificant_group_gets_no_decision(self):
-        ghost = ghost_with_entities()
-        jesse = say(ghost, "Jesse", "ok")
-        mara = say(ghost, "Mara", "Can I add a third ending?")
-        model = ScriptedModel({"decide": decide_by_part, "route": route_reply,
-                               "triage": {"items": [{"knoxel_id": jesse, "category": "Insignificant"},
-                                                    {"knoxel_id": mara, "category": "Significant"}]}})
-        batch = [user(jesse, "c-jesse"), Envelope(id=new_id(), source="mara", kind="data", topic="user.input",
-                                                  correlation_id="c-mara", payload={"knoxel_id": mara})]
-        with TemporaryDirectory() as tmp:
-            module, bus, errors = module_for(ghost, model, tmp)
-            requests = Recorder(bus, "action.request")
-            module.handle_batch(batch)
-            self.assertEqual(errors, [])
-        state = ghost.states[-1]
-        self.assertEqual([group.insignificant for group in state.stimulus_groups], [True, False])
-        self.assertEqual(model.calls.count("decide"), 1)
-        self.assertEqual([item.text for item in state.decisions], [OTHER_DECISION])
-        self.assertEqual([item.correlation_id for item in requests.events], ["c-mara"])
-
-    def test_the_decision_text_reaches_the_dialogue_prompt_unchanged(self):
-        ghost = ghost_with_entities()
-        jesse = say(ghost, "Jesse", "Fine, I still won't pick an ending.")
-        model = ScriptedModel({"decide": decide_by_part, "route": route_reply})
-        prompts: list[str] = []
-
-        async def story_complete(messages, **generation):
-            prompts.append("\n".join(turn["content"] if isinstance(turn, dict) else turn.content.text
-                                     for turn in messages))
-            return 'Spamuel says: "Coward."'
-
-        async def public_complete(messages, **generation):
-            return '{"judgment": "accept", "reason": "grounded", "false_task_result": false, "findings": []}'
-
-        with TemporaryDirectory() as tmp:
-            module, bus, errors = module_for(ghost, model, tmp)
-            dialogue = StoryDialogue("dialogue", Application(bus, [], clock=ManualClock()), None,
-                                     working_target=MemoryBashTarget(ghost, "read"), workflow=STORY_MANIFEST,
-                                     tools_factory=lambda environment, batch: {"story_complete": story_complete,
-                                                                               "public_complete": public_complete},
-                                     runtime_root=Path(tmp) / "story", ghost=ghost)
-            bus.subscribe(dialogue.module_id, dialogue.accepts, dialogue.deliver)
-            module.handle_batch([user(jesse, "c-jesse")])
-            self.assertTrue(dialogue.step(block=False))
-            self.assertEqual(errors, [])
-        self.assertEqual(len(prompts), 1)
-        self.assertIn(f"What Spamuel decided to do with this reply: {USER_DECISION}", prompts[0])
-
-
-class PartnerTests(unittest.TestCase):
-    def test_a_reply_to_a_second_entity_addresses_it_with_its_own_dialogue(self):
-        ghost = ghost_with_entities()
-        jesse = say(ghost, "Jesse", "Fine, I still won't pick an ending.")
-        mara = say(ghost, "Mara", "Can I add a third ending?")
-        model = ScriptedModel({"decide": decide_by_part, "route": route_reply})
-        prompts: list[str] = []
-
-        async def story_complete(messages, **generation):
-            prompts.append("\n".join(turn["content"] if isinstance(turn, dict) else turn.content.text
-                                     for turn in messages))
-            return 'Spamuel says: "Wait your turn."' if "Mara says:" in prompts[-1] else 'Spamuel says: "Coward."'
-
-        async def public_complete(messages, **generation):
-            return '{"judgment": "accept", "reason": "grounded", "false_task_result": false, "findings": []}'
-
-        with TemporaryDirectory() as tmp:
-            module, bus, errors = module_for(ghost, model, tmp)
-            requests = Recorder(bus, "action.request")
-            dialogue = StoryDialogue("dialogue", Application(bus, [], clock=ManualClock()), None,
-                                     working_target=MemoryBashTarget(ghost, "read"), workflow=STORY_MANIFEST,
-                                     tools_factory=lambda environment, batch: {"story_complete": story_complete,
-                                                                               "public_complete": public_complete},
-                                     runtime_root=Path(tmp) / "story", ghost=ghost)
-            bus.subscribe(dialogue.module_id, dialogue.accepts, dialogue.deliver)
-            module.handle_batch([user(jesse, "c-jesse"),
-                                 Envelope(id=new_id(), source="mara", kind="data", topic="user.input",
-                                          correlation_id="c-mara", payload={"knoxel_id": mara})])
-            self.assertTrue(dialogue.step(block=False))
-            self.assertEqual(errors, [])
-        mara_id = ghost.get_entity_id("Mara")
-        request = ActionRequest.model_validate(requests.events[1].payload)
-        self.assertEqual((request.partner_entity_id, request.partner_name), (mara_id, "Mara"))
+    def test_a_reply_to_a_second_entity_addresses_her_actual_question(self) -> None:
+        mara = self.say("Mara", MARA_QUESTION)
+        work = self.cycle([self.jesse, mara])
+        group = work.state.stimulus_groups[1]
+        purpose = "Invite Mara to pitch her ending."
+        self.choose(work, group, plan_for(OTHER_DECISION, group.stimulus_ids, purpose))
+        routes = routed_decisions(work, [speech_route()])
+        self.store_reply(work, action_dispatches(routes, decision_tick=1)[0])
+        event, = self.recover()
+        request = ActionRequest.model_validate(event.payload)
+        self.assertEqual((request.partner_entity_id, request.partner_name), (self.names["Mara"], "Mara"))
         self.assertEqual([item.name for item in request.shards], ["self", "Mara"])
-        self.assertEqual(len(prompts), 2)
-        story = next(prompt for prompt in prompts if "Mara says:" in prompt)
-        self.assertIn('Mara says: "Can I add a third ending?"', story)
-        self.assertNotIn("I still won't pick an ending", story)
-        self.assertIn(f"What Spamuel decided to do with this reply: {OTHER_DECISION}", story)
-        self.assertIn("Spamuel AND Mara", story)
-        reply = next(item for item in ghost.all_features if item.content == "Wait your turn.")
-        self.assertEqual(reply.addressee_entity_id, mara_id)
-        names = {"Spamuel": ghost.get_entity_id("Spamuel"), "Jesse": ghost.get_entity_id("Jesse"), "Mara": mara_id}
-        self.assertEqual(dialogue_partner(reply, names, names["Jesse"], names["Spamuel"]), mara_id)
-        jesse_line = ghost.get_knoxel_by_id(jesse)
-        self.assertEqual(dialogue_partner(jesse_line, names, names["Jesse"], names["Spamuel"]), names["Jesse"])
+        story = self.writer_input(event)
+        self.assertEqual(story.current_message_speaker, "Mara")
+        self.assertEqual(story.current_message_id, mara.knoxel_id)
+        self.assertEqual(story.current_user_message, MARA_QUESTION)
+        prompt = "\n".join(turn.content.text for turn in build_story_messages(story, load_prompts()))
+        self.assertIn(MARA_QUESTION, prompt)
+        self.assertIn(purpose, prompt)
+        self.assertNotIn(JESSE_WORDS, prompt)
+        reply_id = commit_public_reply(self.ghost, "Let's hear it.", "", commit_id="answer-mara",
+            addressee_entity_id=request.partner_entity_id, action_id=request.knoxel_id)
+        assert reply_id is not None
+        view = self.ghost.snapshot()
+        for key, partner in ((reply_id, "Mara"), (self.jesse.knoxel_id, "Jesse")):
+            line = view.get(key)
+            assert isinstance(line, Feature)
+            if key == reply_id:
+                self.assertEqual(line.addressee_entity_id, self.names["Mara"])
+            self.assertEqual(dialogue_partner(line, self.names, self.names["Jesse"], self.names["Spamuel"]),
+                             self.names[partner])
 
 
-class ExperienceTests(unittest.TestCase):
+class ExperienceTests(StoryScene):
     def test_relationship_is_context_and_a_quiet_moment_needs_no_prefill(self) -> None:
-        state = FullMentalState(state_relationship=StateRelationship(trust=1.0, affection=1.0))
+        relationship = StateRelationship.model_validate_json('{"trust":1.0,"affection":1.0}')
+        state = FullMentalState(state_relationship=relationship)
         table = load_experience_prompts().seed_phrases
         self.assertEqual(seed_phrases(state, table), [])
         state.state_emotions.joy = 0.6
         state.state_emotions.surprise = 0.35
         self.assertIn("joy", seed_phrases(state, table)[0])
-        delta = StateEmotions(surprise=0.3).to_vector()
+        delta = StateEmotions.model_validate_json('{"surprise":0.3}').to_vector()
         self.assertIn("surprise", seed_phrases(state, table, delta=delta)[0])
         self.assertEqual(seed_phrases(state, table, delta=delta, group_ids=frozenset([1]),
                                       evidence_ids=[1, 2]), [])
@@ -295,37 +322,32 @@ class ExperienceTests(unittest.TestCase):
         # A large proposed delta cannot turn a negligible readout into a strong feeling.
         self.assertEqual(seed_phrases(FullMentalState(), table, delta=delta), [])
 
-    def test_the_subjective_experience_enters_the_self_tail_and_the_later_prompts(self):
-        ghost = ghost_with_entities()
-        jesse = say(ghost, "Jesse", "Fine, I still won't pick an ending.")
-        model = ScriptedModel({"experience": " and I am so done with this dance.", "decide": decide_by_part,
-                               "route": route_reply})
-        with TemporaryDirectory() as tmp:
-            module, bus, errors = module_for(ghost, model, tmp)
-            module.handle_batch([user(jesse, "c-jesse")])
-            self.assertEqual(errors, [])
-        experiences = [item for item in ghost.all_features if item.feature_type == FeatureType.SubjectiveExperience]
-        self.assertEqual(len(experiences), 1)
-        experience = experiences[0]
-        self.assertTrue(experience.content.endswith(
-            "I am so done with this dance. Now my mind turns to Jesse's words: 'Fine, I still won't pick an ending.'."))
-        state = ghost.states[-1]
-        self.assertIn(experience.id, state.workspace.self_shard.tail_ids)
-        self.assertEqual(state.broadcasts[-1].experience_id, experience.id)
-        self.assertEqual(ghost.gwt_turns[state.tick_id].experience_id, experience.id)
-        self.assertIn(experience.id, ghost.gwt_turns[state.tick_id].shard_changes[0].tail_ids)
-        # The goals and decide calls read the experience in the shared story prefix.
-        for phase in ("goals", "decide"):
-            story = model.messages[model.calls.index(phase)][1].content.text
-            self.assertIn("I am so done with this dance.", story)
+    def test_the_subjective_experience_enters_the_self_tail_and_the_later_prompts(self) -> None:
+        work = self.cycle([self.jesse])
+        work.attention.changes.append(ShardChange(key=SELF_SHARD))
+        text = "I'm tired of waiting for an ending."
+        pending = record_experience(work, text)
+        work.experience = ExperienceResult(text=text, record_id=pending)
+        enter_self_tail(work, pending)
+        saved = new_feature(self.ghost, text, FeatureType.SubjectiveExperience, source="Spamuel")
+        remap_pending(work, {pending: saved.id})
+        self.assertEqual(work.experience.record_id, saved.id)
+        self.assertEqual(work.state.workspace.self_shard.tail_ids, [saved.id])
+        self.assertEqual(work.attention.changes[0].tail_ids, [saved.id])
+        group = work.state.stimulus_groups[0]
+        goal_turns = goals.build_messages(work, phase_prompts("goals"), StoryPrefix(work, settings=SETTINGS))
+        prefix = StoryPrefix(work, group=group.key, settings=SETTINGS)
+        decision_turns = decide.build_messages(work, phase_prompts("decide"), prefix, group)
+        for turns in (goal_turns, decision_turns):
+            self.assertIn(text, turns[1].content.text)
 
-    def test_the_continuation_follows_the_seed_with_one_space(self):
+    def test_the_continuation_follows_the_seed_with_one_space(self) -> None:
         self.assertEqual(continuation("the word hits me", "I feel it...\nAnd right now,"), " the word hits me")
         self.assertEqual(continuation("I feel it... and more", "I feel it..."), " and more")
         self.assertEqual(continuation(" already spaced", "seed"), " already spaced")
         self.assertEqual(continuation("no seed", ""), "no seed")
 
-    def test_seed_phrases_name_the_dominant_feeling_and_the_pressing_need(self):
+    def test_seed_phrases_name_the_dominant_feeling_and_the_pressing_need(self) -> None:
         state = FullMentalState()
         state.state_emotions.boredom = 0.85
         state.state_needs.creative_expression = 0.15
@@ -336,62 +358,74 @@ class ExperienceTests(unittest.TestCase):
         self.assertIn("I feel a desperate need for creative expression right now...", phrases)
 
 
-class ExpectationTests(unittest.TestCase):
-    def test_an_expectation_is_recorded_for_a_routed_action_and_checked_later(self):
-        ghost = ghost_with_entities()
-        first = say(ghost, "Jesse", "Fine, I still won't pick an ending.")
-        model = ScriptedModel({"decide": decide_by_part, "route": route_reply,
-                               "anticipate": {"expectations": [{"content": "Jesse finally picks an ending.",
-                                                                "affective_valence": 0.8, "urgency": 0.4}]}})
-        with TemporaryDirectory() as tmp:
-            module, bus, errors = module_for(ghost, model, tmp)
-            module.handle_batch([user(first, "c-1")])
-            self.assertEqual(errors, [])
-            expectation = next(item for item in ghost.all_knoxels.values() if isinstance(item, ExpectationRecord))
-            action = next(item for item in ghost.all_knoxels.values() if isinstance(item, ActionSchemaRecord))
-            self.assertEqual(expectation.status, "pending")
-            self.assertEqual(expectation.created_from_action_id, action.id)
-            self.assertEqual(expectation.about_entity_ids, [ghost.get_entity_id("Jesse")])
-            self.assertEqual(expectation.evidence_ids, [first])
-            self.assertEqual(expectation.metadata["decision"], USER_DECISION)
+class ExpectationTests(StoryScene):
+    def stage_prediction(self, stimulus: Stimulus, replaces: list[int]) -> ExpectationRecord:
+        work = self.cycle([stimulus])
+        group = work.state.stimulus_groups[0]
+        self.choose(work, group, plan_for(USER_DECISION, group.stimulus_ids))
+        routes = routed_decisions(work, [speech_route()])
+        dispatch, = action_dispatches(routes, decision_tick=1)
+        action_id = self.store_reply(work, dispatch)
+        dispatch.expectations = [ExpectationDraft(content="Jesse finally picks an ending.", expected_valence=0.8,
+            urgency=0.4, about_entity_ids=[self.names["Jesse"]], supersedes_ids=replaces)]
+        batch = self.ghost.begin_batch(f"forecast-{action_id}", embed=False)
+        key, = stage_expectations(batch, batch.view(), work, dispatch, action_id)
+        self.ghost.commit(batch)
+        forecast = self.ghost.snapshot().get(key)
+        assert isinstance(forecast, ExpectationRecord)
+        self.assertEqual(forecast.created_from_action_id, action_id)
+        self.assertEqual(forecast.status, "pending")
+        self.assertEqual(forecast.about_entity_ids, [self.names["Jesse"]])
+        self.assertEqual(forecast.evidence_ids, [stimulus.knoxel_id])
+        self.assertEqual(forecast.metadata["decision"], USER_DECISION)
+        self.assertEqual(forecast.metadata["replaces_expectation_ids"], replaces)
+        return forecast
 
-            # The next message partly fulfills it. The check moves the fulfillment halfway
-            # toward 0.9, so the expectation stays open and enters the CSM.
-            model.answers["expectation_check"] = {"fulfillments": [
-                {"expectation_id": expectation.id, "fulfillment_score": 0.9, "directness_score": 0.5}]}
-            # A different new expectation, so the open one is not superseded.
-            model.answers["anticipate"] = {"expectations": [{"content": "He takes the dragon ending back.",
-                                                             "affective_valence": -0.3, "urgency": 0.2}]}
-            second = say(ghost, "Jesse", "Okay, maybe the dragon one. Maybe.")
-            module.handle_batch([user(second, "c-2")])
-            self.assertEqual(errors, [])
-        checked = ghost.get_knoxel_by_id(expectation.id)
-        self.assertEqual(checked.status, "pending")
+    def publish(self, forecast: ExpectationRecord) -> int:
+        reply_id = commit_public_reply(self.ghost, "Which ending?", "", commit_id=f"reply-{forecast.id}",
+            addressee_entity_id=self.names["Jesse"], action_id=forecast.created_from_action_id)
+        assert reply_id is not None
+        return reply_id
+
+    def test_an_expectation_is_recorded_for_a_routed_action_and_checked_later(self) -> None:
+        forecast = self.stage_prediction(self.jesse, [])
+        self.assertEqual(offered_expectations(self.ghost.snapshot()), [])
+        acknowledge_reply(self.ghost, self.publish(forecast))
+        second = self.say("Jesse", "Okay, maybe the dragon one. Maybe.")
+        work = self.cycle([second])
+        offered, = work.request.open_expectations
+        self.assertEqual((offered.record_id, offered.content), (forecast.id, forecast.content))
+        self.assertEqual(uncounted_stimuli(work, offered), [second])
+        work.expectations = [outcome_of(offered, 0.9, 0.5, [second.knoxel_id])]
+        self.assertEqual(csm_expectation_ids(work), [forecast.id])
+        appraisal = merge_expectations(AppraisalResult(), work.expectations)
+        self.assertAlmostEqual(appraisal.expectation_error, 0.45 * 0.8 * 0.6, places=4)
+        changes = self.ghost.begin_batch("check-forecast", embed=False)
+        apply_expectation_outcomes(changes, changes.view(), work)
+        self.ghost.commit(changes)
+        replay = self.cycle([second])
+        checked, = replay.request.open_expectations
+        updated = self.ghost.snapshot().get(checked.record_id)
+        assert isinstance(updated, ExpectationRecord)
+        self.assertEqual(updated.supersedes_id, forecast.id)
+        self.assertEqual(updated.status, "pending")
+        self.assertEqual(updated.created_from_action_id, forecast.created_from_action_id)
+        self.assertEqual(updated.metadata["last_check"], work.expectations[0].model_dump(mode="json"))
         self.assertAlmostEqual(checked.fulfillment, 0.45)
-        self.assertEqual(checked.metadata["last_check"]["observation_ids"], [second])
-        appraisal = [item for item in ghost.all_features if item.feature_subtype == FeatureSubtype.Appraisal][-1]
-        self.assertAlmostEqual(appraisal.metadata["expectation_error"], 0.45 * 0.8 * 0.6, places=4)
-        check_prompt = last_user_text(model.messages[model.calls.index("expectation_check")])
-        self.assertIn(f"[id {expectation.id}] Jesse finally picks an ending.", check_prompt)
-        item = ghost.states[-1].csm.items[expectation.id]
-        self.assertIn("expectation", item.endorsers)
+        self.assertEqual(checked.counted_observation_ids, [second.knoxel_id])
+        self.assertEqual(uncounted_stimuli(replay, checked), [])
 
-    def test_a_nearly_equal_new_expectation_supersedes_the_open_one(self):
-        ghost = ghost_with_entities()
-        model = ScriptedModel({"decide": decide_by_part, "route": route_reply,
-                               "anticipate": {"expectations": [{"content": "Jesse finally picks an ending.",
-                                                                "affective_valence": 0.8, "urgency": 0.4}]}})
-        with TemporaryDirectory() as tmp:
-            module, bus, errors = module_for(ghost, model, tmp)
-            module.handle_batch([user(say(ghost, "Jesse", "No ending yet."), "c-1")])
-            module.handle_batch([user(say(ghost, "Jesse", "Still no ending."), "c-2")])
-            self.assertEqual(errors, [])
-        records = sorted((item for item in ghost.all_knoxels.values() if isinstance(item, ExpectationRecord)),
-                         key=lambda item: item.id)
-        self.assertEqual([item.status for item in records], ["superseded", "pending"])
-        self.assertEqual(records[0].observation_ids, [records[1].id])
+    def test_a_replacement_displaces_an_open_prediction_only_after_delivery(self) -> None:
+        first = self.stage_prediction(self.jesse, [])
+        acknowledge_reply(self.ghost, self.publish(first))
+        second = self.stage_prediction(self.say("Jesse", "Still no ending."), [first.id])
+        self.assertEqual([item.record_id for item in offered_expectations(self.ghost.snapshot())], [first.id])
+        reply = self.publish(second)
+        self.assertEqual([item.record_id for item in offered_expectations(self.ghost.snapshot())], [first.id])
+        acknowledge_reply(self.ghost, reply)
+        self.assertEqual([item.record_id for item in offered_expectations(self.ghost.snapshot())], [second.id])
 
-    def test_outcome_rules(self):
+    def test_outcome_rules(self) -> None:
         wanted = OpenExpectation(record_id=1, content="a yes", expected_valence=0.8, origin="main_cognition",
                                  counted_observation_ids=[])
         supported = outcome_of(wanted, 1.0, 1.0, [5])
@@ -411,23 +445,24 @@ class ConflictTests(unittest.TestCase):
               StimulusGroup(key=ShardKey(kind="workflow", ref="minecraft"), category="Critical"),
               StimulusGroup(key=SELF_SHARD, category="Significant")]
 
-    def dispatch(self, action_id: str, group: ShardKey, workflow: str = "dialogue_story", **arguments):
+    def dispatch(self, action_id: str, group: ShardKey, workflow: str = "dialogue_story",
+                 arguments: ActionArguments | None = None) -> ActionDispatch:
         return ActionDispatch(action_id=action_id, workflow_name=workflow, action_type="ToolCall",
-                              content=action_id, arguments=arguments, group=group, status="dispatched")
+            content=action_id, arguments=arguments or ActionArguments(), group=group, status="dispatched")
 
-    def test_two_actions_cannot_claim_the_same_body_lease(self):
+    def test_two_actions_cannot_claim_the_same_body_lease(self) -> None:
         talk = self.dispatch("talk", self.GROUPS[0].key, "minecraft")
         mine = self.dispatch("mine", self.GROUPS[1].key, "minecraft_project")
-        project = self.dispatch("project", SELF_SHARD, "self_management", operation="start",
-                                workflow_name="minecraft")
+        project = self.dispatch("project", SELF_SHARD, "self_management",
+                                ActionArguments(operation="start", workflow_name="minecraft"))
         resolved = resolve_conflicts([talk, mine, project], self.GROUPS)
-        # The critical world group keeps the body; the others are rejected.
-        self.assertEqual([item.status for item in resolved], ["rejected", "dispatched", "rejected"])
-        self.assertIn("body lease minecraft already claimed by mine", resolved[0].rejection_reason)
-        self.assertEqual(body_lease(self.dispatch("update", SELF_SHARD, "minecraft", run_id="run-1")), "")
-        self.assertEqual(body_lease(self.dispatch("read", SELF_SHARD, "dialogue_assistant", minecraft_read="state")), "")
+        # Triage controls precision only. The first primary move gets the lease.
+        self.assertEqual([item.status for item in resolved], ["dispatched", "rejected", "rejected"])
+        self.assertIn("body lease minecraft already claimed by talk", resolved[1].rejection_reason)
+        self.assertEqual(body_lease(self.dispatch("update", SELF_SHARD, "minecraft", ActionArguments(run_id="run-1"))), "")
+        self.assertEqual(body_lease(self.dispatch("read", SELF_SHARD, "dialogue_assistant", ActionArguments(minecraft_read="state"))), "")
 
-    def test_one_group_gets_at_most_one_action(self):
+    def test_one_group_gets_at_most_one_action(self) -> None:
         first = self.dispatch("first", SELF_SHARD)
         second = self.dispatch("second", SELF_SHARD)
         other = self.dispatch("other", self.GROUPS[0].key)
@@ -435,7 +470,7 @@ class ConflictTests(unittest.TestCase):
         self.assertEqual([item.status for item in resolved], ["dispatched", "rejected", "dispatched"])
         self.assertIn("already acts through first", resolved[1].rejection_reason)
 
-    def test_a_dispatch_that_was_not_released_claims_nothing(self):
+    def test_a_dispatch_that_was_not_released_claims_nothing(self) -> None:
         queued = self.dispatch("queued", self.GROUPS[1].key, "minecraft").model_copy(update={"status": "queued"})
         later = self.dispatch("later", self.GROUPS[0].key, "minecraft")
         resolved = resolve_conflicts([queued, later], self.GROUPS)
@@ -443,29 +478,38 @@ class ConflictTests(unittest.TestCase):
 
 
 class DecisionTextTests(unittest.TestCase):
-    CHECK = DecisionCheck(workflow_names=["dialogue_story", "minecraft_project"]).model_dump()
+    CHECK = DecisionCheck(workflow_names=["dialogue_story", "minecraft_project"], option_count=1,
+                          evidence_ids=frozenset({17}))
 
-    def test_planner_text_and_system_words_are_rejected(self):
-        for text in ("Generate an in-character reply to Jesse.", "Validate the mutual agreement.",
-                     "Respond to Jesse's preference.", "Route this to dialogue_story.", "Start a ToolCall."):
-            with self.subTest(text=text), self.assertRaises(ValidationError):
-                DecisionAnswer.model_validate({"variants": [text]}, context=self.CHECK)
+    def test_planner_text_and_system_words_are_rejected(self) -> None:
+        for text, reason in (("Generate an in-character reply to Jesse.", "task ticket"),
+                             ("Validate the mutual agreement.", "task ticket"),
+                             ("Respond to Jesse's preference.", "task ticket"),
+                             ("Route this to dialogue_story.", "system terms"),
+                             ("Start a ToolCall.", "system terms")):
+            answer = DecisionAnswer(plans=(plan_for(text, [17]),))
+            with self.subTest(text=text), self.assertRaisesRegex(ValidationError, reason):
+                DecisionAnswer.model_validate_json(answer.model_dump_json(), context=self.CHECK)
 
-    def test_an_in_character_decision_and_an_empty_choice_are_valid(self):
-        self.assertEqual(DecisionAnswer.model_validate({"variants": [USER_DECISION]}, context=self.CHECK).variants,
-                         [USER_DECISION])
-        self.assertEqual(DecisionAnswer.model_validate({"variants": []}, context=self.CHECK).variants, [])
-        with self.assertRaises(ValidationError):
-            DecisionAnswer.model_validate({"variants": ["one", "two"]}, context=self.CHECK)
+    def test_an_in_character_decision_and_an_empty_choice_are_valid(self) -> None:
+        choice = DecisionAnswer(plans=(plan_for(USER_DECISION, [17]),))
+        checked = DecisionAnswer.model_validate_json(choice.model_dump_json(), context=self.CHECK)
+        self.assertEqual(checked.variants, [USER_DECISION])
+        self.assertEqual(checked.selected_plan, choice.plans[0])
+        self.assertEqual(DecisionAnswer.model_validate_json('{"plans":[]}', context=self.CHECK).variants, [])
+        other = plan_for(OTHER_DECISION, [17]).model_copy(update={"intended_effect": "Invite another writer."})
+        multiple = DecisionAnswer(plans=(choice.plans[0], other), selected=1, selection_reason="Keep it open.")
+        with self.assertRaisesRegex(ValidationError, "exactly 1"):
+            DecisionAnswer.model_validate_json(multiple.model_dump_json(), context=self.CHECK)
 
 
 class ActionSpaceTests(unittest.TestCase):
-    def test_assistant_dialogue_is_not_offered(self):
-        work = SimpleNamespace(request=SimpleNamespace(available_workflows=[
+    def test_assistant_dialogue_is_not_offered(self) -> None:
+        work = CycleWork(request=CycleRequest(available_workflows=[
             WorkflowOption(name="dialogue_story", description="speak"),
             WorkflowOption(name="dialogue_assistant", description="assistant"),
         ]))
-        self.assertEqual([item.name for item in available_workflows(work)], ["dialogue_story"])
+        self.assertEqual([item.name for item in decide.available_workflows(work)], ["dialogue_story"])
 
 
 if __name__ == "__main__":

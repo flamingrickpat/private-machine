@@ -24,7 +24,7 @@ from tests.live.configuration import live_model_config
 from workflows.companion import CompanionApplication, build_app
 from workflows.interaction.records import interaction_receipts
 from workflows.main_cognition.host import MainCogLoop
-from workflows.main_cognition.schemas import PendingDispatch
+from workflows.main_cognition.schemas import PendingDispatch, TRIAGE_CATEGORIES
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -116,7 +116,14 @@ class LiveAsyncInteractionTests(unittest.TestCase):
                 self.assertEqual(len(claims), 1, "Each original source must have one accepted main cycle.")
                 state = claims[0]
                 group = next(group for group in state.stimulus_groups if source_id in group.stimulus_ids)
-                self.assertEqual(group.category, assessment.items[0].category)
+                # The early receipt rates the partner input alone. A later
+                # reconsideration marker in the same group can raise its effort.
+                category = assessment.items[0].category
+                if len(group.stimulus_ids) == 1:
+                    self.assertEqual(group.category, category)
+                else:
+                    self.assertGreaterEqual(TRIAGE_CATEGORIES.index(group.category),
+                                            TRIAGE_CATEGORIES.index(category))
                 for decision in state.decisions:
                     if source_id in decision.stimulus_ids:
                         self.assertEqual(len(decision.plans), group.option_count)

@@ -166,6 +166,7 @@ from workflows.main_cognition.needs_history import capture_history, capture_purp
 from pm.llm.structured import ModelFormatError
 from pm.llm.completion import AnswerAttemptsExhausted
 from workflows.main_cognition.phases.codelets import RECOMMENDATION
+from workflows.main_cognition.phases.commit import wait_request
 from workflows.main_cognition.phases.intake import group_key
 from workflows.main_cognition.schemas import (
     ActionDispatch,
@@ -1663,10 +1664,10 @@ class MainCogLoop(CognitiveWorkflow):
                 if control is None:
                     receipt = self.ghost.commit(changes)
                 else:
-                    # Only a released dispatch can arm a worker-owned wait.
-                    # Conflict resolution, duplicate detection and entity deferral
-                    # have all completed by this point.
-                    wait = work.wait_request
+                    # The phase could not know which drafts would become stale.
+                    # Use the final outbox for both speech and worker-owned waits.
+                    released = [dispatch for dispatch, _, _ in published]
+                    wait = wait_request(work, released=released)
                     for dispatch, action_id, _ in published:
                         if dispatch.starts_memory_sleep():
                             wait = WaitRequest(memory_action_id=action_id, reason=dispatch.content)

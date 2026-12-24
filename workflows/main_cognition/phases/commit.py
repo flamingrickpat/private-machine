@@ -13,10 +13,13 @@ never writes a partial cycle.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from pm_workflows.python_role import RoleContext
 
 from workflows.cognitive_control.schemas import WaitRequest
 from workflows.main_cognition.cycle_work import CycleWork
+from workflows.main_cognition.schemas import ActionDispatch
 from pm.runs.role_io import write_report
 
 
@@ -24,16 +27,16 @@ from pm.runs.role_io import write_report
 SPOKEN_ACTIONS = frozenset({"Reply", "ToolCallAndReply"})
 
 
-def wait_request(work: CycleWork) -> WaitRequest | None:
+def wait_request(work: CycleWork, *, released: Sequence[ActionDispatch] | None = None) -> WaitRequest | None:
     """Return the wait that ends this cycle, or None to run the next cycle at once.
 
     A Sleep route wins. Its duration comes from the route, or from the
     configured default when the route gives none, and its reason is the
     decision text.
 
-    Otherwise a spoken reply arms the quiet window. The companion has just
-    said something, so the next thing worth reading is her partner's answer,
-    not another of her own thoughts. The window is the operator's
+    The phase records a provisional wait from its proposed dispatches.
+    The host supplies the final released dispatches after conflict checks.
+    A deferred or duplicate reply cannot arm the quiet window. Its length is the operator's
     ``post_reply_seconds``; zero disables it. A cycle that only spoke, and a
     cycle that spoke and started a managed run, both wait: a managed run is
     not suspended by a wait, so the window gives the worker time to finish.
@@ -43,8 +46,9 @@ def wait_request(work: CycleWork) -> WaitRequest | None:
             seconds = item.route.arguments.timeout_seconds
             return WaitRequest(seconds=float(seconds if seconds is not None else work.request.wait_default_seconds),
                                reason=item.decision or "Wait for a new stimulus.")
+    dispatches = work.dispatches if released is None else released
     if work.request.post_reply_seconds > 0 and any(
-            item.status == "dispatched" and item.action_type in SPOKEN_ACTIONS for item in work.dispatches):
+            item.status == "dispatched" and item.action_type in SPOKEN_ACTIONS for item in dispatches):
         return WaitRequest(seconds=float(work.request.post_reply_seconds),
                            reason="I said something. Wait for an answer before I think again.")
     return None

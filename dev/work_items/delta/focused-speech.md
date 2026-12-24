@@ -13,3 +13,21 @@ The December 20 Spamuel Story call b81fc36f used 41,458 tokens for a plant joke.
 5. Test the actual messages, including retries, on the local model. Check the real embedding endpoint, fresh world and gameplay logs. Monitor the simulation for stalls and failures. Preserve run evidence in ignored storage.
 
 The change can trade latency and recall for focus. Compare direct requests for detail with casual conversation. Check that withholding survives all writer inputs. Review options and world effects separately.
+
+## What the real checks established
+
+The local evidence directory is `.runtime/delta-1224/`. All runs used synthetic Spamuel. Rick still needs to judge Emmy's voice.
+
+- Qwen replayed the saved plant request. The Story text fell from 182,309 characters to 11,737. The answer stayed on the plant but stretched the joke. See `plant2.log`. This is a text size comparison. The old 41,458 token count was measured by the server.
+- A direct question inserted into the saved exchange elicited a private refusal. The withheld thought was absent from the writer input. See `self2.log`. A separate Assistant replay with saved bed evidence recognized an earlier sleep and a current location. It still added an unsupported claim about staying still. See `sleep6.log`.
+- `.runtime/main-selection/group-max-live.log` records a replay of the actual overlap receipts. The combined Significant group got three options. One delivered reply resolved both pending inputs. The earlier test expected the category of one input. The mixed group must use the highest category.
+- `probe.log` covers the 1,024-dimensional text and image encoder. `services2.log` records a real Fabric and MCP service check. The installed FastMCP client can return a typed result. PM now reads the structured wire payload.
+- PM 1.4.0 resolves pm-coder 0.11.3 at bac53cb and pm-workflows 0.8.2 at 301f60b. The configured Pyright project and strict MkDocs build passed. A broader Pyright sweep still reports legacy errors in six files outside the configured check.
+
+## Solo Minecraft
+
+Run `delta1224-jesse-spamuel-minecraft` started on 24 December with the source at e662129b. The observer writes `watch-status.json`, `watch-history.jsonl` and `watch-alerts.jsonl` every minute or on an alert change. It never repeats a game action or restarts a worker.
+
+In the first attempt, #11243 was deferred when the entity context changed. The provisional wait #11246 was wrong. Main cognition reconsidered the invitation, and #11299 started the archive job. The actor journal for 51cee732 records a crafting table placed at (-3, 68, 8) and subsequent mining. Failed attempts and tool diagnostics remain in the journal and process log.
+
+The follow-up fix bases the quiet interval on dispatches actually released by the host. An explicit Sleep still wins. The first decision repeatedly confused silent work with parallel work. The revised instruction passed three local samples of that frozen request with three options each. See `redecision.log`. A running participant keeps the source captured at the start of its attempt.

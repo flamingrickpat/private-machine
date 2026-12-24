@@ -147,7 +147,6 @@ def run(context: RoleContext) -> PrivateRoleResult:
     if isinstance(request, AttentionStageRequest):
         selection = request
         while True:
-            render_input = AttentionRenderInput(selection, prompts, correction)
             rendered = render_private_attention(selection, prompts, settings, correction)
             raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct,
                 enable_thinking=False, fresh_sample=bool(correction)))
@@ -163,7 +162,6 @@ def run(context: RoleContext) -> PrivateRoleResult:
         return {"status": "done", "summary": f"private attention {decision.disposition}: {decision.reason}"}
     parsed = request.request
     while True:
-        render_input = TriggerRenderInput(parsed, prompts, correction)
         rendered = render_trigger(parsed, prompts, settings, correction)
         raw = session.complete(rendered.turns, settings=GenerationSettings(temperature=Sampler.TempInstruct, enable_thinking=False))
         try:

@@ -1,34 +1,50 @@
-"""Wait boundaries with real stores, checkpoints, bus delivery, and kernels.
+"""Wait boundaries with real stores, checkpoints, bus delivery and main-cycle commits.
 
-Deterministic stage reports test scheduling only. These checks do not establish
+Explicit routes test scheduling only. These checks do not establish
 persona behavior, model selection of Sleep, or companion quality.
 """
 
+from pm import vclock
 from pm.vclock import VirtualClock
 
 from pm.host.application import Application
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import sqlite3
 import unittest
 
 from pydantic import ValidationError
 
 from pm.bus.bus import BusSystem
 from pm.bus.envelopes import new_envelope
+from pm.llm.activation import ModelActivation
+from pm.llm.config import load_config, resolve_connection
+from pm.llm.stage_model import LazyStageModel
+from pm.memory.bash_view import MemoryBashTarget
 from pm.memory.snapshot import GhostCancelled
 from pm.memory.store import MemoryStore
-from pm.records.enums import FeatureType
-from pm.records.memory_records import new_feature
+from pm.paths import REPO_ROOT
+from pm.records.enums import EntityClass, FeatureType
+from pm.records.memory_records import Entity, new_feature
 from pm.records.global_workspace import GwtTurnRecord
-from tests.support import ManualClock, Recorder
+from tests.support import Recorder
 from tests.unit.test_design_contracts import small_ghost
 from workflows.cognitive_control.host import CognitiveControl
 from workflows.cognitive_control.schemas import ControlConfig, WaitRequest
 from workflows.main_cognition.cycle_work import CycleRequest, CycleWork
+from workflows.main_cognition.dispatch import resolve_same_cycle
+from workflows.main_cognition.host import MainCogLoop, MainCognitionOptions
+from workflows.main_cognition.needs_contract import NeedsAnswer
+from workflows.main_cognition.needs_evidence import build_packet
+from workflows.main_cognition.phases.appraise import apply_needs, before_appraisal
 from workflows.main_cognition.phases.commit import wait_request
+from workflows.main_cognition.phases.intake import start
+from workflows.main_cognition.phases.route import action_dispatches
 from workflows.main_cognition.schemas import (ActionArguments, ActionDispatch, RouteAnswer, RoutedDecision,
                                               RouteChoice)
+from workflows.memory_consolidation.artifact_consolidation import Consolidator
+from workflows.public_speech.user_input import UserInputProxy
 
 
 class WaitTests(unittest.TestCase):
@@ -69,14 +85,15 @@ class WaitTests(unittest.TestCase):
             self.assertEqual(self.events.events, [])
             self.assertEqual(self.wakes(), [])
 
-    def test_checkpoint_failure_accepts_neither_result_nor_wait(self):
+    def test_checkpoint_failure_accepts_neither_result_nor_wait(self) -> None:
         with TemporaryDirectory() as tmp:
             self.ghost.checkpoint = Path(tmp)  # A real directory cannot be a checkpoint file.
             before = self.ghost.state_dict()
             batch = self.ghost.begin_batch("failed-commit", new_tick=True)
             new_feature(self.ghost, "unaccepted result", FeatureType.Thought, source="test", changes=batch)
-            with self.assertRaises(OSError):
+            with self.assertRaises(sqlite3.OperationalError) as failure:
                 self.control.commit(batch, WaitRequest(seconds=30), 0)
+            self.assertEqual(failure.exception.sqlite_errorcode, sqlite3.SQLITE_CANTOPEN_ISDIR)
             self.assertEqual(self.ghost.state_dict(), before)
             self.assertFalse(self.control.waiting())
 
@@ -199,23 +216,32 @@ class WaitTests(unittest.TestCase):
             self.control.observe(new_envelope("test", "data", topic, "", payload))
         self.assertTrue(self.control.waiting())
 
-    def test_private_commit_cannot_cross_input_or_wait_boundaries(self):
+    def test_arrival_alone_preserves_private_work_but_a_wait_invalidates_it(self) -> None:
         batch = self.ghost.begin_batch("private")
-        new_feature(self.ghost, "old private output", FeatureType.Thought, source="test", changes=batch)
+        thought = new_feature(self.ghost, "independent thought", FeatureType.Thought, source="test", changes=batch)
         generation = self.control.generation
         envelope = self.external()
         self.control.observe(envelope)
-        with self.assertRaises(GhostCancelled):
-            self.control.commit_private(batch, generation)
+        self.control.commit_private(batch, generation)
+        self.assertIn(thought.id, self.ghost.all_knoxels)
+        late = self.ghost.begin_batch("already-calculating")
         self.control.commit(self.ghost.begin_batch("wait"), WaitRequest(seconds=30),
                             self.control.generation, envelope_ids={envelope.id})
         with self.assertRaises(GhostCancelled):
-            self.control.commit_private(batch, self.control.generation)
+            self.control.commit_private(late, generation)
+        with self.assertRaises(GhostCancelled):
+            self.control.commit_private(late, self.control.generation)
+        self.control.observe(self.external())
+        self.assertFalse(self.control.waiting())
+        with self.assertRaises(GhostCancelled):
+            self.control.commit_private(late, generation)
+        self.assertNotIn("already-calculating", self.ghost.applied_commits)
 
-    def test_queued_old_thought_is_filtered_but_current_external_input_is_retained(self):
+    def test_queued_old_thought_is_filtered_but_current_external_input_is_retained(self) -> None:
         thought = new_feature(self.ghost, "old thought", FeatureType.InnerMonologue, source="test",
                               metadata={"control_generation": self.control.generation})
         old = new_envelope("inner_thought", "data", "thought.created", "", {"knoxel_id": thought.id})
+        self.arm()
         fresh = self.external()
         self.control.observe(fresh)
         accepted, generation = self.control.admit([old, fresh])
@@ -231,20 +257,20 @@ class WaitTests(unittest.TestCase):
 
 
 class KernelWaitTests(unittest.TestCase):
-    def test_restart_preserves_wait_without_redispatching_its_pending_user_source(self):
+    def test_restart_preserves_wait_without_redispatching_its_pending_user_source(self) -> None:
         from workflows.companion import build_app
 
         ghost = small_ghost()
         source = new_feature(ghost, "please wait", FeatureType.Dialogue, source=ghost.get_user_name(),
                              metadata={"exchange_correlation": "paused", "exchange_status": "pending"})
         with TemporaryDirectory() as tmp:
-            control = CognitiveControl("cognitive_control", Application(BusSystem(), [], clock=ManualClock()), 1, ghost=ghost)
+            clock = VirtualClock(datetime(2026, 10, 17))
+            control = CognitiveControl("cognitive_control", Application(BusSystem(), [], clock=clock), 1, ghost=ghost)
             control.commit(ghost.begin_batch("accepted-wait"), WaitRequest(seconds=300), 0, source_ids=[source.id])
-            for record in ghost.all_knoxels.values():
-                record.embedding = [1.0] + [0.0] * 767
-            app = build_app(None, Path(tmp), ghost=ghost, cognition="real",
+            app = build_app(None, Path(tmp), ghost=ghost, cognition="real", clock=clock,
                             config_path="config.yaml.example", record_lifecycle=False, world_poll_seconds=None)
             try:
+                assert app.cognitive_control is not None
                 self.assertTrue(app.cognitive_control.waiting())
                 self.assertEqual(app.main_cog.mailbox.take_batch(app.main_cog.stop_event, 0), [])
                 self.assertEqual(ghost.get_knoxel_by_id(source.id).metadata["exchange_status"], "pending")
@@ -252,7 +278,7 @@ class KernelWaitTests(unittest.TestCase):
                 app.shutdown()
                 app.join()
 
-    def test_wake_outbox_cannot_be_replayed_as_public_speech(self):
+    def test_wake_outbox_cannot_be_replayed_as_public_speech(self) -> None:
         from workflows.companion import build_app
 
         ghost = small_ghost()
@@ -263,11 +289,10 @@ class KernelWaitTests(unittest.TestCase):
         world_clock.set(world_clock.now() + timedelta(seconds=3))
         control.handle_batch([])
         with TemporaryDirectory() as tmp:
-            for record in ghost.all_knoxels.values():
-                record.embedding = [1.0] + [0.0] * 767
-            app = build_app(None, Path(tmp), ghost=ghost, cognition="real",
+            app = build_app(None, Path(tmp), ghost=ghost, cognition="real", clock=world_clock,
                             config_path="config.yaml.example", record_lifecycle=False, world_poll_seconds=None)
             try:
+                assert app.cognitive_control is not None
                 self.assertEqual(app.user_input.mailbox.take_batch(app.user_input.stop_event, 0), [])
                 self.assertEqual(app.main_cog.mailbox.take_batch(app.main_cog.stop_event, 0), [])
                 app.cognitive_control.handle_batch([])
@@ -277,84 +302,106 @@ class KernelWaitTests(unittest.TestCase):
                 app.shutdown()
                 app.join()
 
-    # TODO: Check a waiting companion invokes neither main stages nor private graph stages before a wake event.
 
-    def test_kernel_commits_sleep_with_its_turn_and_wakes_on_new_input(self):
-        from tests.unit.workflows.main_cognition.test_cognition_state import _module as main_module, _reports, _store
-        ghost = small_ghost()
-        key = _store(ghost, "leave me quiet for now")
-        reports = _reports(key, actions=[{"action_type": "Sleep", "workflow_name": "", "content": "wait",
-                                          "arguments": {"timeout_seconds": 30}}])
-        with TemporaryDirectory() as tmp:
-            module, bus, errors = main_module(ghost, reports, tmp)
-            control = CognitiveControl("cognitive_control", Application(bus, [], clock=ManualClock()), 1, ghost=ghost)
-            module.cognitive_control = control
-            requests = Recorder(bus, "action.request")
-            envelope = new_envelope("user_input", "data", "user.input", "quiet", {"knoxel_id": key})
-            bus.put(envelope)
-            module.step()
-            self.assertTrue(control.waiting())
-            self.assertEqual(errors, [])
-            self.assertEqual(requests.events, [])
-            self.assertIn(key, ghost.states[-1].claimed_ids())
-            self.assertEqual(len(ghost.gwt_turns_of("main")), 1)
-            next_key = _store(ghost, "actually, hello again")
-            reports.update(_reports(next_key))
-            bus.put(new_envelope("user_input", "data", "user.input", "new", {"knoxel_id": next_key}))
-            self.assertFalse(control.waiting())
-            module.step()
-            self.assertIn(next_key, ghost.states[-1].claimed_ids())
-            self.assertEqual(len(requests.events), 1)
+class MainWaitAcceptanceTests(unittest.TestCase):
+    """Supply the chosen route at the real main host's commit boundary."""
 
-    def test_wait_after_private_work_also_parks_the_already_appraised_user_source(self):
-        from tests.unit.workflows.main_cognition.test_cognition_state import _module as main_module, _reports
-        ghost = small_ghost()
-        source = new_feature(ghost, "I want silence", FeatureType.Dialogue, source=ghost.get_user_name(),
-                             metadata={"exchange_correlation": "quiet", "exchange_status": "pending"})
-        reports = _reports(source.id)
-        reports["action_selection"]["actions"] = []
-        with TemporaryDirectory() as tmp:
-            module, bus, errors = main_module(ghost, reports, tmp)
-            control = CognitiveControl("cognitive_control", Application(bus, [], clock=ManualClock()), 1, ghost=ghost)
-            module.cognitive_control = control
-            bus.put(new_envelope("user_input", "data", "user.input", "quiet", {"knoxel_id": source.id}))
-            module.step()
-            thought = new_feature(ghost, "I will stop active thought", FeatureType.InnerMonologue, source="Spamuel",
-                                  metadata={"control_generation": control.generation})
-            reports.update(_reports(thought.id, actions=[{"action_type": "Sleep", "workflow_name": ""}]))
-            bus.put(new_envelope("inner_thought", "data", "thought.created", "", {"knoxel_id": thought.id}))
-            module.step()
-            self.assertEqual(errors, [])
-            self.assertTrue(control.waiting())
-            self.assertIn(source.id, control.paused_source_ids())
-            self.assertEqual(ghost.get_knoxel_by_id(source.id).metadata["exchange_status"], "pending")
+    def setUp(self) -> None:
+        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.clock = VirtualClock(datetime(2026, 10, 17))
+        previous_clock = vclock.active()
+        vclock.install(self.clock)
+        self.addCleanup(vclock.install, previous_clock)
+        self.ghost = small_ghost()
+        self.ghost.store_knoxel(Entity(content="Spamuel", aliases=[], entity_class=EntityClass.Self))
+        self.ghost.store_knoxel(Entity(content="Jesse", aliases=[], entity_class=EntityClass.Human))
+        self.ghost.accept_import()
+        self.bus = BusSystem()
+        app = Application(self.bus, [], clock=self.clock)
+        self.control = CognitiveControl("cognitive_control", app, 1, ghost=self.ghost)
+        self.input = UserInputProxy("user_input", app, self.ghost, print)
+        self.input.cognitive_control = self.control
+        self.target = MemoryBashTarget(self.ghost, "read")
+        model = LazyStageModel(resolve_connection(load_config(REPO_ROOT / "config.yaml.example")), ModelActivation())
+        self.main = MainCogLoop("main_cog", app, None, ghost=self.ghost, working_target=self.target,
+            workflow=REPO_ROOT / "workflows/main_cognition/main_cognition.workflow.md",
+            runtime_root=self.directory, stage_model=model, options=MainCognitionOptions(),
+            consolidator=Consolidator(self.ghost))
+        self.main.cognitive_control = self.control
+        self.bus.subscribe(self.main.module_id, self.main.accepts, self.main.deliver)
+        self.requests = Recorder(self.bus, "action.request")
 
-    def test_timeout_is_system_scheduling_and_duplicate_delivery_needs_no_second_cycle(self):
-        from tests.unit.workflows.main_cognition.cycle_support import ScriptedModel, scripted_tools
-        from tests.unit.workflows.main_cognition.test_cognition_state import _module as main_module, _reports
-        ghost = small_ghost()
-        world_clock = VirtualClock(datetime(2026, 10, 17))
-        with TemporaryDirectory() as tmp:
-            module, bus, errors = main_module(ghost, {}, tmp)
-            control = CognitiveControl("cognitive_control", Application(bus, [], clock=world_clock), 1,
-                                       ghost=ghost)
-            module.cognitive_control = control
-            control.commit(ghost.begin_batch("wait"), WaitRequest(seconds=3), 0)
-            world_clock.set(world_clock.now() + timedelta(seconds=3))
-            control.handle_batch([])
-            wake = next(record for record in ghost.all_features if record.metadata.get("origin") == "cognition.wake")
-            # The real parent and child protocol use fixed reports here. Only
-            # routing, atomic consumption, and duplicate admission are checked.
-            module.tools_factory = scripted_tools(ScriptedModel(reports=_reports(wake.id)))
-            module.step()
-            self.assertEqual(errors, [])
-            self.assertEqual(ghost.get_knoxel_by_id(wake.id).metadata["wake_status"], "consumed")
-            cycle_count = len(ghost.states)
-            duplicate = new_envelope("cognitive_control", "data", "cognition.wake", "", {"knoxel_id": wake.id})
-            self.assertEqual(module._stimulus_from(duplicate)[2], "cognition.wake")
-            bus.put(duplicate)
-            module.step()
-            self.assertEqual(len(ghost.states), cycle_count)
+    def commit_choice(self, route: RouteChoice, purpose: str) -> int:
+        """Accept exactly one queued input and commit its route, returning the source ID."""
+        pending = self.main.mailbox.take_batch(self.main.stop_event, 0)
+        batch, generation = self.control.admit(pending)
+        source, = batch
+        self.main._control_generation = generation
+        self.main._private_only = source.topic == "thought.created"
+        self.main.invocation_id = "choice-" + source.id
+        self.main.last_environment = self.target.open(self.main.invocation_id)
+        cycle = start(CycleRequest.model_validate(self.main.prepare_input(batch)))
+        state = before_appraisal(cycle)
+        packet = build_packet(cycle, state.state_needs)
+        apply_needs(cycle, cycle.appraisal, packet, NeedsAnswer(changes=[]), prestate=state)
+        group, = cycle.state.stimulus_groups
+        source_id, = group.stimulus_ids
+        cycle.experience.text = purpose
+        cycle.experience.record_id = -2
+        cycle.routes = [RoutedDecision(group=group.key, stimulus_ids=group.stimulus_ids, decision=purpose,
+                                      correlation_id=group.correlation_id, route=route)]
+        proposals = action_dispatches(cycle.routes, decision_tick=self.ghost.current_tick_id + 1)
+        cycle.dispatches = resolve_same_cycle(proposals)
+        cycle.wait_request = wait_request(cycle)
+        self.main.publish_output(cycle.model_dump(mode="json"), batch)  # pm-lint: allow PM007 -- finished cycle wire format
+        self.main.application.raise_if_error()
+        return source_id
+
+    def test_sleep_commits_with_its_turn_and_wakes_on_new_input(self) -> None:
+        self.input.submit("Leave me quiet for now.")
+        sleep = RouteChoice(action_type="Sleep", arguments=ActionArguments(timeout_seconds=30))
+        key = self.commit_choice(sleep, "Leave Jesse in peace.")
+        self.assertTrue(self.control.waiting())
+        self.assertEqual(self.requests.events, [])
+        self.assertEqual(self.ghost.states[-1].claimed_ids(), [key])
+        self.assertEqual(len(self.ghost.gwt_turns_of("main")), 1)
+        wait, = [item for item in self.ghost.all_features if item.metadata.get("control_kind") == "inference_wait"]
+        self.assertEqual(wait.tick_id, self.ghost.states[-1].tick_id)
+        self.assertEqual(wait.metadata["seconds"], 30)
+        self.input.submit("Actually, hello again.")
+        self.assertFalse(self.control.waiting())
+        heard = self.commit_choice(RouteChoice(action_type="Reply", workflow_name="dialogue_story"), "Greet Jesse.")
+        self.assertEqual(self.ghost.states[-1].claimed_ids(), [heard])
+        self.assertEqual(len(self.requests.events), 1)
+
+    def test_wait_after_private_work_also_parks_the_already_appraised_user_source(self) -> None:
+        self.input.submit("I want silence.")
+        source_id = self.commit_choice(RouteChoice(action_type="Ignore"), "Keep quiet.")
+        thought = new_feature(self.ghost, "I will stop active thought", FeatureType.InnerMonologue,
+            source="Spamuel", metadata={"control_generation": self.control.generation})
+        self.bus.put(new_envelope("inner_thought", "data", "thought.created", "", {"knoxel_id": thought.id}))
+        self.commit_choice(RouteChoice(action_type="Sleep"), "Rest for a while.")
+        self.assertTrue(self.control.waiting())
+        self.assertEqual(self.ghost.states[-1].claimed_ids(), [thought.id])
+        self.assertIn(source_id, self.control.paused_source_ids())
+        self.assertEqual(self.ghost.snapshot({source_id}).get(source_id).metadata["exchange_status"], "pending")
+        self.assertFalse(self.requests.events)
+
+    def test_timeout_is_system_scheduling_and_duplicate_delivery_needs_no_second_cycle(self) -> None:
+        self.control.commit(self.ghost.begin_batch("wait"), WaitRequest(seconds=3), self.control.generation)
+        self.clock.set(self.clock.now() + timedelta(seconds=3))
+        self.control.handle_batch([])
+        wake, = [item for item in self.ghost.all_features if item.metadata.get("control_kind") == "inference_wake"]
+        self.assertEqual(wake.metadata["wake_status"], "pending")
+        consumed = self.commit_choice(RouteChoice(action_type="Idle"), "Stay quiet after the timer.")
+        self.assertEqual(consumed, wake.id)
+        self.assertEqual(self.ghost.snapshot({wake.id}).get(wake.id).metadata["wake_status"], "consumed")
+        count = len(self.ghost.states)
+        duplicate = new_envelope("cognitive_control", "data", "cognition.wake", "", {"knoxel_id": wake.id})
+        self.bus.put(duplicate)
+        self.assertTrue(self.main.step(block=False))
+        self.assertEqual(len(self.ghost.states), count)
+        self.assertFalse(self.requests.events)
 
 
 class QuietWindowTests(unittest.TestCase):
@@ -385,6 +432,26 @@ class QuietWindowTests(unittest.TestCase):
 
     def test_the_operator_can_disable_the_window(self):
         self.assertIsNone(wait_request(self.work(0, ["Reply"])))
+
+    def test_expired_reply_cannot_arm_a_wait_for_independent_work(self) -> None:
+        work = CycleWork(request=CycleRequest(post_reply_seconds=600))
+        draft = ActionDispatch(action_type="Reply", status="dispatched")
+        mining = ActionDispatch(action_type="ToolCall", workflow_name="minecraft", status="dispatched")
+        work.dispatches = [draft, mining]
+        self.assertIsNotNone(wait_request(work))
+        self.assertIsNone(wait_request(work, released=[]))
+        self.assertIsNone(wait_request(work, released=[mining]))
+        self.assertIsNotNone(wait_request(work, released=[draft, mining]))
+
+    def test_explicit_sleep_survives_a_deferred_reply(self) -> None:
+        work = CycleWork(request=CycleRequest(post_reply_seconds=600))
+        work.routes = [RoutedDecision(decision="Rest for a minute.", route=RouteChoice(
+            action_type="Sleep", arguments=ActionArguments(timeout_seconds=60)))]
+        work.dispatches = [ActionDispatch(action_type="Reply", status="dispatched")]
+        wait = wait_request(work, released=[])
+        assert wait is not None
+        self.assertEqual(wait.seconds, 60)
+        self.assertEqual(wait.reason, "Rest for a minute.")
 
     def test_a_sleep_route_keeps_its_own_wait(self):
         sleep = RoutedDecision(route=RouteChoice(action_type="Sleep",

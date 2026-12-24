@@ -315,7 +315,9 @@ def build_messages(work: CycleWork, prompts: PhasePrompts, prefix: StoryPrefix, 
                 "A later report is a different decision. Never promise a report or describe an unverified result. "
                 "Check that the activity and the chosen effect can both happen. If this option leaves something "
                 "unchanged, do not add a task to change it. Omit parallel_activity for requested work, controls, "
-                "a busy body or a reply that needs the result first. This task has not started yet.")
+                "a busy body or a reply that needs the result first. This task has not started yet. "
+                "For a build without speech put the build only in action. "
+                "Only a plan with a nonempty speech_purpose may include parallel_activity.")
     assessment = work.request.memory_work
     if assessment is not None and assessment.external_features:
         template += "\n\n" + assessment.decision_evidence()

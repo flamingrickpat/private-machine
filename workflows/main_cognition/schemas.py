@@ -1113,13 +1113,15 @@ class DecisionAnswer(BaseModel):
                 raise ValueError("Choose different actions with different intended effects, not multiple phrasings.")
         if self.plans and len(self.plans) != (check.option_count or 1):
             raise ValueError(f"Write exactly {check.option_count or 1} plans or return an empty list.")
-        for plan in self.plans:
+        for number, plan in enumerate(self.plans, start=1):
             if not check.evidence_ids.issuperset(plan.evidence_ids) or (check.evidence_ids and not plan.evidence_ids):
                 raise ValueError("Cite one or more listed sources in evidence_ids, or [] when none are listed.")
             if check.option_count and (not plan.why_now or not plan.objection):
                 raise ValueError("Give each option a specific why_now and its strongest objection.")
             if not plan.speech_purpose and (plan.self_expression or plan.shareable_facts or plan.parallel_activity):
-                raise ValueError("Give a speech_purpose for an immediate reply. Otherwise omit its speech fields and parallel_activity.")
+                raise ValueError(f"Option {number} has no speech_purpose. For silent work use action only, "
+                                 "omit parallel_activity and use [] for self_expression and shareable_facts. "
+                                 "For an immediate reply give the speech_purpose.")
             if plan.shareable_facts and not check.report_ids.intersection(plan.evidence_ids):
                 raise ValueError("Cite a spoken record, observation or outcome for shareable_facts. Omit private material.")
             if plan.parallel_activity and not check.allow_parallel_activity:
